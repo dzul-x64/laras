@@ -235,7 +235,62 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedProgram, DecodeError> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MachineError {
     PcOutOfRange,
+    BadTarget,
     StepLimit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Flags {
+    pub cf: bool,
+    pub of: bool,
+}
+
+/// Independent architectural flags for 8-bit addition: unsigned carry (`cf`)
+/// and signed two's-complement overflow (`of`).
+pub fn compute_add_flags(a: u8, b: u8) -> Flags {
+    let sum = (a as u16) + (b as u16);
+    Flags {
+        cf: sum >= 256,
+        of: (a as i8).checked_add(b as i8).is_none(),
+    }
+}
+
+/// Check straight-line flag discipline: `jc` requires a live defined flag, and
+/// a second `add` while the prior flag is still unconsumed is rejected.
+pub fn flag_discipline_ok(prog: &DecodedProgram) -> bool {
+    let mut live = false;
+    for i in 0..prog.len() {
+        let Some(d) = prog.get(i) else {
+            return false;
+        };
+        match d.instr {
+            Instr::AddAlBl => {
+                if live {
+                    return false;
+                }
+                live = true;
+            }
+            Instr::Jc(_) => {
+                if !live {
+                    return false;
+                }
+                live = false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn find_at_offset(prog: &DecodedProgram, off: usize) -> Option<Decoded> {
+    for i in 0..prog.len() {
+        if let Some(d) = prog.get(i) {
+            if d.offset == off {
+                return Some(d);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -262,12 +317,17 @@ pub const REAL_MACHINE: MachineConfig = MachineConfig {
     branch: BranchPolicy::Carry,
 };
 
-/// Execute a decoded program.  The observation tag is produced by the
-/// terminal instruction reached, not by the payload.
+/// Execute a decoded program using byte-offset PC and signed `rel8` branch
+/// displacement.  The observation tag is produced by the terminal instruction
+/// reached, not by the payload.  Absent fetches return `PcOutOfRange`, and
+/// backwards/interior/out-of-bounds branch targets return `BadTarget`.
 pub fn execute(prog: &DecodedProgram, cfg: MachineConfig) -> Result<Outcome, MachineError> {
     let mut al: u8 = 0;
     let mut bl: u8 = 0;
-    let mut cf = false;
+    let mut flags = Flags {
+        cf: false,
+        of: false,
+    };
     let mut pc = 0usize;
     let mut steps = 0usize;
     loop {
@@ -275,36 +335,44 @@ pub fn execute(prog: &DecodedProgram, cfg: MachineConfig) -> Result<Outcome, Mac
             return Err(MachineError::StepLimit);
         }
         steps += 1;
-        let d = prog.get(pc).ok_or(MachineError::PcOutOfRange)?;
+        let d = find_at_offset(prog, pc).ok_or(MachineError::PcOutOfRange)?;
         match d.instr {
             Instr::MovAl(v) => {
                 al = v;
-                pc += 1;
+                pc = d.offset + d.len;
             }
             Instr::MovBl(v) => {
                 bl = v;
-                pc += 1;
+                pc = d.offset + d.len;
             }
             Instr::AddAlBl => {
                 let sum = (al as u16) + (bl as u16);
-                let signed_overflow = (al as i8).checked_add(bl as i8).is_none();
+                flags = compute_add_flags(al, bl);
                 al = (sum % 256) as u8;
-                cf = match cfg.carry {
-                    CarryMode::Unsigned => sum >= 256,
-                    CarryMode::Signed => signed_overflow,
-                };
-                pc += 1;
+                pc = d.offset + d.len;
             }
             Instr::Jc(rel) => {
+                let cond = match cfg.carry {
+                    CarryMode::Unsigned => flags.cf,
+                    CarryMode::Signed => flags.of,
+                };
                 let take = match cfg.branch {
-                    BranchPolicy::Carry => cf,
+                    BranchPolicy::Carry => cond,
                     BranchPolicy::Never => false,
-                    BranchPolicy::NotCarry => !cf,
+                    BranchPolicy::NotCarry => !cond,
                 };
                 if take {
-                    pc += 1 + rel as usize;
+                    let disp = rel as i8;
+                    if disp < 0 {
+                        return Err(MachineError::BadTarget);
+                    }
+                    let target = d.offset + d.len + disp as usize;
+                    if find_at_offset(prog, target).is_none() {
+                        return Err(MachineError::BadTarget);
+                    }
+                    pc = target;
                 } else {
-                    pc += 1;
+                    pc = d.offset + d.len;
                 }
             }
             Instr::Ret => return Ok(Outcome::Value(al)),
@@ -321,6 +389,7 @@ pub fn execute(prog: &DecodedProgram, cfg: MachineConfig) -> Result<Outcome, Mac
 pub enum Reject {
     Decode(DecodeError),
     WrongProgram,
+    FlagClobber,
     MissingBranch,
     UnexpectedBranch,
     MissingTrap,
@@ -376,7 +445,8 @@ fn find_trap(prog: &DecodedProgram) -> Option<Decoded> {
 }
 
 /// Validate exact bytes against the intent.  Acceptance requires the decoded
-/// instruction list to equal the intent and control transfer to agree.
+/// instruction list to equal the intent, flag discipline to hold, and control
+/// transfer to land cleanly on the intended trap instruction boundary.
 pub fn validate_bytes(op: Op, a: u8, b: u8, bytes: &[u8]) -> Result<DecodedProgram, Reject> {
     let prog = decode(bytes).map_err(Reject::Decode)?;
     if prog.len() != intent_len(op) {
@@ -387,6 +457,9 @@ pub fn validate_bytes(op: Op, a: u8, b: u8, bytes: &[u8]) -> Result<DecodedProgr
         if d.instr != intent_instr(op, a, b, i) {
             return Err(Reject::WrongProgram);
         }
+    }
+    if !flag_discipline_ok(&prog) {
+        return Err(Reject::FlagClobber);
     }
     match op {
         Op::WrappingAdd => {
@@ -401,7 +474,12 @@ pub fn validate_bytes(op: Op, a: u8, b: u8, bytes: &[u8]) -> Result<DecodedProgr
             let t = find_trap(&prog).ok_or(Reject::MissingTrap)?;
             match j.instr {
                 Instr::Jc(rel) => {
-                    if j.offset + j.len + rel as usize == t.offset {
+                    let disp = rel as i8;
+                    if disp < 0 {
+                        return Err(Reject::BranchTarget);
+                    }
+                    let target = j.offset + j.len + disp as usize;
+                    if target == t.offset && find_at_offset(&prog, target) == Some(t) {
                         Ok(prog)
                     } else {
                         Err(Reject::BranchTarget)
@@ -722,6 +800,54 @@ mod tests {
         assert_eq!(
             validate_bytes(Op::WrappingAdd, 3, 4, bytes.as_slice()),
             Err(Reject::WrongProgram)
+        );
+    }
+
+    #[test]
+    fn distinct_cf_and_of_flags() {
+        assert_eq!(
+            compute_add_flags(127, 1),
+            Flags {
+                cf: false,
+                of: true
+            }
+        );
+        assert_eq!(
+            compute_add_flags(255, 1),
+            Flags {
+                cf: true,
+                of: false
+            }
+        );
+        assert_eq!(
+            compute_add_flags(0, 0),
+            Flags {
+                cf: false,
+                of: false
+            }
+        );
+    }
+
+    #[test]
+    fn backwards_and_interior_branches_rejected() {
+        // jc 0xFE (-2 signed) must fault with BadTarget, never Trap::Overflow.
+        let back = [0xB0, 255, 0xB3, 1, 0x00, 0xD8, 0x72, 0xFE, 0xC3, 0xCC];
+        let back_prog = decode(&back).expect("decodes");
+        assert_eq!(execute(&back_prog, REAL_MACHINE), Err(MachineError::BadTarget));
+
+        // Mixed-size sequence where jc 1 lands mid-instruction inside mov al, 99.
+        let interior = [0xB0, 255, 0xB3, 1, 0x00, 0xD8, 0x72, 0x01, 0xB0, 99, 0xCC];
+        let interior_prog = decode(&interior).expect("decodes");
+        assert_eq!(
+            execute(&interior_prog, REAL_MACHINE),
+            Err(MachineError::BadTarget)
+        );
+
+        // Empty program fails with PcOutOfRange, never Trap::Overflow.
+        let empty_prog = decode(&[]).expect("decodes");
+        assert_eq!(
+            execute(&empty_prog, REAL_MACHINE),
+            Err(MachineError::PcOutOfRange)
         );
     }
 }

@@ -28,7 +28,7 @@ def writeAl (r : Reg) (v : U8) : Reg :=
 
 /-- Write EAX: bytes 0..3 are written and bytes 4..7 are zero-extended, as the
 architecture requires for a 32-bit write. -/
-def writeEax (r : Reg) (v : UInt32) : Reg :=
+def writeEax (_r : Reg) (v : UInt32) : Reg :=
   ⟨fun i =>
     if (i : Nat) < 4 then
       ⟨(v.toNat >>> (8 * (i : Nat))) % 256, Nat.mod_lt _ (by decide)⟩
@@ -49,8 +49,30 @@ theorem writeEax_high (r : Reg) (v : UInt32) (i : Fin 8) (h : 4 ≤ (i : Nat)) :
 
 end Reg
 
+/-- Machine-level execution faults, distinct from source arithmetic traps. -/
+inductive Fault where
+  | invalidPc
+  | badTarget
+  deriving Repr, DecidableEq
+
+/-- Terminal machine observation: a source outcome (`value` or `trap`) or a
+machine execution fault (`invalidPc` or `badTarget`). -/
+inductive ExecOutcome where
+  | value (v : U8)
+  | trap (r : TrapReason)
+  | fault (f : Fault)
+  deriving Repr, DecidableEq
+
+/-- Embed a source outcome into a machine observation (never a fault). -/
+def Outcome.toExec : Outcome → ExecOutcome
+  | .value v => .value v
+  | .trap r => .trap r
+
+/-- Architectural status flags tracked by the subset: unsigned carry (`cf`)
+and signed two's-complement overflow (`of`) are modeled independently. -/
 structure Flags where
   cf : Bool
+  of : Bool
   deriving Repr, DecidableEq
 
 structure RegFile where
@@ -68,22 +90,58 @@ inductive Instr where
   | trap
   deriving Repr, DecidableEq
 
+/-- Decode an x86-64 `rel8` byte as a signed displacement in `[-128, 127]`. -/
+def signedRel8 (b : U8) : Int :=
+  if b.val < 128 then (b.val : Int) else (b.val : Int) - 256
+
 /-- Machine state: registers, program counter and the optional terminal
 observation. -/
 structure MState where
   rf : RegFile
   pc : Nat
-  outcome : Option Outcome
+  outcome : Option ExecOutcome
 
-/-- 8-bit addition of AL and BL, setting carry on unsigned overflow. -/
+/-- Signed 8-bit addition overflow: two operands of the same sign produce a
+result of the opposite sign. -/
+def signedOverflow8 (a b : U8) : Bool :=
+  let r := (a.val + b.val) % 256
+  decide ((a.val < 128 ∧ b.val < 128 ∧ 128 ≤ r) ∨ (128 ≤ a.val ∧ 128 ≤ b.val ∧ r < 128))
+
+/-- 8-bit addition of AL and BL, setting `cf` on unsigned carry and `of` on
+signed two's-complement overflow independently. -/
 def addAlBlOp (rf : RegFile) : RegFile :=
-  let s := rf.rax.al.val + rf.rbx.al.val
+  let a := rf.rax.al
+  let b := rf.rbx.al
+  let s := a.val + b.val
   { rf with
       rax := rf.rax.writeAl ⟨s % 256, Nat.mod_lt _ (by decide)⟩,
-      flags := { cf := decide (256 ≤ s) } }
+      flags := { cf := decide (256 ≤ s), of := signedOverflow8 a b } }
+
+/-- Whether an instruction defines (writes) the arithmetic flags. -/
+def Instr.writesFlags : Instr → Bool
+  | .addAlBl => true
+  | _ => false
+
+/-- Whether an instruction consumes the carry flag (`cf`). -/
+def Instr.readsCf : Instr → Bool
+  | .jc _ => true
+  | _ => false
+
+/-- Check flag liveness along a straight-line instruction sequence:
+- a `jc` must see a freshly defined flag (`live = true`)
+- a second flag-writing instruction while a flag is still live and unconsumed
+  clobbers it, so `noDoubleFlagClobber` rejects it. -/
+def flagDisciplineAux (live : Bool) : List Instr → Bool
+  | [] => true
+  | .addAlBl :: rest => if live then false else flagDisciplineAux true rest
+  | .jc _ :: rest => if live then flagDisciplineAux false rest else false
+  | _ :: rest => flagDisciplineAux live rest
+
+def flagDisciplineOK (prog : List Instr) : Bool :=
+  flagDisciplineAux false prog
 
 /-- Effect of one instruction: new register file, pc delta, optional outcome. -/
-def Instr.exec (rf : RegFile) : Instr → RegFile × Nat × Option Outcome
+def Instr.exec (rf : RegFile) : Instr → RegFile × Nat × Option ExecOutcome
   | .movAl v => ({ rf with rax := rf.rax.writeAl v }, 1, none)
   | .movBl v => ({ rf with rbx := rf.rbx.writeAl v }, 1, none)
   | .addAlBl => (addAlBlOp rf, 1, none)
@@ -92,13 +150,14 @@ def Instr.exec (rf : RegFile) : Instr → RegFile × Nat × Option Outcome
   | .ret => (rf, 0, some (.value rf.rax.al))
   | .trap => (rf, 0, some (.trap .overflow))
 
-/-- One fetch-execute step over an instruction list. -/
+/-- One fetch-execute step over an instruction list.  An absent instruction
+halts with `.fault .invalidPc`, never with arithmetic overflow. -/
 def mstep (prog : List Instr) (s : MState) : MState :=
   match s.outcome with
   | some _ => s
   | none =>
     match prog[s.pc]? with
-    | none => { s with outcome := some (.trap .overflow) }
+    | none => { s with outcome := some (.fault .invalidPc) }
     | some i =>
       let (rf', dpc, out) := i.exec s.rf
       { rf := rf', pc := s.pc + dpc, outcome := out }
@@ -116,7 +175,7 @@ inductive MStepStar (prog : List Instr) : MState → MState → Prop where
 /-- Initial state for the frozen fixture: the program loads the inputs, so
 the initial register contents are irrelevant; they are zeros. -/
 def initState : MState :=
-  { rf := { rax := ⟨fun _ => 0⟩, rbx := ⟨fun _ => 0⟩, flags := { cf := false } },
+  { rf := { rax := ⟨fun _ => 0⟩, rbx := ⟨fun _ => 0⟩, flags := { cf := false, of := false } },
     pc := 0, outcome := none }
 
 /-- The checked sequence: add, branch on carry to a designated trap location,
@@ -134,13 +193,45 @@ def program (op : Op) (a b : U8) : List Instr :=
   | .wrappingAdd => wrappingProg a b
 
 /-- Observable state relation: a source outcome is realized exactly when the
-machine has halted with the same tag and payload. -/
-def ObservedBy (o : Outcome) (s : MState) : Prop := s.outcome = some o
+machine has halted with the same tag and payload (and no fault). -/
+def ObservedBy (o : Outcome) (s : MState) : Prop := s.outcome = some o.toExec
 
 /-- Both terminal classes are reachable, so the preconditions are satisfiable
 in a non-vacuous way. -/
 theorem preconditions_satisfiable :
     (∃ a b : U8, a.val + b.val < 256) ∧ (∃ a b : U8, 256 ≤ a.val + b.val) :=
   ⟨⟨0, 0, by decide⟩, ⟨255, 1, by decide⟩⟩
+
+/-- An absent instruction yields `.fault .invalidPc`, never `.trap .overflow`. -/
+theorem invalid_pc_is_fault :
+    mstep [] { initState with pc := 0 } =
+      { initState with pc := 0, outcome := some (.fault .invalidPc) } := rfl
+
+/-- Distinct CF/OF witnesses: 127 + 1 sets OF only. -/
+theorem flags_127_1 :
+    (addAlBlOp { initState.rf with
+        rax := initState.rf.rax.writeAl 127,
+        rbx := initState.rf.rbx.writeAl 1 }).flags = { cf := false, of := true } := by
+  decide
+
+/-- Distinct CF/OF witnesses: 255 + 1 sets CF only. -/
+theorem flags_255_1 :
+    (addAlBlOp { initState.rf with
+        rax := initState.rf.rax.writeAl 255,
+        rbx := initState.rf.rbx.writeAl 1 }).flags = { cf := true, of := false } := by
+  decide
+
+/-- Distinct CF/OF witnesses: 0 + 0 clears both CF and OF. -/
+theorem flags_0_0 :
+    (addAlBlOp initState.rf).flags = { cf := false, of := false } := by
+  decide
+
+/-- Both accepted programs satisfy the flag-liveness / no-clobber discipline. -/
+theorem flagDiscipline_checked (a b : U8) : flagDisciplineOK (checkedProg a b) = true := rfl
+theorem flagDiscipline_wrapping (a b : U8) : flagDisciplineOK (wrappingProg a b) = true := rfl
+
+/-- A second flag-writing instruction before `jc` is rejected by `flagDisciplineOK`. -/
+theorem clobber_flag_rejected (a b : U8) :
+    flagDisciplineOK [.movAl a, .movBl b, .addAlBl, .movAl 0, .movBl 0, .addAlBl, .jc 1, .ret, .trap] = false := rfl
 
 end M00

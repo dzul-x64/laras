@@ -57,14 +57,76 @@ theorem checkLine_eq_validate {line : String} {op : Op} {a b : U8} {bytes : List
     checkLine line = validate op a b bytes := by
   simp [checkLine, h]
 
-/-- Accepted artifact lines carry the G5 soundness statement. -/
+/-- Accepted artifact lines carry the G5 soundness statement (both
+instruction-index and byte-offset execution, zero faults). -/
 theorem checkLine_sound {line : String} {op : Op} {a b : U8} {bytes : List U8}
     (h : parseLine line = some (op, a, b, bytes)) (hok : checkLine line = true) :
-    ∃ ds s, decodeProgram bytes = some ds ∧
+    ∃ ds s sb, decodeProgram bytes = some ds ∧
       ds.map (·.instr) = program op a b ∧
       MStepStar (program op a b) initState s ∧
-      s.outcome = some (applyOp op a b) := by
+      s.outcome = some (applyOp op a b).toExec ∧
+      MStepDecodedStar ds initState sb ∧
+      sb.outcome = some (applyOp op a b).toExec := by
   rw [checkLine_eq_validate h] at hok
   exact validate_sound hok
+
+/-- Expected exhaustive batch cardinality: `{checked, wrapping} × u8 × u8`. -/
+def expectedBatchCount : Nat := 131072
+
+/-- Bijective index into the `[0, 131072)` coverage bitset. -/
+def caseIndex (op : Op) (a b : U8) : Nat :=
+  (match op with | .checkedAdd => 0 | .wrappingAdd => 65536) + a.val * 256 + b.val
+
+/-- Batch-acceptance rejection reasons. -/
+inductive BatchError where
+  | empty
+  | blankLine (lineNo : Nat)
+  | malformed (lineNo : Nat) (line : String)
+  | rejected (lineNo : Nat) (line : String)
+  | duplicate (lineNo : Nat) (op : Op) (a b : U8)
+  | incomplete (accepted : Nat) (expected : Nat)
+  deriving Repr, DecidableEq
+
+/-- Validate a complete batch of lines:
+- empty batch is rejected
+- any blank line inside the batch is rejected
+- every line must parse and satisfy `validate op a b bytes`
+- every `(op, a, b)` pair may appear at most once
+- exact count `expectedBatchCount` (131,072) is required, so by pigeonhole
+  every pair in `{checked, wrapping} × [0..255] × [0..255]` is covered exactly once. -/
+def checkBatch (lines : List String) : Except BatchError Nat :=
+  if lines.isEmpty then
+    .error .empty
+  else
+    let rec go (seen : Array Bool) (lineNo accepted : Nat) : List String → Except BatchError Nat
+      | [] =>
+        if accepted == expectedBatchCount then
+          .ok accepted
+        else
+          .error (.incomplete accepted expectedBatchCount)
+      | line :: rest =>
+        if line.isEmpty then
+          .error (.blankLine lineNo)
+        else
+          match parseLine line with
+          | none => .error (.malformed lineNo line)
+          | some (op, a, b, bytes) =>
+            if !(validate op a b bytes) then
+              .error (.rejected lineNo line)
+            else
+              let idx := caseIndex op a b
+              if seen.getD idx false then
+                .error (.duplicate lineNo op a b)
+              else
+                go (seen.set! idx true) (lineNo + 1) (accepted + 1) rest
+    go (Array.replicate expectedBatchCount false) 1 0 lines
+
+/-- An empty batch is always rejected. -/
+theorem checkBatch_empty_rejected : checkBatch [] = .error .empty := rfl
+
+/-- A batch starting with a blank line is always rejected. -/
+theorem checkBatch_blank_rejected (rest : List String) :
+    checkBatch ("" :: rest) = .error (.blankLine 1) := by
+  simp [checkBatch, checkBatch.go]
 
 end M00

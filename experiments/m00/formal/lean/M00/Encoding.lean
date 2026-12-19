@@ -129,4 +129,126 @@ theorem decodeProgram_encode (p : List Instr) :
   rw [← hk]
   exact decodeProgramAux_encode_extra p 0 k
 
+/-- Fetch the decoded instruction whose start byte offset equals `off`.
+Any interior offset or out-of-range offset returns `none`. -/
+def fetchAtOffset : List Decoded → Nat → Option Decoded
+  | [], _ => none
+  | d :: rest, off => if d.offset = off then some d else fetchAtOffset rest off
+
+/-- One byte-offset machine step over decoded instructions.
+- Absent fetch at `s.pc` halts with `.fault .invalidPc`.
+- `jc rel` decodes `rel` as signed `rel8`: negative (backwards) displacements
+  or targets that do not land on a valid decoded instruction boundary halt with
+  `.fault .badTarget`. -/
+def stepDecoded (ds : List Decoded) (s : MState) : MState :=
+  match s.outcome with
+  | some _ => s
+  | none =>
+    match fetchAtOffset ds s.pc with
+    | none => { s with outcome := some (.fault .invalidPc) }
+    | some d =>
+      match d.instr with
+      | .movAl v =>
+        { rf := { s.rf with rax := s.rf.rax.writeAl v }, pc := d.offset + d.len, outcome := none }
+      | .movBl v =>
+        { rf := { s.rf with rbx := s.rf.rbx.writeAl v }, pc := d.offset + d.len, outcome := none }
+      | .addAlBl =>
+        { rf := addAlBlOp s.rf, pc := d.offset + d.len, outcome := none }
+      | .jc rel =>
+        if s.rf.flags.cf then
+          let disp := signedRel8 rel
+          if disp < 0 then
+            { s with outcome := some (.fault .badTarget) }
+          else
+            let target := d.offset + d.len + disp.toNat
+            match fetchAtOffset ds target with
+            | none => { s with outcome := some (.fault .badTarget) }
+            | some _ => { rf := s.rf, pc := target, outcome := none }
+        else
+          { rf := s.rf, pc := d.offset + d.len, outcome := none }
+      | .ret =>
+        { rf := s.rf, pc := d.offset, outcome := some (.value s.rf.rax.al) }
+      | .trap =>
+        { rf := s.rf, pc := d.offset, outcome := some (.trap .overflow) }
+
+inductive MStepDecoded (ds : List Decoded) : MState → MState → Prop where
+  | step {s s' : MState} (h : stepDecoded ds s = s') : MStepDecoded ds s s'
+
+inductive MStepDecodedStar (ds : List Decoded) : MState → MState → Prop where
+  | refl (s : MState) : MStepDecodedStar ds s s
+  | head {s s' s'' : MState} (h : MStepDecoded ds s s') (hs : MStepDecodedStar ds s' s'') :
+      MStepDecodedStar ds s s''
+
+/-- Byte-offset execution of `checkedProg` agrees with `checkedOutcome` for all
+`u8` input pairs and never produces a machine fault. -/
+theorem byte_checked_simulation (a b : U8) :
+    ∃ s, MStepDecodedStar (decodedOf 0 (checkedProg a b)) initState s ∧
+      s.outcome = some (checkedOutcome a b).toExec := by
+  let ds := decodedOf 0 (checkedProg a b)
+  let rf0 : RegFile := initState.rf
+  let rf1 : RegFile := { rf0 with rax := rf0.rax.writeAl a }
+  let rf2 : RegFile := { rf1 with rbx := rf1.rbx.writeAl b }
+  let rf3 : RegFile := addAlBlOp rf2
+  have c1 : MStepDecoded ds initState { rf := rf1, pc := 2, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  have c2 : MStepDecoded ds { rf := rf1, pc := 2, outcome := none } { rf := rf2, pc := 4, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  have c3 : MStepDecoded ds { rf := rf2, pc := 4, outcome := none } { rf := rf3, pc := 6, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  by_cases h : a.val + b.val < 256
+  · have hcf : decide (256 ≤ a.val + b.val) = false := by
+      rw [decide_eq_false_iff_not]
+      omega
+    have hmod : (a.val + b.val) % 256 = a.val + b.val := Nat.mod_eq_of_lt h
+    have c4 : MStepDecoded ds { rf := rf3, pc := 6, outcome := none } { rf := rf3, pc := 8, outcome := none } :=
+      MStepDecoded.step (by
+        simp [stepDecoded, ds, fetchAtOffset, decodedOf, checkedProg, instrLen,
+              rf3, addAlBlOp, rf2, rf1, rf0, initState, hcf])
+    have c5 : MStepDecoded ds { rf := rf3, pc := 8, outcome := none }
+        { rf := rf3, pc := 8, outcome := some (.value rf3.rax.al) } :=
+      MStepDecoded.step (by rfl)
+    refine ⟨{ rf := rf3, pc := 8, outcome := some (.value rf3.rax.al) }, ?_, ?_⟩
+    · exact MStepDecodedStar.head c1 (MStepDecodedStar.head c2 (MStepDecodedStar.head c3
+        (MStepDecodedStar.head c4 (MStepDecodedStar.head c5 (MStepDecodedStar.refl _)))))
+    · simp [rf3, addAlBlOp, rf2, rf1, rf0, initState, hmod, checkedOutcome, h, Outcome.toExec]
+  · have hge : 256 ≤ a.val + b.val := by omega
+    have hcf : decide (256 ≤ a.val + b.val) = true := by
+      rw [decide_eq_true_eq]
+      exact hge
+    have c4 : MStepDecoded ds { rf := rf3, pc := 6, outcome := none } { rf := rf3, pc := 9, outcome := none } :=
+      MStepDecoded.step (by
+        simp [stepDecoded, ds, fetchAtOffset, decodedOf, checkedProg, instrLen,
+              signedRel8, rf3, addAlBlOp, rf2, rf1, rf0, initState, hcf])
+    have c5 : MStepDecoded ds { rf := rf3, pc := 9, outcome := none }
+        { rf := rf3, pc := 9, outcome := some (.trap .overflow) } :=
+      MStepDecoded.step (by rfl)
+    refine ⟨{ rf := rf3, pc := 9, outcome := some (.trap .overflow) }, ?_, ?_⟩
+    · exact MStepDecodedStar.head c1 (MStepDecodedStar.head c2 (MStepDecodedStar.head c3
+        (MStepDecodedStar.head c4 (MStepDecodedStar.head c5 (MStepDecodedStar.refl _)))))
+    · simp [checkedOutcome, h, Outcome.toExec]
+
+/-- Byte-offset execution of `wrappingProg` agrees with `wrappingOutcome` for all
+`u8` input pairs and never produces a machine fault. -/
+theorem byte_wrapping_simulation (a b : U8) :
+    ∃ s, MStepDecodedStar (decodedOf 0 (wrappingProg a b)) initState s ∧
+      s.outcome = some (wrappingOutcome a b).toExec := by
+  let ds := decodedOf 0 (wrappingProg a b)
+  let rf0 : RegFile := initState.rf
+  let rf1 : RegFile := { rf0 with rax := rf0.rax.writeAl a }
+  let rf2 : RegFile := { rf1 with rbx := rf1.rbx.writeAl b }
+  let rf3 : RegFile := addAlBlOp rf2
+  have c1 : MStepDecoded ds initState { rf := rf1, pc := 2, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  have c2 : MStepDecoded ds { rf := rf1, pc := 2, outcome := none } { rf := rf2, pc := 4, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  have c3 : MStepDecoded ds { rf := rf2, pc := 4, outcome := none } { rf := rf3, pc := 6, outcome := none } :=
+    MStepDecoded.step (by rfl)
+  have c4 : MStepDecoded ds { rf := rf3, pc := 6, outcome := none }
+      { rf := rf3, pc := 6, outcome := some (.value rf3.rax.al) } :=
+    MStepDecoded.step (by rfl)
+  refine ⟨{ rf := rf3, pc := 6, outcome := some (.value rf3.rax.al) }, ?_, ?_⟩
+  · exact MStepDecodedStar.head c1 (MStepDecodedStar.head c2 (MStepDecodedStar.head c3
+      (MStepDecodedStar.head c4 (MStepDecodedStar.refl _))))
+  · simp [rf3, addAlBlOp, rf2, rf1, rf0, initState, wrappingOutcome, Outcome.toExec]
+
 end M00

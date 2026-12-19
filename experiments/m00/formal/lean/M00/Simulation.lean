@@ -13,7 +13,7 @@ namespace M00
 def S (rf : RegFile) (pc : Nat) : MState := { rf := rf, pc := pc, outcome := none }
 
 /-- The all-zero register file used at entry; the program loads its inputs. -/
-def rf0 : RegFile := { rax := ⟨fun _ => 0⟩, rbx := ⟨fun _ => 0⟩, flags := { cf := false } }
+def rf0 : RegFile := { rax := ⟨fun _ => 0⟩, rbx := ⟨fun _ => 0⟩, flags := { cf := false, of := false } }
 
 theorem initState_eq : initState = S rf0 0 := rfl
 
@@ -68,7 +68,7 @@ theorem wrappingOutcome_eq (a b : U8) :
 
 /-- The checked sequence reaches the checked outcome for every input pair. -/
 theorem checked_simulation (a b : U8) :
-    ∃ s, MStepStar (checkedProg a b) initState s ∧ s.outcome = some (checkedOutcome a b) := by
+    ∃ s, MStepStar (checkedProg a b) initState s ∧ s.outcome = some (checkedOutcome a b).toExec := by
   by_cases h : a.val + b.val < 256
   · have hcf : decide (256 ≤ a.val + b.val) = false := by
       rw [decide_eq_false_iff_not]
@@ -93,7 +93,7 @@ theorem checked_simulation (a b : U8) :
       MStep.step (step_ret (rf := rf3) (pc := 4) (by rfl))
     refine ⟨sfin, ?_, ?_⟩
     · exact MStepStar.head c1 (MStepStar.head c2 (MStepStar.head c3 (MStepStar.head c4 (MStepStar.head c5 (MStepStar.refl _)))))
-    · simp [sfin, rf3, addAlBlOp, rf2, rf1, rf0, hmod, checkedOutcome_eq_value a b h]
+    · simp [sfin, rf3, addAlBlOp, rf2, rf1, rf0, hmod, checkedOutcome_eq_value a b h, Outcome.toExec]
   · have hge : 256 ≤ a.val + b.val := by omega
     have hcf : decide (256 ≤ a.val + b.val) = true := by
       rw [decide_eq_true_eq]
@@ -117,11 +117,11 @@ theorem checked_simulation (a b : U8) :
       MStep.step (step_trap (rf := rf3) (pc := 5) (by rfl))
     refine ⟨sfin, ?_, ?_⟩
     · exact MStepStar.head c1 (MStepStar.head c2 (MStepStar.head c3 (MStepStar.head c4 (MStepStar.head c5 (MStepStar.refl _)))))
-    · simp [sfin, checkedOutcome_eq_trap a b h]
+    · simp [sfin, checkedOutcome_eq_trap a b h, Outcome.toExec]
 
 /-- The wrapping sequence reaches the wrapping outcome for every input pair. -/
 theorem wrapping_simulation (a b : U8) :
-    ∃ s, MStepStar (wrappingProg a b) initState s ∧ s.outcome = some (wrappingOutcome a b) := by
+    ∃ s, MStepStar (wrappingProg a b) initState s ∧ s.outcome = some (wrappingOutcome a b).toExec := by
   let rf1 : RegFile := { rf0 with rax := rf0.rax.writeAl a }
   let rf2 : RegFile := { rf1 with rbx := rf1.rbx.writeAl b }
   let rf3 : RegFile := addAlBlOp rf2
@@ -138,7 +138,25 @@ theorem wrapping_simulation (a b : U8) :
     MStep.step (step_ret (rf := rf3) (pc := 3) (by rfl))
   refine ⟨sfin, ?_, ?_⟩
   · exact MStepStar.head c1 (MStepStar.head c2 (MStepStar.head c3 (MStepStar.head c4 (MStepStar.refl _))))
-  · simp [sfin, rf3, addAlBlOp, rf2, rf1, rf0, wrappingOutcome_eq]
+  · simp [sfin, rf3, addAlBlOp, rf2, rf1, rf0, wrappingOutcome_eq, Outcome.toExec]
+
+/-- Machine faults are unreachable for accepted checked programs. -/
+theorem checked_no_fault (a b : U8) :
+    ∃ s, MStepStar (checkedProg a b) initState s ∧ ∀ f, s.outcome ≠ some (.fault f) := by
+  obtain ⟨s, hs, ho⟩ := checked_simulation a b
+  refine ⟨s, hs, ?_⟩
+  intro f hf
+  rw [ho] at hf
+  cases h : checkedOutcome a b <;> simp [h, Outcome.toExec] at hf
+
+/-- Machine faults are unreachable for accepted wrapping programs. -/
+theorem wrapping_no_fault (a b : U8) :
+    ∃ s, MStepStar (wrappingProg a b) initState s ∧ ∀ f, s.outcome ≠ some (.fault f) := by
+  obtain ⟨s, hs, ho⟩ := wrapping_simulation a b
+  refine ⟨s, hs, ?_⟩
+  intro f hf
+  rw [ho] at hf
+  cases h : wrappingOutcome a b <;> simp [h, Outcome.toExec] at hf
 
 /-- The observation relation holds at the end of the checked sequence. -/
 theorem checked_observes (a b : U8) :

@@ -1,0 +1,316 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use hova_semantic::TrapReason;
+use hova_sir::ir::{BlockId, OriginId};
+
+use crate::isa::{CondCode, IsaFeature, RegWidth};
+
+pub type VReg = usize;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirInstr {
+    MovImm {
+        dst: VReg,
+        w: RegWidth,
+        val: i128,
+        orig: OriginId,
+    },
+    Mov {
+        dst: VReg,
+        src: VReg,
+        w: RegWidth,
+        orig: OriginId,
+    },
+    Add {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Sub {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Imul {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Cmp {
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        orig: OriginId,
+    },
+    Test {
+        src: VReg,
+        w: RegWidth,
+        orig: OriginId,
+    },
+    Setcc {
+        dst: VReg,
+        cc: CondCode,
+        orig: OriginId,
+    },
+    Avx2Vadd {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        orig: OriginId,
+    },
+}
+
+impl MirInstr {
+    pub fn req_feature(&self) -> IsaFeature {
+        match self {
+            Self::Avx2Vadd { .. } => IsaFeature::Avx2,
+            _ => IsaFeature::Base64,
+        }
+    }
+
+    pub fn writes_flags(&self) -> bool {
+        matches!(
+            self,
+            Self::Add { .. }
+                | Self::Sub { .. }
+                | Self::Imul { .. }
+                | Self::Cmp { .. }
+                | Self::Test { .. }
+        )
+    }
+
+    pub fn reads_flags(&self) -> bool {
+        matches!(self, Self::Setcc { .. })
+    }
+
+    pub fn must_consume(&self) -> bool {
+        match self {
+            Self::Add {
+                must_consume_flags, ..
+            }
+            | Self::Sub {
+                must_consume_flags, ..
+            }
+            | Self::Imul {
+                must_consume_flags, ..
+            } => *must_consume_flags,
+            Self::Cmp { .. } | Self::Test { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirTerm {
+    Jmp {
+        target: BlockId,
+        orig: OriginId,
+    },
+    Jcc {
+        cc: CondCode,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        orig: OriginId,
+    },
+    Ret {
+        src: Option<VReg>,
+        w: RegWidth,
+        orig: OriginId,
+    },
+    Trap {
+        reason: TrapReason,
+        orig: OriginId,
+    },
+}
+
+impl MirTerm {
+    pub fn succs(&self) -> Vec<BlockId> {
+        match self {
+            Self::Jmp { target, .. } => vec![*target],
+            Self::Jcc {
+                then_bb, else_bb, ..
+            } => vec![*then_bb, *else_bb],
+            Self::Ret { .. } | Self::Trap { .. } => Vec::new(),
+        }
+    }
+
+    pub fn reads_flags(&self) -> bool {
+        matches!(self, Self::Jcc { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirBlock {
+    pub id: BlockId,
+    pub instrs: Vec<MirInstr>,
+    pub term: MirTerm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirFn {
+    pub name: String,
+    pub params: Vec<(VReg, RegWidth, bool)>,
+    pub ret_width: RegWidth,
+    pub ret_is_bool: bool,
+    pub ret_signed: bool,
+    pub entry: BlockId,
+    pub blocks: Vec<MirBlock>,
+}
+
+impl MirFn {
+    pub fn find_block(&self, id: BlockId) -> Option<&MirBlock> {
+        self.blocks.iter().find(|b| b.id == id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirModule {
+    pub fns: Vec<MirFn>,
+}
+
+pub fn format_mir_fn(f: &MirFn) -> String {
+    let ps: Vec<String> = f
+        .params
+        .iter()
+        .map(|(v, w, _)| format!("v{}:{}", v, w.as_str()))
+        .collect();
+    let mut out = format!(
+        "mir_fn {}({}) -> {} entry=bb{}:\n",
+        f.name,
+        ps.join(", "),
+        f.ret_width.as_str(),
+        f.entry
+    );
+    for b in &f.blocks {
+        out.push_str(&format!("bb{}:\n", b.id));
+        for i in &b.instrs {
+            match i {
+                MirInstr::MovImm { dst, w, val, orig } => {
+                    out.push_str(&format!("  mov.{} v{}, {} @{}\n", w.as_str(), dst, val, orig));
+                }
+                MirInstr::Mov { dst, src, w, orig } => {
+                    out.push_str(&format!("  mov.{} v{}, v{} @{}\n", w.as_str(), dst, src, orig));
+                }
+                MirInstr::Add {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    must_consume_flags,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  add.{} v{}, v{}, v{}{} @{}\n",
+                        w.as_str(),
+                        dst,
+                        lhs,
+                        rhs,
+                        if *must_consume_flags { " [fl]" } else { "" },
+                        orig
+                    ));
+                }
+                MirInstr::Sub {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    must_consume_flags,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  sub.{} v{}, v{}, v{}{} @{}\n",
+                        w.as_str(),
+                        dst,
+                        lhs,
+                        rhs,
+                        if *must_consume_flags { " [fl]" } else { "" },
+                        orig
+                    ));
+                }
+                MirInstr::Imul {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    is_signed,
+                    must_consume_flags,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  imul.{}.{} v{}, v{}, v{}{} @{}\n",
+                        w.as_str(),
+                        if *is_signed { "s" } else { "u" },
+                        dst,
+                        lhs,
+                        rhs,
+                        if *must_consume_flags { " [fl]" } else { "" },
+                        orig
+                    ));
+                }
+                MirInstr::Cmp { lhs, rhs, w, orig } => {
+                    out.push_str(&format!("  cmp.{} v{}, v{} @{}\n", w.as_str(), lhs, rhs, orig));
+                }
+                MirInstr::Test { src, w, orig } => {
+                    out.push_str(&format!("  test.{} v{}, v{} @{}\n", w.as_str(), src, src, orig));
+                }
+                MirInstr::Setcc { dst, cc, orig } => {
+                    out.push_str(&format!("  set{} v{} @{}\n", cc.as_str(), dst, orig));
+                }
+                MirInstr::Avx2Vadd { dst, lhs, rhs, orig } => {
+                    out.push_str(&format!("  vpaddd v{}, v{}, v{} [avx2] @{}\n", dst, lhs, rhs, orig));
+                }
+            }
+        }
+        match &b.term {
+            MirTerm::Jmp { target, orig } => {
+                out.push_str(&format!("  jmp bb{} @{}\n", target, orig));
+            }
+            MirTerm::Jcc {
+                cc,
+                then_bb,
+                else_bb,
+                orig,
+            } => {
+                out.push_str(&format!(
+                    "  j{} bb{}, bb{} @{}\n",
+                    cc.as_str(),
+                    then_bb,
+                    else_bb,
+                    orig
+                ));
+            }
+            MirTerm::Ret { src: None, orig, .. } => {
+                out.push_str(&format!("  ret @{}\n", orig));
+            }
+            MirTerm::Ret {
+                src: Some(s),
+                w,
+                orig,
+            } => {
+                out.push_str(&format!("  ret.{} v{} @{}\n", w.as_str(), s, orig));
+            }
+            MirTerm::Trap { reason, orig } => {
+                out.push_str(&format!("  trap {} @{}\n", reason.as_str(), orig));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_mir_module(m: &MirModule) -> String {
+    let parts: Vec<String> = m.fns.iter().map(format_mir_fn).collect();
+    parts.join("\n")
+}

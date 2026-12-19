@@ -1,0 +1,197 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::ast::{Expr, Item, Module, Stmt, UnOp};
+
+fn indent(level: usize) -> String {
+    let mut s = String::with_capacity(level * 4);
+    for _ in 0..(level * 4) {
+        s.push(' ');
+    }
+    s
+}
+
+fn format_expr_atom(e: &Expr) -> String {
+    match e {
+        Expr::IntLit(n) => format!("{}", n),
+        Expr::BoolLit(true) => String::from("true"),
+        Expr::BoolLit(false) => String::from("false"),
+        Expr::Var(name) => name.clone(),
+        Expr::Call(callee, args) => {
+            let as_: Vec<String> = args.iter().map(format_expr).collect();
+            format!("{}({})", callee.join("."), as_.join(", "))
+        }
+        other => format!("({})", format_expr(other)),
+    }
+}
+
+pub fn format_expr(e: &Expr) -> String {
+    match e {
+        Expr::IntLit(n) => format!("{}", n),
+        Expr::BoolLit(true) => String::from("true"),
+        Expr::BoolLit(false) => String::from("false"),
+        Expr::Var(name) => name.clone(),
+        Expr::UnOp(UnOp::Neg, a) => format!("-{}", format_expr_atom(a)),
+        Expr::UnOp(UnOp::BitNot, a) => format!("~{}", format_expr_atom(a)),
+        Expr::UnOp(UnOp::LogNot, a) => format!("not {}", format_expr_atom(a)),
+        Expr::BinOp(op, l, r) => format!("{} {} {}", format_expr_atom(l), op.as_str(), format_expr_atom(r)),
+        Expr::Cast(a, ty) => format!("{} as {}", format_expr_atom(a), ty.as_str()),
+        Expr::Call(callee, args) => {
+            let as_: Vec<String> = args.iter().map(format_expr).collect();
+            format!("{}({})", callee.join("."), as_.join(", "))
+        }
+    }
+}
+
+fn format_block(level: usize, stmts: &[Stmt], out: &mut String) {
+    for s in stmts {
+        format_stmt(level, s, out);
+    }
+}
+
+fn format_stmt(level: usize, s: &Stmt, out: &mut String) {
+    let ind = indent(level);
+    match s {
+        Stmt::Decl {
+            is_mut,
+            name,
+            ty,
+            init,
+        } => {
+            out.push_str(&ind);
+            if *is_mut {
+                out.push_str("mut ");
+            }
+            out.push_str(name);
+            if let Some(t) = ty {
+                out.push_str(": ");
+                out.push_str(t.as_str());
+            }
+            if let Some(e) = init {
+                out.push_str(" := ");
+                out.push_str(&format_expr(e));
+            }
+            out.push('\n');
+        }
+        Stmt::Assign { name, op, val } => {
+            out.push_str(&ind);
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(op.as_str());
+            out.push(' ');
+            out.push_str(&format_expr(val));
+            out.push('\n');
+        }
+        Stmt::If {
+            branches,
+            else_body,
+        } => {
+            for (i, (c, b)) in branches.iter().enumerate() {
+                out.push_str(&ind);
+                if i == 0 {
+                    out.push_str("if ");
+                } else {
+                    out.push_str("else if ");
+                }
+                out.push_str(&format_expr(c));
+                out.push_str(":\n");
+                format_block(level + 1, b, out);
+            }
+            if let Some(eb) = else_body {
+                out.push_str(&ind);
+                out.push_str("else:\n");
+                format_block(level + 1, eb, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            out.push_str(&ind);
+            out.push_str("while ");
+            out.push_str(&format_expr(cond));
+            out.push_str(":\n");
+            format_block(level + 1, body, out);
+        }
+        Stmt::Break => {
+            out.push_str(&ind);
+            out.push_str("break\n");
+        }
+        Stmt::Continue => {
+            out.push_str(&ind);
+            out.push_str("continue\n");
+        }
+        Stmt::Return(None) => {
+            out.push_str(&ind);
+            out.push_str("return\n");
+        }
+        Stmt::Return(Some(e)) => {
+            out.push_str(&ind);
+            out.push_str("return ");
+            out.push_str(&format_expr(e));
+            out.push('\n');
+        }
+        Stmt::Label(name) => {
+            out.push_str(&ind);
+            out.push_str(name);
+            out.push_str(":\n");
+        }
+        Stmt::Jump(target) => {
+            out.push_str(&ind);
+            out.push_str("jump ");
+            out.push_str(target);
+            out.push('\n');
+        }
+        Stmt::Call { callee, args } => {
+            let as_: Vec<String> = args.iter().map(format_expr).collect();
+            out.push_str(&ind);
+            out.push_str(&callee.join("."));
+            out.push('(');
+            out.push_str(&as_.join(", "));
+            out.push_str(")\n");
+        }
+    }
+}
+
+/// Canonical formatter matching `formal/Source/Format.lean:formatModule`.
+pub fn format_module(m: &Module) -> String {
+    let mut out = String::new();
+    for (i, item) in m.items.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match item {
+            Item::Const(c) => {
+                out.push_str("const ");
+                out.push_str(&c.name);
+                if let Some(t) = c.ty {
+                    out.push_str(": ");
+                    out.push_str(t.as_str());
+                }
+                out.push_str(" = ");
+                out.push_str(&format_expr(&c.val));
+                out.push('\n');
+            }
+            Item::Fn(f) => {
+                if f.is_pub {
+                    out.push_str("pub ");
+                }
+                out.push_str("fn ");
+                out.push_str(&f.name);
+                out.push('(');
+                let ps: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty.as_str()))
+                    .collect();
+                out.push_str(&ps.join(", "));
+                out.push(')');
+                if let Some(rt) = f.ret_ty {
+                    out.push_str(" -> ");
+                    out.push_str(rt.as_str());
+                }
+                out.push_str(":\n");
+                format_block(1, &f.body, &mut out);
+            }
+        }
+    }
+    out
+}
