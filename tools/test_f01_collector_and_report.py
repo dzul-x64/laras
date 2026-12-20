@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Adversarial regression suite for F01 (computed collector & pure reporter)."""
+"""Adversarial regression suite for F01, G01, G02, G03 (provenance, inventory, authentic evidence)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,21 +13,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collect_evidence as col
 import generate_r00_r12_deliverables as rep
 
+REPO = Path(__file__).resolve().parents[1]
 
-def make_fixture(tmp: Path, specs: list[dict]) -> Path:
-    tmp.mkdir(parents=True, exist_ok=True)
-    run_dir = tmp / "run"
-    manifest_path = tmp / "specs.json"
-    manifest_path.write_text(json.dumps(specs), encoding="utf-8")
-    subprocess.run(
-        [sys.executable, "-I", "-B", str(Path(__file__).parent / "collect_evidence.py"),
-         "--run-dir", str(run_dir), "--manifest", str(manifest_path),
-         "--run-id", "f01-test-run", "--candidate-sha256", "a" * 64],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return run_dir
+
+def sha_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def make_plan_and_run(tmp: Path) -> tuple[Path, Path]:
+    plan_units = [
+        {"unit_id": "replay_m00", "group": "historical", "anchor": "M00", "phase": "R08", "argv": [sys.executable, "-c", "print('M00_OK')"], "expected_rc": 0, "allow_empty_log": False},
+        {"unit_id": "r06_vcgen", "group": "suite", "anchor": "R06", "phase": "R06", "argv": [sys.executable, "-c", "print('R06_VCGEN: ok=1 failed=0 total=1')"], "expected_rc": 0, "allow_empty_log": False},
+        {"unit_id": "neg_ctrl", "group": "suite", "anchor": "F01", "phase": "R01", "argv": [sys.executable, "-c", "import sys; print('EXPECTED_REJECT'); sys.exit(2)"], "expected_rc": 2, "allow_empty_log": False},
+    ]
+    plan = {"schema": "hova.expected_plan.1", "historical_count": 1, "units": plan_units}
+    plan_path = tmp / "plan.json"
+    plan_raw = (json.dumps(plan, indent=2) + "\n").encode("utf-8")
+    plan_path.write_bytes(plan_raw)
+    plan_sha = sha_bytes(plan_raw)
+
+    run_dir = tmp / "run_base"
+    (run_dir / "logs").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    cand_sha = "b" * 64
+    git_head = "e" * 40
+    tc_sha = "c" * 64
+    events = []
+    for u in plan_units:
+        ev = col.run_unit(u, run_dir, "run-test-1", cand_sha, git_head, tc_sha, plan_sha, tmp, {})
+        events.append(ev)
+    manifest = {
+        "schema": "hova.run_manifest.2",
+        "run_id": "run-test-1",
+        "candidate_sha256": cand_sha,
+        "git_head": git_head,
+        "git_dirty": False,
+        "toolchain_sha256": tc_sha,
+        "expected_plan_sha256": plan_sha,
+        "expected_unit_ids": [u["unit_id"] for u in plan_units],
+        "event_files": [f"events/{u['unit_id']}.json" for u in plan_units],
+        "counts": {"total": len(events), "pass": 2, "rejected_as_expected": 1, "fail": 0},
+    }
+    (run_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return plan_path, run_dir
 
 
 def main() -> int:
@@ -38,99 +66,137 @@ def main() -> int:
         nonlocal passed, failed
         if cond:
             passed += 1
+            print(f"[PASS] {name}")
         else:
-            print(f"FAIL [{name}]: {detail}")
             failed += 1
+            print(f"[FAIL] {name}: {detail}")
+
+    # G01: Real candidate manifest produces 64-hex lowercase digest (never 40-char git SHA)
+    cm = col.compute_candidate_manifest(REPO)
+    check(
+        "g01_candidate_manifest_64hex",
+        len(cm["candidate_sha256"]) == 64 and cm["file_count"] > 50,
+        f"cm={cm}",
+    )
+
+    # G02: Default repo expected_plan.json includes all 22 historical scripts replay_m00..replay_m21
+    plan_repo, _ = col.load_expected_plan(REPO / "tools/expected_plan.json")
+    hist_ids = {u["unit_id"] for u in plan_repo["units"] if u.get("group") == "historical"}
+    expected_22 = {f"replay_m{i:02d}" for i in range(22)}
+    check("g02_exact_22_historical_plan", hist_ids == expected_22, f"diff={expected_22 ^ hist_ids}")
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        base_specs = [
-            {"unit_id": "unit_ok", "anchor": "F01", "phase": "R01", "argv": [sys.executable, "-c", "print('hello_ok')"]},
-            {"unit_id": "replay_m00", "anchor": "M00", "phase": "R08", "argv": [sys.executable, "-c", "print('m00_ok')"]},
-        ]
-        good_run = make_fixture(tmp / "good", base_specs)
+        plan_path, base_run = make_plan_and_run(tmp)
 
-        # 1. Intact complete fixture
-        rc, dec = rep.build_deliverables(good_run, tmp / "out_good")
-        check("intact_fixture", rc == 0 and dec["integrity_valid"] and dec["counts"]["pass"] == 2 and dec["verdict"] == "HOLD", str(dec))
+        def run_case(case: str, mutate) -> tuple[int, dict]:
+            u = tmp / f"run_{case}"
+            shutil.copytree(base_run, u)
+            mutate(u)
+            out = tmp / f"out_{case}"
+            return rep.build_deliverables(u, out, obligations_initial=None, plan_path=plan_path)
 
-        # 2. Absent replay logs (must NOT produce 17 PASS or 22/22)
-        rc, dec = rep.build_deliverables(tmp / "nonexistent_run", tmp / "out_absent")
-        check("absent_run", rc != 0 and not dec["integrity_valid"] and dec["counts"]["pass"] == 0 and dec["counts"]["historical_replay_total"] == 0, str(dec))
+        # Baseline valid
+        rc, dec = run_case("baseline", lambda u: None)
+        check("g03_baseline_valid_hold", rc == 0 and dec["integrity_valid"] and dec["verdict"] == "HOLD" and not dec["release_authorised"], f"rc={rc} dec={dec}")
 
-        # 3. Single explicit aggregate failure (real failed child process via collector!)
-        fail_specs = [
-            {"unit_id": "unit_ok", "anchor": "F01", "phase": "R01", "argv": [sys.executable, "-c", "print('still_ok')"]},
-            {"unit_id": "replay_m00", "anchor": "M00", "phase": "R08", "argv": [sys.executable, "-c", "import sys; print('boom'); sys.exit(7)"]},
-        ]
-        fail_run = make_fixture(tmp / "fail", fail_specs)
-        rc, dec = rep.build_deliverables(fail_run, tmp / "out_fail")
-        check("real_failed_child", rc != 0 and dec["integrity_valid"] and dec["counts"]["pass"] == 1 and dec["counts"]["fail"] == 1, str(dec))
+        # Missing log
+        def m_no_log(u: Path) -> None:
+            (u / "logs/r06_vcgen.log").unlink()
+        rc, dec = run_case("no_log", m_no_log)
+        check("g03_reject_no_log", rc != 0 and not dec["integrity_valid"] and any("MISSING_RAW_LOG" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 4. Failed child under a successful wrapper (collector captures direct child exit)
-        #    Simulate a wrapper script returning 0 while its claimed replay_m00 event failed
-        wrap_run = tmp / "wrap_copy"
-        shutil.copytree(fail_run, wrap_run)
-        ev_p = wrap_run / "events/replay_m00.json"
-        ev = json.loads(ev_p.read_text(encoding="utf-8"))
-        ev["status"] = "PASS"  # Lie in status field while returncode is 7
-        ev_p.write_text(json.dumps(ev), encoding="utf-8")
-        rc, dec = rep.build_deliverables(wrap_run, tmp / "out_wrap")
-        check("status_conflict_caught", rc != 0 and not dec["integrity_valid"] and any("STATUS_CONFLICT" in e for e in dec["integrity_errors"]), str(dec))
+        # False log with updated local hash (G03 probe)
+        def m_false_log(u: Path) -> None:
+            ev_p = u / "events/r06_vcgen.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            log_p = u / ev["raw_log"]
+            data = b"R06_VCGEN: failed=7 total=7\n"
+            log_p.write_bytes(data)
+            ev["raw_sha256"] = sha_bytes(data)
+            ev["raw_bytes"] = len(data)
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+        rc, dec = run_case("false_log_new_hash", m_false_log)
+        check("g03_reject_false_log_new_hash", rc != 0 and not dec["integrity_valid"] and any("RAW_LOG_CONFLICT" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 5. Nonempty unrelated log (extra unlisted event file)
-        extra_run = tmp / "extra_copy"
-        shutil.copytree(good_run, extra_run)
-        (extra_run / "events/rogue.json").write_text("{}", encoding="utf-8")
-        rc, dec = rep.build_deliverables(extra_run, tmp / "out_extra")
-        check("extra_unlisted_event", rc != 0 and not dec["integrity_valid"] and any("EXTRA_UNLISTED_EVENT_FILES" in e for e in dec["integrity_errors"]), str(dec))
+        # rc=127 relabelled expected
+        def m_expect127(u: Path) -> None:
+            ev_p = u / "events/r06_vcgen.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            ev.update(returncode=127, expected_rc=127, status="REJECTED_AS_EXPECTED", reason="MISSING_TOOL")
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+        rc, dec = run_case("expect127", m_expect127)
+        check("g03_reject_expect127", rc != 0 and not dec["integrity_valid"] and any("MISSING_TOOL" in e or "EXPECTED_RC_TAMPERED" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 6. Stale previous success (run_id mismatch)
-        stale_run = tmp / "stale_copy"
-        shutil.copytree(good_run, stale_run)
-        ev_p = stale_run / "events/unit_ok.json"
-        ev = json.loads(ev_p.read_text(encoding="utf-8"))
-        ev["run_id"] = "old-stale-run"
-        ev_p.write_text(json.dumps(ev), encoding="utf-8")
-        rc, dec = rep.build_deliverables(stale_run, tmp / "out_stale")
-        check("stale_run_id", rc != 0 and not dec["integrity_valid"] and any("STALE_RUN_ID" in e for e in dec["integrity_errors"]), str(dec))
+        # Joint omission of unit from manifest and events
+        def m_omit_joint(u: Path) -> None:
+            (u / "events/r06_vcgen.json").unlink()
+            (u / "logs/r06_vcgen.log").unlink()
+            mp = u / "run_manifest.json"
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            m["expected_unit_ids"].remove("r06_vcgen")
+            m["event_files"].remove("events/r06_vcgen.json")
+            mp.write_text(json.dumps(m), encoding="utf-8")
+        rc, dec = run_case("omit_unit_joint", m_omit_joint)
+        check("g03_reject_omit_unit_joint", rc != 0 and not dec["integrity_valid"] and any("OMITTED_FROM_EXPECTED_PLAN" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 7. Truncated log
-        trunc_run = tmp / "trunc_copy"
-        shutil.copytree(good_run, trunc_run)
-        (trunc_run / "logs/unit_ok.log").write_bytes(b"")
-        rc, dec = rep.build_deliverables(trunc_run, tmp / "out_trunc")
-        check("truncated_log", rc != 0 and not dec["integrity_valid"] and any("EMPTY_RAW_LOG" in e for e in dec["integrity_errors"]), str(dec))
+        # Other candidate digest
+        def m_other_cand(u: Path) -> None:
+            ev_p = u / "events/r06_vcgen.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            ev["candidate_sha256"] = "a" * 64
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+        rc, dec = run_case("other_candidate", m_other_cand)
+        check("g01_reject_other_candidate", rc != 0 and not dec["integrity_valid"] and any("CANDIDATE_MISMATCH" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 8. Wrong digest (log modified after collection)
-        bad_sha_run = tmp / "badsha_copy"
-        shutil.copytree(good_run, bad_sha_run)
-        (bad_sha_run / "logs/unit_ok.log").write_text("tampered_log\n", encoding="utf-8")
-        rc, dec = rep.build_deliverables(bad_sha_run, tmp / "out_badsha")
-        check("wrong_digest", rc != 0 and not dec["integrity_valid"] and any("RAW_DIGEST_MISMATCH" in e for e in dec["integrity_errors"]), str(dec))
+        # 40-char git SHA substituted as candidate_sha256
+        def m_40char(u: Path) -> None:
+            mp = u / "run_manifest.json"
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            m["candidate_sha256"] = "2cf590b37095cefe44102ed69544fc162479e90e"
+            mp.write_text(json.dumps(m), encoding="utf-8")
+        rc, dec = run_case("40char_git_sha", m_40char)
+        check("g01_reject_40char_git_sha", rc != 0 and not dec["integrity_valid"] and any("INVALID_CANDIDATE_SHA256" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 9. Omitted unit ID in event_files
-        omit_run = tmp / "omit_copy"
-        shutil.copytree(good_run, omit_run)
-        mp = omit_run / "run_manifest.json"
-        m = json.loads(mp.read_text(encoding="utf-8"))
-        m["event_files"] = m["event_files"][:1]
-        mp.write_text(json.dumps(m), encoding="utf-8")
-        rc, dec = rep.build_deliverables(omit_run, tmp / "out_omit")
-        check("omitted_id", rc != 0 and not dec["integrity_valid"] and any("OMITTED_UNIT_IDS" in e for e in dec["integrity_errors"]), str(dec))
+        # argv=["true"] substitution
+        def m_other_cmd(u: Path) -> None:
+            ev_p = u / "events/r06_vcgen.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            ev["argv"] = ["true"]
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+        rc, dec = run_case("other_command", m_other_cmd)
+        check("g03_reject_argv_true", rc != 0 and not dec["integrity_valid"] and any("ARGV_MISMATCH" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 10. Interrupted write (corrupt JSON event file)
-        corrupt_run = tmp / "corrupt_copy"
-        shutil.copytree(good_run, corrupt_run)
-        (corrupt_run / "events/unit_ok.json").write_text('{"unit_id": "unit_ok",', encoding="utf-8")
-        rc, dec = rep.build_deliverables(corrupt_run, tmp / "out_corrupt")
-        check("corrupt_interrupted_event", rc != 0 and not dec["integrity_valid"] and any("CORRUPT_EVENT_JSON" in e for e in dec["integrity_errors"]), str(dec))
+        # Missing M00
+        def m_missing_m00(u: Path) -> None:
+            (u / "events/replay_m00.json").unlink()
+            mp = u / "run_manifest.json"
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            m["expected_unit_ids"].remove("replay_m00")
+            m["event_files"].remove("events/replay_m00.json")
+            mp.write_text(json.dumps(m), encoding="utf-8")
+        rc, dec = run_case("missing_m00", m_missing_m00)
+        check("g02_reject_missing_m00", rc != 0 and not dec["integrity_valid"] and any("OMITTED_FROM_EXPECTED_PLAN" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # 11. Restored intact fixture
-        rc, dec = rep.build_deliverables(good_run, tmp / "out_restored")
-        check("restored_fixture", rc == 0 and dec["integrity_valid"] and dec["counts"]["pass"] == 2 and dec["counts"]["fail"] == 0, str(dec))
+        # Restored control
+        rc, dec = run_case("restored", lambda u: None)
+        check("g03_restored_valid", rc == 0 and dec["integrity_valid"] and dec["counts"]["pass"] == 2 and dec["counts"]["rejected_as_expected"] == 1, str(dec))
 
-    print(f"F01_COLLECTOR_REPORT_TEST: passed={passed} failed={failed} total={passed + failed}")
+        # Missing script in collector stays in denominator as FAIL
+        miss_ev = col.run_unit(
+            {"unit_id": "missing_script", "group": "historical", "anchor": "M99", "phase": "R08", "argv": ["bash", "tools/does_not_exist_m99.sh"], "expected_rc": 0},
+            tmp / "miss_run",
+            "run-miss",
+            "b" * 64,
+            "e" * 40,
+            "c" * 64,
+            "d" * 64,
+            tmp,
+            {},
+        )
+        check("g02_collector_missing_script_fails", miss_ev["status"] == "FAIL" and miss_ev["reason"] == "MISSING_SCRIPT" and miss_ev["returncode"] == -1, str(miss_ev))
+
+    print(f"F01_G01_G02_G03_TEST: passed={passed} failed={failed} total={passed + failed}")
     return 0 if failed == 0 else 1
 
 

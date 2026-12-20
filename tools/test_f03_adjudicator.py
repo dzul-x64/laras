@@ -110,9 +110,55 @@ def main() -> int:
         rc, out = run_cli(json.dumps(base_payload), ["--policy", str(pol_path), "--policy-sha256", "0" * 64])
         check("standard_bad_policy_sha", rc == 1 and out["verdict"] == "HOLD" and any("POLICY_SHA256_MISMATCH" in e for e in out["errors"]), str(out))
 
-        # 3. STANDARD mode with valid locked policy -> Scoped PASS (release_authorised=False)
+        # 3. G04: test policy on STANDARD production route MUST be rejected even with matching SHA-256
         rc, out = run_cli(json.dumps(base_payload), ["--policy", str(pol_path), "--policy-sha256", pol_sha])
-        check("standard_valid_locked_policy", rc == 0 and out["verdict"] == "Scoped PASS" and out["release_authorised"] is False, str(out))
+        check(
+            "g04_reject_test_policy_on_standard_route",
+            rc == 1 and out["verdict"] == "HOLD" and out["release_authorised"] is False
+            and any("TEST_POLICY_ON_PRODUCTION_ROUTE" in e for e in out["errors"])
+            and any("UNTRUSTED_DECISION" in e for e in out["errors"]),
+            str(out),
+        )
+
+        # 3b. G04: production policy without external trust root MUST remain HOLD / BLOCKED
+        prod_policy = copy.deepcopy(base_policy)
+        prod_policy["schema"] = "hova.policy.prod.1"
+        prod_policy["purpose"] = "production"
+        prod_pol_path = tmp / "prod_policy.json"
+        prod_pol_bytes = json.dumps(prod_policy, indent=2).encode("utf-8")
+        prod_pol_path.write_bytes(prod_pol_bytes)
+        prod_pol_sha = hashlib.sha256(prod_pol_bytes).hexdigest()
+        rc, out = run_cli(json.dumps(base_payload), ["--policy", str(prod_pol_path), "--policy-sha256", prod_pol_sha])
+        check(
+            "g04_reject_prod_policy_without_trust_root",
+            rc == 1 and out["verdict"] == "HOLD" and out["independence_status"] == "BLOCKED"
+            and any("UNTRUSTED_DECISION" in e for e in out["errors"]),
+            str(out),
+        )
+
+        # 3c. G04: bad ELF digest 'x' even when equal in both roots MUST FAIL
+        mut_elf = copy.deepcopy(base_payload)
+        mut_elf["root_a_elf_digests"] = mut_elf["root_b_elf_digests"] = {"bad": "x"}
+        rc, out = run_cli(json.dumps(mut_elf), ["--policy", str(prod_pol_path), "--policy-sha256", prod_pol_sha])
+        check(
+            "g04_reject_bad_elf_digest_equal_both_roots",
+            rc == 1 and out["verdict"] == "HOLD" and any("INVALID_ELF_DIGEST" in e for e in out["errors"]),
+            str(out),
+        )
+
+        # 3d. G04: deleted expected_outcomes MUST FAIL
+        no_out_pol = copy.deepcopy(prod_policy)
+        no_out_pol.pop("expected_outcomes")
+        no_out_p = tmp / "no_outcomes.json"
+        no_out_b = json.dumps(no_out_pol, indent=2).encode("utf-8")
+        no_out_p.write_bytes(no_out_b)
+        no_out_sha = hashlib.sha256(no_out_b).hexdigest()
+        rc, out = run_cli(json.dumps(base_payload), ["--policy", str(no_out_p), "--policy-sha256", no_out_sha])
+        check(
+            "g04_reject_missing_expected_outcomes",
+            rc == 1 and out["verdict"] == "HOLD" and any("MISSING_EXPECTED_OUTCOMES" in e for e in out["errors"]),
+            str(out),
+        )
 
         # 4. Synthetic --test-only-policy -> SYNTHETIC_PASS_NOT_AUTHORISED (never Scoped PASS)
         rc, out = run_cli(json.dumps(base_payload), ["--test-only-policy"])
@@ -181,9 +227,23 @@ def main() -> int:
         rc, out = run_cli(json.dumps(mut), ["--policy", str(pol_path), "--policy-sha256", pol_sha])
         check("one_sided_failure_summary_override", rc == 1 and any("SUMMARY_CONFLICT" in e for e in out["errors"]), str(out))
 
-        # 15. Restored valid locked policy
-        rc, out = run_cli(json.dumps(base_payload), ["--policy", str(pol_path), "--policy-sha256", pol_sha])
-        check("restored_valid", rc == 0 and out["verdict"] == "Scoped PASS", str(out))
+        # 15. Restored valid synthetic policy
+        rc, out = run_cli(json.dumps(base_payload), ["--test-only-policy"])
+        check("restored_valid_synthetic", rc == 0 and out["verdict"] == "SYNTHETIC_PASS_NOT_AUTHORISED" and out["release_authorised"] is False, str(out))
+
+        # 16. Restored valid production policy WITH mocked external trust root attestation (still release_authorised=False)
+        att_path = tmp / "trust_root.json"
+        att_path.write_text(json.dumps({
+            "verified_by_external_service": True,
+            "purpose": "production",
+            "issuer": "unit-test-only-authority",
+            "audience": "hova-adjudicator",
+            "run_id": "unit-test-run-1",
+            "candidate_sha256": base_payload["root_a_candidate_sha256"],
+            "policy_sha256": prod_pol_sha,
+        }), encoding="utf-8")
+        rc, out = run_cli(json.dumps(base_payload), ["--policy", str(prod_pol_path), "--policy-sha256", prod_pol_sha, "--trust-root-file", str(att_path)])
+        check("restored_valid_with_trust_root", rc == 0 and out["verdict"] == "Scoped PASS" and out["independence_status"] == "EXTERNALLY_ATTESTED" and out["release_authorised"] is False, str(out))
 
     print(f"F03_ADJUDICATOR_TEST: passed={passed} failed={failed} total={passed + failed}")
     return 0 if failed == 0 else 1

@@ -102,16 +102,34 @@ def checkAstToSirEdge (a : AstFnCert) (s : SirFnCert) : Bool :=
 def isMirLoweringOnly (op : OpCert) : Bool :=
   op.kind == "setcc" || op.kind == "test"
 
+/-- Drop a `_cast_<ty>` suffix from a single operand token using kernel-reducible `List Char`. -/
+def dropAfterCastChars : List Char → List Char
+  | [] => []
+  | '_' :: 'c' :: 'a' :: 's' :: 't' :: '_' :: _ => []
+  | c :: cs => c :: dropAfterCastChars cs
+
+def stripOperandCastChars : List Char → List Char → List Char
+  | [], acc => dropAfterCastChars acc.reverse
+  | ',' :: cs, acc => dropAfterCastChars acc.reverse ++ [','] ++ stripOperandCastChars cs []
+  | c :: cs, acc => stripOperandCastChars cs (c :: acc)
+
+def stripOperandCastTags (otag : String) : String :=
+  String.ofList (stripOperandCastChars otag.toList [])
+
+def normalizeOpForMir (o : OpCert) : OpCert :=
+  { o with operandTag := stripOperandCastTags o.operandTag }
+
 def sirComparableOps (ops : List OpCert) : List OpCert :=
   ops.filter (fun o => !isMirLoweringOnly o)
 
 /-- Edge 2 (SIR -> MIR): exact source digest, exact typed signature, and
 exact ordered lowering-normalized CFG operation records (including blockId,
-kind, width, flagCond, and operandTag). -/
+kind, width, flagCond, and operandTag; cast signedness is enforced strictly on
+Edge 1 AST -> SIR since MIR Mov carries register width only). -/
 def checkSirToMirEdge (s : SirFnCert) (m : MirFnCert) : Bool :=
   s.sourceDigest == m.sourceDigest &&
   decide (s.sig = m.sig) &&
-  decide (s.ops = sirComparableOps m.ops)
+  decide (s.ops.map normalizeOpForMir = (sirComparableOps m.ops).map normalizeOpForMir)
 
 def checkMirParamRegs (paramRegs : List String) : Bool :=
   paramRegs.length <= 6 && paramRegs == expectedSysvRegs.take paramRegs.length
@@ -158,7 +176,8 @@ theorem checkAstToSirEdge_implies_ordered (a : AstFnCert) (s : SirFnCert) :
 
 theorem checkSirToMirEdge_implies_eq (s : SirFnCert) (m : MirFnCert) :
     checkSirToMirEdge s m = true →
-    s.sourceDigest = m.sourceDigest ∧ s.sig = m.sig ∧ s.ops = sirComparableOps m.ops := by
+    s.sourceDigest = m.sourceDigest ∧ s.sig = m.sig ∧
+      s.ops.map normalizeOpForMir = (sirComparableOps m.ops).map normalizeOpForMir := by
   intro h
   unfold checkSirToMirEdge at h
   simp [Bool.and_eq_true, beq_iff_eq] at h

@@ -396,7 +396,7 @@ pub fn run_build(args: &[String]) -> ExitCode {
     let opt_transformed = opt_stats.folded_count > 0 || opt_stats.copied_count > 0;
     let opt_noop = opt_executed && !opt_transformed;
     let opt_validated = opt_requested && opt_stats.checker_verified;
-    let opt_emitted = opt_validated && !exe_bytes.is_empty();
+    let opt_emitted = opt_validated && !compiled.text.is_empty() && !exe_bytes.is_empty();
 
     let report_text = format!(
         "BUILD_REPORT\nsource={}\nsource_fp={}\ntarget={}\nentry_fn={}\nopt_mode={}\nopt_before_digest={}\nopt_after_digest={}\nopt_proof_status={}\nopt_checker_verified={}\nopt_checked_blocks={}\nopt_requested={}\nopt_executed={}\nopt_noop={}\nopt_transformed={}\nopt_validated={}\nopt_emitted={}\nopt_fold_status={}\nopt_fold_count={}\nopt_copy_status={}\nopt_copy_count={}\nfns={}\ntext_bytes={}\nobj_bytes={}\nexe_bytes={}\ne_entry=0x{:x}\ntrap_off={}\nspills={}\nmax_frame={}\npublish_mode=two_stage_prepare_then_rename\ncross_path_atomicity_note=separate_paths_use_prepare_then_rename_use_gen_dir_for_atomic_pointer\noutput={}\n",
@@ -651,8 +651,24 @@ fn publish_generation_tx(
         let gr_s = stage_exclusive_file(&g_rep, report_bytes, false);
         match (ge_s, gr_s) {
             (Ok(es), Ok(rs)) => {
-                let _ = fs::rename(&es, &g_exe);
-                let _ = fs::rename(&rs, &g_rep);
+                if let Err(e) = fs::rename(&es, &g_exe) {
+                    let _ = fs::remove_file(&es);
+                    let _ = fs::remove_file(&rs);
+                    let _ = fs::remove_file(&exe_stage);
+                    if let Some((_, rs2)) = &rep_stage {
+                        let _ = fs::remove_file(rs2);
+                    }
+                    return Err(format!("rename gen exe stage: {}", e));
+                }
+                if let Err(e) = fs::rename(&rs, &g_rep) {
+                    let _ = fs::remove_file(&rs);
+                    let _ = fs::remove_file(&g_exe);
+                    let _ = fs::remove_file(&exe_stage);
+                    if let Some((_, rs2)) = &rep_stage {
+                        let _ = fs::remove_file(rs2);
+                    }
+                    return Err(format!("rename gen report stage: {}", e));
+                }
                 let tmp_link = gd_path.join(format!(".current_tmp_{}", nanos));
                 let cur_link = gd_path.join("current");
                 if let Err(e) = std::os::unix::fs::symlink(&gen_name, &tmp_link) {
@@ -827,10 +843,10 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::Imul { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
             format!("bin:mul:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
         }
-        MirInstr::Cmp { w, .. } => format!("other:cmp_{}:_", w.bits()),
-        MirInstr::Test { w, .. } => format!("other:test_{}:_", w.bits()),
-        MirInstr::Setcc { dst, .. } => format!("other:setcc:{}", dst),
-        MirInstr::Avx2Vadd { dst, .. } => format!("other:avx2:{}", dst),
+        MirInstr::Cmp { lhs, rhs, w, .. } => format!("other:cmp_{}:{}:{}", w.bits(), lhs, rhs),
+        MirInstr::Test { src, w, .. } => format!("other:test_{}:{}", w.bits(), src),
+        MirInstr::Setcc { dst, cc, .. } => format!("other:setcc_{}:{}", cc.as_str(), dst),
+        MirInstr::Avx2Vadd { dst, lhs, rhs, .. } => format!("other:avx2:{}:{}:{}", dst, lhs, rhs),
     }
 }
 
@@ -1094,10 +1110,14 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
             .iter()
             .flat_map(|f| f.blocks.iter().map(serialize_mir_block_for_opt_check))
             .collect();
-        let pairs: Vec<(String, String)> = before_blocks.into_iter().zip(after_blocks).collect();
-        match invoke_opt_check_on_pairs(mode, &pairs) {
-            Ok(n) => ("theorem_available", true, n),
-            Err(err_status) => (err_status, false, 0),
+        if before_blocks.len() != after_blocks.len() {
+            ("block_count_mismatch", false, 0)
+        } else {
+            let pairs: Vec<(String, String)> = before_blocks.into_iter().zip(after_blocks).collect();
+            match invoke_opt_check_on_pairs(mode, &pairs) {
+                Ok(n) => ("theorem_available", true, n),
+                Err(err_status) => (err_status, false, 0),
+            }
         }
     } else {
         (proof_status, false, 0)
@@ -1245,7 +1265,10 @@ fn ast_expr_op_kinds(
             me
         }
         Expr::UnOp(_, inner) => ast_expr_op_kinds(inner, pmap, tmp_ord, out),
-        Expr::Cast(inner, _) => ast_expr_op_kinds(inner, pmap, tmp_ord, out),
+        Expr::Cast(inner, ty) => {
+            let itag = ast_expr_op_kinds(inner, pmap, tmp_ord, out);
+            format!("{}_cast_{}", itag, ty.as_str())
+        }
         Expr::Call(callee, args) => {
             let mut atags: Vec<String> = Vec::new();
             for a in args {
@@ -1486,7 +1509,7 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
             SirTerm::CheckedCast { dst, src, dst_ty, .. } => {
                 use hova_frontend::ScalarType;
                 let src_ty = sf.slot_type(*src).unwrap_or(*dst_ty);
-                slot_tags.insert(*dst, get_tag(&slot_tags, *src));
+                slot_tags.insert(*dst, format!("{}_cast_{}", get_tag(&slot_tags, *src), dst_ty.as_str()));
                 let lossless = src_ty == *dst_ty
                     || matches!(
                         (src_ty, *dst_ty),

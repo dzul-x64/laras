@@ -26,6 +26,20 @@ def oracle_classify(b: int) -> int:
     return 0
 
 
+def oracle_lex_byte(b: int) -> int:
+    if b in (32, 9, 10, 13):
+        return 0
+    if 48 <= b <= 57:
+        return 1
+    if 65 <= b <= 90 or 97 <= b <= 122 or b == 95:
+        return 2
+    if b in (43, 45, 42, 47, 61, 60, 62):
+        return 3
+    if b in (58, 40, 41, 44):
+        return 4
+    return 5
+
+
 def oracle_elf_magic(b0: int, b1: int, b2: int, b3: int) -> int:
     return 1 if (b0, b1, b2, b3) == (127, 69, 76, 70) else 0
 
@@ -65,6 +79,14 @@ def main() -> int:
             ([127, 69, 76, 71], oracle_elf_magic(127, 69, 76, 71)),
             ([0, 0, 0, 0], oracle_elf_magic(0, 0, 0, 0)),
             ([77, 90, 144, 0], oracle_elf_magic(77, 90, 144, 0)),
+        ]),
+        ("hova_lexer.hova", "classify_lex_byte", [
+            ([32], oracle_lex_byte(32)),
+            ([48], oracle_lex_byte(48)),
+            ([65], oracle_lex_byte(65)),
+            ([43], oracle_lex_byte(43)),
+            ([58], oracle_lex_byte(58)),
+            ([126], oracle_lex_byte(126)),
         ]),
     ]
 

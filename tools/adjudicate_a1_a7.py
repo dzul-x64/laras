@@ -136,14 +136,45 @@ def _load_locked_policy(policy_path: Path, expected_sha: str) -> tuple[dict | No
     return pol, None
 
 
+def _load_trust_root(path: Path, expected_cand: str, expected_pol_sha: str | None) -> tuple[dict | None, str | None]:
+    if not path.is_file():
+        return None, f"MISSING_TRUST_ROOT_FILE: {path}"
+    try:
+        att = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite,
+        )
+    except Exception as exc:
+        return None, f"MALFORMED_TRUST_ROOT: {exc}"
+    if not isinstance(att, dict):
+        return None, "MALFORMED_TRUST_ROOT: root must be object"
+    if att.get("verified_by_external_service") is not True:
+        return None, "UNTRUSTED_DECISION: trust root not verified by external service"
+    if att.get("purpose") != "production":
+        return None, f"UNTRUSTED_DECISION: invalid trust root purpose {att.get('purpose')!r}"
+    for req_k in ("issuer", "audience", "run_id", "candidate_sha256", "policy_sha256"):
+        if not isinstance(att.get(req_k), str) or not att.get(req_k).strip():
+            return None, f"UNTRUSTED_DECISION: missing trust root field {req_k}"
+    if att["candidate_sha256"] != expected_cand:
+        return None, "UNTRUSTED_DECISION: trust root candidate_sha256 mismatch"
+    if expected_pol_sha is not None and att["policy_sha256"] != expected_pol_sha:
+        return None, "UNTRUSTED_DECISION: trust root policy_sha256 mismatch"
+    return att, None
+
+
 def adjudicate(
     data: dict,
     test_only_policy: bool = False,
     locked_policy: dict | None = None,
     policy_error: str | None = None,
+    policy_sha256: str | None = None,
+    trust_root_attestation: dict | None = None,
+    trust_root_error: str | None = None,
 ) -> dict:
     errors: list[str] = []
     policy_mode = "TEST_ONLY_SYNTHETIC" if test_only_policy else "STANDARD"
+    independence_status = "SYNTHETIC_ONLY" if test_only_policy else "BLOCKED"
 
     if not isinstance(data, dict):
         return {
@@ -158,12 +189,25 @@ def adjudicate(
     if extra_top:
         errors.append(f"UNKNOWN_TOP_KEYS: {extra_top}")
 
-    # 0b. In STANDARD mode, require an externally locked policy
+    # 0b. In STANDARD mode, enforce strict policy domain separation & external trust root
     if not test_only_policy:
         if policy_error:
             errors.append(policy_error)
         elif locked_policy is None:
             errors.append("MISSING_OR_INVALID_LOCKED_POLICY: STANDARD mode requires --policy and --policy-sha256")
+        else:
+            pol_schema = locked_policy.get("schema")
+            pol_purpose = locked_policy.get("purpose")
+            if pol_schema == "hova.policy.test.1" or pol_purpose != "production":
+                errors.append(
+                    f"TEST_POLICY_ON_PRODUCTION_ROUTE: schema={pol_schema!r} purpose={pol_purpose!r}"
+                )
+        if trust_root_error:
+            errors.append(trust_root_error)
+        elif trust_root_attestation is None:
+            errors.append("UNTRUSTED_DECISION: caller-supplied policy pin without external trust root")
+        else:
+            independence_status = "EXTERNALLY_ATTESTED"
 
     # 1. Candidate & dual-root identity match (strict 64-hex SHA-256)
     cand_a = data.get("root_a_candidate_sha256", "")
@@ -216,11 +260,15 @@ def adjudicate(
         if missing_caps:
             errors.append(f"MISSING_CAPABILITIES: {missing_caps}")
 
-    # 4. Deterministic ELF digest match across Root A and Root B
+    # 4. Deterministic ELF digest match across Root A and Root B (strict 64-hex SHA-256 values)
     elf_a = data.get("root_a_elf_digests", {})
     elf_b = data.get("root_b_elf_digests", {})
     if not isinstance(elf_a, dict) or not isinstance(elf_b, dict) or not elf_a or elf_a != elf_b:
         errors.append("ELF_DIGEST_MISMATCH_BETWEEN_ROOTS")
+    else:
+        for k, v in sorted(elf_a.items()):
+            if not _is_hex64(v):
+                errors.append(f"INVALID_ELF_DIGEST[{k}]: {v!r} (expected 64-hex lowercase SHA-256)")
 
     # 5. Validate observations strictly
     observations = data.get("observations")
@@ -322,15 +370,22 @@ def adjudicate(
                 errors.append("LOCKED_POLICY_DUPLICATE_EXPECTED_KEYS")
             if exp_set != seen_keys:
                 errors.append(f"POLICY_KEYS_MISMATCH: missing={sorted(exp_set - seen_keys)} extra={sorted(seen_keys - exp_set)}")
-            # Check exact per-key rc/reason/status/effect expectations if declared in locked policy
-            exp_map = locked_policy.get("expected_outcomes", {})
-            for k7_str, spec in exp_map.items():
-                k7 = tuple(k7_str.split("|"))
-                if k7 in obs_by_key7:
-                    o = obs_by_key7[k7]
-                    for field in ("status", "rc", "reason", "effect"):
-                        if field in spec and o.get(field) != spec[field]:
-                            errors.append(f"POLICY_OUTCOME_MISMATCH[{k7_str}.{field}]: want={spec[field]!r} got={o.get(field)!r}")
+            # Require expected_outcomes to be present and cover every expected key
+            exp_map = locked_policy.get("expected_outcomes")
+            if not isinstance(exp_map, dict) or not exp_map:
+                errors.append("MISSING_EXPECTED_OUTCOMES: locked policy must declare expected_outcomes for all keys")
+            else:
+                exp_key_strs = {"|".join(str(p) for p in k) for k in exp_set}
+                missing_outcomes = sorted(exp_key_strs - set(exp_map.keys()))
+                if missing_outcomes:
+                    errors.append(f"INCOMPLETE_EXPECTED_OUTCOMES: missing {len(missing_outcomes)} key(s)")
+                for k7_str, spec in exp_map.items():
+                    k7 = tuple(k7_str.split("|"))
+                    if k7 in obs_by_key7 and isinstance(spec, dict):
+                        o = obs_by_key7[k7]
+                        for field in ("status", "rc", "reason", "effect"):
+                            if field in spec and o.get(field) != spec[field]:
+                                errors.append(f"POLICY_OUTCOME_MISMATCH[{k7_str}.{field}]: want={spec[field]!r} got={o.get(field)!r}")
     else:
         # Even in TEST_ONLY_SYNTHETIC mode, require mandatory required_counts AND exact 7-tuple required_cases
         req_counts = data.get("required_counts")
@@ -410,6 +465,7 @@ def adjudicate(
         "independent_reviewer": reviewer,
         "release_authorised": False,
         "policy_mode": policy_mode,
+        "independence_status": independence_status,
     }
 
 
@@ -419,6 +475,7 @@ def main() -> int:
     ap.add_argument("--out", help="Optional path to write JSON verdict")
     ap.add_argument("--policy", type=Path, help="Locked external policy JSON (required in STANDARD mode)")
     ap.add_argument("--policy-sha256", type=str, help="Pinned SHA-256 of locked external policy")
+    ap.add_argument("--trust-root-file", type=Path, help="External service trust-root attestation JSON (required in STANDARD mode)")
     ap.add_argument(
         "--test-only-policy",
         action="store_true",
@@ -444,13 +501,29 @@ def main() -> int:
 
     locked_policy = None
     policy_error = None
+    trust_att = None
+    trust_err = None
     if not args.test_only_policy:
         if args.policy and args.policy_sha256:
             locked_policy, policy_error = _load_locked_policy(args.policy, args.policy_sha256)
         else:
             policy_error = "MISSING_OR_INVALID_LOCKED_POLICY: STANDARD mode requires --policy and --policy-sha256"
+        if args.trust_root_file:
+            trust_att, trust_err = _load_trust_root(
+                args.trust_root_file,
+                str(data.get("root_a_candidate_sha256", "")),
+                args.policy_sha256,
+            )
 
-    res = adjudicate(data, test_only_policy=args.test_only_policy, locked_policy=locked_policy, policy_error=policy_error)
+    res = adjudicate(
+        data,
+        test_only_policy=args.test_only_policy,
+        locked_policy=locked_policy,
+        policy_error=policy_error,
+        policy_sha256=args.policy_sha256,
+        trust_root_attestation=trust_att,
+        trust_root_error=trust_err,
+    )
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
         out_p = Path(args.out)

@@ -14,9 +14,10 @@ import check_r00_obligations as chk
 
 def main() -> int:
     repo = Path(__file__).resolve().parents[1]
-    ob_path = repo / "evidence/r00_r12_v2/obligations_initial.json"
+    ob_path = repo / "evidence/r00_r12_v3/obligations_initial.json"
     req_path = repo / "R00-R12/contract/requirements.json"
     faults_path = repo / "R00-R12_repair/contract/faults.json"
+    findings_path = repo / "R00-R12_e91381a/findings.json"
 
     base = json.loads(ob_path.read_text(encoding="utf-8"))
     passed = 0
@@ -28,7 +29,7 @@ def main() -> int:
             json.dump(obj, tf)
             p = Path(tf.name)
         try:
-            ok, errs, _ = chk.validate(p, req_path, faults_path, repo)
+            ok, errs, _ = chk.validate(p, req_path, faults_path, findings_path, repo)
             if ok != expect_ok:
                 print(f"FAIL [{name}]: expect_ok={expect_ok} got={ok} errs={errs[:3]}")
                 failed += 1
@@ -115,7 +116,21 @@ def main() -> int:
             break
     check_case("closed_pending_consumer", mut, False, "CLOSED_PENDING_CONSUMER")
 
-    # 13. Restored intact ledger
+    # 13. G05: Fake consumer symbol on ACTIVE row MUST FAIL
+    mut = copy.deepcopy(base)
+    for x in mut["obligations"]:
+        if x["consumer_status"] == "ACTIVE":
+            x["consumer_symbol"] = "definitely_not_a_real_hova_consumer"
+            break
+    check_case("g05_fake_consumer_symbol", mut, False, "UNRESOLVED_CONSUMER_SYMBOL")
+
+    # 14. G05: Old 150-row ledger rejected when 158-anchor findings.json is enforced
+    old_150 = repo / "evidence/r00_r12_v2/obligations_initial.json"
+    if old_150.is_file():
+        old_obj = json.loads(old_150.read_text(encoding="utf-8"))
+        check_case("g05_reject_150_row_ledger", old_obj, False, "MISSING_REQUIRED_IDS")
+
+    # 15. Restored intact ledger
     check_case("restored_positive", base, True)
 
     total = passed + failed

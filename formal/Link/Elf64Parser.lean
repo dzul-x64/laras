@@ -91,7 +91,37 @@ def parsePhdr (bs : List UInt8) (off : Nat) : Option Elf64Phdr := do
     pMemsz := pmemsz
   }
 
-/-- Structural validity predicate for a baseline64 Linux x86-64 executable. -/
+/-- Validate one parsed PHDR: file bounds, filesz <= memsz, and no W+X segment. -/
+def validPhdr (fileLen : Nat) (p : Elf64Phdr) : Bool :=
+  p.pOffset + p.pFilesz ≤ fileLen &&
+  p.pFilesz ≤ p.pMemsz &&
+  (p.pFlags &&& 3) != 3
+
+/-- Check whether a PHDR is an executable PT_LOAD covering `entry`. -/
+def coversEntry (entry : Nat) (p : Elf64Phdr) : Bool :=
+  p.pType == 1 &&
+  (p.pFlags &&& 1) == 1 &&
+  p.pVaddr ≤ entry &&
+  entry < p.pVaddr + p.pMemsz
+
+/-- Recursively validate EVERY PHDR `idx ..< phnum` from raw executable bytes. -/
+def checkAllPhdrs (bs : List UInt8) (phoff entsz : Nat) : Nat → Nat → Bool
+  | _, 0 => true
+  | idx, n + 1 =>
+    match parsePhdr bs (phoff + idx * entsz) with
+    | none => false
+    | some p => validPhdr bs.length p && checkAllPhdrs bs phoff entsz (idx + 1) n
+
+/-- Check whether at least one PHDR `idx ..< phnum` covers `entry`. -/
+def anyPhdrCoversEntry (bs : List UInt8) (phoff entsz entry : Nat) : Nat → Nat → Bool
+  | _, 0 => false
+  | idx, n + 1 =>
+    match parsePhdr bs (phoff + idx * entsz) with
+    | none => false
+    | some p => coversEntry entry p || anyPhdrCoversEntry bs phoff entsz entry (idx + 1) n
+
+/-- Structural validity predicate for a baseline64 Linux x86-64 executable
+    validating EVERY program header in the table. -/
 def validBaseline64Exec (bs : List UInt8) : Bool :=
   match parseElf64Header bs with
   | none => false
@@ -103,9 +133,17 @@ def validBaseline64Exec (bs : List UInt8) : Bool :=
     h.ePhentsize == 56 &&
     h.ePhnum > 0 &&
     h.ePhoff + h.ePhnum * h.ePhentsize ≤ bs.length &&
-    match parsePhdr bs h.ePhoff with
-    | none => false
-    | some p => p.pOffset + p.pFilesz ≤ bs.length && p.pFilesz ≤ p.pMemsz
+    checkAllPhdrs bs h.ePhoff h.ePhentsize 0 h.ePhnum &&
+    anyPhdrCoversEntry bs h.ePhoff h.ePhentsize h.eEntry 0 h.ePhnum
+
+/-- Theorem: a valid first PHDR followed by an invalid second PHDR is rejected. -/
+theorem valid_first_invalid_second_phdr_rejected (bs : List UInt8) (phoff entsz : Nat)
+    (p0 p1 : Elf64Phdr)
+    (hp0 : parsePhdr bs phoff = some p0)
+    (hp1 : parsePhdr bs (phoff + entsz) = some p1)
+    (hbad : validPhdr bs.length p1 = false) :
+    checkAllPhdrs bs phoff entsz 0 2 = false := by
+  simp [checkAllPhdrs, hp0, hp1, hbad]
 
 /-- Theorem: any byte list accepted by `validBaseline64Exec` has length ≥ 64
     and starts with the exact ELF magic `\x7fELF`. -/

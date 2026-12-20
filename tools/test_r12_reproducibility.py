@@ -37,6 +37,7 @@ def main() -> int:
         ("arith_eval.hova", "10,4,2"),
         ("token_classify.hova", "65"),
         ("elf_magic_check.hova", "127,69,76,70"),
+        ("hova_lexer.hova", "65"),
     ]
 
     with tempfile.TemporaryDirectory() as td:

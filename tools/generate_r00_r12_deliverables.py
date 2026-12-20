@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""Pure verifier, aggregator, and renderer for HOVA R00-R12 evidence (repairs F01).
-
-Removes all hardcoded observations, return codes, denominators, statuses, and
-fixed conclusions. Reads only validated raw event JSON files and raw logs
-produced by tools/collect_evidence.py (or an equivalent protected collector).
+"""Pure verifier, aggregator, and renderer for HOVA R00-R12 evidence (repairs F01, G01, G02, G03).
 
 Guarantees:
-- Verifies every referenced raw_log exists, is non-empty (unless allow_empty_log),
+- Requires 64-char lowercase hex candidate_sha256 (rejects 40-char git SHA).
+- Loads the frozen execution plan (tools/expected_plan.json) and verifies that
+  every planned unit (including all 22 historical scripts replay_m00..replay_m21)
+  is present, unmodified in argv/expected_rc, and completed.
+- Rejects rc=127 / MISSING_TOOL / MISSING_SCRIPT even when relabelled as
+  REJECTED_AS_EXPECTED.
+- Cross-checks raw logs for contradictory failure markers when returncode==0.
+- Verifies every referenced raw_log exists, is non-empty (unless planned),
   and matches its recomputed SHA-256 digest.
-- Verifies event completion, monotonic duration, non-null returncode, and
-  distinct real timestamps.
-- Verifies exact expected_unit_ids set (detects omitted, duplicated, or extra IDs).
-- Publishes observations.jsonl, proofs.json, decision.json,
-  obligations_derived.json, and REPORT.md atomically via sibling temp files.
 - Always keeps release_authorised=False and verdict=HOLD when external
   independent authority is absent or any integrity/verification error occurs.
-- Exits nonzero whenever evidence integrity is invalid, missing, or corrupt.
 """
 from __future__ import annotations
 
@@ -23,10 +20,26 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CONTRADICTORY_LOG_RE = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"Traceback \(most recent call last\):"
+    r"|\[COLLECTOR_MISSING_SCRIPT\]"
+    r"|\[COLLECTOR_TIMEOUT\]"
+    r"|\[COLLECTOR_EXEC_ERROR\]"
+    r"|INTEGRITY_ERROR\b"
+    r"|status=FAIL\b"
+    r"|FAIL:\s"
+    r"|\S+:\s*failed=[1-9]\d*\b"
+    r")",
+    re.MULTILINE,
+)
 
 REQUIRED_EVENT_FIELDS = (
     "unit_id",
@@ -91,42 +104,97 @@ def _strict_loads(text: str) -> object:
     )
 
 
-def verify_and_load_run(run_dir: Path) -> tuple[dict, list[dict], list[str]]:
+def load_plan(plan_path: Path) -> tuple[dict[str, dict], list[str], list[str]]:
+    if not plan_path.is_file():
+        return {}, [], [f"MISSING_EXPECTED_PLAN: {plan_path}"]
+    try:
+        doc = _strict_loads(plan_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, [], [f"MALFORMED_EXPECTED_PLAN: {exc}"]
+    if not isinstance(doc, dict) or doc.get("schema") != "hova.expected_plan.1":
+        return {}, [], ["INVALID_EXPECTED_PLAN_SCHEMA"]
+    units = doc.get("units")
+    if not isinstance(units, list) or not units:
+        return {}, [], ["EMPTY_EXPECTED_PLAN"]
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    for u in units:
+        if not isinstance(u, dict) or not u.get("unit_id"):
+            return {}, [], ["MALFORMED_EXPECTED_PLAN_UNIT"]
+        uid = u["unit_id"]
+        if uid in by_id:
+            return {}, [], [f"DUPLICATE_EXPECTED_PLAN_UNIT: {uid}"]
+        by_id[uid] = u
+        order.append(uid)
+    return by_id, order, []
+
+
+def verify_and_load_run(
+    run_dir: Path,
+    plan_path: Path | None = None,
+) -> tuple[dict, list[dict], list[str], dict[str, dict]]:
     integrity_errors: list[str] = []
+    if plan_path is None:
+        plan_path = Path(__file__).resolve().parents[1] / "tools/expected_plan.json"
+    plan_by_id, plan_order, plan_errors = load_plan(plan_path)
+    integrity_errors.extend(plan_errors)
+
     manifest_path = run_dir / "run_manifest.json"
     if not manifest_path.is_file():
-        return {}, [], [f"MISSING_RUN_MANIFEST: {manifest_path}"]
+        return {}, [], integrity_errors + [f"MISSING_RUN_MANIFEST: {manifest_path}"], plan_by_id
 
     try:
         manifest = _strict_loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return {}, [], [f"INVALID_RUN_MANIFEST: {exc}"]
+        return {}, [], integrity_errors + [f"MALFORMED_RUN_MANIFEST: {exc}"], plan_by_id
 
     if not isinstance(manifest, dict):
-        return {}, [], ["INVALID_RUN_MANIFEST: root must be object"]
+        return {}, [], integrity_errors + ["MALFORMED_RUN_MANIFEST: root must be object"], plan_by_id
 
-    expected_ids = manifest.get("expected_unit_ids")
+    run_id = manifest.get("run_id")
+    candidate_sha = manifest.get("candidate_sha256")
+    if not isinstance(run_id, str) or not run_id:
+        integrity_errors.append("MISSING_RUN_ID")
+    if not isinstance(candidate_sha, str) or not HEX64_RE.match(candidate_sha):
+        integrity_errors.append(f"INVALID_CANDIDATE_SHA256: {candidate_sha!r} (expected 64-hex lowercase)")
+
+    manifest_ids = manifest.get("expected_unit_ids")
+    if not isinstance(manifest_ids, list) or not manifest_ids:
+        integrity_errors.append("MISSING_EXPECTED_UNIT_IDS")
+        manifest_ids = []
+
+    if len(manifest_ids) != len(set(manifest_ids)):
+        integrity_errors.append("DUPLICATE_EXPECTED_UNIT_IDS")
+
+    # Enforce frozen expected_plan.json (detects joint omission from manifest + events)
+    if plan_order:
+        plan_set = set(plan_order)
+        manifest_set = set(manifest_ids)
+        omitted_from_plan = sorted(plan_set - manifest_set)
+        extra_not_in_plan = sorted(manifest_set - plan_set)
+        if omitted_from_plan:
+            integrity_errors.append(f"OMITTED_FROM_EXPECTED_PLAN: {omitted_from_plan}")
+        if extra_not_in_plan:
+            integrity_errors.append(f"EXTRA_NOT_IN_EXPECTED_PLAN: {extra_not_in_plan}")
+        expected_ids = plan_order
+    else:
+        expected_ids = list(manifest_ids)
+
     event_files = manifest.get("event_files")
-    if not isinstance(expected_ids, list) or not expected_ids:
-        integrity_errors.append("MISSING_OR_EMPTY_EXPECTED_UNIT_IDS")
-        expected_ids = []
-    if len(expected_ids) != len(set(expected_ids)):
-        integrity_errors.append("DUPLICATE_EXPECTED_UNIT_ID")
-
-    if not isinstance(event_files, list) or not event_files:
-        integrity_errors.append("MISSING_OR_EMPTY_EVENT_FILES")
+    if not isinstance(event_files, list):
+        integrity_errors.append("MISSING_EVENT_FILES")
         event_files = []
 
-    events_dir = run_dir / "events"
-    if events_dir.is_dir():
-        on_disk = sorted(p.name for p in events_dir.iterdir() if p.is_file() and p.suffix == ".json")
-        listed = sorted(Path(ef).name for ef in event_files)
-        extra_on_disk = sorted(set(on_disk) - set(listed))
-        if extra_on_disk:
-            integrity_errors.append(f"EXTRA_UNLISTED_EVENT_FILES: {extra_on_disk}")
-
-    observations: list[dict] = []
+    # Load all events listed by manifest plus any extra files on disk in events/
     seen_ids: set[str] = set()
+    observations: list[dict] = []
+
+    events_dir = run_dir / "events"
+    on_disk_events = sorted(p.relative_to(run_dir).as_posix() for p in events_dir.glob("*.json")) if events_dir.is_dir() else []
+    listed_set = set(event_files)
+    extra_on_disk = sorted(set(on_disk_events) - listed_set)
+    if extra_on_disk:
+        integrity_errors.append(f"UNLISTED_EVENT_FILES: {extra_on_disk}")
 
     for ef in event_files:
         ep = run_dir / ef
@@ -136,87 +204,133 @@ def verify_and_load_run(run_dir: Path) -> tuple[dict, list[dict], list[str]]:
         try:
             ev = _strict_loads(ep.read_text(encoding="utf-8"))
         except Exception as exc:
-            integrity_errors.append(f"CORRUPT_EVENT_JSON[{ef}]: {exc}")
+            integrity_errors.append(f"MALFORMED_EVENT_FILE[{ef}]: {exc}")
             continue
         if not isinstance(ev, dict):
-            integrity_errors.append(f"NON_OBJECT_EVENT[{ef}]")
+            integrity_errors.append(f"MALFORMED_EVENT_ROOT[{ef}]")
             continue
 
-        missing_fields = [k for k in REQUIRED_EVENT_FIELDS if k not in ev]
-        if missing_fields:
-            integrity_errors.append(f"MISSING_EVENT_FIELDS[{ef}]: {missing_fields}")
+        uid = ev.get("unit_id")
+        if not isinstance(uid, str) or not uid:
+            integrity_errors.append(f"MISSING_UNIT_ID[{ef}]")
             continue
-
-        uid = ev["unit_id"]
         if uid in seen_ids:
             integrity_errors.append(f"DUPLICATE_EVENT_UNIT_ID: {uid}")
             continue
         seen_ids.add(uid)
 
-        if ev.get("completed") is not True:
-            integrity_errors.append(f"INCOMPLETE_EVENT[{uid}]")
-        if ev.get("run_id") != manifest.get("run_id"):
-            integrity_errors.append(f"STALE_RUN_ID[{uid}]: {ev.get('run_id')} != {manifest.get('run_id')}")
-        if ev.get("candidate_sha256") != manifest.get("candidate_sha256"):
+        missing_fields = [f for f in REQUIRED_EVENT_FIELDS if f not in ev]
+        if missing_fields:
+            integrity_errors.append(f"MISSING_EVENT_FIELDS[{uid}]: {missing_fields}")
+
+        if ev.get("run_id") != run_id:
+            integrity_errors.append(f"RUN_ID_MISMATCH[{uid}]")
+        ev_cand = ev.get("candidate_sha256")
+        if not isinstance(ev_cand, str) or not HEX64_RE.match(ev_cand):
+            integrity_errors.append(f"INVALID_EVENT_CANDIDATE_SHA256[{uid}]: {ev_cand!r}")
+        elif ev_cand != candidate_sha:
             integrity_errors.append(f"CANDIDATE_MISMATCH[{uid}]")
 
+        planned = plan_by_id.get(uid)
+        if planned is not None:
+            if list(ev.get("argv", [])) != list(planned["argv"]):
+                integrity_errors.append(f"ARGV_MISMATCH[{uid}]: got={ev.get('argv')} expected={planned['argv']}")
+            if ev.get("expected_rc") != planned.get("expected_rc", 0):
+                integrity_errors.append(
+                    f"EXPECTED_RC_TAMPERED[{uid}]: got={ev.get('expected_rc')} expected={planned.get('expected_rc', 0)}"
+                )
+            allow_empty = bool(planned.get("allow_empty_log", False))
+            plan_group = planned.get("group", "suite")
+        else:
+            allow_empty = bool(ev.get("allow_empty_log", False))
+            plan_group = ev.get("group", "suite")
+
+        if ev.get("completed") is not True:
+            integrity_errors.append(f"INCOMPLETE_EVENT[{uid}]")
         dur = ev.get("duration_monotonic_ms")
-        if isinstance(dur, bool) or not isinstance(dur, (int, float)) or dur < 0:
+        if not isinstance(dur, (int, float)) or isinstance(dur, bool) or dur < 0:
             integrity_errors.append(f"INVALID_DURATION[{uid}]: {dur!r}")
 
         rc = ev.get("returncode")
         exp_rc = ev.get("expected_rc")
-        if isinstance(rc, bool) or not isinstance(rc, int):
-            integrity_errors.append(f"INVALID_RC[{uid}]: {rc!r}")
-        if isinstance(exp_rc, bool) or not isinstance(exp_rc, int):
-            integrity_errors.append(f"INVALID_EXPECTED_RC[{uid}]: {exp_rc!r}")
+        if type(rc) is not int or type(exp_rc) is not int:
+            integrity_errors.append(f"INVALID_RC_TYPE[{uid}]")
 
-        raw_rel = ev.get("raw_log", "")
-        raw_path = run_dir / raw_rel
-        verified_status = ev.get("status")
-        verified_reason = ev.get("reason")
-        actual_sha = None
-        actual_bytes = None
-
-        if not raw_rel or not raw_path.is_file():
+        raw_rel = ev.get("raw_log")
+        raw_path = (run_dir / raw_rel) if isinstance(raw_rel, str) else None
+        recomputed_sha = None
+        recomputed_bytes = None
+        raw_text = ""
+        log_ok = False
+        if raw_path is None or not raw_path.is_file():
             integrity_errors.append(f"MISSING_RAW_LOG[{uid}]: {raw_rel}")
-            verified_status = "MISSING"
-            verified_reason = "MISSING_RAW_LOG"
         else:
-            actual_bytes = raw_path.stat().st_size
-            actual_sha = sha256_file(raw_path)
-            if actual_bytes == 0 and not ev.get("allow_empty_log", False):
-                integrity_errors.append(f"EMPTY_RAW_LOG[{uid}]: {raw_rel}")
-                verified_status = "FAIL"
-                verified_reason = "EMPTY_RAW_LOG"
-            elif actual_sha != ev.get("raw_sha256"):
-                integrity_errors.append(f"RAW_DIGEST_MISMATCH[{uid}]: expected={ev.get('raw_sha256')} actual={actual_sha}")
-                verified_status = "FAIL"
-                verified_reason = "RAW_DIGEST_MISMATCH"
-            elif actual_bytes != ev.get("raw_bytes"):
-                integrity_errors.append(f"RAW_SIZE_MISMATCH[{uid}]: expected={ev.get('raw_bytes')} actual={actual_bytes}")
-                verified_status = "FAIL"
-                verified_reason = "RAW_SIZE_MISMATCH"
+            raw_bytes = raw_path.read_bytes()
+            recomputed_bytes = len(raw_bytes)
+            recomputed_sha = hashlib.sha256(raw_bytes).hexdigest()
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            if not allow_empty and recomputed_bytes == 0:
+                integrity_errors.append(f"EMPTY_RAW_LOG[{uid}]")
+            elif recomputed_sha != ev.get("raw_sha256"):
+                integrity_errors.append(f"RAW_LOG_SHA256_MISMATCH[{uid}]")
+            elif recomputed_bytes != ev.get("raw_bytes"):
+                integrity_errors.append(f"RAW_LOG_SIZE_MISMATCH[{uid}]")
             else:
-                # Re-derive status strictly from returncode/signal/timed_out (never trust summary status blindly)
-                if ev.get("timed_out") is True:
-                    recomputed = "FAIL"
-                elif ev.get("signal") is not None:
-                    recomputed = "FAIL"
-                elif rc == exp_rc:
-                    recomputed = "PASS" if exp_rc == 0 else "REJECTED_AS_EXPECTED"
-                else:
-                    recomputed = "FAIL"
-                if verified_status != recomputed:
-                    integrity_errors.append(f"STATUS_CONFLICT[{uid}]: claimed={verified_status} recomputed={recomputed}")
-                    verified_status = recomputed
-                    verified_reason = f"STATUS_CONFLICT_RECOMPUTED_{recomputed}"
+                log_ok = True
 
-        obs = dict(ev)
-        obs["verified_status"] = verified_status
-        obs["verified_reason"] = verified_reason
-        obs["recomputed_raw_sha256"] = actual_sha
-        obs["recomputed_raw_bytes"] = actual_bytes
+        # Reject rc=127 / missing tool relabelled as REJECTED_AS_EXPECTED
+        ev_reason = str(ev.get("reason", ""))
+        if rc == 127 or ev_reason.startswith("MISSING_TOOL") or ev_reason == "MISSING_SCRIPT":
+            integrity_errors.append(f"MISSING_TOOL_OR_SCRIPT_NOT_PASS[{uid}]: rc={rc} reason={ev_reason}")
+            v_status = "FAIL"
+            v_reason = ev_reason or "MISSING_TOOL"
+        elif ev.get("timed_out") is True:
+            v_status = "FAIL"
+            v_reason = "TIMEOUT"
+        elif ev.get("signal") is not None:
+            v_status = "FAIL"
+            v_reason = f"SIGNAL_{ev.get('signal')}"
+        elif not log_ok:
+            v_status = "FAIL"
+            v_reason = "RAW_LOG_INVALID"
+        elif rc == exp_rc:
+            if exp_rc == 0 and CONTRADICTORY_LOG_RE.search(raw_text):
+                integrity_errors.append(f"RAW_LOG_CONFLICT[{uid}]: failure marker found in rc=0 log")
+                v_status = "FAIL"
+                v_reason = "RAW_LOG_CONFLICT"
+            else:
+                v_status = "PASS" if exp_rc == 0 else "REJECTED_AS_EXPECTED"
+                v_reason = "OK" if exp_rc == 0 else f"EXPECTED_RC_{exp_rc}"
+        else:
+            v_status = "FAIL"
+            v_reason = f"UNEXPECTED_RC_{rc}"
+
+        obs = {
+            "unit_id": uid,
+            "group": plan_group,
+            "anchor": ev.get("anchor"),
+            "phase": ev.get("phase"),
+            "argv": ev.get("argv"),
+            "run_id": ev.get("run_id"),
+            "candidate_sha256": ev.get("candidate_sha256"),
+            "git_head": ev.get("git_head"),
+            "toolchain_sha256": ev.get("toolchain_sha256"),
+            "start_utc": ev.get("start_utc"),
+            "end_utc": ev.get("end_utc"),
+            "duration_monotonic_ms": dur,
+            "expected_rc": exp_rc,
+            "returncode": rc,
+            "signal": ev.get("signal"),
+            "timed_out": ev.get("timed_out"),
+            "raw_log": raw_rel,
+            "recomputed_raw_bytes": recomputed_bytes,
+            "recomputed_raw_sha256": recomputed_sha,
+            "claimed_status": ev.get("status"),
+            "verified_status": v_status,
+            "verified_reason": v_reason,
+        }
+        if ev.get("status") != v_status:
+            integrity_errors.append(f"STATUS_MISMATCH[{uid}]: claimed={ev.get('status')} verified={v_status}")
         observations.append(obs)
 
     missing_ids = sorted(set(expected_ids) - seen_ids)
@@ -226,11 +340,16 @@ def verify_and_load_run(run_dir: Path) -> tuple[dict, list[dict], list[str]]:
     if extra_ids:
         integrity_errors.append(f"EXTRA_UNIT_IDS: {extra_ids}")
 
-    return manifest, observations, integrity_errors
+    return manifest, observations, integrity_errors, plan_by_id
 
 
-def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path | None = None) -> tuple[int, dict]:
-    manifest, observations, integrity_errors = verify_and_load_run(run_dir)
+def build_deliverables(
+    run_dir: Path,
+    out_dir: Path,
+    obligations_initial: Path | None = None,
+    plan_path: Path | None = None,
+) -> tuple[int, dict]:
+    manifest, observations, integrity_errors, plan_by_id = verify_and_load_run(run_dir, plan_path=plan_path)
     integrity_valid = len(integrity_errors) == 0
 
     pass_count = sum(1 for o in observations if o["verified_status"] == "PASS")
@@ -238,19 +357,25 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
     fail_count = sum(1 for o in observations if o["verified_status"] == "FAIL")
     missing_count = sum(1 for o in observations if o["verified_status"] == "MISSING")
     total_obs = len(observations)
-    expected_total = len(manifest.get("expected_unit_ids", [])) if isinstance(manifest, dict) else 0
+    expected_total = len(plan_by_id) if plan_by_id else (len(manifest.get("expected_unit_ids", [])) if isinstance(manifest, dict) else 0)
 
-    replay_obs = [o for o in observations if o["unit_id"].startswith("replay_m")]
-    replay_pass = sum(1 for o in replay_obs if o["verified_status"] == "PASS")
-    replay_total = len(replay_obs)
+    hist_obs = [o for o in observations if o.get("group") == "historical" or o["unit_id"].startswith("replay_m")]
+    hist_pass = sum(1 for o in hist_obs if o["verified_status"] == "PASS")
+    hist_expected = sum(1 for u in plan_by_id.values() if u.get("group") == "historical") if plan_by_id else len(hist_obs)
 
-    # Always HOLD when external independence is absent, integrity fails, or any unit fails/is missing
+    suite_obs = [o for o in observations if o not in hist_obs]
+    suite_pass = sum(1 for o in suite_obs if o["verified_status"] == "PASS")
+    suite_expected = sum(1 for u in plan_by_id.values() if u.get("group") != "historical") if plan_by_id else len(suite_obs)
+
     decision = {
-        "schema": "hova.decision.2",
-        "supersedes": "evidence/r00_r12/decision.json",
+        "schema": "hova.decision.3",
+        "supersedes": "evidence/r00_r12_v2/decision.json",
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "run_id": manifest.get("run_id") if isinstance(manifest, dict) else None,
         "candidate_sha256": manifest.get("candidate_sha256") if isinstance(manifest, dict) else None,
+        "git_head": manifest.get("git_head") if isinstance(manifest, dict) else None,
+        "git_dirty": manifest.get("git_dirty") if isinstance(manifest, dict) else None,
+        "toolchain_sha256": manifest.get("toolchain_sha256") if isinstance(manifest, dict) else None,
         "verdict": "HOLD",
         "release_authorised": False,
         "independence_status": "BLOCKED",
@@ -263,8 +388,10 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
             "rejected_as_expected": rej_count,
             "fail": fail_count,
             "missing": missing_count,
-            "historical_replay_pass": replay_pass,
-            "historical_replay_total": replay_total,
+            "historical_replay_pass": hist_pass,
+            "historical_replay_total": hist_expected,
+            "suite_pass": suite_pass,
+            "suite_total": suite_expected,
         },
         "distinct_start_timestamps": len({o.get("start_utc") for o in observations if o.get("start_utc")}),
         "reasons": (
@@ -280,10 +407,11 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
     atomic_write_text(out_dir / "decision.json", json.dumps(decision, indent=2) + "\n")
 
     proofs = {
-        "schema": "hova.proofs.2",
-        "supersedes": "evidence/r00_r12/proofs.json",
+        "schema": "hova.proofs.3",
+        "supersedes": "evidence/r00_r12_v2/proofs.json",
         "run_id": decision["run_id"],
         "candidate_sha256": decision["candidate_sha256"],
+        "git_head": decision["git_head"],
         "integrity_valid": integrity_valid,
         "lean_toolchain": "4.37.1",
         "units": [
@@ -295,12 +423,11 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
                 "raw_sha256": o["recomputed_raw_sha256"],
             }
             for o in observations
-            if o["anchor"] in {"A1", "A2", "A3", "A5", "A6", "F05", "F07", "R06"} or o["unit_id"].startswith("replay_m1")
+            if o["anchor"] in {"A1", "A2", "A3", "A5", "A6", "F05", "F07", "R06"} or o["unit_id"].startswith("replay_m")
         ],
     }
     atomic_write_text(out_dir / "proofs.json", json.dumps(proofs, indent=2) + "\n")
 
-    # Derive obligations ledger without mutating obligations_initial.json
     if obligations_initial and obligations_initial.is_file():
         init_doc = json.loads(obligations_initial.read_text(encoding="utf-8"))
         by_anchor: dict[str, list[dict]] = {}
@@ -317,12 +444,11 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
                 drow["derived_status"] = "FAIL"
                 drow["evidence_units"] = [m["unit_id"] for m in matched]
             else:
-                # Never self-authorise CLOSED without external independence
                 drow["derived_status"] = "LOCAL_PASS_PENDING_INDEPENDENCE"
                 drow["evidence_units"] = [m["unit_id"] for m in matched]
             derived_rows.append(drow)
         derived_doc = {
-            "schema": "hova.obligations_derived.2",
+            "schema": "hova.obligations_derived.3",
             "ledger_role": "DERIVED_FROM_VALIDATED_RUN",
             "initial_ledger": str(obligations_initial),
             "run_id": decision["run_id"],
@@ -333,17 +459,20 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
         atomic_write_text(out_dir / "obligations_derived.json", json.dumps(derived_doc, indent=2) + "\n")
 
     lines = [
-        "# HOVA R00-R12 Corrective Report (Computed From Raw Events)",
+        "# HOVA R00-R12 Corrective Report v3 (Computed From Verified Raw Events)",
         "",
         f"- **Verdict**: `{decision['verdict']}`",
         f"- **release_authorised**: `{decision['release_authorised']}`",
         f"- **independence_status**: `{decision['independence_status']}`",
         f"- **integrity_valid**: `{integrity_valid}`",
         f"- **run_id**: `{decision['run_id']}`",
-        f"- **candidate_sha256**: `{decision['candidate_sha256']}`",
+        f"- **candidate_sha256** (content manifest): `{decision['candidate_sha256']}`",
+        f"- **git_head** (separate): `{decision['git_head']}` (dirty={decision['git_dirty']})",
+        f"- **toolchain_sha256**: `{decision['toolchain_sha256']}`",
         f"- **observed / expected units**: `{total_obs} / {expected_total}`",
         f"- **PASS**: `{pass_count}` | **REJECTED_AS_EXPECTED**: `{rej_count}` | **FAIL**: `{fail_count}` | **MISSING**: `{missing_count}`",
-        f"- **historical replay scripts**: `{replay_pass} / {replay_total}`",
+        f"- **historical replay scripts (M00–M21)**: `{hist_pass} / {hist_expected}`",
+        f"- **R00–R12 test suites**: `{suite_pass} / {suite_expected}`",
         f"- **distinct start timestamps**: `{decision['distinct_start_timestamps']}`",
         "",
     ]
@@ -357,13 +486,13 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
     lines.extend([
         "## Observed Units",
         "",
-        "| Unit | Anchor | Phase | RC | Expected RC | Status | Reason | Duration (ms) | SHA-256 (prefix) |",
-        "|---|---|---|---:|---:|---|---|---:|---|",
+        "| Unit | Group | Anchor | Phase | RC | Expected RC | Status | Reason | Duration (ms) | SHA-256 (prefix) |",
+        "|---|---|---|---|---:|---:|---|---|---:|---|",
     ])
     for o in observations:
         sha_p = (o.get("recomputed_raw_sha256") or "NONE")[:12]
         lines.append(
-            f"| `{o['unit_id']}` | `{o['anchor']}` | `{o['phase']}` | {o['returncode']} | {o['expected_rc']} | `{o['verified_status']}` | `{o['verified_reason']}` | {o['duration_monotonic_ms']} | `{sha_p}` |"
+            f"| `{o['unit_id']}` | `{o['group']}` | `{o['anchor']}` | `{o['phase']}` | {o['returncode']} | {o['expected_rc']} | `{o['verified_status']}` | `{o['verified_reason']}` | {o['duration_monotonic_ms']} | `{sha_p}` |"
         )
     lines.append("")
     atomic_write_text(out_dir / "REPORT.md", "\n".join(lines))
@@ -374,12 +503,13 @@ def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path |
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compute R00-R12 deliverables from validated raw events.")
-    parser.add_argument("--run-dir", type=Path, default=Path("evidence/r00_r12_v2/run_final"))
-    parser.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v2"))
-    parser.add_argument("--obligations-initial", type=Path, default=Path("evidence/r00_r12_v2/obligations_initial.json"))
+    parser.add_argument("--run-dir", type=Path, default=Path("evidence/r00_r12_v3/run_final"))
+    parser.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v3"))
+    parser.add_argument("--obligations-initial", type=Path, default=Path("evidence/r00_r12_v3/obligations_initial.json"))
+    parser.add_argument("--plan", type=Path, default=None, help="Override expected_plan.json path")
     args = parser.parse_args()
 
-    rc, decision = build_deliverables(args.run_dir, args.out_dir, args.obligations_initial)
+    rc, decision = build_deliverables(args.run_dir, args.out_dir, args.obligations_initial, plan_path=args.plan)
     print(json.dumps({
         "verdict": decision["verdict"],
         "integrity_valid": decision["integrity_valid"],

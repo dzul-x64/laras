@@ -154,4 +154,23 @@ theorem termination_measure_sound {σ : Type} (guard : σ → Bool) (step : σ �
           refine ⟨s, ?_, hg⟩
           simp [runLoop, hg]
 
+/-- Path-sensitive branch soundness: if `post` holds on the true branch
+    and on the false branch, then `post` holds on every incoming environment. -/
+theorem branch_split_sound (env : Nat → Int) (guard post : CProp)
+    (htrue : evalProp env guard → evalProp env post)
+    (hfalse : ¬ evalProp env guard → evalProp env post)
+    (hdec : evalProp env guard ∨ ¬ evalProp env guard) :
+    evalProp env post := by
+  cases hdec with
+  | inl hg => exact htrue hg
+  | inr hng => exact hfalse hng
+
+/-- Joint precondition non-vacuity: exhibiting a concrete witness satisfying
+    both preconditions rules out vacuous contradiction. -/
+theorem precond_nonvacuous_witness (env : Nat → Int) (p q : CProp)
+    (hw : evalProp env (.conj p q)) :
+    ¬ (∀ e, evalProp e (.conj p q) → False) := by
+  intro hall
+  exact hall env hw
+
 end Hova.Vcgen

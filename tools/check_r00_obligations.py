@@ -117,10 +117,41 @@ def _check_semantic_text(oid: str, field: str, val: object, errors: list[str]) -
         errors.append(f"TAUTOLOGY_OR_GENERIC[{oid}.{field}]: {val!r}")
 
 
+def _verify_consumer_symbol(file_path: Path, symbol_spec: str) -> list[str]:
+    """Verify every slash-separated symbol in symbol_spec is actually defined in file_path."""
+    if not file_path.is_file():
+        return [symbol_spec]
+    text = file_path.read_text(encoding="utf-8", errors="replace")
+    missing: list[str] = []
+    for raw_sym in symbol_spec.split("/"):
+        sym = raw_sym.strip()
+        if not sym:
+            continue
+        escaped = re.escape(sym)
+        if file_path.suffix == ".sh":
+            pat = re.compile(rf"^\s*(?:function\s+)?{escaped}\s*\(\s*\)", re.MULTILINE)
+        elif file_path.suffix == ".lean":
+            pat = re.compile(
+                rf"\b(?:def|theorem|lemma|structure|inductive|abbrev|noncomputable\s+def|private\s+def|private\s+theorem)\s+{escaped}\b"
+            )
+        elif file_path.suffix == ".py":
+            pat = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{escaped}\b", re.MULTILINE)
+        elif file_path.suffix == ".rs":
+            pat = re.compile(
+                rf"\b(?:fn|struct|enum|trait|const|type|static|mod)\s+{escaped}\b"
+            )
+        else:
+            pat = re.compile(rf"\b{escaped}\b")
+        if not pat.search(text):
+            missing.append(sym)
+    return missing
+
+
 def validate(
     obligations_path: Path,
     requirements_path: Path,
     faults_path: Path | None = None,
+    findings_path: Path | None = None,
     repo_root: Path | None = None,
 ) -> tuple[bool, list[str], int]:
     errors: list[str] = []
@@ -160,6 +191,29 @@ def validate(
                 "requirement": f"{fid} | {row[1]} | {row[2]} | Fault: {row[3]} | Expected: {row[4]} | AUD: {row[5]}",
             }
 
+    findings_sha: str | None = None
+    if findings_path is not None and findings_path.is_file():
+        try:
+            findings_raw = findings_path.read_bytes()
+            findings_sha = hashlib.sha256(findings_raw).hexdigest()
+            findings_index = _strict_loads(findings_raw.decode("utf-8"))
+        except Exception as exc:
+            return False, [f"INVALID_FINDINGS_JSON: {exc}"], 0
+        if not isinstance(findings_index, dict) or len(findings_index) != 8:
+            return False, ["INVALID_FINDINGS_INDEX: expected 8 G01-G08 entries"], 0
+        for gid, meta in findings_index.items():
+            if not isinstance(meta, dict):
+                return False, [f"INVALID_FINDINGS_ENTRY: {gid}"], 0
+            aud_str = ",".join(meta.get("audit", []))
+            expected_refs[gid] = {
+                "primary": meta["phase"],
+                "source": "R00-R12_e91381a/findings.json",
+                "requirement": (
+                    f"{gid} | {meta['risk']} | {meta['reject']} | "
+                    f"Invariant: {meta['invariant']} | Mutant: {meta['mutant']} | AUD: {aud_str}"
+                ),
+            }
+
     try:
         ob_data = _strict_loads(obligations_path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -177,6 +231,11 @@ def validate(
         got_fsha = ob_data.get("faults_index_sha256", "")
         if got_fsha != faults_sha:
             errors.append(f"FAULTS_DIGEST_MISMATCH: expected={faults_sha} got={got_fsha}")
+
+    if findings_sha is not None:
+        got_gsha = ob_data.get("findings_index_sha256", "")
+        if got_gsha != findings_sha:
+            errors.append(f"FINDINGS_DIGEST_MISMATCH: expected={findings_sha} got={got_gsha}")
 
     items = ob_data.get("obligations")
     if not isinstance(items, list):
@@ -228,6 +287,11 @@ def validate(
             errors.append(f"FORBIDDEN_SELF_OR_MANIFEST_CONSUMER[{oid}]: {cpath}")
         if cstatus == "ACTIVE" and cpath and not (repo_root / cpath).exists():
             errors.append(f"MISSING_CONSUMER_FILE[{oid}]: {cpath}")
+        elif cstatus == "ACTIVE" and cpath:
+            csym = str(item.get("consumer_symbol", ""))
+            missing_syms = _verify_consumer_symbol(repo_root / cpath, csym)
+            if missing_syms:
+                errors.append(f"UNRESOLVED_CONSUMER_SYMBOL[{oid}]: {cpath}::{missing_syms}")
         if cstatus == "PENDING_IMPLEMENTATION" and item.get("status") in {"CLOSED", "PASS"}:
             errors.append(f"CLOSED_PENDING_CONSUMER[{oid}]: {cpath}")
 
@@ -286,19 +350,27 @@ def validate(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate R00 obligations ledger (F02 strict).")
+    parser = argparse.ArgumentParser(description="Validate R00 obligations ledger (F02/G05 strict).")
     parser.add_argument("obligations", type=Path)
     parser.add_argument("requirements", type=Path)
     parser.add_argument("--faults", type=Path, default=None)
+    parser.add_argument("--findings", type=Path, default=None)
     args = parser.parse_args()
 
+    repo_root = Path(__file__).resolve().parents[1]
     faults_path = args.faults
     if faults_path is None:
-        default_faults = Path(__file__).resolve().parents[1] / "R00-R12_repair/contract/faults.json"
+        default_faults = repo_root / "R00-R12_repair/contract/faults.json"
         if default_faults.is_file():
             faults_path = default_faults
 
-    ok, errs, count = validate(args.obligations, args.requirements, faults_path)
+    findings_path = args.findings
+    if findings_path is None:
+        default_findings = repo_root / "R00-R12_e91381a/findings.json"
+        if default_findings.is_file():
+            findings_path = default_findings
+
+    ok, errs, count = validate(args.obligations, args.requirements, faults_path, findings_path, repo_root=repo_root)
     if not ok:
         print(json.dumps({"status": "FAIL", "checked_ids": count, "errors": errs}, indent=2))
         return 1

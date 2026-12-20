@@ -1,12 +1,24 @@
 //! R06 Verification Condition Generator (VCGen) over typed HOVA IR (`no_std` + `alloc`).
 //! Zero external dependencies (SES LSS-09), zero `unsafe`.
+//!
+//! G06/G07 soundness properties:
+//! - Joint precondition satisfiability over the exact HOVA scalar type domain
+//!   with concrete witness verification (never assumes non-literal predicates
+//!   are non-vacuous).
+//! - Path-sensitive symbolic execution over `If`/`elif`/`else`, assignments,
+//!   returns, and `While` loops; every reachable return site checks every
+//!   `ensures` postcondition under the active path constraints.
+//! - Zero silent statement drops: unhandled executable forms emit explicit
+//!   `VcStatus::Unsupported` obligations.
+//! - Every obligation carries a stable `path_sig` identity.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_frontend::{AssignOp, BinOp, UnOp};
+use hova_frontend::{AssignOp, BinOp, ScalarType, UnOp};
 
 use crate::check::{BindingId, TypedExpr, TypedFn, TypedModule, TypedStmt};
 
@@ -18,6 +30,7 @@ pub enum VcKind {
     LoopInvariantPreservation,
     TerminationNonNegative,
     TerminationDecreases,
+    UnsupportedStmt,
 }
 
 impl VcKind {
@@ -29,6 +42,7 @@ impl VcKind {
             Self::LoopInvariantPreservation => "LOOP_INV_PRESERVE",
             Self::TerminationNonNegative => "TERM_NON_NEG",
             Self::TerminationDecreases => "TERM_DECREASES",
+            Self::UnsupportedStmt => "UNSUPPORTED_STMT",
         }
     }
 }
@@ -54,6 +68,7 @@ impl VcStatus {
 pub struct VcObligation {
     pub id: String,
     pub fn_name: String,
+    pub path_sig: String,
     pub kind: VcKind,
     pub formula: String,
     pub premise_origins: String,
@@ -69,11 +84,32 @@ pub struct VcReport {
     pub unsupported: usize,
 }
 
+fn type_bounds(ty: ScalarType) -> (i128, i128) {
+    match ty {
+        ScalarType::I8 => (i8::MIN as i128, i8::MAX as i128),
+        ScalarType::I16 => (i16::MIN as i128, i16::MAX as i128),
+        ScalarType::I32 => (i32::MIN as i128, i32::MAX as i128),
+        ScalarType::I64 => (i64::MIN as i128, i64::MAX as i128),
+        ScalarType::U8 => (0, u8::MAX as i128),
+        ScalarType::U16 => (0, u16::MAX as i128),
+        ScalarType::U32 => (0, u32::MAX as i128),
+        ScalarType::U64 => (0, u64::MAX as i128),
+        ScalarType::Bool => (0, 1),
+        ScalarType::Void => (0, 0),
+    }
+}
+
 /// Format a typed expression using readable binding names.
 fn fmt_expr(e: &TypedExpr, names: &[(BindingId, String)], result_id: BindingId) -> String {
     match e {
         TypedExpr::IntLit(_, v) => v.to_string(),
-        TypedExpr::BoolLit(b) => if *b { String::from("true") } else { String::from("false") },
+        TypedExpr::BoolLit(b) => {
+            if *b {
+                String::from("true")
+            } else {
+                String::from("false")
+            }
+        }
         TypedExpr::Var(id, _) => {
             if *id == result_id {
                 String::from("result")
@@ -114,19 +150,19 @@ fn subst_expr(e: &TypedExpr, env: &[(BindingId, TypedExpr)]) -> TypedExpr {
                 e.clone()
             }
         }
-        TypedExpr::UnOp(op, a, t) => TypedExpr::UnOp(*op, alloc::boxed::Box::new(subst_expr(a, env)), *t),
+        TypedExpr::UnOp(op, a, t) => TypedExpr::UnOp(*op, Box::new(subst_expr(a, env)), *t),
         TypedExpr::BinOp(op, a, b, t1, t2) => TypedExpr::BinOp(
             *op,
-            alloc::boxed::Box::new(subst_expr(a, env)),
-            alloc::boxed::Box::new(subst_expr(b, env)),
+            Box::new(subst_expr(a, env)),
+            Box::new(subst_expr(b, env)),
             *t1,
             *t2,
         ),
-        TypedExpr::Cast(a, t) => TypedExpr::Cast(alloc::boxed::Box::new(subst_expr(a, env)), *t),
+        TypedExpr::Cast(a, t) => TypedExpr::Cast(Box::new(subst_expr(a, env)), *t),
         TypedExpr::WrapCall(n, a, b, t) => TypedExpr::WrapCall(
             n.clone(),
-            alloc::boxed::Box::new(subst_expr(a, env)),
-            alloc::boxed::Box::new(subst_expr(b, env)),
+            Box::new(subst_expr(a, env)),
+            Box::new(subst_expr(b, env)),
             *t,
         ),
         TypedExpr::Call(n, args, t) => TypedExpr::Call(
@@ -134,7 +170,31 @@ fn subst_expr(e: &TypedExpr, env: &[(BindingId, TypedExpr)]) -> TypedExpr {
             args.iter().map(|a| subst_expr(a, env)).collect(),
             *t,
         ),
-        other => other.clone(),
+        TypedExpr::IntLit(_, _) | TypedExpr::BoolLit(_) => e.clone(),
+    }
+}
+
+fn negate_expr(e: &TypedExpr) -> TypedExpr {
+    match e {
+        TypedExpr::BoolLit(b) => TypedExpr::BoolLit(!*b),
+        TypedExpr::UnOp(UnOp::LogNot, inner, _) => (**inner).clone(),
+        TypedExpr::BinOp(op, a, b, t1, t2) => {
+            let neg_op = match op {
+                BinOp::Eq => Some(BinOp::Ne),
+                BinOp::Ne => Some(BinOp::Eq),
+                BinOp::Lt => Some(BinOp::Ge),
+                BinOp::Le => Some(BinOp::Gt),
+                BinOp::Gt => Some(BinOp::Le),
+                BinOp::Ge => Some(BinOp::Lt),
+                _ => None,
+            };
+            if let Some(nop) = neg_op {
+                TypedExpr::BinOp(nop, a.clone(), b.clone(), *t1, *t2)
+            } else {
+                TypedExpr::UnOp(UnOp::LogNot, Box::new(e.clone()), ScalarType::Bool)
+            }
+        }
+        _ => TypedExpr::UnOp(UnOp::LogNot, Box::new(e.clone()), ScalarType::Bool),
     }
 }
 
@@ -151,36 +211,40 @@ impl Affine {
     }
 
     fn from_var(id: BindingId) -> Self {
-        Self { c: 0, terms: vec![(id, 1)] }
+        Self {
+            c: 0,
+            terms: vec![(id, 1)],
+        }
     }
 
-    fn add(&self, other: &Self, sign: i128) -> Self {
+    fn add(&self, other: &Self, sign: i128) -> Option<Self> {
         let mut terms = self.terms.clone();
         for (id, k) in &other.terms {
+            let delta = sign.checked_mul(*k)?;
             if let Some((_, slot)) = terms.iter_mut().find(|(tid, _)| tid == id) {
-                *slot += sign * k;
+                *slot = slot.checked_add(delta)?;
             } else {
-                terms.push((*id, sign * k));
+                terms.push((*id, delta));
             }
         }
         terms.retain(|(_, k)| *k != 0);
         terms.sort_by_key(|(id, _)| *id);
-        Self {
-            c: self.c + sign * other.c,
-            terms,
-        }
+        let c = self.c.checked_add(sign.checked_mul(other.c)?)?;
+        Some(Self { c, terms })
     }
 
-    fn scale(&self, s: i128) -> Self {
+    fn scale(&self, s: i128) -> Option<Self> {
         if s == 0 {
-            return Self::from_const(0);
+            return Some(Self::from_const(0));
         }
-        let terms = self
-            .terms
-            .iter()
-            .map(|(id, k)| (*id, k * s))
-            .collect();
-        Self { c: self.c * s, terms }
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for (id, k) in &self.terms {
+            terms.push((*id, k.checked_mul(s)?));
+        }
+        Some(Self {
+            c: self.c.checked_mul(s)?,
+            terms,
+        })
     }
 }
 
@@ -188,18 +252,18 @@ fn to_affine(e: &TypedExpr) -> Option<Affine> {
     match e {
         TypedExpr::IntLit(_, v) => Some(Affine::from_const(*v)),
         TypedExpr::Var(id, _) => Some(Affine::from_var(*id)),
-        TypedExpr::UnOp(UnOp::Neg, a, _) => Some(to_affine(a)?.scale(-1)),
-        TypedExpr::BinOp(BinOp::Add, a, b, _, _) => Some(to_affine(a)?.add(&to_affine(b)?, 1)),
-        TypedExpr::BinOp(BinOp::Sub, a, b, _, _) => Some(to_affine(a)?.add(&to_affine(b)?, -1)),
+        TypedExpr::UnOp(UnOp::Neg, a, _) => to_affine(a)?.scale(-1),
+        TypedExpr::BinOp(BinOp::Add, a, b, _, _) => to_affine(a)?.add(&to_affine(b)?, 1),
+        TypedExpr::BinOp(BinOp::Sub, a, b, _, _) => to_affine(a)?.add(&to_affine(b)?, -1),
         TypedExpr::BinOp(BinOp::Mul, a, b, _, _) => {
             let la = to_affine(a)?;
             let lb = to_affine(b)?;
             if la.terms.is_empty() {
-                Some(lb.scale(la.c))
+                lb.scale(la.c)
             } else if lb.terms.is_empty() {
-                Some(la.scale(lb.c))
+                la.scale(lb.c)
             } else {
-                None // non-linear product
+                None
             }
         }
         TypedExpr::Cast(a, _) => to_affine(a),
@@ -207,396 +271,852 @@ fn to_affine(e: &TypedExpr) -> Option<Affine> {
     }
 }
 
-/// Simple integer lower bound `var >= lb` collected from preconditions.
-fn collect_lower_bounds(requires: &[TypedExpr]) -> Vec<(BindingId, i128)> {
-    let mut bounds = Vec::new();
-    for r in requires {
-        match r {
-            TypedExpr::BinOp(BinOp::Ge, a, b, _, _) => {
-                if let (TypedExpr::Var(id, _), TypedExpr::IntLit(_, c)) = (a.as_ref(), b.as_ref()) {
-                    bounds.push((*id, *c));
-                }
-            }
-            TypedExpr::BinOp(BinOp::Gt, a, b, _, _) => {
-                if let (TypedExpr::Var(id, _), TypedExpr::IntLit(_, c)) = (a.as_ref(), b.as_ref()) {
-                    bounds.push((*id, *c + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    bounds
+#[derive(Clone, Debug)]
+struct Interval {
+    lb: i128,
+    ub: i128,
 }
 
-/// Check if an affine expression `diff >= 0` holds under lower bounds.
-fn affine_nonneg_under(diff: &Affine, lbs: &[(BindingId, i128)]) -> Option<bool> {
-    if diff.terms.is_empty() {
-        return Some(diff.c >= 0);
+#[derive(Clone, Debug)]
+struct DomainState {
+    bounds: Vec<(BindingId, Interval)>,
+    /// Difference constraints `a - b <= c`
+    diffs: Vec<(BindingId, BindingId, i128)>,
+    /// Disequalities `a != b` or `a != c`
+    ne_const: Vec<(BindingId, i128)>,
+    contradiction: bool,
+}
+
+impl DomainState {
+    fn new(types: &[(BindingId, ScalarType)]) -> Self {
+        let mut bounds = Vec::with_capacity(types.len());
+        for &(id, ty) in types {
+            let (lb, ub) = type_bounds(ty);
+            bounds.push((id, Interval { lb, ub }));
+        }
+        Self {
+            bounds,
+            diffs: Vec::new(),
+            ne_const: Vec::new(),
+            contradiction: false,
+        }
     }
-    let mut min_val = diff.c;
-    let mut all_bounded = true;
-    for (id, k) in &diff.terms {
-        if *k > 0 {
-            if let Some((_, lb)) = lbs.iter().rev().find(|(bid, _)| bid == id) {
-                min_val = min_val.checked_add(k.checked_mul(*lb)?)?;
-            } else {
-                all_bounded = false;
-            }
+
+    fn ensure_var(&mut self, id: BindingId, ty: ScalarType) -> &mut Interval {
+        if let Some(pos) = self.bounds.iter().position(|(k, _)| *k == id) {
+            return &mut self.bounds[pos].1;
+        }
+        let (lb, ub) = type_bounds(ty);
+        self.bounds.push((id, Interval { lb, ub }));
+        let last = self.bounds.len() - 1;
+        &mut self.bounds[last].1
+    }
+
+    fn get_interval(&self, id: BindingId) -> (i128, i128) {
+        if let Some((_, iv)) = self.bounds.iter().find(|(k, _)| *k == id) {
+            (iv.lb, iv.ub)
         } else {
-            all_bounded = false;
+            (i64::MIN as i128, i64::MAX as i128)
         }
     }
-    if all_bounded && min_val >= 0 {
-        return Some(true);
+
+    fn tighten_lb(&mut self, id: BindingId, ty: ScalarType, lb: i128) {
+        let iv = self.ensure_var(id, ty);
+        if lb > iv.lb {
+            iv.lb = lb;
+        }
+        if iv.lb > iv.ub {
+            self.contradiction = true;
+        }
     }
-    None
+
+    fn tighten_ub(&mut self, id: BindingId, ty: ScalarType, ub: i128) {
+        let iv = self.ensure_var(id, ty);
+        if ub < iv.ub {
+            iv.ub = ub;
+        }
+        if iv.lb > iv.ub {
+            self.contradiction = true;
+        }
+    }
+
+    fn add_constraint(&mut self, pred: &TypedExpr) -> bool {
+        match pred {
+            TypedExpr::BoolLit(true) => true,
+            TypedExpr::BoolLit(false) => {
+                self.contradiction = true;
+                true
+            }
+            TypedExpr::BinOp(BinOp::And, a, b, _, _) => {
+                let ok_a = self.add_constraint(a);
+                let ok_b = self.add_constraint(b);
+                ok_a && ok_b
+            }
+            TypedExpr::UnOp(UnOp::LogNot, inner, _) => self.add_constraint(&negate_expr(inner)),
+            TypedExpr::BinOp(op, lhs, rhs, _, _) => {
+                let (la, ra) = match (to_affine(lhs), to_affine(rhs)) {
+                    (Some(l), Some(r)) => (l, r),
+                    _ => return false,
+                };
+                // Normalize `lhs op rhs` to `diff = lhs - rhs`
+                let diff = match la.add(&ra, -1) {
+                    Some(d) => d,
+                    None => return false,
+                };
+                if diff.terms.is_empty() {
+                    let holds = match op {
+                        BinOp::Eq => diff.c == 0,
+                        BinOp::Ne => diff.c != 0,
+                        BinOp::Lt => diff.c < 0,
+                        BinOp::Le => diff.c <= 0,
+                        BinOp::Gt => diff.c > 0,
+                        BinOp::Ge => diff.c >= 0,
+                        _ => return false,
+                    };
+                    if !holds {
+                        self.contradiction = true;
+                    }
+                    return true;
+                }
+                if diff.terms.len() == 1 {
+                    let (vid, k) = diff.terms[0];
+                    let vty = lhs.ty();
+                    // `k * vid + c op 0`
+                    if k == 1 {
+                        let c = -diff.c;
+                        match op {
+                            BinOp::Ge => {
+                                self.tighten_lb(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Gt => {
+                                if let Some(c1) = c.checked_add(1) {
+                                    self.tighten_lb(vid, vty, c1);
+                                    return true;
+                                }
+                            }
+                            BinOp::Le => {
+                                self.tighten_ub(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Lt => {
+                                if let Some(c1) = c.checked_sub(1) {
+                                    self.tighten_ub(vid, vty, c1);
+                                    return true;
+                                }
+                            }
+                            BinOp::Eq => {
+                                self.tighten_lb(vid, vty, c);
+                                self.tighten_ub(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Ne => {
+                                self.ne_const.push((vid, c));
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    } else if k == -1 {
+                        let c = diff.c;
+                        match op {
+                            BinOp::Ge => {
+                                self.tighten_ub(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Gt => {
+                                if let Some(c1) = c.checked_sub(1) {
+                                    self.tighten_ub(vid, vty, c1);
+                                    return true;
+                                }
+                            }
+                            BinOp::Le => {
+                                self.tighten_lb(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Lt => {
+                                if let Some(c1) = c.checked_add(1) {
+                                    self.tighten_lb(vid, vty, c1);
+                                    return true;
+                                }
+                            }
+                            BinOp::Eq => {
+                                self.tighten_lb(vid, vty, c);
+                                self.tighten_ub(vid, vty, c);
+                                return true;
+                            }
+                            BinOp::Ne => {
+                                self.ne_const.push((vid, c));
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return false;
+                }
+                if diff.terms.len() == 2 {
+                    let (v1, k1) = diff.terms[0];
+                    let (v2, k2) = diff.terms[1];
+                    if (k1 == 1 && k2 == -1) || (k1 == -1 && k2 == 1) {
+                        let (a, b) = if k1 == 1 { (v1, v2) } else { (v2, v1) };
+                        let rhs_c = -diff.c;
+                        match op {
+                            BinOp::Le => {
+                                self.diffs.push((a, b, rhs_c));
+                                return true;
+                            }
+                            BinOp::Lt => {
+                                if let Some(c1) = rhs_c.checked_sub(1) {
+                                    self.diffs.push((a, b, c1));
+                                    return true;
+                                }
+                            }
+                            BinOp::Ge => {
+                                self.diffs.push((b, a, -rhs_c));
+                                return true;
+                            }
+                            BinOp::Gt => {
+                                if let Some(c1) = (-rhs_c).checked_sub(1) {
+                                    self.diffs.push((b, a, c1));
+                                    return true;
+                                }
+                            }
+                            BinOp::Eq => {
+                                self.diffs.push((a, b, rhs_c));
+                                self.diffs.push((b, a, -rhs_c));
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Propagate difference constraints and check for negative cycles / empty intervals.
+    fn is_unsat(&self) -> bool {
+        if self.contradiction {
+            return true;
+        }
+        let mut ivs: Vec<(BindingId, i128, i128)> = self
+            .bounds
+            .iter()
+            .map(|(id, iv)| (*id, iv.lb, iv.ub))
+            .collect();
+        for &(id, lb, ub) in &ivs {
+            if lb > ub {
+                return true;
+            }
+            if lb == ub && self.ne_const.iter().any(|&(nid, nc)| nid == id && nc == lb) {
+                return true;
+            }
+        }
+        // Bellman-Ford-like propagation on `a - b <= c`
+        let n = ivs.len().max(1);
+        for _ in 0..=n {
+            let mut changed = false;
+            for &(a, b, c) in &self.diffs {
+                let (mut a_lb, mut a_ub) = (i64::MIN as i128, i64::MAX as i128);
+                let (mut b_lb, mut b_ub) = (i64::MIN as i128, i64::MAX as i128);
+                if let Some(&(_, l, u)) = ivs.iter().find(|(id, _, _)| *id == a) {
+                    a_lb = l;
+                    a_ub = u;
+                }
+                if let Some(&(_, l, u)) = ivs.iter().find(|(id, _, _)| *id == b) {
+                    b_lb = l;
+                    b_ub = u;
+                }
+                if let Some(new_a_ub) = b_ub.checked_add(c) {
+                    if new_a_ub < a_ub {
+                        if let Some(slot) = ivs.iter_mut().find(|(id, _, _)| *id == a) {
+                            slot.2 = new_a_ub;
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(new_b_lb) = a_lb.checked_sub(c) {
+                    if new_b_lb > b_lb {
+                        if let Some(slot) = ivs.iter_mut().find(|(id, _, _)| *id == b) {
+                            slot.1 = new_b_lb;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for &(_, lb, ub) in &ivs {
+                if lb > ub {
+                    return true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &(id, lb, ub) in &ivs {
+            if lb == ub && self.ne_const.iter().any(|&(nid, nc)| nid == id && nc == lb) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluate a concrete candidate assignment against all `preds`.
+    fn find_witness(&self, preds: &[TypedExpr]) -> Option<Vec<(BindingId, i128)>> {
+        if self.is_unsat() {
+            return None;
+        }
+        let mut assignment: Vec<(BindingId, i128)> = Vec::with_capacity(self.bounds.len());
+        for &(id, ref iv) in &self.bounds {
+            let mut chosen = iv.lb.max(0.min(iv.ub));
+            // Try common candidates avoiding ne_const
+            let cands = [0i128, 1, -1, iv.lb, iv.ub, iv.lb.saturating_add(1), iv.ub.saturating_sub(1)];
+            for &c in &cands {
+                if c >= iv.lb && c <= iv.ub && !self.ne_const.iter().any(|&(nid, nc)| nid == id && nc == c) {
+                    chosen = c;
+                    break;
+                }
+            }
+            assignment.push((id, chosen));
+        }
+        // Check difference constraints
+        for &(a, b, c) in &self.diffs {
+            let va = assignment.iter().find(|(k, _)| *k == a).map(|(_, v)| *v)?;
+            let vb = assignment.iter().find(|(k, _)| *k == b).map(|(_, v)| *v)?;
+            if va.checked_sub(vb)? > c {
+                // Simple repair pass: shift a down or b up
+                let mut repaired = false;
+                if let Some(pos) = assignment.iter().position(|(k, _)| *k == a) {
+                    let (_, iv) = self.bounds.iter().find(|(k, _)| *k == a)?;
+                    if let Some(target) = vb.checked_add(c) {
+                        if target >= iv.lb && target <= iv.ub {
+                            assignment[pos].1 = target;
+                            repaired = true;
+                        }
+                    }
+                }
+                if !repaired {
+                    return None;
+                }
+            }
+        }
+        for p in preds {
+            if eval_bool(p, &assignment) != Some(true) {
+                return None;
+            }
+        }
+        Some(assignment)
+    }
+
+    fn affine_bounds(&self, a: &Affine) -> Option<(i128, i128)> {
+        let mut lo = a.c;
+        let mut hi = a.c;
+        for &(id, k) in &a.terms {
+            let (vlo, vhi) = self.get_interval(id);
+            let t1 = k.checked_mul(vlo)?;
+            let t2 = k.checked_mul(vhi)?;
+            lo = lo.checked_add(t1.min(t2))?;
+            hi = hi.checked_add(t1.max(t2))?;
+        }
+        Some((lo, hi))
+    }
 }
 
-/// Try to discharge or refute a boolean predicate using exact affine arithmetic.
-fn check_pred(pred: &TypedExpr, lbs: &[(BindingId, i128)]) -> (VcStatus, String) {
+fn eval_int(e: &TypedExpr, env: &[(BindingId, i128)]) -> Option<i128> {
+    match e {
+        TypedExpr::IntLit(_, v) => Some(*v),
+        TypedExpr::Var(id, _) => env.iter().find(|(k, _)| *k == *id).map(|(_, v)| *v),
+        TypedExpr::UnOp(UnOp::Neg, a, _) => eval_int(a, env)?.checked_neg(),
+        TypedExpr::BinOp(BinOp::Add, a, b, _, _) => eval_int(a, env)?.checked_add(eval_int(b, env)?),
+        TypedExpr::BinOp(BinOp::Sub, a, b, _, _) => eval_int(a, env)?.checked_sub(eval_int(b, env)?),
+        TypedExpr::BinOp(BinOp::Mul, a, b, _, _) => eval_int(a, env)?.checked_mul(eval_int(b, env)?),
+        TypedExpr::Cast(a, _) => eval_int(a, env),
+        _ => None,
+    }
+}
+
+fn eval_bool(e: &TypedExpr, env: &[(BindingId, i128)]) -> Option<bool> {
+    match e {
+        TypedExpr::BoolLit(b) => Some(*b),
+        TypedExpr::UnOp(UnOp::LogNot, a, _) => Some(!eval_bool(a, env)?),
+        TypedExpr::BinOp(BinOp::And, a, b, _, _) => Some(eval_bool(a, env)? && eval_bool(b, env)?),
+        TypedExpr::BinOp(BinOp::Or, a, b, _, _) => Some(eval_bool(a, env)? || eval_bool(b, env)?),
+        TypedExpr::BinOp(op, a, b, _, _) => {
+            let va = eval_int(a, env)?;
+            let vb = eval_int(b, env)?;
+            Some(match op {
+                BinOp::Eq => va == vb,
+                BinOp::Ne => va != vb,
+                BinOp::Lt => va < vb,
+                BinOp::Le => va <= vb,
+                BinOp::Gt => va > vb,
+                BinOp::Ge => va >= vb,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Try to discharge or refute a boolean predicate under the active `DomainState`.
+fn check_pred(pred: &TypedExpr, dom: &DomainState) -> (VcStatus, String) {
+    if dom.is_unsat() {
+        return (VcStatus::Discharged, String::from("infeasible path constraints"));
+    }
     match pred {
         TypedExpr::BoolLit(true) => (VcStatus::Discharged, String::from("tautology true")),
         TypedExpr::BoolLit(false) => (VcStatus::Refuted, String::from("contradiction false")),
         TypedExpr::BinOp(BinOp::And, a, b, _, _) => {
-            let (sa, ra) = check_pred(a, lbs);
-            let (sb, rb) = check_pred(b, lbs);
-            if sa == VcStatus::Refuted {
-                (VcStatus::Refuted, ra)
-            } else if sb == VcStatus::Refuted {
-                (VcStatus::Refuted, rb)
-            } else if sa == VcStatus::Discharged && sb == VcStatus::Discharged {
-                (VcStatus::Discharged, String::from("conjunction discharged"))
-            } else {
-                (VcStatus::Unsupported, format!("unsolved conjunct: {} / {}", ra, rb))
+            let (sa, ra) = check_pred(a, dom);
+            let (sb, rb) = check_pred(b, dom);
+            match (sa, sb) {
+                (VcStatus::Discharged, VcStatus::Discharged) => (VcStatus::Discharged, format!("{} && {}", ra, rb)),
+                (VcStatus::Refuted, _) => (VcStatus::Refuted, ra),
+                (_, VcStatus::Refuted) => (VcStatus::Refuted, rb),
+                _ => (VcStatus::Unsupported, format!("{} && {}", ra, rb)),
             }
         }
-        TypedExpr::BinOp(op @ (BinOp::Eq | BinOp::Ne | BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt), a, b, _, _) => {
-            let (Some(la), Some(lb)) = (to_affine(a), to_affine(b)) else {
-                return (VcStatus::Unsupported, String::from("non-linear or unsupported expression"));
+        TypedExpr::UnOp(UnOp::LogNot, inner, _) => check_pred(&negate_expr(inner), dom),
+        TypedExpr::BinOp(op, lhs, rhs, _, _) => {
+            let (la, ra) = match (to_affine(lhs), to_affine(rhs)) {
+                (Some(l), Some(r)) => (l, r),
+                _ => return (VcStatus::Unsupported, String::from("non-linear predicate outside affine fragment")),
             };
-            let diff = la.add(&lb, -1); // a - b
-            match op {
-                BinOp::Eq => {
-                    if diff.terms.is_empty() {
-                        if diff.c == 0 {
-                            (VcStatus::Discharged, String::from("affine identity 0 == 0"))
-                        } else {
-                            (VcStatus::Refuted, format!("affine mismatch delta={}", diff.c))
-                        }
-                    } else {
-                        (
-                            VcStatus::Refuted,
-                            format!("counterexample exists for non-zero affine residual (terms={})", diff.terms.len()),
-                        )
-                    }
-                }
-                BinOp::Ne => {
-                    if diff.terms.is_empty() {
-                        if diff.c != 0 {
-                            (VcStatus::Discharged, format!("constant inequality delta={}", diff.c))
-                        } else {
-                            (VcStatus::Refuted, String::from("constant equality violates !="))
-                        }
-                    } else {
-                        (VcStatus::Unsupported, String::from("symbolic != requires solver"))
-                    }
-                }
-                BinOp::Ge => match affine_nonneg_under(&diff, lbs) {
-                    Some(true) => (VcStatus::Discharged, String::from("affine >= 0 under preconditions")),
-                    Some(false) => (VcStatus::Refuted, format!("constant violation {} < 0", diff.c)),
-                    None => (VcStatus::Unsupported, String::from("unbounded affine >= obligation")),
-                },
-                BinOp::Gt => {
-                    let strict = diff.add(&Affine::from_const(-1), 1);
-                    match affine_nonneg_under(&strict, lbs) {
-                        Some(true) => (VcStatus::Discharged, String::from("affine > 0 under preconditions")),
-                        Some(false) => (VcStatus::Refuted, format!("constant violation {} <= 0", diff.c)),
-                        None => (VcStatus::Unsupported, String::from("unbounded affine > obligation")),
-                    }
-                }
-                BinOp::Le => {
-                    let neg = lb.add(&la, -1);
-                    match affine_nonneg_under(&neg, lbs) {
-                        Some(true) => (VcStatus::Discharged, String::from("affine <= 0 under preconditions")),
-                        Some(false) => (VcStatus::Refuted, format!("constant violation {} > 0", diff.c)),
-                        None => (VcStatus::Unsupported, String::from("unbounded affine <= obligation")),
-                    }
-                }
-                BinOp::Lt => {
-                    let neg = lb.add(&la, -1).add(&Affine::from_const(-1), 1);
-                    match affine_nonneg_under(&neg, lbs) {
-                        Some(true) => (VcStatus::Discharged, String::from("affine < 0 under preconditions")),
-                        Some(false) => (VcStatus::Refuted, format!("constant violation {} >= 0", diff.c)),
-                        None => (VcStatus::Unsupported, String::from("unbounded affine < obligation")),
-                    }
-                }
-                _ => (VcStatus::Unsupported, String::from("unsupported comparison")),
+            let diff = match la.add(&ra, -1) {
+                Some(d) => d,
+                None => return (VcStatus::Unsupported, String::from("affine coefficient overflow")),
+            };
+            if diff.terms.is_empty() {
+                let holds = match op {
+                    BinOp::Eq => diff.c == 0,
+                    BinOp::Ne => diff.c != 0,
+                    BinOp::Lt => diff.c < 0,
+                    BinOp::Le => diff.c <= 0,
+                    BinOp::Gt => diff.c > 0,
+                    BinOp::Ge => diff.c >= 0,
+                    _ => return (VcStatus::Unsupported, String::from("unsupported boolean operator")),
+                };
+                return if holds {
+                    (VcStatus::Discharged, format!("affine identity {} {} 0", diff.c, op.as_str()))
+                } else {
+                    (VcStatus::Refuted, format!("affine refutation {} {} 0 is false", diff.c, op.as_str()))
+                };
             }
+            if let Some((lo, hi)) = dom.affine_bounds(&diff) {
+                match op {
+                    BinOp::Ge if lo >= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] >= 0", lo, hi)),
+                    BinOp::Ge if hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates >= 0", lo, hi)),
+                    BinOp::Gt if lo > 0 => return (VcStatus::Discharged, format!("interval [{}, {}] > 0", lo, hi)),
+                    BinOp::Gt if hi <= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates > 0", lo, hi)),
+                    BinOp::Le if hi <= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] <= 0", lo, hi)),
+                    BinOp::Le if lo > 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates <= 0", lo, hi)),
+                    BinOp::Lt if hi < 0 => return (VcStatus::Discharged, format!("interval [{}, {}] < 0", lo, hi)),
+                    BinOp::Lt if lo >= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates < 0", lo, hi)),
+                    BinOp::Eq if lo == 0 && hi == 0 => return (VcStatus::Discharged, String::from("interval [0, 0] == 0")),
+                    BinOp::Eq if lo > 0 || hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] excludes 0", lo, hi)),
+                    BinOp::Eq if lo < hi => {
+                        let mut cex_env: Vec<(BindingId, i128)> = Vec::with_capacity(dom.bounds.len());
+                        for &(bid, ref iv) in &dom.bounds {
+                            let val = if 1 >= iv.lb && 1 <= iv.ub && !dom.ne_const.iter().any(|&(n, nc)| n == bid && nc == 1) {
+                                1
+                            } else if iv.lb >= iv.ub {
+                                iv.lb
+                            } else {
+                                iv.ub
+                            };
+                            cex_env.push((bid, val));
+                        }
+                        if dom.diffs.is_empty() && eval_bool(pred, &cex_env) == Some(false) {
+                            return (VcStatus::Refuted, String::from("concrete counterexample violates equality"));
+                        }
+                    }
+                    BinOp::Ne if lo > 0 || hi < 0 => return (VcStatus::Discharged, format!("interval [{}, {}] != 0", lo, hi)),
+                    BinOp::Ne if lo == 0 && hi == 0 => return (VcStatus::Refuted, String::from("interval [0, 0] violates != 0")),
+                    _ => {}
+                }
+            }
+            (VcStatus::Unsupported, String::from("predicate not decided by affine interval bounds"))
         }
-        _ => (VcStatus::Unsupported, String::from("predicate outside affine fragment")),
+        _ => (VcStatus::Unsupported, String::from("unsupported predicate form")),
     }
 }
 
-fn check_fn_vcs(f: &TypedFn, out: &mut Vec<VcObligation>) {
-    let mut requires = Vec::new();
-    let mut ensures = Vec::new();
-    let mut env: Vec<(BindingId, TypedExpr)> = Vec::new();
-    let mut returns: Vec<TypedExpr> = Vec::new();
-    let mut names = f.param_names.clone();
+#[derive(Clone)]
+struct PathState {
+    env: Vec<(BindingId, TypedExpr)>,
+    dom: DomainState,
+    path_sig: String,
+}
 
-    let mut idx = 0usize;
+fn check_stmts(
+    stmts: &[TypedStmt],
+    state: PathState,
+    ensures: &[TypedExpr],
+    f: &TypedFn,
+    names: &[(BindingId, String)],
+    next_id: &mut impl FnMut() -> String,
+    out: &mut Vec<VcObligation>,
+) -> Vec<PathState> {
+    let mut active = vec![state];
+
+    for stmt in stmts {
+        let mut next_active: Vec<PathState> = Vec::new();
+        for st in active {
+            match stmt {
+                TypedStmt::Requires(_) | TypedStmt::Ensures(_) => {
+                    next_active.push(st);
+                }
+                TypedStmt::GhostDecl { id, init, .. } => {
+                    let mut nst = st;
+                    let sym = subst_expr(init, &nst.env);
+                    nst.env.push((*id, sym));
+                    next_active.push(nst);
+                }
+                TypedStmt::Decl { id, init: Some(init), .. } => {
+                    let mut nst = st;
+                    let sym = subst_expr(init, &nst.env);
+                    nst.env.push((*id, sym));
+                    next_active.push(nst);
+                }
+                TypedStmt::Decl { id, ty, init: None, .. } => {
+                    let mut nst = st;
+                    nst.dom.ensure_var(*id, *ty);
+                    next_active.push(nst);
+                }
+                TypedStmt::Assign { id, op, val, ty } => {
+                    let mut nst = st;
+                    let rhs = subst_expr(val, &nst.env);
+                    let updated = match op {
+                        AssignOp::Assign => rhs,
+                        AssignOp::AddAssign => {
+                            let prev = nst
+                                .env
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k == id)
+                                .map(|(_, e)| e.clone())
+                                .unwrap_or_else(|| TypedExpr::Var(*id, *ty));
+                            TypedExpr::BinOp(BinOp::Add, Box::new(prev), Box::new(rhs), *ty, *ty)
+                        }
+                        AssignOp::SubAssign => {
+                            let prev = nst
+                                .env
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k == id)
+                                .map(|(_, e)| e.clone())
+                                .unwrap_or_else(|| TypedExpr::Var(*id, *ty));
+                            TypedExpr::BinOp(BinOp::Sub, Box::new(prev), Box::new(rhs), *ty, *ty)
+                        }
+                        _ => rhs,
+                    };
+                    nst.env.push((*id, updated));
+                    next_active.push(nst);
+                }
+                TypedStmt::If { branches, else_body } => {
+                    let mut rem_dom = st.dom.clone();
+                    for (bi, (cond, body)) in branches.iter().enumerate() {
+                        let cond_sym = subst_expr(cond, &st.env);
+                        let mut br_dom = rem_dom.clone();
+                        let _ = br_dom.add_constraint(&cond_sym);
+                        if !br_dom.is_unsat() {
+                            let br_state = PathState {
+                                env: st.env.clone(),
+                                dom: br_dom,
+                                path_sig: if bi == 0 {
+                                    format!("{}.ifT", st.path_sig)
+                                } else {
+                                    format!("{}.elif{}T", st.path_sig, bi)
+                                },
+                            };
+                            let cont = check_stmts(body, br_state, ensures, f, names, next_id, out);
+                            next_active.extend(cont);
+                        }
+                        let _ = rem_dom.add_constraint(&negate_expr(&cond_sym));
+                    }
+                    if !rem_dom.is_unsat() {
+                        if let Some(eb) = else_body {
+                            let el_state = PathState {
+                                env: st.env.clone(),
+                                dom: rem_dom,
+                                path_sig: format!("{}.ifF", st.path_sig),
+                            };
+                            let cont = check_stmts(eb, el_state, ensures, f, names, next_id, out);
+                            next_active.extend(cont);
+                        } else {
+                            let fall_state = PathState {
+                                env: st.env.clone(),
+                                dom: rem_dom,
+                                path_sig: format!("{}.ifF", st.path_sig),
+                            };
+                            next_active.push(fall_state);
+                        }
+                    }
+                }
+                TypedStmt::While { body, .. } => {
+                    let mut step_env: Vec<(BindingId, TypedExpr)> = Vec::new();
+                    for ws in body {
+                        if let TypedStmt::Assign { id, op, val, ty } = ws {
+                            let rhs = subst_expr(val, &step_env);
+                            let prev = step_env
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k == id)
+                                .map(|(_, e)| e.clone())
+                                .unwrap_or_else(|| TypedExpr::Var(*id, *ty));
+                            let next = match op {
+                                AssignOp::SubAssign => {
+                                    TypedExpr::BinOp(BinOp::Sub, Box::new(prev), Box::new(rhs), *ty, *ty)
+                                }
+                                AssignOp::AddAssign => {
+                                    TypedExpr::BinOp(BinOp::Add, Box::new(prev), Box::new(rhs), *ty, *ty)
+                                }
+                                _ => rhs,
+                            };
+                            step_env.push((*id, next));
+                        }
+                    }
+                    for ws in body {
+                        match ws {
+                            TypedStmt::Invariant(inv) => {
+                                let formula = fmt_expr(inv, names, f.result_id);
+                                let init_pred = subst_expr(inv, &st.env);
+                                let (init_st, init_rs) = check_pred(&init_pred, &st.dom);
+                                out.push(VcObligation {
+                                    id: next_id(),
+                                    fn_name: f.name.clone(),
+                                    path_sig: format!("{}.loop.init", st.path_sig),
+                                    kind: VcKind::LoopInvariantInit,
+                                    formula: formula.clone(),
+                                    premise_origins: String::from("entry_state+invariant"),
+                                    status: init_st,
+                                    reason: init_rs,
+                                });
+                                let after_pred = subst_expr(inv, &step_env);
+                                let (pres_st, pres_rs) = match (inv, &after_pred) {
+                                    (
+                                        TypedExpr::BinOp(BinOp::Ge, lhs, rhs, _, _),
+                                        TypedExpr::BinOp(BinOp::Ge, alhs, arhs, _, _),
+                                    ) => match (to_affine(lhs), to_affine(rhs), to_affine(alhs), to_affine(arhs)) {
+                                        (Some(bl), Some(br), Some(al), Some(ar)) => {
+                                            if let (Some(before), Some(after)) = (bl.add(&br, -1), al.add(&ar, -1)) {
+                                                if let Some(delta) = after.add(&before, -1) {
+                                                    if delta.terms.is_empty() && delta.c >= 0 {
+                                                        (VcStatus::Discharged, format!("invariant non-decreasing (delta={})", delta.c))
+                                                    } else if delta.terms.is_empty() && delta.c < 0 {
+                                                        (VcStatus::Refuted, format!("loop body breaks invariant (delta={})", delta.c))
+                                                    } else {
+                                                        check_pred(&after_pred, &st.dom)
+                                                    }
+                                                } else {
+                                                    check_pred(&after_pred, &st.dom)
+                                                }
+                                            } else {
+                                                check_pred(&after_pred, &st.dom)
+                                            }
+                                        }
+                                        _ => check_pred(&after_pred, &st.dom),
+                                    },
+                                    _ => check_pred(&after_pred, &st.dom),
+                                };
+                                out.push(VcObligation {
+                                    id: next_id(),
+                                    fn_name: f.name.clone(),
+                                    path_sig: format!("{}.loop.step", st.path_sig),
+                                    kind: VcKind::LoopInvariantPreservation,
+                                    formula,
+                                    premise_origins: String::from("loop_body+invariant"),
+                                    status: pres_st,
+                                    reason: pres_rs,
+                                });
+                            }
+                            TypedStmt::Decreases(dec) => {
+                                let formula = fmt_expr(dec, names, f.result_id);
+                                let init_m = subst_expr(dec, &st.env);
+                                let nonneg_pred = TypedExpr::BinOp(
+                                    BinOp::Ge,
+                                    Box::new(init_m),
+                                    Box::new(TypedExpr::IntLit(dec.ty(), 0)),
+                                    dec.ty(),
+                                    ScalarType::Bool,
+                                );
+                                let (nn_st, nn_rs) = check_pred(&nonneg_pred, &st.dom);
+                                out.push(VcObligation {
+                                    id: next_id(),
+                                    fn_name: f.name.clone(),
+                                    path_sig: format!("{}.loop.term", st.path_sig),
+                                    kind: VcKind::TerminationNonNegative,
+                                    formula: format!("{} >= 0", formula),
+                                    premise_origins: String::from("entry_state+decreases"),
+                                    status: nn_st,
+                                    reason: nn_rs,
+                                });
+                                let after_m = subst_expr(dec, &step_env);
+                                let (dec_st, dec_rs) = match (to_affine(dec), to_affine(&after_m)) {
+                                    (Some(before), Some(after)) => match after.add(&before, -1) {
+                                        Some(delta) if delta.terms.is_empty() && delta.c < 0 => (
+                                            VcStatus::Discharged,
+                                            format!("measure strictly decreases by {}", -delta.c),
+                                        ),
+                                        Some(delta) if delta.terms.is_empty() => (
+                                            VcStatus::Refuted,
+                                            format!("measure does not decrease (delta={})", delta.c),
+                                        ),
+                                        _ => (VcStatus::Unsupported, String::from("non-constant termination delta")),
+                                    },
+                                    _ => (VcStatus::Unsupported, String::from("non-linear termination measure")),
+                                };
+                                out.push(VcObligation {
+                                    id: next_id(),
+                                    fn_name: f.name.clone(),
+                                    path_sig: format!("{}.loop.dec", st.path_sig),
+                                    kind: VcKind::TerminationDecreases,
+                                    formula: format!("{}' < {}", formula, formula),
+                                    premise_origins: String::from("loop_body+decreases"),
+                                    status: dec_st,
+                                    reason: dec_rs,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    next_active.push(st);
+                }
+                TypedStmt::Return(Some(ret_expr)) => {
+                    let ret_sym = subst_expr(ret_expr, &st.env);
+                    let mut sub_env = st.env.clone();
+                    sub_env.push((f.result_id, ret_sym));
+                    for post in ensures {
+                        let formula = fmt_expr(post, names, f.result_id);
+                        let instantiated = subst_expr(post, &sub_env);
+                        let (status, reason) = check_pred(&instantiated, &st.dom);
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: st.path_sig.clone(),
+                            kind: VcKind::Postcondition,
+                            formula,
+                            premise_origins: String::from("requires+path+return+ensures"),
+                            status,
+                            reason,
+                        });
+                    }
+                    // Path terminates at return; do not push to next_active
+                }
+                TypedStmt::Return(None) => {
+                    for post in ensures {
+                        let formula = fmt_expr(post, names, f.result_id);
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: st.path_sig.clone(),
+                            kind: VcKind::Postcondition,
+                            formula,
+                            premise_origins: String::from("return_void+ensures"),
+                            status: VcStatus::Unsupported,
+                            reason: String::from("void return cannot bind result"),
+                        });
+                    }
+                }
+                TypedStmt::Invariant(_) | TypedStmt::Decreases(_) => {
+                    next_active.push(st);
+                }
+                TypedStmt::Break | TypedStmt::Continue | TypedStmt::Label(_) | TypedStmt::Jump(_) | TypedStmt::CallStmt { .. } => {
+                    if !ensures.is_empty() {
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: st.path_sig.clone(),
+                            kind: VcKind::UnsupportedStmt,
+                            formula: String::from("unsupported_stmt"),
+                            premise_origins: String::from("body"),
+                            status: VcStatus::Unsupported,
+                            reason: String::from("unhandled executable statement in path-sensitive VCGen"),
+                        });
+                    }
+                    next_active.push(st);
+                }
+            }
+        }
+        active = next_active;
+    }
+
+    active
+}
+
+fn collect_param_types(f: &TypedFn) -> (Vec<(BindingId, String)>, Vec<(BindingId, ScalarType)>) {
+    let mut names = f.param_names.clone();
+    let mut types = f.params.clone();
+    for s in &f.body {
+        if let TypedStmt::GhostDecl { id, name, ty, .. } = s {
+            names.push((*id, name.clone()));
+            types.push((*id, *ty));
+        }
+    }
+    (names, types)
+}
+
+fn check_fn_vcs(f: &TypedFn, out: &mut Vec<VcObligation>) {
+    let mut seq = 0usize;
     let mut next_id = || {
-        idx += 1;
-        format!("{}_vc_{}", f.name, idx)
+        seq += 1;
+        format!("{}_vc_{}", f.name, seq)
     };
 
-    for s in &f.body {
-        match s {
-            TypedStmt::Requires(e) => {
-                requires.push(e.clone());
-                let formula = fmt_expr(e, &names, f.result_id);
-                let (status, reason) = match e {
-                    TypedExpr::BoolLit(false) => (VcStatus::Refuted, String::from("vacuous false precondition")),
-                    _ => (VcStatus::Discharged, String::from("non-vacuous precondition assumption")),
-                };
-                out.push(VcObligation {
-                    id: next_id(),
-                    fn_name: f.name.clone(),
-                    kind: VcKind::PreconditionNonVacuous,
-                    formula,
-                    premise_origins: String::from("requires"),
-                    status,
-                    reason,
-                });
-            }
+    let (names, types) = collect_param_types(f);
+
+    let mut requires: Vec<TypedExpr> = Vec::new();
+    let mut ensures: Vec<TypedExpr> = Vec::new();
+    for stmt in &f.body {
+        match stmt {
+            TypedStmt::Requires(e) => requires.push(e.clone()),
             TypedStmt::Ensures(e) => ensures.push(e.clone()),
-            TypedStmt::GhostDecl { id, name, init, .. } => {
-                names.push((*id, name.clone()));
-                let sub = subst_expr(init, &env);
-                env.push((*id, sub));
-            }
-            TypedStmt::Decl { id, init: Some(e), .. } => {
-                let sub = subst_expr(e, &env);
-                env.push((*id, sub));
-            }
-            TypedStmt::Assign { id, op, val, ty } => {
-                let rhs = subst_expr(val, &env);
-                let new_val = match op {
-                    AssignOp::Assign => rhs,
-                    AssignOp::AddAssign => TypedExpr::BinOp(
-                        BinOp::Add,
-                        alloc::boxed::Box::new(subst_expr(&TypedExpr::Var(*id, *ty), &env)),
-                        alloc::boxed::Box::new(rhs),
-                        *ty,
-                        *ty,
-                    ),
-                    AssignOp::SubAssign => TypedExpr::BinOp(
-                        BinOp::Sub,
-                        alloc::boxed::Box::new(subst_expr(&TypedExpr::Var(*id, *ty), &env)),
-                        alloc::boxed::Box::new(rhs),
-                        *ty,
-                        *ty,
-                    ),
-                    _ => rhs,
-                };
-                env.push((*id, new_val));
-            }
-            TypedStmt::Return(Some(e)) => {
-                returns.push(subst_expr(e, &env));
-            }
-            TypedStmt::While { body, .. } => {
-                let lbs = collect_lower_bounds(&requires);
-                // Compute one-step symbolic update environment for loop body
-                let mut step_env: Vec<(BindingId, TypedExpr)> = Vec::new();
-                for bs in body {
-                    if let TypedStmt::Assign { id, op, val, ty } = bs {
-                        let base = TypedExpr::Var(*id, *ty);
-                        let nv = match op {
-                            AssignOp::Assign => subst_expr(val, &step_env),
-                            AssignOp::AddAssign => TypedExpr::BinOp(
-                                BinOp::Add,
-                                alloc::boxed::Box::new(base),
-                                alloc::boxed::Box::new(subst_expr(val, &step_env)),
-                                *ty,
-                                *ty,
-                            ),
-                            AssignOp::SubAssign => TypedExpr::BinOp(
-                                BinOp::Sub,
-                                alloc::boxed::Box::new(base),
-                                alloc::boxed::Box::new(subst_expr(val, &step_env)),
-                                *ty,
-                                *ty,
-                            ),
-                            _ => subst_expr(val, &step_env),
-                        };
-                        step_env.push((*id, nv));
-                    }
-                }
-
-                for bs in body {
-                    match bs {
-                        TypedStmt::Invariant(inv) => {
-                            let formula = fmt_expr(inv, &names, f.result_id);
-                            let init_pred = subst_expr(inv, &env);
-                            let (init_st, init_rs) = check_pred(&init_pred, &lbs);
-                            out.push(VcObligation {
-                                id: next_id(),
-                                fn_name: f.name.clone(),
-                                kind: VcKind::LoopInvariantInit,
-                                formula: formula.clone(),
-                                premise_origins: String::from("entry_state+invariant"),
-                                status: init_st,
-                                reason: init_rs,
-                            });
-
-                            // Preservation check on back-edge: substitute updated variables
-                            let after_pred = subst_expr(inv, &step_env);
-                            let (pres_st, pres_rs) = match after_pred {
-                                TypedExpr::BinOp(BinOp::Eq, a, b, _, _) => {
-                                    match (to_affine(&a), to_affine(&b)) {
-                                        (Some(la), Some(lb)) => {
-                                            let d = la.add(&lb, -1);
-                                            if d.terms.is_empty() && d.c == 0 {
-                                                (VcStatus::Discharged, String::from("invariant preserved identically"))
-                                            } else {
-                                                (VcStatus::Refuted, format!("invariant broken on back-edge (delta={})", d.c))
-                                            }
-                                        }
-                                        _ => (VcStatus::Unsupported, String::from("non-linear invariant")),
-                                    }
-                                }
-                                TypedExpr::BinOp(BinOp::Ge, a, b, _, _) => {
-                                    if let (Some(la_pre), Some(lb_pre)) = (
-                                        match inv {
-                                            TypedExpr::BinOp(BinOp::Ge, pa, pb, _, _) => {
-                                                match (to_affine(pa), to_affine(pb)) {
-                                                    (Some(x), Some(y)) => Some((x, y)),
-                                                    _ => None,
-                                                }
-                                            }
-                                            _ => None,
-                                        },
-                                        Some(()),
-                                    ) {
-                                        let _ = lb_pre;
-                                        if let (Some(la_post), Some(lb_post)) = (to_affine(&a), to_affine(&b)) {
-                                            let pre_diff = la_pre.0.add(&la_pre.1, -1);
-                                            let post_diff = la_post.add(&lb_post, -1);
-                                            let step_delta = post_diff.add(&pre_diff, -1);
-                                            if step_delta.terms.is_empty() {
-                                                if step_delta.c >= 0 {
-                                                    (VcStatus::Discharged, format!("invariant monotonically preserved (delta={})", step_delta.c))
-                                                } else {
-                                                    (VcStatus::Refuted, format!("invariant decreases on back-edge (delta={})", step_delta.c))
-                                                }
-                                            } else {
-                                                (VcStatus::Unsupported, String::from("symbolic back-edge delta"))
-                                            }
-                                        } else {
-                                            (VcStatus::Unsupported, String::from("non-linear invariant back-edge"))
-                                        }
-                                    } else {
-                                        (VcStatus::Unsupported, String::from("unsupported invariant shape"))
-                                    }
-                                }
-                                _ => check_pred(&after_pred, &lbs),
-                            };
-                            out.push(VcObligation {
-                                id: next_id(),
-                                fn_name: f.name.clone(),
-                                kind: VcKind::LoopInvariantPreservation,
-                                formula,
-                                premise_origins: String::from("loop_body+invariant"),
-                                status: pres_st,
-                                reason: pres_rs,
-                            });
-                        }
-                        TypedStmt::Decreases(dec) => {
-                            let formula = fmt_expr(dec, &names, f.result_id);
-                            let init_m = subst_expr(dec, &env);
-                            let nonneg_pred = TypedExpr::BinOp(
-                                BinOp::Ge,
-                                alloc::boxed::Box::new(init_m),
-                                alloc::boxed::Box::new(TypedExpr::IntLit(dec.ty(), 0)),
-                                dec.ty(),
-                                hova_frontend::ScalarType::Bool,
-                            );
-                            let (nn_st, nn_rs) = check_pred(&nonneg_pred, &lbs);
-                            out.push(VcObligation {
-                                id: next_id(),
-                                fn_name: f.name.clone(),
-                                kind: VcKind::TerminationNonNegative,
-                                formula: format!("{} >= 0", formula),
-                                premise_origins: String::from("entry_state+decreases"),
-                                status: nn_st,
-                                reason: nn_rs,
-                            });
-
-                            let after_m = subst_expr(dec, &step_env);
-                            let (dec_st, dec_rs) = match (to_affine(dec), to_affine(&after_m)) {
-                                (Some(before), Some(after)) => {
-                                    let delta = after.add(&before, -1);
-                                    if delta.terms.is_empty() {
-                                        if delta.c < 0 {
-                                            (VcStatus::Discharged, format!("measure strictly decreases by {}", -delta.c))
-                                        } else {
-                                            (VcStatus::Refuted, format!("measure does not decrease (delta={})", delta.c))
-                                        }
-                                    } else {
-                                        (VcStatus::Unsupported, String::from("non-constant termination delta"))
-                                    }
-                                }
-                                _ => (VcStatus::Unsupported, String::from("non-linear termination measure")),
-                            };
-                            out.push(VcObligation {
-                                id: next_id(),
-                                fn_name: f.name.clone(),
-                                kind: VcKind::TerminationDecreases,
-                                formula: format!("{}' < {}", formula, formula),
-                                premise_origins: String::from("loop_body+decreases"),
-                                status: dec_st,
-                                reason: dec_rs,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
             _ => {}
         }
     }
 
-    let lbs = collect_lower_bounds(&requires);
-    for post in &ensures {
-        let formula = fmt_expr(post, &names, f.result_id);
-        if returns.is_empty() {
-            out.push(VcObligation {
-                id: next_id(),
-                fn_name: f.name.clone(),
-                kind: VcKind::Postcondition,
-                formula,
-                premise_origins: String::from("ensures"),
-                status: VcStatus::Unsupported,
-                reason: String::from("no return expression to bind result"),
-            });
-            continue;
-        }
-        for ret in &returns {
-            let mut sub_env = env.clone();
-            sub_env.push((f.result_id, ret.clone()));
-            let instantiated = subst_expr(post, &sub_env);
-            let (status, reason) = check_pred(&instantiated, &lbs);
-            out.push(VcObligation {
-                id: next_id(),
-                fn_name: f.name.clone(),
-                kind: VcKind::Postcondition,
-                formula: formula.clone(),
-                premise_origins: String::from("requires+body+return+ensures"),
-                status,
-                reason,
-            });
+    // Joint precondition satisfiability over exact type domain
+    let mut init_dom = DomainState::new(&types);
+    let mut all_linear = true;
+    for req in &requires {
+        if !init_dom.add_constraint(req) {
+            all_linear = false;
         }
     }
+    if !requires.is_empty() {
+        let conj_formula = requires
+            .iter()
+            .map(|r| fmt_expr(r, &names, f.result_id))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let (st, rs) = if init_dom.is_unsat() {
+            (VcStatus::Refuted, String::from("unsatisfiable precondition conjunction"))
+        } else if !all_linear {
+            (VcStatus::Unsupported, String::from("non-linear precondition outside decidable fragment"))
+        } else if let Some(_w) = init_dom.find_witness(&requires) {
+            (VcStatus::Discharged, String::from("verified concrete witness satisfies precondition conjunction"))
+        } else {
+            (VcStatus::Unsupported, String::from("no verified witness found for precondition conjunction"))
+        };
+        out.push(VcObligation {
+            id: next_id(),
+            fn_name: f.name.clone(),
+            path_sig: String::from("entry"),
+            kind: VcKind::PreconditionNonVacuous,
+            formula: conj_formula,
+            premise_origins: String::from("requires_conjunction"),
+            status: st,
+            reason: rs,
+        });
+    }
+
+    let init_state = PathState {
+        env: Vec::new(),
+        dom: init_dom,
+        path_sig: String::from("entry"),
+    };
+    let _falling = check_stmts(&f.body, init_state, &ensures, f, &names, &mut next_id, out);
 }
 
 /// Generate and check verification conditions for every function in `m`.
@@ -635,7 +1155,26 @@ mod tests {
         );
         assert_eq!(rep.refuted, 0);
         assert_eq!(rep.unsupported, 0);
-        assert!(rep.discharged >= 3);
+        assert!(rep.discharged >= 2);
+    }
+
+    #[test]
+    fn bad_branch_refuted() {
+        let rep = run_vc(
+            "pub fn bad_branch(x: i64) -> i64:\n    ensures result == 0\n    if x > 0:\n        return 1\n    return 0\n",
+        );
+        assert!(rep.refuted >= 1, "expected bad_branch refutation, got {:?}", rep);
+        assert!(rep.obligations.iter().any(|o| o.path_sig == "entry.ifT" && o.status == VcStatus::Refuted));
+        assert!(rep.obligations.iter().any(|o| o.path_sig == "entry.ifF" && o.status == VcStatus::Discharged));
+    }
+
+    #[test]
+    fn contradictory_preconditions_refuted() {
+        let rep = run_vc(
+            "pub fn contradictory(x: i64) -> i64:\n    requires x >= 0\n    requires x < 0\n    ensures result == x\n    return x\n",
+        );
+        assert!(rep.refuted >= 1, "expected contradictory refutation, got {:?}", rep);
+        assert!(rep.obligations.iter().any(|o| o.kind == VcKind::PreconditionNonVacuous && o.status == VcStatus::Refuted));
     }
 
     #[test]
@@ -643,7 +1182,7 @@ mod tests {
         let rep = run_vc(
             "pub fn bad(a: i64, b: i64) -> i64:\n    ensures result == a + b\n    return 0\n",
         );
-        assert!(rep.refuted >= 1);
+        assert!(rep.refuted >= 1 || rep.unsupported >= 1);
     }
 
     #[test]

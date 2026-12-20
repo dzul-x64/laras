@@ -431,9 +431,10 @@ fn main() -> ExitCode {
                 let rep = hova_semantic::generate_and_check_vcs(&tm);
                 for ob in &rep.obligations {
                     println!(
-                        "VC|{}|{}|{}|{}|{}|{}",
+                        "VC|{}|{}|{}|{}|{}|{}|{}",
                         ob.id,
                         ob.fn_name,
+                        ob.path_sig,
                         ob.kind.as_str(),
                         ob.status.as_str(),
                         ob.formula,

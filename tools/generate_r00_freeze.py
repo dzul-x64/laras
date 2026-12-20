@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 EXCLUDE_DIRS = {".git", "target", ".lake", ".terse", ".swarm", "__pycache__"}
-EXCLUDE_PREFIXES = ("evidence/r00_r12/", "evidence/r00_r12_v2/")
+EXCLUDE_PREFIXES = ("evidence/r00_r12/", "evidence/r00_r12_v2/", "evidence/r00_r12_v3/")
 
 
 def sha256_file(path: Path) -> str:
@@ -60,6 +60,70 @@ def canonical_manifest(repo_root: Path) -> tuple[str, int]:
 
 def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
     """Return (consumer_path, consumer_symbol, consumer_status, command, denominator)."""
+    if oid == "G01":
+        return (
+            "tools/collect_evidence.py",
+            "compute_candidate_manifest",
+            "ACTIVE",
+            "python3 -I -B tools/test_f01_collector_and_report.py",
+            "64-hex canonical candidate manifest + separate git_head/toolchain/env",
+        )
+    if oid == "G02":
+        return (
+            "tools/collect_evidence.py",
+            "load_expected_plan",
+            "ACTIVE",
+            "python3 -I -B tools/test_f01_collector_and_report.py",
+            "22 mandatory historical scripts (replay_m00..replay_m21) + missing script FAIL",
+        )
+    if oid == "G03":
+        return (
+            "tools/generate_r00_r12_deliverables.py",
+            "verify_and_load_run",
+            "ACTIVE",
+            "python3 -I -B tools/test_f01_collector_and_report.py",
+            "expected_plan binding + argv/rc/raw_log conflict rejection",
+        )
+    if oid == "G04":
+        return (
+            "tools/adjudicate_a1_a7.py",
+            "adjudicate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f03_adjudicator.py",
+            "domain separation + external trust root + 64-hex ELF digest + expected_outcomes",
+        )
+    if oid == "G05":
+        return (
+            "tools/check_r00_obligations.py",
+            "_verify_consumer_symbol",
+            "ACTIVE",
+            "python3 -I -B tools/test_f02_obligations.py",
+            "158 anchors with real consumer symbol resolution",
+        )
+    if oid == "G06":
+        return (
+            "compiler/crates/semantic/src/vcgen.rs",
+            "VcReport",
+            "ACTIVE",
+            "python3 -I -B tools/test_r06_vcgen.py",
+            "joint precondition satisfiability + path-sensitive branch/return VC checking",
+        )
+    if oid == "G07":
+        return (
+            "tools/check_vc_inventory.py",
+            "check_inventory",
+            "ACTIVE",
+            "python3 -I -B tools/test_r06_vcgen.py",
+            "independent source-derived VC multiset/formula/path comparison",
+        )
+    if oid == "G08":
+        return (
+            "formal/Link/Elf64Parser.lean",
+            "validBaseline64Exec",
+            "ACTIVE",
+            "bash tools/replay_m17.sh",
+            "all-PHDR Lean parser + Vcgen soundness bridge (full profile open)",
+        )
     if oid == "F01":
         return (
             "tools/generate_r00_r12_deliverables.py",
@@ -135,7 +199,7 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
     if oid == "A1":
         return (
             "formal/Compose/Connected.lean",
-            "connected_end_to_end_soundness",
+            "baseline_circular_projection",
             "ACTIVE",
             "bash tools/replay_m18.sh",
             "17 Lean theorems checked against standard axioms; general M14-M21 profile open",
@@ -143,7 +207,7 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
     if oid == "A2":
         return (
             "formal/Compose/Correspondence.lean",
-            "checkCert",
+            "checkAstToSirEdge",
             "ACTIVE",
             "bash tools/replay_m15.sh",
             "16 Lean theorems + 10 negative controls on 5-field bound certs",
@@ -167,10 +231,10 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
     if oid == "A6":
         return (
             "compiler/crates/link/src/lib.rs",
-            "emit_elf64",
+            "parse_phdrs",
             "ACTIVE",
             "bash tools/replay_m17.sh",
-            "13 Lean theorems + 12 ELF tampers rejected; direct Lean byte parser in Connected.lean",
+            "13 Lean theorems + 12 ELF tampers rejected; all-PHDR Lean byte parser",
         )
     if oid.startswith("AUD-"):
         return (
@@ -183,11 +247,11 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
 
     phase_map = {
         "R00": (
-            "tools/check_r00_obligations.py",
-            "validate",
+            "compiler/crates/cli/src/driver.rs",
+            "run_build",
             "ACTIVE",
             "python3 -I -B tools/test_f02_obligations.py",
-            "150 anchors validated semantically against frozen contracts",
+            "158 anchors validated semantically against frozen contracts and real symbols",
         ),
         "R01": (
             "tools/adjudicate_a1_a7.py",
@@ -198,36 +262,36 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
         ),
         "R02": (
             "compiler/crates/ext/src/lib.rs",
-            "validate_extensions",
+            "require_authorized",
             "ACTIVE",
             "python3 -I -B tools/test_r02_semantics_and_deferred.py",
             "13 capability rows + 18 bootstrap whitelist items + 4 deferred denials",
         ),
         "R03": (
             "formal/Compose/Correspondence.lean",
-            "checkCert",
+            "checkAstToSirEdge",
             "ACTIVE",
             "python3 -I -B tools/test_r03_canonical_ir_a2.py",
             "AST->SIR->MIR 5-field operand binding correspondence",
         ),
         "R04": (
             "compiler/crates/memory/src/lib.rs",
-            "check_region_access",
+            "check_read",
             "ACTIVE",
             "python3 -I -B tools/test_f06_transaction_and_r04.py",
             "ownership, lifetime-escape, bounds, and transactional publication tests",
         ),
         "R05": (
-            "compiler/crates/semantic/src/lib.rs",
-            "check_contracts",
+            "compiler/crates/semantic/src/vcgen.rs",
+            "VcKind",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r05_contracts_erasure.py",
             "requires/ensures/invariant parsing, ghost erasure equivalence, negative controls",
         ),
         "R06": (
             "compiler/crates/semantic/src/vcgen.rs",
-            "generate_vcs",
-            "PENDING_IMPLEMENTATION",
+            "VcReport",
+            "ACTIVE",
             "python3 -I -B tools/test_r06_vcgen.py",
             "VC generation inventory + Lean soundness + dropped/reversed VC mutations",
         ),
@@ -239,8 +303,8 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
             "pinned opt_check execution bound to pre/post MIR + fail-closed rc=4",
         ),
         "R08": (
-            "tools/replay_a1_a7.sh",
-            "main",
+            "formal/Link/Elf64Parser.lean",
+            "validBaseline64Exec",
             "ACTIVE",
             "bash tools/replay_a1_a7.sh",
             "393216 historical, 104 native, 7 extra, 22 historical scripts, A1/A3/A6/A7",
@@ -250,25 +314,25 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
             "TargetDescriptor",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r09_backend_qual.py",
-            "x86_64-linux-sysv-v1 descriptor + objdump disassembly cross-check",
+            "x86_64-linux-sysv-v1 descriptor + ABI/nested call execution + objdump cross-check",
         ),
         "R10": (
             "tools/test_r10_bootstrap_closure.py",
-            "audit_bootstrap_closure",
+            "main",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r10_bootstrap_closure.py",
             "compiler source closure vs 18-item bootstrap whitelist + transitive rejection",
         ),
         "R11": (
             "tools/test_r11_differential.py",
-            "run_differential",
+            "main",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r11_differential.py",
             "differential Rust vs HOVA-native component comparison; full migration open",
         ),
         "R12": (
             "tools/test_r12_reproducibility.py",
-            "verify_reproducibility",
+            "main",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r12_reproducibility.py",
             "deterministic repeated builds; C2=C3 and DDC await full R10/R11 closure",
@@ -278,7 +342,7 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
         primary,
         (
             "compiler/crates/cli/src/driver.rs",
-            "cmd_build",
+            "run_build",
             "ACTIVE",
             "cargo test --offline --manifest-path compiler/Cargo.toml",
             "compiler unit and integration suite",
@@ -371,7 +435,7 @@ def build_atomic_clause(oid: str, meta: dict, repo: Path) -> dict:
 
 def main() -> int:
     repo = Path(__file__).resolve().parents[1]
-    out_dir = repo / "evidence/r00_r12_v2"
+    out_dir = repo / "evidence/r00_r12_v3"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "replay").mkdir(parents=True, exist_ok=True)
 
@@ -384,6 +448,11 @@ def main() -> int:
     faults_raw = faults_path.read_bytes()
     faults_sha = hashlib.sha256(faults_raw).hexdigest()
     faults_index = json.loads(faults_raw.decode("utf-8"))
+
+    findings_path = repo / "R00-R12_e91381a/findings.json"
+    findings_raw = findings_path.read_bytes()
+    findings_sha = hashlib.sha256(findings_raw).hexdigest()
+    findings_index = json.loads(findings_raw.decode("utf-8"))
 
     env_lean = dict(os.environ)
     elan_home = Path.home() / ".cache/m00/elan-home"
@@ -420,10 +489,11 @@ def main() -> int:
         "comparison_commits": {"reaudit_target": c70, "historical_baseline": c6a},
         "git_log_top5": log5.splitlines(),
         "dirty_and_untracked": status.splitlines(),
-        "repair_packet_zip_sha256": sha256_file(repo / "HOVA_0608332_Neon_Planner_Helium_Executor.zip"),
-        "authority_packet_zip_sha256": sha256_file(repo / "HOVA_0608332_Authority.zip"),
+        "packet_zip_sha256": sha256_file(repo / "HOVA_e91381a_Neon_Planner_Helium_Executor.zip") if (repo / "HOVA_e91381a_Neon_Planner_Helium_Executor.zip").is_file() else "ABSENT",
+        "authority_packet_zip_sha256": sha256_file(repo / "HOVA_e91381a_Authority.zip") if (repo / "HOVA_e91381a_Authority.zip").is_file() else "ABSENT",
         "requirements_index_sha256": req_sha,
         "faults_index_sha256": faults_sha,
+        "findings_index_sha256": findings_sha,
         "canonical_manifest_sha256": manifest_sha,
         "canonical_manifest_file_count": manifest_count,
         "excluded_non_inputs": sorted(EXCLUDE_DIRS) + list(EXCLUDE_PREFIXES),
@@ -479,13 +549,27 @@ def main() -> int:
         }
         obligations.append(build_atomic_clause(fid, meta, repo))
 
+    for gid in sorted(findings_index.keys()):
+        gmeta = findings_index[gid]
+        aud_str = ",".join(gmeta.get("audit", []))
+        meta = {
+            "primary": gmeta["phase"],
+            "source": "R00-R12_e91381a/findings.json",
+            "requirement": (
+                f"{gid} | {gmeta['risk']} | {gmeta['reject']} | "
+                f"Invariant: {gmeta['invariant']} | Mutant: {gmeta['mutant']} | AUD: {aud_str}"
+            ),
+        }
+        obligations.append(build_atomic_clause(gid, meta, repo))
+
     ob_doc = {
-        "schema": "hova.obligations.2",
+        "schema": "hova.obligations.v3",
         "ledger_role": "INITIAL_UNTOUCHED",
-        "supersedes": "evidence/r00_r12/obligations.json",
-        "scope": "R00-R12+F01-F07",
+        "supersedes": "evidence/r00_r12_v2/obligations_initial.json",
+        "scope": "R00-R12+F01-F07+G01-G08",
         "requirements_index_sha256": req_sha,
         "faults_index_sha256": faults_sha,
+        "findings_index_sha256": findings_sha,
         "total_ids": len(obligations),
         "prior_verdict": "HOLD",
         "obligations": obligations,
