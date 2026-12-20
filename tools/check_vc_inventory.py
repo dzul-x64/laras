@@ -66,8 +66,25 @@ def _collect_block(lines: list[str], start: int, min_indent: int) -> tuple[list[
     return block, i
 
 
-def _enum_paths(block: list[tuple[int, str]], path_sig: str, ensures: list[str], fn_name: str, out: list[tuple[str, str, str, str]]) -> bool:
-    """Return True if path always returns."""
+def _subst_locals(formula: str, local_map: dict[str, str]) -> str:
+    if not local_map:
+        return formula
+    out = formula
+    for name, vid in local_map.items():
+        out = re.sub(rf"\b{re.escape(name)}\b", vid, out)
+    return out
+
+
+def _enum_paths(
+    block: list[tuple[int, str]],
+    active_paths: list[str],
+    ensures: list[str],
+    fn_name: str,
+    out: list[tuple[str, str, str, str]],
+    local_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Return list of active path signatures that fall through without returning."""
+    lmap = local_map or {}
     i = 0
     while i < len(block):
         ind, st = block[i]
@@ -84,43 +101,47 @@ def _enum_paths(block: list[tuple[int, str]], path_sig: str, ensures: list[str],
                 while sub_i < len(block) and block[sub_i][0] > ind:
                     else_blk.append(block[sub_i])
                     sub_i += 1
-            then_ret = _enum_paths(then_blk, f"{path_sig}.ifT", ensures, fn_name, out)
-            if else_blk is not None:
-                else_ret = _enum_paths(else_blk, f"{path_sig}.ifF", ensures, fn_name, out)
-                if then_ret and else_ret:
-                    return True
-                i = sub_i
-                # Continue subsequent statements only along non-returning path(s)
-                if then_ret and not else_ret:
-                    path_sig = f"{path_sig}.ifF"
-                elif else_ret and not then_ret:
-                    path_sig = f"{path_sig}.ifT"
-                continue
+            next_paths: list[str] = []
+            for ps in active_paths:
+                next_paths.extend(_enum_paths(then_blk, [f"{ps}.ifT"], ensures, fn_name, out, lmap))
+                if else_blk is not None:
+                    next_paths.extend(_enum_paths(else_blk, [f"{ps}.ifF"], ensures, fn_name, out, lmap))
+                else:
+                    next_paths.append(f"{ps}.ifF")
+            active_paths = next_paths
             i = sub_i
-            if then_ret:
-                path_sig = f"{path_sig}.ifF"
+            if not active_paths:
+                return []
             continue
         if st.startswith("while ") and st.endswith(":"):
             sub_i = i + 1
+            invs: list[str] = []
+            decs: list[str] = []
             while sub_i < len(block) and block[sub_i][0] > ind:
                 _, wst = block[sub_i]
                 if wst.startswith("invariant "):
-                    f = norm_formula(wst[len("invariant "):])
-                    out.append((fn_name, f"{path_sig}.loop.init", "LOOP_INV_INIT", f))
-                    out.append((fn_name, f"{path_sig}.loop.step", "LOOP_INV_PRESERVE", f))
+                    invs.append(norm_formula(_subst_locals(wst[len("invariant "):], lmap)))
                 elif wst.startswith("decreases "):
-                    f = norm_formula(wst[len("decreases "):])
-                    out.append((fn_name, f"{path_sig}.loop.term", "TERM_NON_NEG", f"{f} >= 0"))
-                    out.append((fn_name, f"{path_sig}.loop.dec", "TERM_DECREASES", f"{f}' < {f}"))
+                    decs.append(norm_formula(_subst_locals(wst[len("decreases "):], lmap)))
                 sub_i += 1
+            for ps in active_paths:
+                for f in invs:
+                    out.append((fn_name, f"{ps}.loop.init", "LOOP_INV_INIT", f))
+                for f in decs:
+                    out.append((fn_name, f"{ps}.loop.term", "TERM_NON_NEG", f"{f} >= 0"))
+                for f in invs:
+                    out.append((fn_name, f"{ps}.loop.step", "LOOP_INV_PRESERVE", f))
+                for f in decs:
+                    out.append((fn_name, f"{ps}.loop.dec", "TERM_DECREASES", f"{f}' < {f}"))
             i = sub_i
             continue
         if st.startswith("return ") or st == "return":
-            for post in ensures:
-                out.append((fn_name, path_sig, "POSTCONDITION", norm_formula(post)))
-            return True
+            for ps in active_paths:
+                for post in ensures:
+                    out.append((fn_name, ps, "POSTCONDITION", norm_formula(post)))
+            return []
         i += 1
-    return False
+    return active_paths
 
 
 def derive_expected_vcs(source_text: str) -> list[tuple[str, str, str, str]]:
@@ -128,23 +149,31 @@ def derive_expected_vcs(source_text: str) -> list[tuple[str, str, str, str]]:
     expected: list[tuple[str, str, str, str]] = []
     i = 0
     while i < len(lines):
-        m = re.match(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", lines[i].strip())
+        m = re.match(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", lines[i].strip())
         if not m:
             i += 1
             continue
         fn_name = m.group(1)
+        params_raw = m.group(2).strip()
+        next_bid = len([p for p in params_raw.split(",") if p.strip()]) if params_raw else 0
         fn_ind = _indent_of(lines[i])
         body, next_i = _collect_block(lines, i + 1, fn_ind + 1)
         requires: list[str] = []
         ensures: list[str] = []
+        local_map: dict[str, str] = {}
         for _, st in body:
             if st.startswith("requires "):
                 requires.append(norm_formula(st[len("requires "):]))
             elif st.startswith("ensures "):
                 ensures.append(norm_formula(st[len("ensures "):]))
+            else:
+                dm = re.match(r"^(?:mut|let|ghost)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?\s*:=", st)
+                if dm and dm.group(1) not in local_map:
+                    local_map[dm.group(1)] = f"v{next_bid}"
+                    next_bid += 1
         if requires:
             expected.append((fn_name, "entry", "PRE_NON_VACUOUS", " && ".join(requires)))
-        _enum_paths(body, "entry", ensures, fn_name, expected)
+        _enum_paths(body, ["entry"], ensures, fn_name, expected, local_map)
         i = next_i
     return expected
 

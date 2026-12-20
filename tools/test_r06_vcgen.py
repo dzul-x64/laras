@@ -184,6 +184,83 @@ def main() -> int:
         ok_omit_br, _ = inv.check_inventory(bb_path.read_text(encoding="utf-8"), one_branch)
         check("g07_detect_omitted_branch", not ok_omit_br, "failed to detect omitted branch")
 
+        # 9. E3: cond_assign join-collapse MUST be rejected; exact 2 paths MUST pass inventory
+        # even though proof validity fails on entry.ifT!
+        ca_rc, ca_out = run_vcgen(tmp / "cond_assign.hova")
+        ok_ca_inv, errs_ca_inv = inv.check_inventory(ca_src, ca_out)
+        check(
+            "e3_cond_assign_inventory_exact_two_paths",
+            ca_rc == 1 and ok_ca_inv and "entry.ifT|POSTCONDITION|REFUTED" in ca_out and "entry.ifF|POSTCONDITION|DISCHARGED" in ca_out,
+            f"rc={ca_rc} errs={errs_ca_inv} out={ca_out!r}",
+        )
+        ok_collapse, _ = inv.check_inventory(
+            ca_src, "VC|0|cond_assign|entry|POSTCONDITION|DISCHARGED|result == 0|ok\n"
+        )
+        check("e3_reject_join_collapse_single_entry", not ok_collapse, "join collapse accepted")
+
+        # 10. E3: safe_join discharges both paths and matches exact 2-path inventory
+        sj_src = (
+            "pub fn cond_assign(x: i64) -> i64:\n"
+            "    ensures result == 0\n"
+            "    mut r := 0\n"
+            "    if x > 0:\n"
+            "        r = 0\n"
+            "    return r\n"
+        )
+        sj_p = tmp / "safe_join.hova"
+        sj_p.write_text(sj_src, encoding="utf-8")
+        sj_rc, sj_out = run_vcgen(sj_p)
+        ok_sj_inv, errs_sj_inv = inv.check_inventory(sj_src, sj_out)
+        check(
+            "e3_safe_join_both_discharged_and_exact",
+            sj_rc == 0 and ok_sj_inv and "discharged=2 refuted=0 unsupported=0" in sj_out,
+            f"rc={sj_rc} errs={errs_sj_inv} out={sj_out!r}",
+        )
+
+        # 11. E4: countdown loop MUST verify (rc=0, all VCs discharged, exact inventory)
+        cd_src = (
+            "pub fn countdown(n: i64) -> i64:\n"
+            "    requires n >= 0\n"
+            "    ensures result == 0\n"
+            "    mut i := n\n"
+            "    while i > 0:\n"
+            "        invariant i >= 0\n"
+            "        decreases i\n"
+            "        i = i - 1\n"
+            "    return i\n"
+        )
+        cd_p = tmp / "countdown.hova"
+        cd_p.write_text(cd_src, encoding="utf-8")
+        cd_rc, cd_out = run_vcgen(cd_p)
+        ok_cd_inv, errs_cd_inv = inv.check_inventory(cd_src, cd_out)
+        check(
+            "e4_countdown_verified_exact",
+            cd_rc == 0 and ok_cd_inv and "refuted=0 unsupported=0" in cd_out,
+            f"rc={cd_rc} errs={errs_cd_inv} out={cd_out!r}",
+        )
+
+        # 12. E4: bad_step (i = i - 2) MUST refute LOOP_INV_PRESERVE with witness
+        bs_src = cd_src.replace("i = i - 1", "i = i - 2")
+        bs_p = tmp / "bad_step.hova"
+        bs_p.write_text(bs_src, encoding="utf-8")
+        bs_rc, bs_out = run_vcgen(bs_p)
+        check(
+            "e4_bad_step_refutes_invariant",
+            bs_rc == 1 and "LOOP_INV_PRESERVE|REFUTED" in bs_out and "concrete counterexample" in bs_out,
+            f"rc={bs_rc} out={bs_out!r}",
+        )
+
+        # 13. E4: bad_exit (ensures result == n) MUST refute POSTCONDITION (no pre-loop reuse)
+        be_src = cd_src.replace("ensures result == 0", "ensures result == n")
+        be_p = tmp / "bad_exit.hova"
+        be_p.write_text(be_src, encoding="utf-8")
+        be_rc, be_out = run_vcgen(be_p)
+        check(
+            "e4_bad_exit_refutes_postcondition",
+            be_rc == 1 and "POSTCONDITION|REFUTED" in be_out and "LOOP_INV_PRESERVE|DISCHARGED" in be_out,
+            f"rc={be_rc} out={be_out!r}",
+        )
+
     print(f"R06_G06_G07_VCGEN: passed={passed} failed={failed} total={passed + failed}")
     return 0 if failed == 0 else 1
 

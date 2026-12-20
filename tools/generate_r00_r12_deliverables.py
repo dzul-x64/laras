@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -223,22 +224,34 @@ def verify_and_load_run(
         if missing_fields:
             integrity_errors.append(f"MISSING_EVENT_FIELDS[{uid}]: {missing_fields}")
 
+        unit_identity_err = False
         if ev.get("run_id") != run_id:
             integrity_errors.append(f"RUN_ID_MISMATCH[{uid}]")
+            unit_identity_err = True
         ev_cand = ev.get("candidate_sha256")
         if not isinstance(ev_cand, str) or not HEX64_RE.match(ev_cand):
             integrity_errors.append(f"INVALID_EVENT_CANDIDATE_SHA256[{uid}]: {ev_cand!r}")
+            unit_identity_err = True
         elif ev_cand != candidate_sha:
             integrity_errors.append(f"CANDIDATE_MISMATCH[{uid}]")
+            unit_identity_err = True
+
+        man_tc = manifest.get("toolchain_sha256")
+        ev_tc = ev.get("toolchain_sha256")
+        if isinstance(man_tc, str) and man_tc and ev_tc != man_tc:
+            integrity_errors.append(f"TOOLCHAIN_MISMATCH[{uid}]: expected={man_tc} got={ev_tc!r}")
+            unit_identity_err = True
 
         planned = plan_by_id.get(uid)
         if planned is not None:
             if list(ev.get("argv", [])) != list(planned["argv"]):
                 integrity_errors.append(f"ARGV_MISMATCH[{uid}]: got={ev.get('argv')} expected={planned['argv']}")
+                unit_identity_err = True
             if ev.get("expected_rc") != planned.get("expected_rc", 0):
                 integrity_errors.append(
                     f"EXPECTED_RC_TAMPERED[{uid}]: got={ev.get('expected_rc')} expected={planned.get('expected_rc', 0)}"
                 )
+                unit_identity_err = True
             allow_empty = bool(planned.get("allow_empty_log", False))
             plan_group = planned.get("group", "suite")
         else:
@@ -247,14 +260,17 @@ def verify_and_load_run(
 
         if ev.get("completed") is not True:
             integrity_errors.append(f"INCOMPLETE_EVENT[{uid}]")
+            unit_identity_err = True
         dur = ev.get("duration_monotonic_ms")
         if not isinstance(dur, (int, float)) or isinstance(dur, bool) or dur < 0:
             integrity_errors.append(f"INVALID_DURATION[{uid}]: {dur!r}")
+            unit_identity_err = True
 
         rc = ev.get("returncode")
         exp_rc = ev.get("expected_rc")
         if type(rc) is not int or type(exp_rc) is not int:
             integrity_errors.append(f"INVALID_RC_TYPE[{uid}]")
+            unit_identity_err = True
 
         raw_rel = ev.get("raw_log")
         raw_path = (run_dir / raw_rel) if isinstance(raw_rel, str) else None
@@ -293,6 +309,9 @@ def verify_and_load_run(
         elif not log_ok:
             v_status = "FAIL"
             v_reason = "RAW_LOG_INVALID"
+        elif unit_identity_err:
+            v_status = "FAIL"
+            v_reason = "EXECUTION_MISMATCH"
         elif rc == exp_rc:
             if exp_rc == 0 and CONTRADICTORY_LOG_RE.search(raw_text):
                 integrity_errors.append(f"RAW_LOG_CONFLICT[{uid}]: failure marker found in rc=0 log")
@@ -339,8 +358,54 @@ def verify_and_load_run(
         integrity_errors.append(f"OMITTED_UNIT_IDS: {missing_ids}")
     if extra_ids:
         integrity_errors.append(f"EXTRA_UNIT_IDS: {extra_ids}")
+    if not observations:
+        integrity_errors.append("EMPTY_RUN: zero observed units")
 
     return manifest, observations, integrity_errors, plan_by_id
+
+
+def _verify_parent_journal(
+    journal_path: Path,
+    key_path: Path | None,
+    observations: list[dict],
+) -> tuple[bool, list[str]]:
+    errs: list[str] = []
+    if not journal_path.is_file():
+        return False, [f"JOURNAL: missing parent journal {journal_path}"]
+    if key_path is None or not key_path.is_file():
+        return False, ["JOURNAL: missing journal HMAC key file"]
+    try:
+        jdoc = _strict_loads(journal_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, [f"JOURNAL: malformed parent journal: {exc}"]
+    if not isinstance(jdoc, dict) or not isinstance(jdoc.get("entries"), dict):
+        return False, ["JOURNAL: invalid parent journal structure"]
+    mac = jdoc.get("hmac_sha256")
+    if not isinstance(mac, str) or not HEX64_RE.match(mac):
+        return False, ["JOURNAL: missing or invalid hmac_sha256"]
+    canon = json.dumps(jdoc["entries"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    expected_mac = hmac.new(key_path.read_bytes().strip(), canon, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, mac):
+        return False, ["JOURNAL: HMAC verification failed"]
+    j_entries = jdoc["entries"]
+    for obs in observations:
+        uid = obs["unit_id"]
+        if uid not in j_entries:
+            errs.append(f"JOURNAL: missing unit {uid} in parent journal")
+            obs["verified_status"] = "FAIL"
+            obs["verified_reason"] = "JOURNAL"
+            continue
+        je = j_entries[uid]
+        if (
+            je.get("raw_sha256") != obs.get("recomputed_raw_sha256")
+            or je.get("raw_bytes") != obs.get("recomputed_raw_bytes")
+            or list(je.get("argv", [])) != list(obs.get("argv", []))
+            or je.get("returncode") != obs.get("returncode")
+        ):
+            errs.append(f"JOURNAL: mismatch for unit {uid} against authenticated parent journal")
+            obs["verified_status"] = "FAIL"
+            obs["verified_reason"] = "JOURNAL"
+    return len(errs) == 0, errs
 
 
 def build_deliverables(
@@ -348,9 +413,25 @@ def build_deliverables(
     out_dir: Path,
     obligations_initial: Path | None = None,
     plan_path: Path | None = None,
+    parent_journal: Path | None = None,
+    journal_hmac_key_file: Path | None = None,
 ) -> tuple[int, dict]:
     manifest, observations, integrity_errors, plan_by_id = verify_and_load_run(run_dir, plan_path=plan_path)
-    integrity_valid = len(integrity_errors) == 0
+    authenticated_observation = False
+    if parent_journal is not None:
+        j_ok, j_errs = _verify_parent_journal(parent_journal, journal_hmac_key_file, observations)
+        integrity_errors.extend(j_errs)
+        authenticated_observation = j_ok and len(integrity_errors) == 0
+
+    local_consistency_valid = len(integrity_errors) == 0
+    if not local_consistency_valid:
+        execution_integrity = "INVALID"
+    elif authenticated_observation:
+        execution_integrity = "AUTHENTICATED_JOURNAL_MATCH"
+    else:
+        execution_integrity = "UNVERIFIED"
+    # E1: offline candidate files can NEVER assert integrity_valid=True without authenticated observation.
+    integrity_valid = bool(authenticated_observation and local_consistency_valid)
 
     pass_count = sum(1 for o in observations if o["verified_status"] == "PASS")
     rej_count = sum(1 for o in observations if o["verified_status"] == "REJECTED_AS_EXPECTED")
@@ -368,8 +449,8 @@ def build_deliverables(
     suite_expected = sum(1 for u in plan_by_id.values() if u.get("group") != "historical") if plan_by_id else len(suite_obs)
 
     decision = {
-        "schema": "hova.decision.3",
-        "supersedes": "evidence/r00_r12_v2/decision.json",
+        "schema": "hova.decision.4",
+        "supersedes": "evidence/r00_r12_v3/decision.json",
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "run_id": manifest.get("run_id") if isinstance(manifest, dict) else None,
         "candidate_sha256": manifest.get("candidate_sha256") if isinstance(manifest, dict) else None,
@@ -379,6 +460,9 @@ def build_deliverables(
         "verdict": "HOLD",
         "release_authorised": False,
         "independence_status": "BLOCKED",
+        "execution_integrity": execution_integrity,
+        "authenticated_observation": authenticated_observation,
+        "local_consistency_valid": local_consistency_valid,
         "integrity_valid": integrity_valid,
         "integrity_errors": integrity_errors,
         "counts": {
@@ -497,21 +581,32 @@ def build_deliverables(
     lines.append("")
     atomic_write_text(out_dir / "REPORT.md", "\n".join(lines))
 
-    rc_out = 0 if (integrity_valid and fail_count == 0 and missing_count == 0) else 1
+    rc_out = 0 if (local_consistency_valid and fail_count == 0 and missing_count == 0 and total_obs > 0) else 1
     return rc_out, decision
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compute R00-R12 deliverables from validated raw events.")
-    parser.add_argument("--run-dir", type=Path, default=Path("evidence/r00_r12_v3/run_final"))
-    parser.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v3"))
-    parser.add_argument("--obligations-initial", type=Path, default=Path("evidence/r00_r12_v3/obligations_initial.json"))
+    parser.add_argument("--run-dir", type=Path, default=Path("evidence/r00_r12_v4/run_final"))
+    parser.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v4"))
+    parser.add_argument("--obligations-initial", type=Path, default=Path("evidence/r00_r12_v4/obligations_initial.json"))
     parser.add_argument("--plan", type=Path, default=None, help="Override expected_plan.json path")
+    parser.add_argument("--parent-journal", type=Path, default=None, help="Authenticated external parent journal JSON")
+    parser.add_argument("--journal-hmac-key-file", type=Path, default=None, help="HMAC key for parent journal verification")
     args = parser.parse_args()
 
-    rc, decision = build_deliverables(args.run_dir, args.out_dir, args.obligations_initial, plan_path=args.plan)
+    rc, decision = build_deliverables(
+        args.run_dir,
+        args.out_dir,
+        args.obligations_initial,
+        plan_path=args.plan,
+        parent_journal=args.parent_journal,
+        journal_hmac_key_file=args.journal_hmac_key_file,
+    )
     print(json.dumps({
         "verdict": decision["verdict"],
+        "execution_integrity": decision["execution_integrity"],
+        "local_consistency_valid": decision["local_consistency_valid"],
         "integrity_valid": decision["integrity_valid"],
         "counts": decision["counts"],
         "integrity_errors": decision["integrity_errors"][:10],

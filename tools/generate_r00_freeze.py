@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 EXCLUDE_DIRS = {".git", "target", ".lake", ".terse", ".swarm", "__pycache__"}
-EXCLUDE_PREFIXES = ("evidence/r00_r12/", "evidence/r00_r12_v2/", "evidence/r00_r12_v3/")
+EXCLUDE_PREFIXES = ("evidence/r00_r12/", "evidence/r00_r12_v2/", "evidence/r00_r12_v3/", "evidence/r00_r12_v4/")
 
 
 def sha256_file(path: Path) -> str:
@@ -435,7 +435,11 @@ def build_atomic_clause(oid: str, meta: dict, repo: Path) -> dict:
 
 def main() -> int:
     repo = Path(__file__).resolve().parents[1]
-    out_dir = repo / "evidence/r00_r12_v3"
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v4"))
+    args = ap.parse_args()
+    out_dir = args.out_dir if args.out_dir.is_absolute() else (repo / args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "replay").mkdir(parents=True, exist_ok=True)
 
@@ -517,10 +521,11 @@ def main() -> int:
     }
 
     authority = {
-        "schema": "hova.authority.2",
-        "supersedes": "evidence/r00_r12/authority.json",
-        "policy_version": "r00-r12-repair-0608332-v2",
-        "scope": "R00-R12+F01-F07",
+        "schema": "hova.authority.4",
+        "supersedes": "evidence/r00_r12_v3/authority.json",
+        "policy_version": "r00-r12-001aa4e-v4",
+        "scope": "R00-R12+F01-F07+G01-G08+E0-E4",
+        "baseline_head": "001aa4e49bc9972a53b0a22d40f0b17c50bd2e77",
         "prior_verdict": "HOLD",
         "current_verdict": "HOLD",
         "release_authorised": False,
@@ -528,7 +533,8 @@ def main() -> int:
         "independence_status": "BLOCKED",
         "requirements_index_sha256": req_sha,
         "faults_index_sha256": faults_sha,
-        "protected_source": "/tmp/hova_0608332_authority",
+        "findings_index_sha256": findings_sha,
+        "protected_source": "EXTERNAL_PROTECTED_CI_NOT_PROVISIONED",
         "frozen_digests": frozen_files,
         "trusted_tools": tools,
         "deferred_features_denied": ["relaxedWeakMemory", "riscv64Target", "aarch64Target", "avx512"],
@@ -563,10 +569,10 @@ def main() -> int:
         obligations.append(build_atomic_clause(gid, meta, repo))
 
     ob_doc = {
-        "schema": "hova.obligations.v3",
+        "schema": "hova.obligations.v4",
         "ledger_role": "INITIAL_UNTOUCHED",
-        "supersedes": "evidence/r00_r12_v2/obligations_initial.json",
-        "scope": "R00-R12+F01-F07+G01-G08",
+        "supersedes": "evidence/r00_r12_v3/obligations_initial.json",
+        "scope": "R00-R12+F01-F07+G01-G08+E0-E4",
         "requirements_index_sha256": req_sha,
         "faults_index_sha256": faults_sha,
         "findings_index_sha256": findings_sha,
@@ -575,7 +581,7 @@ def main() -> int:
         "obligations": obligations,
     }
     (out_dir / "obligations_initial.json").write_text(json.dumps(ob_doc, indent=2) + "\n", encoding="utf-8")
-    print(f"R00 v2 artifacts written: inputs.json, authority.json, obligations_initial.json ({len(obligations)} anchors)")
+    print(f"R00 v4 artifacts written to {out_dir}: inputs.json, authority.json, obligations_initial.json ({len(obligations)} anchors)")
     print(f"manifest_sha256={manifest_sha} ({manifest_count} files)")
     return 0
 

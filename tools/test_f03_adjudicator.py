@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import subprocess
 import sys
@@ -120,10 +121,13 @@ def main() -> int:
             str(out),
         )
 
-        # 3b. G04: production policy without external trust root MUST remain HOLD / BLOCKED
+        # 3b. G04: production policy without operator decision MUST remain HOLD / BLOCKED,
+        # while local_analysis_status distinguishes valid unsigned local analysis.
         prod_policy = copy.deepcopy(base_policy)
         prod_policy["schema"] = "hova.policy.prod.1"
         prod_policy["purpose"] = "production"
+        prod_policy["trusted_issuers"] = ["hova-operator-ci"]
+        prod_policy["audience"] = "hova-prod-adjudicator"
         prod_pol_path = tmp / "prod_policy.json"
         prod_pol_bytes = json.dumps(prod_policy, indent=2).encode("utf-8")
         prod_pol_path.write_bytes(prod_pol_bytes)
@@ -132,6 +136,7 @@ def main() -> int:
         check(
             "g04_reject_prod_policy_without_trust_root",
             rc == 1 and out["verdict"] == "HOLD" and out["independence_status"] == "BLOCKED"
+            and out.get("local_analysis_status") == "LOCAL_PASS_PENDING_INDEPENDENCE"
             and any("UNTRUSTED_DECISION" in e for e in out["errors"]),
             str(out),
         )
@@ -231,19 +236,126 @@ def main() -> int:
         rc, out = run_cli(json.dumps(base_payload), ["--test-only-policy"])
         check("restored_valid_synthetic", rc == 0 and out["verdict"] == "SYNTHETIC_PASS_NOT_AUTHORISED" and out["release_authorised"] is False, str(out))
 
-        # 16. Restored valid production policy WITH mocked external trust root attestation (still release_authorised=False)
+        # 16. E0 REVERSED: obsolete --trust-root-file with arbitrary issuer & verified_by_external_service=True MUST FAIL
         att_path = tmp / "trust_root.json"
         att_path.write_text(json.dumps({
             "verified_by_external_service": True,
             "purpose": "production",
-            "issuer": "unit-test-only-authority",
-            "audience": "hova-adjudicator",
-            "run_id": "unit-test-run-1",
+            "issuer": "untrusted-local",
+            "audience": "unrelated",
+            "run_id": "unrelated",
             "candidate_sha256": base_payload["root_a_candidate_sha256"],
             "policy_sha256": prod_pol_sha,
         }), encoding="utf-8")
         rc, out = run_cli(json.dumps(base_payload), ["--policy", str(prod_pol_path), "--policy-sha256", prod_pol_sha, "--trust-root-file", str(att_path)])
-        check("restored_valid_with_trust_root", rc == 0 and out["verdict"] == "Scoped PASS" and out["independence_status"] == "EXTERNALLY_ATTESTED" and out["release_authorised"] is False, str(out))
+        check(
+            "e0_reject_obsolete_trust_root_file",
+            rc == 1 and out["verdict"] == "HOLD" and out["independence_status"] == "BLOCKED"
+            and out["release_authorised"] is False
+            and any("OBSOLETE_TRUST_ROOT_FILE_IGNORED" in e for e in out["errors"])
+            and any("UNTRUSTED_DECISION" in e for e in out["errors"]),
+            str(out),
+        )
+
+        # Helper to build an operator-HMAC-signed decision envelope (isolated temp key)
+        key_bytes = b"operator-test-hmac-key-0123456789abcdef"
+        key_path = tmp / "operator.key"
+        key_path.write_bytes(key_bytes)
+
+        def sign_decision(**overrides):
+            dec = {
+                "issuer": "hova-operator-ci",
+                "audience": "hova-prod-adjudicator",
+                "run_id": "op-run-001",
+                "nonce": "nonce-001",
+                "purpose": "production",
+                "candidate_sha256": base_payload["root_a_candidate_sha256"],
+                "policy_sha256": prod_pol_sha,
+            }
+            dec.update(overrides)
+            canon = json.dumps(dec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            dec["hmac_sha256"] = hmac.new(key_bytes, canon, hashlib.sha256).hexdigest()
+            p = tmp / "op_decision.json"
+            p.write_text(json.dumps(dec), encoding="utf-8")
+            return p
+
+        # 17. E0 genuine operator-authenticated positive control (still release_authorised=False)
+        dec_ok = sign_decision()
+        rc, out = run_cli(
+            json.dumps(base_payload),
+            [
+                "--policy", str(prod_pol_path),
+                "--policy-sha256", prod_pol_sha,
+                "--operator-decision", str(dec_ok),
+                "--operator-hmac-key-file", str(key_path),
+                "--expected-audience", "hova-prod-adjudicator",
+            ],
+        )
+        check(
+            "e0_operator_hmac_positive_control",
+            rc == 0 and out["verdict"] == "Scoped PASS" and out["independence_status"] == "EXTERNALLY_ATTESTED"
+            and out["release_authorised"] is False,
+            str(out),
+        )
+
+        # 18. E0 auth-origin: arbitrary issuer rejected even with valid MAC
+        dec_bad_iss = sign_decision(issuer="untrusted-local")
+        rc, out = run_cli(
+            json.dumps(base_payload),
+            [
+                "--policy", str(prod_pol_path),
+                "--policy-sha256", prod_pol_sha,
+                "--operator-decision", str(dec_bad_iss),
+                "--operator-hmac-key-file", str(key_path),
+                "--expected-audience", "hova-prod-adjudicator",
+            ],
+        )
+        check("e0_reject_bad_issuer", rc == 1 and out["verdict"] == "HOLD" and any("UNTRUSTED_DECISION" in e for e in out["errors"]), str(out))
+
+        # 19. E0 auth-context: wrong audience rejected in isolation
+        dec_bad_aud = sign_decision(audience="other-service")
+        rc, out = run_cli(
+            json.dumps(base_payload),
+            [
+                "--policy", str(prod_pol_path),
+                "--policy-sha256", prod_pol_sha,
+                "--operator-decision", str(dec_bad_aud),
+                "--operator-hmac-key-file", str(key_path),
+                "--expected-audience", "hova-prod-adjudicator",
+            ],
+        )
+        check("e0_reject_wrong_audience", rc == 1 and out["verdict"] == "HOLD" and any("AUDIENCE" in e for e in out["errors"]), str(out))
+
+        # 20. E0 auth-replay: reused nonce rejected in isolation
+        nonces_path = tmp / "consumed.json"
+        nonces_path.write_text(json.dumps(["op-run-001:nonce-001"]), encoding="utf-8")
+        dec_replay = sign_decision()
+        rc, out = run_cli(
+            json.dumps(base_payload),
+            [
+                "--policy", str(prod_pol_path),
+                "--policy-sha256", prod_pol_sha,
+                "--operator-decision", str(dec_replay),
+                "--operator-hmac-key-file", str(key_path),
+                "--expected-audience", "hova-prod-adjudicator",
+                "--consumed-nonces-file", str(nonces_path),
+            ],
+        )
+        check("e0_reject_replay", rc == 1 and out["verdict"] == "HOLD" and any("REPLAY" in e for e in out["errors"]), str(out))
+
+        # 21. E0 auth-domain: wrong purpose rejected in isolation
+        dec_bad_purp = sign_decision(purpose="synthetic")
+        rc, out = run_cli(
+            json.dumps(base_payload),
+            [
+                "--policy", str(prod_pol_path),
+                "--policy-sha256", prod_pol_sha,
+                "--operator-decision", str(dec_bad_purp),
+                "--operator-hmac-key-file", str(key_path),
+                "--expected-audience", "hova-prod-adjudicator",
+            ],
+        )
+        check("e0_reject_wrong_purpose", rc == 1 and out["verdict"] == "HOLD" and any("POLICY" in e for e in out["errors"]), str(out))
 
     print(f"F03_ADJUDICATOR_TEST: passed={passed} failed={failed} total={passed + failed}")
     return 0 if failed == 0 else 1

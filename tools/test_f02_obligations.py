@@ -130,6 +130,68 @@ def main() -> int:
         old_obj = json.loads(old_150.read_text(encoding="utf-8"))
         check_case("g05_reject_150_row_ledger", old_obj, False, "MISSING_REQUIRED_IDS")
 
+    # 14b. E2: Language-aware symbol resolution rejects comments, strings, #[cfg(test)], and empty stubs
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import check_r00_obligations as _chk
+    with tempfile.TemporaryDirectory() as _td:
+        _tp = Path(_td)
+        rs_comment = _tp / "comment.rs"
+        rs_comment.write_text("// fn fictitious() { let x = 1; }\n/* fn block_fake() { 1 } */\n", encoding="utf-8")
+        if _chk._verify_consumer_symbol(rs_comment, "fictitious") == ["fictitious"] and _chk._verify_consumer_symbol(rs_comment, "block_fake") == ["block_fake"]:
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_rust_comment_symbol")
+
+        rs_cfg_test = _tp / "dead.rs"
+        rs_cfg_test.write_text("#[cfg(test)]\nmod tests {\n    fn dead_consumer() { let a = 1; }\n}\nfn live_consumer() { let b = 2; }\n", encoding="utf-8")
+        if _chk._verify_consumer_symbol(rs_cfg_test, "dead_consumer") == ["dead_consumer"] and _chk._verify_consumer_symbol(rs_cfg_test, "live_consumer") == []:
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_rust_cfg_test_symbol")
+
+        rs_str = _tp / "str.rs"
+        rs_str.write_text('const S: &str = "fn fake_in_string() { 1 }";\n', encoding="utf-8")
+        if _chk._verify_consumer_symbol(rs_str, "fake_in_string") == ["fake_in_string"]:
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_rust_string_symbol")
+
+        rs_noop = _tp / "noop.rs"
+        rs_noop.write_text("fn noop() {}\n", encoding="utf-8")
+        if _chk._verify_consumer_symbol(rs_noop, "noop") == ["noop"]:
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_rust_empty_stub")
+
+        py_stub = _tp / "stub.py"
+        py_stub.write_text('def pass_only():\n    """doc"""\n    pass\n# def commented():\n#     return 1\ndef real_fn():\n    return 42\n', encoding="utf-8")
+        if (
+            _chk._verify_consumer_symbol(py_stub, "pass_only") == ["pass_only"]
+            and _chk._verify_consumer_symbol(py_stub, "commented") == ["commented"]
+            and _chk._verify_consumer_symbol(py_stub, "real_fn") == []
+        ):
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_python_stub_and_comment")
+
+        lean_cmt = _tp / "cmt.lean"
+        lean_cmt.write_text("-- def fakeLean := 0\n/- theorem fakeBlock : True := by trivial -/\ndef realLean := 1\n", encoding="utf-8")
+        if (
+            _chk._verify_consumer_symbol(lean_cmt, "fakeLean") == ["fakeLean"]
+            and _chk._verify_consumer_symbol(lean_cmt, "fakeBlock") == ["fakeBlock"]
+            and _chk._verify_consumer_symbol(lean_cmt, "realLean") == []
+        ):
+            passed += 1
+        else:
+            failed += 1
+            print("[FAIL] e2_reject_lean_comment_symbol")
+
     # 15. Restored intact ledger
     check_case("restored_positive", base, True)
 

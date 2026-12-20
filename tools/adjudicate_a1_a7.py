@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import re
 import sys
@@ -136,31 +137,100 @@ def _load_locked_policy(policy_path: Path, expected_sha: str) -> tuple[dict | No
     return pol, None
 
 
-def _load_trust_root(path: Path, expected_cand: str, expected_pol_sha: str | None) -> tuple[dict | None, str | None]:
-    if not path.is_file():
-        return None, f"MISSING_TRUST_ROOT_FILE: {path}"
+def _canonical_decision_bytes(dec: dict) -> bytes:
+    fields = {
+        k: dec.get(k)
+        for k in (
+            "issuer",
+            "audience",
+            "run_id",
+            "nonce",
+            "purpose",
+            "candidate_sha256",
+            "policy_sha256",
+        )
+    }
+    return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _load_consumed_nonces(path: Path | None) -> tuple[set[str], str | None]:
+    if path is None or not path.exists():
+        return set(), None
     try:
-        att = json.loads(
-            path.read_text(encoding="utf-8"),
+        raw = path.read_text(encoding="utf-8")
+        obj = json.loads(raw, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nonfinite)
+    except Exception as exc:
+        return set(), f"REPLAY: malformed consumed nonces file: {exc}"
+    if isinstance(obj, list) and all(isinstance(x, str) for x in obj):
+        return set(obj), None
+    return set(), "REPLAY: consumed nonces file must be a JSON list of strings"
+
+
+def _verify_operator_decision(
+    dec_path: Path,
+    key_path: Path | None,
+    locked_policy: dict | None,
+    expected_cand: str,
+    expected_pol_sha: str | None,
+    expected_audience: str | None,
+    consumed_nonces_path: Path | None,
+) -> tuple[dict | None, str | None]:
+    if not dec_path.is_file():
+        return None, f"UNTRUSTED_DECISION: missing operator decision file {dec_path}"
+    if key_path is None or not key_path.is_file():
+        return None, "UNTRUSTED_DECISION: missing operator HMAC key file"
+    try:
+        dec = json.loads(
+            dec_path.read_text(encoding="utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonfinite,
         )
     except Exception as exc:
-        return None, f"MALFORMED_TRUST_ROOT: {exc}"
-    if not isinstance(att, dict):
-        return None, "MALFORMED_TRUST_ROOT: root must be object"
-    if att.get("verified_by_external_service") is not True:
-        return None, "UNTRUSTED_DECISION: trust root not verified by external service"
-    if att.get("purpose") != "production":
-        return None, f"UNTRUSTED_DECISION: invalid trust root purpose {att.get('purpose')!r}"
-    for req_k in ("issuer", "audience", "run_id", "candidate_sha256", "policy_sha256"):
-        if not isinstance(att.get(req_k), str) or not att.get(req_k).strip():
-            return None, f"UNTRUSTED_DECISION: missing trust root field {req_k}"
-    if att["candidate_sha256"] != expected_cand:
-        return None, "UNTRUSTED_DECISION: trust root candidate_sha256 mismatch"
-    if expected_pol_sha is not None and att["policy_sha256"] != expected_pol_sha:
-        return None, "UNTRUSTED_DECISION: trust root policy_sha256 mismatch"
-    return att, None
+        return None, f"UNTRUSTED_DECISION: malformed operator decision: {exc}"
+    if not isinstance(dec, dict):
+        return None, "UNTRUSTED_DECISION: operator decision root must be object"
+
+    for req_k in ("issuer", "audience", "run_id", "nonce", "purpose", "candidate_sha256", "policy_sha256", "hmac_sha256"):
+        if not isinstance(dec.get(req_k), str) or not dec.get(req_k).strip():
+            return None, f"UNTRUSTED_DECISION: missing operator decision field {req_k}"
+
+    if not _is_hex64(dec["hmac_sha256"]):
+        return None, "UNTRUSTED_DECISION: invalid hmac_sha256 format"
+
+    key_bytes = key_path.read_bytes().strip()
+    if len(key_bytes) < 16:
+        return None, "UNTRUSTED_DECISION: operator key too short"
+
+    expected_mac = hmac.new(key_bytes, _canonical_decision_bytes(dec), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, dec["hmac_sha256"]):
+        return None, "UNTRUSTED_DECISION: invalid operator decision MAC"
+
+    if dec["purpose"] != "production":
+        return None, f"POLICY: invalid operator decision purpose {dec['purpose']!r}"
+
+    trusted_issuers = (locked_policy or {}).get("trusted_issuers")
+    if not isinstance(trusted_issuers, list) or not trusted_issuers or dec["issuer"] not in trusted_issuers:
+        return None, f"UNTRUSTED_DECISION: issuer {dec['issuer']!r} not in operator trusted_issuers"
+
+    req_aud = expected_audience or (locked_policy or {}).get("audience")
+    if not isinstance(req_aud, str) or not req_aud.strip():
+        return None, "AUDIENCE: missing expected audience"
+    if dec["audience"] != req_aud:
+        return None, f"AUDIENCE: expected={req_aud!r} got={dec['audience']!r}"
+
+    if dec["candidate_sha256"] != expected_cand:
+        return None, "UNTRUSTED_DECISION: operator decision candidate_sha256 mismatch"
+    if expected_pol_sha is not None and dec["policy_sha256"] != expected_pol_sha:
+        return None, "POLICY: operator decision policy_sha256 mismatch"
+
+    consumed, nonce_err = _load_consumed_nonces(consumed_nonces_path)
+    if nonce_err:
+        return None, nonce_err
+    replay_token = f"{dec['run_id']}:{dec['nonce']}"
+    if dec["nonce"] in consumed or replay_token in consumed or dec["run_id"] in consumed:
+        return None, f"REPLAY: decision nonce/run_id already consumed ({replay_token})"
+
+    return dec, None
 
 
 def adjudicate(
@@ -169,10 +239,12 @@ def adjudicate(
     locked_policy: dict | None = None,
     policy_error: str | None = None,
     policy_sha256: str | None = None,
-    trust_root_attestation: dict | None = None,
-    trust_root_error: str | None = None,
+    operator_decision: dict | None = None,
+    operator_decision_error: str | None = None,
+    obsolete_trust_root_supplied: bool = False,
 ) -> dict:
     errors: list[str] = []
+    authority_errors: list[str] = []
     policy_mode = "TEST_ONLY_SYNTHETIC" if test_only_policy else "STANDARD"
     independence_status = "SYNTHETIC_ONLY" if test_only_policy else "BLOCKED"
 
@@ -182,6 +254,8 @@ def adjudicate(
             "errors": ["MALFORMED_INPUT: root must be JSON object"],
             "release_authorised": False,
             "policy_mode": policy_mode,
+            "independence_status": independence_status,
+            "local_analysis_status": "LOCAL_FAIL",
         }
 
     # 0. Reject unknown top-level keys
@@ -189,8 +263,15 @@ def adjudicate(
     if extra_top:
         errors.append(f"UNKNOWN_TOP_KEYS: {extra_top}")
 
-    # 0b. In STANDARD mode, enforce strict policy domain separation & external trust root
+    # 0b. In STANDARD mode, enforce strict policy domain separation & operator-authenticated decision
     if not test_only_policy:
+        if obsolete_trust_root_supplied:
+            authority_errors.append(
+                "OBSOLETE_TRUST_ROOT_FILE_IGNORED: --trust-root-file cannot grant external authority"
+            )
+            authority_errors.append(
+                "UNTRUSTED_DECISION: self-asserted trust root attestation rejected"
+            )
         if policy_error:
             errors.append(policy_error)
         elif locked_policy is None:
@@ -200,13 +281,15 @@ def adjudicate(
             pol_purpose = locked_policy.get("purpose")
             if pol_schema == "hova.policy.test.1" or pol_purpose != "production":
                 errors.append(
-                    f"TEST_POLICY_ON_PRODUCTION_ROUTE: schema={pol_schema!r} purpose={pol_purpose!r}"
+                    f"POLICY: TEST_POLICY_ON_PRODUCTION_ROUTE: schema={pol_schema!r} purpose={pol_purpose!r}"
                 )
-        if trust_root_error:
-            errors.append(trust_root_error)
-        elif trust_root_attestation is None:
-            errors.append("UNTRUSTED_DECISION: caller-supplied policy pin without external trust root")
-        else:
+        if operator_decision_error:
+            authority_errors.append(operator_decision_error)
+        elif operator_decision is None:
+            authority_errors.append(
+                "UNTRUSTED_DECISION: no operator-authenticated decision envelope supplied"
+            )
+        elif not obsolete_trust_root_supplied:
             independence_status = "EXTERNALLY_ATTESTED"
 
     # 1. Candidate & dual-root identity match (strict 64-hex SHA-256)
@@ -447,7 +530,10 @@ def adjudicate(
     if open_obs:
         errors.append(f"OPEN_OBLIGATIONS: {', '.join(open_obs)}")
 
-    if errors:
+    local_analysis_status = "LOCAL_PASS_PENDING_INDEPENDENCE" if not errors else "LOCAL_FAIL"
+    all_errors = errors + authority_errors
+
+    if all_errors:
         verdict = "HOLD"
     elif test_only_policy:
         verdict = "SYNTHETIC_PASS_NOT_AUTHORISED"
@@ -456,7 +542,8 @@ def adjudicate(
 
     return {
         "verdict": verdict,
-        "errors": errors,
+        "errors": all_errors,
+        "local_analysis_status": local_analysis_status,
         "open_obligations": open_obs,
         "derived_obligation_statuses": derived_statuses,
         "unique_observation_count": len(seen_keys),
@@ -470,12 +557,20 @@ def adjudicate(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="HOVA A7 fail-closed decision adjudicator (F03 hardened)")
+    ap = argparse.ArgumentParser(description="HOVA A7 fail-closed decision adjudicator (E0/F03 hardened)")
     ap.add_argument("input_json", help="Path to decision input JSON")
     ap.add_argument("--out", help="Optional path to write JSON verdict")
     ap.add_argument("--policy", type=Path, help="Locked external policy JSON (required in STANDARD mode)")
     ap.add_argument("--policy-sha256", type=str, help="Pinned SHA-256 of locked external policy")
-    ap.add_argument("--trust-root-file", type=Path, help="External service trust-root attestation JSON (required in STANDARD mode)")
+    ap.add_argument(
+        "--trust-root-file",
+        type=Path,
+        help="OBSOLETE (rejected): self-asserted trust root files can never grant authority",
+    )
+    ap.add_argument("--operator-decision", type=Path, help="Operator-authenticated decision envelope JSON")
+    ap.add_argument("--operator-hmac-key-file", type=Path, help="External operator HMAC-SHA256 verification key file")
+    ap.add_argument("--expected-audience", type=str, help="Expected audience for operator decision verification")
+    ap.add_argument("--consumed-nonces-file", type=Path, help="JSON list of consumed nonces/run_ids for anti-replay")
     ap.add_argument(
         "--test-only-policy",
         action="store_true",
@@ -501,18 +596,23 @@ def main() -> int:
 
     locked_policy = None
     policy_error = None
-    trust_att = None
-    trust_err = None
+    op_dec = None
+    op_dec_err = None
+    obsolete_tr = bool(args.trust_root_file)
     if not args.test_only_policy:
         if args.policy and args.policy_sha256:
             locked_policy, policy_error = _load_locked_policy(args.policy, args.policy_sha256)
         else:
             policy_error = "MISSING_OR_INVALID_LOCKED_POLICY: STANDARD mode requires --policy and --policy-sha256"
-        if args.trust_root_file:
-            trust_att, trust_err = _load_trust_root(
-                args.trust_root_file,
+        if args.operator_decision:
+            op_dec, op_dec_err = _verify_operator_decision(
+                args.operator_decision,
+                args.operator_hmac_key_file,
+                locked_policy,
                 str(data.get("root_a_candidate_sha256", "")),
                 args.policy_sha256,
+                args.expected_audience,
+                args.consumed_nonces_file,
             )
 
     res = adjudicate(
@@ -521,8 +621,9 @@ def main() -> int:
         locked_policy=locked_policy,
         policy_error=policy_error,
         policy_sha256=args.policy_sha256,
-        trust_root_attestation=trust_att,
-        trust_root_error=trust_err,
+        operator_decision=op_dec,
+        operator_decision_error=op_dec_err,
+        obsolete_trust_root_supplied=obsolete_tr,
     )
     text = json.dumps(res, indent=2) + "\n"
     if args.out:

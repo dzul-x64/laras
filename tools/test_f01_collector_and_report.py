@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import shutil
 import sys
@@ -71,12 +72,16 @@ def main() -> int:
             failed += 1
             print(f"[FAIL] {name}: {detail}")
 
-    # G01: Real candidate manifest produces 64-hex lowercase digest (never 40-char git SHA)
+    # G01: Real candidate manifest produces 64-hex lowercase digest with per-file list
     cm = col.compute_candidate_manifest(REPO)
     check(
         "g01_candidate_manifest_64hex",
-        len(cm["candidate_sha256"]) == 64 and cm["file_count"] > 50,
-        f"cm={cm}",
+        len(cm["candidate_sha256"]) == 64
+        and cm["file_count"] > 50
+        and cm.get("files_digest_only") is False
+        and isinstance(cm.get("files"), list)
+        and len(cm["files"]) == cm["file_count"],
+        f"cm_keys={list(cm.keys())} count={cm.get('file_count')}",
     )
 
     # G02: Default repo expected_plan.json includes all 22 historical scripts replay_m00..replay_m21
@@ -96,9 +101,19 @@ def main() -> int:
             out = tmp / f"out_{case}"
             return rep.build_deliverables(u, out, obligations_initial=None, plan_path=plan_path)
 
-        # Baseline valid
+        # Baseline valid offline: local consistency True, execution_integrity UNVERIFIED, integrity_valid False
         rc, dec = run_case("baseline", lambda u: None)
-        check("g03_baseline_valid_hold", rc == 0 and dec["integrity_valid"] and dec["verdict"] == "HOLD" and not dec["release_authorised"], f"rc={rc} dec={dec}")
+        check(
+            "e1_baseline_offline_unverified_hold",
+            rc == 0
+            and dec["local_consistency_valid"] is True
+            and dec["execution_integrity"] == "UNVERIFIED"
+            and dec["integrity_valid"] is False
+            and dec["authenticated_observation"] is False
+            and dec["verdict"] == "HOLD"
+            and not dec["release_authorised"],
+            f"rc={rc} dec={dec}",
+        )
 
         # Missing log
         def m_no_log(u: Path) -> None:
@@ -158,14 +173,108 @@ def main() -> int:
         rc, dec = run_case("40char_git_sha", m_40char)
         check("g01_reject_40char_git_sha", rc != 0 and not dec["integrity_valid"] and any("INVALID_CANDIDATE_SHA256" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # argv=["true"] substitution
+        # argv=["true"] substitution MUST drop pass count!
         def m_other_cmd(u: Path) -> None:
             ev_p = u / "events/r06_vcgen.json"
             ev = json.loads(ev_p.read_text(encoding="utf-8"))
             ev["argv"] = ["true"]
             ev_p.write_text(json.dumps(ev), encoding="utf-8")
         rc, dec = run_case("other_command", m_other_cmd)
-        check("g03_reject_argv_true", rc != 0 and not dec["integrity_valid"] and any("ARGV_MISMATCH" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
+        check(
+            "e1_reject_argv_true_drops_pass_count",
+            rc != 0
+            and not dec["integrity_valid"]
+            and not dec["local_consistency_valid"]
+            and dec["counts"]["pass"] == 1
+            and dec["counts"]["fail"] == 1
+            and any("ARGV_MISMATCH" in e for e in dec["integrity_errors"]),
+            str(dec),
+        )
+
+        # mixed-toolchain (A7.2): replacing toolchain_sha256 in one event MUST fail that unit
+        def m_bad_tc(u: Path) -> None:
+            ev_p = u / "events/r06_vcgen.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            ev["toolchain_sha256"] = "f" * 64
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+        rc, dec = run_case("mixed_toolchain", m_bad_tc)
+        check(
+            "e1_reject_mixed_toolchain",
+            rc != 0 and dec["counts"]["fail"] == 1 and any("TOOLCHAIN_MISMATCH" in e for e in dec["integrity_errors"]),
+            str(dec),
+        )
+
+        # log-substitution ("No verification performed.") with refreshed hash:
+        # UNVERIFIED offline, REJECTED with JOURNAL error when verified against parent journal
+        j_key = tmp / "journal.key"
+        j_key_bytes = b"parent-journal-hmac-key-0123456789abcdef"
+        j_key.write_bytes(j_key_bytes)
+        j_entries = {}
+        for ev_p in sorted((base_run / "events").glob("*.json")):
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            j_entries[ev["unit_id"]] = {
+                "raw_sha256": ev["raw_sha256"],
+                "raw_bytes": ev["raw_bytes"],
+                "argv": ev["argv"],
+                "returncode": ev["returncode"],
+            }
+        j_canon = json.dumps(j_entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        j_path = tmp / "parent_journal.json"
+        j_path.write_text(json.dumps({
+            "entries": j_entries,
+            "hmac_sha256": hmac.new(j_key_bytes, j_canon, hashlib.sha256).hexdigest(),
+        }), encoding="utf-8")
+
+        def m_plausible_fake_log(u: Path) -> None:
+            ev_p = u / "events/replay_m00.json"
+            ev = json.loads(ev_p.read_text(encoding="utf-8"))
+            data = b"No verification performed.\n"
+            (u / ev["raw_log"]).write_bytes(data)
+            ev["raw_sha256"] = sha_bytes(data)
+            ev["raw_bytes"] = len(data)
+            ev_p.write_text(json.dumps(ev), encoding="utf-8")
+
+        u_fake = tmp / "run_fake_m00_journal"
+        shutil.copytree(base_run, u_fake)
+        m_plausible_fake_log(u_fake)
+        rc_j, dec_j = rep.build_deliverables(
+            u_fake, tmp / "out_fake_m00_journal", plan_path=plan_path,
+            parent_journal=j_path, journal_hmac_key_file=j_key,
+        )
+        check(
+            "e1_reject_plausible_fake_log_against_journal",
+            rc_j != 0 and dec_j["integrity_valid"] is False
+            and dec_j["counts"]["fail"] == 1
+            and any("JOURNAL:" in e for e in dec_j["integrity_errors"]),
+            str(dec_j),
+        )
+
+        # Authenticated positive control against genuine parent journal
+        rc_ok, dec_ok = rep.build_deliverables(
+            base_run, tmp / "out_auth_ok", plan_path=plan_path,
+            parent_journal=j_path, journal_hmac_key_file=j_key,
+        )
+        check(
+            "e1_authenticated_parent_journal_ok",
+            rc_ok == 0 and dec_ok["integrity_valid"] is True
+            and dec_ok["execution_integrity"] == "AUTHENTICATED_JOURNAL_MATCH",
+            str(dec_ok),
+        )
+
+        # Empty run rejected
+        empty_run = tmp / "run_empty"
+        empty_run.mkdir()
+        (empty_run / "run_manifest.json").write_text(json.dumps({
+            "run_id": "empty", "candidate_sha256": "a" * 64,
+            "expected_unit_ids": [], "event_files": [],
+        }), encoding="utf-8")
+        rc_e, dec_e = rep.build_deliverables(empty_run, tmp / "out_empty", plan_path=plan_path)
+        check(
+            "e1_reject_empty_run",
+            rc_e != 0 and not dec_e["local_consistency_valid"]
+            and any("EMPTY_RUN" in e for e in dec_e["integrity_errors"]),
+            str(dec_e),
+        )
 
         # Missing M00
         def m_missing_m00(u: Path) -> None:
@@ -178,9 +287,9 @@ def main() -> int:
         rc, dec = run_case("missing_m00", m_missing_m00)
         check("g02_reject_missing_m00", rc != 0 and not dec["integrity_valid"] and any("OMITTED_FROM_EXPECTED_PLAN" in e for e in dec["integrity_errors"]), str(dec["integrity_errors"]))
 
-        # Restored control
+        # Restored control (offline: local_consistency_valid=True, execution_integrity=UNVERIFIED)
         rc, dec = run_case("restored", lambda u: None)
-        check("g03_restored_valid", rc == 0 and dec["integrity_valid"] and dec["counts"]["pass"] == 2 and dec["counts"]["rejected_as_expected"] == 1, str(dec))
+        check("g03_restored_valid", rc == 0 and dec["local_consistency_valid"] and dec["execution_integrity"] == "UNVERIFIED" and dec["counts"]["pass"] == 2 and dec["counts"]["rejected_as_expected"] == 1, str(dec))
 
         # Missing script in collector stays in denominator as FAIL
         miss_ev = col.run_unit(

@@ -20,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERIFIER = ROOT / "tools/verify_corpus_inventory.py"
 ADJUDICATOR = ROOT / "tools/adjudicate_a1_a7.py"
-LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r01_post_fix_probe.log"
-MANIFEST_OUT = ROOT / "evidence/r00_r12_v2/replay/r01_a4_unit_manifest.json"
+LOG_PATH = ROOT / "evidence/r00_r12_v4/replay/r01_post_fix_probe.log"
+MANIFEST_OUT = ROOT / "evidence/r00_r12_v4/replay/r01_a4_unit_manifest.json"
 
 
 def sha256_file(p: Path) -> str:

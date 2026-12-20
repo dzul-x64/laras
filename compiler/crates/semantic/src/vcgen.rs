@@ -704,31 +704,77 @@ fn check_pred(pred: &TypedExpr, dom: &DomainState) -> (VcStatus, String) {
                 };
             }
             if let Some((lo, hi)) = dom.affine_bounds(&diff) {
-                match op {
-                    BinOp::Ge if lo >= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] >= 0", lo, hi)),
-                    BinOp::Ge if hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates >= 0", lo, hi)),
-                    BinOp::Gt if lo > 0 => return (VcStatus::Discharged, format!("interval [{}, {}] > 0", lo, hi)),
-                    BinOp::Gt if hi <= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates > 0", lo, hi)),
-                    BinOp::Le if hi <= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] <= 0", lo, hi)),
-                    BinOp::Le if lo > 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates <= 0", lo, hi)),
-                    BinOp::Lt if hi < 0 => return (VcStatus::Discharged, format!("interval [{}, {}] < 0", lo, hi)),
-                    BinOp::Lt if lo >= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates < 0", lo, hi)),
-                    BinOp::Eq if lo == 0 && hi == 0 => return (VcStatus::Discharged, String::from("interval [0, 0] == 0")),
-                    BinOp::Eq if lo > 0 || hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] excludes 0", lo, hi)),
-                    BinOp::Eq if lo < hi => {
+                let try_cex = || -> Option<String> {
+                    if !dom.diffs.is_empty() {
+                        return None;
+                    }
+                    // Try lower bounds first (catches i=1 for i-2 >= 0 under i in [1, MAX]),
+                    // then 1, then upper bounds.
+                    for mode in 0..3u8 {
                         let mut cex_env: Vec<(BindingId, i128)> = Vec::with_capacity(dom.bounds.len());
                         for &(bid, ref iv) in &dom.bounds {
-                            let val = if 1 >= iv.lb && 1 <= iv.ub && !dom.ne_const.iter().any(|&(n, nc)| n == bid && nc == 1) {
-                                1
-                            } else if iv.lb >= iv.ub {
-                                iv.lb
-                            } else {
-                                iv.ub
+                            let val = match mode {
+                                0 => iv.lb,
+                                1 => {
+                                    if 1 >= iv.lb && 1 <= iv.ub && !dom.ne_const.iter().any(|&(n, nc)| n == bid && nc == 1) {
+                                        1
+                                    } else {
+                                        iv.lb
+                                    }
+                                }
+                                _ => iv.ub,
                             };
                             cex_env.push((bid, val));
                         }
-                        if dom.diffs.is_empty() && eval_bool(pred, &cex_env) == Some(false) {
-                            return (VcStatus::Refuted, String::from("concrete counterexample violates equality"));
+                        if eval_bool(pred, &cex_env) == Some(false) {
+                            let mut parts: Vec<String> = Vec::new();
+                            for (bid, v) in &cex_env {
+                                if diff.terms.iter().any(|&(tid, _)| tid == *bid) {
+                                    parts.push(format!("v{}={}", bid, v));
+                                }
+                            }
+                            if parts.is_empty() {
+                                return Some(String::from("concrete counterexample"));
+                            }
+                            return Some(format!("concrete counterexample ({})", parts.join(",")));
+                        }
+                    }
+                    None
+                };
+                match op {
+                    BinOp::Ge if lo >= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] >= 0", lo, hi)),
+                    BinOp::Ge if hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates >= 0", lo, hi)),
+                    BinOp::Ge if lo < 0 => {
+                        if let Some(w) = try_cex() {
+                            return (VcStatus::Refuted, format!("{} violates >= 0", w));
+                        }
+                    }
+                    BinOp::Gt if lo > 0 => return (VcStatus::Discharged, format!("interval [{}, {}] > 0", lo, hi)),
+                    BinOp::Gt if hi <= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates > 0", lo, hi)),
+                    BinOp::Gt if lo <= 0 => {
+                        if let Some(w) = try_cex() {
+                            return (VcStatus::Refuted, format!("{} violates > 0", w));
+                        }
+                    }
+                    BinOp::Le if hi <= 0 => return (VcStatus::Discharged, format!("interval [{}, {}] <= 0", lo, hi)),
+                    BinOp::Le if lo > 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates <= 0", lo, hi)),
+                    BinOp::Le if hi > 0 => {
+                        if let Some(w) = try_cex() {
+                            return (VcStatus::Refuted, format!("{} violates <= 0", w));
+                        }
+                    }
+                    BinOp::Lt if hi < 0 => return (VcStatus::Discharged, format!("interval [{}, {}] < 0", lo, hi)),
+                    BinOp::Lt if lo >= 0 => return (VcStatus::Refuted, format!("interval [{}, {}] violates < 0", lo, hi)),
+                    BinOp::Lt if hi >= 0 => {
+                        if let Some(w) = try_cex() {
+                            return (VcStatus::Refuted, format!("{} violates < 0", w));
+                        }
+                    }
+                    BinOp::Eq if lo == 0 && hi == 0 => return (VcStatus::Discharged, String::from("interval [0, 0] == 0")),
+                    BinOp::Eq if lo > 0 || hi < 0 => return (VcStatus::Refuted, format!("interval [{}, {}] excludes 0", lo, hi)),
+                    BinOp::Eq if lo < hi => {
+                        if let Some(w) = try_cex() {
+                            return (VcStatus::Refuted, format!("{} violates equality", w));
                         }
                     }
                     BinOp::Ne if lo > 0 || hi < 0 => return (VcStatus::Discharged, format!("interval [{}, {}] != 0", lo, hi)),
@@ -740,6 +786,53 @@ fn check_pred(pred: &TypedExpr, dom: &DomainState) -> (VcStatus, String) {
         }
         _ => (VcStatus::Unsupported, String::from("unsupported predicate form")),
     }
+}
+
+fn collect_modified_vars(stmts: &[TypedStmt], out: &mut Vec<(BindingId, ScalarType)>) {
+    for s in stmts {
+        match s {
+            TypedStmt::Assign { id, ty, .. } => {
+                if !out.iter().any(|(k, _)| k == id) {
+                    out.push((*id, *ty));
+                }
+            }
+            TypedStmt::If { branches, else_body } => {
+                for (_, b) in branches {
+                    collect_modified_vars(b, out);
+                }
+                if let Some(eb) = else_body {
+                    collect_modified_vars(eb, out);
+                }
+            }
+            TypedStmt::While { body, .. } => collect_modified_vars(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn havoc_domain(dom: &DomainState, modified: &[(BindingId, ScalarType)]) -> DomainState {
+    let mut hdom = dom.clone();
+    for &(mid, mty) in modified {
+        let (lb, ub) = type_bounds(mty);
+        if let Some(pos) = hdom.bounds.iter().position(|(k, _)| *k == mid) {
+            hdom.bounds[pos].1 = Interval { lb, ub };
+        } else {
+            hdom.bounds.push((mid, Interval { lb, ub }));
+        }
+    }
+    hdom.diffs.retain(|(a, b, _)| {
+        !modified.iter().any(|(m, _)| m == a || m == b)
+    });
+    hdom.ne_const.retain(|(a, _)| !modified.iter().any(|(m, _)| m == a));
+    hdom.contradiction = false;
+    hdom
+}
+
+fn havoc_env(env: &[(BindingId, TypedExpr)], modified: &[(BindingId, ScalarType)]) -> Vec<(BindingId, TypedExpr)> {
+    env.iter()
+        .filter(|(k, _)| !modified.iter().any(|(m, _)| m == k))
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone)]
@@ -854,134 +947,166 @@ fn check_stmts(
                         }
                     }
                 }
-                TypedStmt::While { body, .. } => {
-                    let mut step_env: Vec<(BindingId, TypedExpr)> = Vec::new();
-                    for ws in body {
-                        if let TypedStmt::Assign { id, op, val, ty } = ws {
-                            let rhs = subst_expr(val, &step_env);
-                            let prev = step_env
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| k == id)
-                                .map(|(_, e)| e.clone())
-                                .unwrap_or_else(|| TypedExpr::Var(*id, *ty));
-                            let next = match op {
-                                AssignOp::SubAssign => {
-                                    TypedExpr::BinOp(BinOp::Sub, Box::new(prev), Box::new(rhs), *ty, *ty)
-                                }
-                                AssignOp::AddAssign => {
-                                    TypedExpr::BinOp(BinOp::Add, Box::new(prev), Box::new(rhs), *ty, *ty)
-                                }
-                                _ => rhs,
-                            };
-                            step_env.push((*id, next));
-                        }
-                    }
+                TypedStmt::While { cond, body } => {
+                    let mut modified: Vec<(BindingId, ScalarType)> = Vec::new();
+                    collect_modified_vars(body, &mut modified);
+
+                    let mut invs: Vec<TypedExpr> = Vec::new();
+                    let mut decs: Vec<TypedExpr> = Vec::new();
+                    let mut exec_body: Vec<TypedStmt> = Vec::new();
                     for ws in body {
                         match ws {
-                            TypedStmt::Invariant(inv) => {
-                                let formula = fmt_expr(inv, names, f.result_id);
-                                let init_pred = subst_expr(inv, &st.env);
-                                let (init_st, init_rs) = check_pred(&init_pred, &st.dom);
-                                out.push(VcObligation {
-                                    id: next_id(),
-                                    fn_name: f.name.clone(),
-                                    path_sig: format!("{}.loop.init", st.path_sig),
-                                    kind: VcKind::LoopInvariantInit,
-                                    formula: formula.clone(),
-                                    premise_origins: String::from("entry_state+invariant"),
-                                    status: init_st,
-                                    reason: init_rs,
-                                });
-                                let after_pred = subst_expr(inv, &step_env);
-                                let (pres_st, pres_rs) = match (inv, &after_pred) {
-                                    (
-                                        TypedExpr::BinOp(BinOp::Ge, lhs, rhs, _, _),
-                                        TypedExpr::BinOp(BinOp::Ge, alhs, arhs, _, _),
-                                    ) => match (to_affine(lhs), to_affine(rhs), to_affine(alhs), to_affine(arhs)) {
-                                        (Some(bl), Some(br), Some(al), Some(ar)) => {
-                                            if let (Some(before), Some(after)) = (bl.add(&br, -1), al.add(&ar, -1)) {
-                                                if let Some(delta) = after.add(&before, -1) {
-                                                    if delta.terms.is_empty() && delta.c >= 0 {
-                                                        (VcStatus::Discharged, format!("invariant non-decreasing (delta={})", delta.c))
-                                                    } else if delta.terms.is_empty() && delta.c < 0 {
-                                                        (VcStatus::Refuted, format!("loop body breaks invariant (delta={})", delta.c))
-                                                    } else {
-                                                        check_pred(&after_pred, &st.dom)
-                                                    }
-                                                } else {
-                                                    check_pred(&after_pred, &st.dom)
-                                                }
-                                            } else {
-                                                check_pred(&after_pred, &st.dom)
-                                            }
-                                        }
-                                        _ => check_pred(&after_pred, &st.dom),
-                                    },
-                                    _ => check_pred(&after_pred, &st.dom),
-                                };
-                                out.push(VcObligation {
-                                    id: next_id(),
-                                    fn_name: f.name.clone(),
-                                    path_sig: format!("{}.loop.step", st.path_sig),
-                                    kind: VcKind::LoopInvariantPreservation,
-                                    formula,
-                                    premise_origins: String::from("loop_body+invariant"),
-                                    status: pres_st,
-                                    reason: pres_rs,
-                                });
-                            }
-                            TypedStmt::Decreases(dec) => {
-                                let formula = fmt_expr(dec, names, f.result_id);
-                                let init_m = subst_expr(dec, &st.env);
-                                let nonneg_pred = TypedExpr::BinOp(
-                                    BinOp::Ge,
-                                    Box::new(init_m),
-                                    Box::new(TypedExpr::IntLit(dec.ty(), 0)),
-                                    dec.ty(),
-                                    ScalarType::Bool,
-                                );
-                                let (nn_st, nn_rs) = check_pred(&nonneg_pred, &st.dom);
-                                out.push(VcObligation {
-                                    id: next_id(),
-                                    fn_name: f.name.clone(),
-                                    path_sig: format!("{}.loop.term", st.path_sig),
-                                    kind: VcKind::TerminationNonNegative,
-                                    formula: format!("{} >= 0", formula),
-                                    premise_origins: String::from("entry_state+decreases"),
-                                    status: nn_st,
-                                    reason: nn_rs,
-                                });
-                                let after_m = subst_expr(dec, &step_env);
-                                let (dec_st, dec_rs) = match (to_affine(dec), to_affine(&after_m)) {
-                                    (Some(before), Some(after)) => match after.add(&before, -1) {
-                                        Some(delta) if delta.terms.is_empty() && delta.c < 0 => (
-                                            VcStatus::Discharged,
-                                            format!("measure strictly decreases by {}", -delta.c),
-                                        ),
-                                        Some(delta) if delta.terms.is_empty() => (
-                                            VcStatus::Refuted,
-                                            format!("measure does not decrease (delta={})", delta.c),
-                                        ),
-                                        _ => (VcStatus::Unsupported, String::from("non-constant termination delta")),
-                                    },
-                                    _ => (VcStatus::Unsupported, String::from("non-linear termination measure")),
-                                };
-                                out.push(VcObligation {
-                                    id: next_id(),
-                                    fn_name: f.name.clone(),
-                                    path_sig: format!("{}.loop.dec", st.path_sig),
-                                    kind: VcKind::TerminationDecreases,
-                                    formula: format!("{}' < {}", formula, formula),
-                                    premise_origins: String::from("loop_body+decreases"),
-                                    status: dec_st,
-                                    reason: dec_rs,
-                                });
-                            }
-                            _ => {}
+                            TypedStmt::Invariant(inv) => invs.push(inv.clone()),
+                            TypedStmt::Decreases(dec) => decs.push(dec.clone()),
+                            other => exec_body.push(other.clone()),
                         }
                     }
-                    next_active.push(st);
+
+                    // 1. Check initiation of every invariant under entry state.
+                    for inv in &invs {
+                        let formula = fmt_expr(inv, names, f.result_id);
+                        let init_pred = subst_expr(inv, &st.env);
+                        let (init_st, init_rs) = check_pred(&init_pred, &st.dom);
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: format!("{}.loop.init", st.path_sig),
+                            kind: VcKind::LoopInvariantInit,
+                            formula,
+                            premise_origins: String::from("entry_state+invariant"),
+                            status: init_st,
+                            reason: init_rs,
+                        });
+                    }
+
+                    // 2. Build guard-sensitive loop header state (havoc modified vars, assume invs && guard).
+                    let header_env = havoc_env(&st.env, &modified);
+                    let mut header_dom = havoc_domain(&st.dom, &modified);
+                    for inv in &invs {
+                        let _ = header_dom.add_constraint(&subst_expr(inv, &header_env));
+                    }
+                    let _ = header_dom.add_constraint(&subst_expr(cond, &header_env));
+
+                    // 3. Check termination non-negativity at loop header (inv && guard).
+                    for dec in &decs {
+                        let formula = fmt_expr(dec, names, f.result_id);
+                        let init_m = subst_expr(dec, &header_env);
+                        let nonneg_pred = TypedExpr::BinOp(
+                            BinOp::Ge,
+                            Box::new(init_m),
+                            Box::new(TypedExpr::IntLit(dec.ty(), 0)),
+                            dec.ty(),
+                            ScalarType::Bool,
+                        );
+                        let (nn_st, nn_rs) = check_pred(&nonneg_pred, &header_dom);
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: format!("{}.loop.term", st.path_sig),
+                            kind: VcKind::TerminationNonNegative,
+                            formula: format!("{} >= 0", formula),
+                            premise_origins: String::from("invariant+guard+decreases"),
+                            status: nn_st,
+                            reason: nn_rs,
+                        });
+                    }
+
+                    // 4. Symbolically execute body statements from header state.
+                    let header_state = PathState {
+                        env: header_env.clone(),
+                        dom: header_dom.clone(),
+                        path_sig: format!("{}.loop.body", st.path_sig),
+                    };
+                    let backedges = check_stmts(&exec_body, header_state, ensures, f, names, next_id, out);
+
+                    // 5. Check invariant preservation and strict decrease on every backedge.
+                    for inv in &invs {
+                        let formula = fmt_expr(inv, names, f.result_id);
+                        let mut worst_st = VcStatus::Discharged;
+                        let mut worst_rs = String::from("no reachable backedge");
+                        if !backedges.is_empty() {
+                            worst_rs = String::new();
+                        }
+                        for bs in &backedges {
+                            let after_pred = subst_expr(inv, &bs.env);
+                            let (ps, pr) = check_pred(&after_pred, &bs.dom);
+                            if ps == VcStatus::Refuted {
+                                worst_st = VcStatus::Refuted;
+                                worst_rs = pr;
+                                break;
+                            } else if ps == VcStatus::Unsupported && worst_st != VcStatus::Refuted {
+                                worst_st = VcStatus::Unsupported;
+                                worst_rs = pr;
+                            } else if worst_rs.is_empty() {
+                                worst_rs = pr;
+                            }
+                        }
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: format!("{}.loop.step", st.path_sig),
+                            kind: VcKind::LoopInvariantPreservation,
+                            formula,
+                            premise_origins: String::from("invariant+guard+loop_body"),
+                            status: worst_st,
+                            reason: worst_rs,
+                        });
+                    }
+
+                    for dec in &decs {
+                        let formula = fmt_expr(dec, names, f.result_id);
+                        let before_m = subst_expr(dec, &header_env);
+                        let mut worst_st = VcStatus::Discharged;
+                        let mut worst_rs = String::from("no reachable backedge");
+                        if !backedges.is_empty() {
+                            worst_rs = String::new();
+                        }
+                        for bs in &backedges {
+                            let after_m = subst_expr(dec, &bs.env);
+                            let dec_pred = TypedExpr::BinOp(
+                                BinOp::Lt,
+                                Box::new(after_m),
+                                Box::new(before_m.clone()),
+                                dec.ty(),
+                                ScalarType::Bool,
+                            );
+                            let (ds, dr) = check_pred(&dec_pred, &bs.dom);
+                            if ds == VcStatus::Refuted {
+                                worst_st = VcStatus::Refuted;
+                                worst_rs = dr;
+                                break;
+                            } else if ds == VcStatus::Unsupported && worst_st != VcStatus::Refuted {
+                                worst_st = VcStatus::Unsupported;
+                                worst_rs = dr;
+                            } else if worst_rs.is_empty() {
+                                worst_rs = dr;
+                            }
+                        }
+                        out.push(VcObligation {
+                            id: next_id(),
+                            fn_name: f.name.clone(),
+                            path_sig: format!("{}.loop.dec", st.path_sig),
+                            kind: VcKind::TerminationDecreases,
+                            formula: format!("{}' < {}", formula, formula),
+                            premise_origins: String::from("invariant+guard+loop_body+decreases"),
+                            status: worst_st,
+                            reason: worst_rs,
+                        });
+                    }
+
+                    // 6. Loop exit state: havoc modified vars and assume invariant && !guard.
+                    // NEVER reuse pre-loop bindings for modified variables!
+                    let exit_env = havoc_env(&st.env, &modified);
+                    let mut exit_dom = havoc_domain(&st.dom, &modified);
+                    for inv in &invs {
+                        let _ = exit_dom.add_constraint(&subst_expr(inv, &exit_env));
+                    }
+                    let _ = exit_dom.add_constraint(&subst_expr(&negate_expr(cond), &exit_env));
+                    next_active.push(PathState {
+                        env: exit_env,
+                        dom: exit_dom,
+                        path_sig: st.path_sig,
+                    });
                 }
                 TypedStmt::Return(Some(ret_expr)) => {
                     let ret_sym = subst_expr(ret_expr, &st.env);
@@ -1186,11 +1311,47 @@ mod tests {
     }
 
     #[test]
-    fn loop_invariant_broken_on_backedge_refuted() {
+    fn countdown_loop_verified() {
         let rep = run_vc(
-            "pub fn bad_loop(n: i64) -> i64:\n    requires n >= 0\n    mut i := n\n    while i > 0:\n        invariant i >= 0\n        decreases i\n        i = i - 1\n    return i\n",
+            "pub fn countdown(n: i64) -> i64:\n    requires n >= 0\n    ensures result == 0\n    mut i := n\n    while i > 0:\n        invariant i >= 0\n        decreases i\n        i = i - 1\n    return i\n",
         );
-        assert!(rep.refuted >= 1);
+        assert_eq!(rep.refuted, 0, "countdown must not be refuted: {:?}", rep);
+        assert_eq!(rep.unsupported, 0, "countdown must be fully discharged: {:?}", rep);
+        assert!(rep.discharged >= 5, "expected all loop + post VCs discharged: {:?}", rep);
+    }
+
+    #[test]
+    fn bad_step_loop_refuted() {
+        let rep = run_vc(
+            "pub fn countdown(n: i64) -> i64:\n    requires n >= 0\n    ensures result == 0\n    mut i := n\n    while i > 0:\n        invariant i >= 0\n        decreases i\n        i = i - 2\n    return i\n",
+        );
+        assert!(rep.obligations.iter().any(|o| o.kind == VcKind::LoopInvariantPreservation && o.status == VcStatus::Refuted), "got {:?}", rep);
+    }
+
+    #[test]
+    fn bad_exit_loop_refuted() {
+        let rep = run_vc(
+            "pub fn countdown(n: i64) -> i64:\n    requires n >= 0\n    ensures result == n\n    mut i := n\n    while i > 0:\n        invariant i >= 0\n        decreases i\n        i = i - 1\n    return i\n",
+        );
+        assert!(rep.obligations.iter().any(|o| o.kind == VcKind::Postcondition && o.status == VcStatus::Refuted), "got {:?}", rep);
+    }
+
+    #[test]
+    fn cond_assign_refutes_if_true_and_discharges_if_false() {
+        let rep = run_vc(
+            "pub fn cond_assign(x: i64) -> i64:\n    ensures result == 0\n    mut r := 0\n    if x > 0:\n        r = 5\n    return r\n",
+        );
+        assert!(rep.obligations.iter().any(|o| o.path_sig == "entry.ifT" && o.status == VcStatus::Refuted), "got {:?}", rep);
+        assert!(rep.obligations.iter().any(|o| o.path_sig == "entry.ifF" && o.status == VcStatus::Discharged), "got {:?}", rep);
+    }
+
+    #[test]
+    fn safe_join_discharges_both_paths() {
+        let rep = run_vc(
+            "pub fn cond_assign(x: i64) -> i64:\n    ensures result == 0\n    mut r := 0\n    if x > 0:\n        r = 0\n    return r\n",
+        );
+        assert_eq!(rep.refuted, 0, "got {:?}", rep);
+        assert_eq!(rep.discharged, 2, "got {:?}", rep);
     }
 
     #[test]

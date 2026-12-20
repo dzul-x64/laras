@@ -21,6 +21,7 @@ Repairs F02:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -117,32 +118,260 @@ def _check_semantic_text(oid: str, field: str, val: object, errors: list[str]) -
         errors.append(f"TAUTOLOGY_OR_GENERIC[{oid}.{field}]: {val!r}")
 
 
+def _strip_rust_comments_and_strings(src: str) -> str:
+    """Strip Rust //, nested /* */, string/char literals, and #[cfg(test)] items."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        # Line comment
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Nested block comment
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        # Raw string r#"..."#
+        if c == "r" and i + 1 < n and src[i + 1] in ('"', "#"):
+            j = i + 1
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_tok = '"' + "#" * hashes
+                end = src.find(end_tok, j + 1)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + len(end_tok)
+                continue
+        # Regular string literal
+        if c == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(c)
+        i += 1
+    cleaned = "".join(out)
+    # Remove #[cfg(test)] items (handles `mod tests { ... }` and `fn foo() { ... }`)
+    res: list[str] = []
+    pos = 0
+    cfg_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    while True:
+        m = cfg_re.search(cleaned, pos)
+        if not m:
+            res.append(cleaned[pos:])
+            break
+        res.append(cleaned[pos : m.start()])
+        j = m.end()
+        while j < len(cleaned) and cleaned[j].isspace():
+            j += 1
+        # Skip until end of braced block or semicolon
+        brace = 0
+        saw_brace = False
+        while j < len(cleaned):
+            ch = cleaned[j]
+            if ch == "{":
+                brace += 1
+                saw_brace = True
+            elif ch == "}":
+                brace -= 1
+                if saw_brace and brace == 0:
+                    j += 1
+                    break
+            elif ch == ";" and not saw_brace:
+                j += 1
+                break
+            j += 1
+        pos = j
+    return "".join(res)
+
+
+def _strip_lean_comments_and_strings(src: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == "-" and i + 1 < n and src[i + 1] == "-":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "-":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "-":
+                    depth += 1
+                    i += 2
+                elif src[i] == "-" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _strip_sh_comments(src: str) -> str:
+    lines: list[str] = []
+    for line in src.splitlines():
+        s = line.lstrip()
+        if s.startswith("#"):
+            lines.append("")
+        else:
+            lines.append(re.sub(r"\s+#.*$", "", line))
+    return "\n".join(lines)
+
+
+_STRIP_CACHE: dict[tuple[str, str, int, int], str] = {}
+_PY_SYM_CACHE: dict[tuple[str, int, int], set[str] | None] = {}
+
+
 def _verify_consumer_symbol(file_path: Path, symbol_spec: str) -> list[str]:
-    """Verify every slash-separated symbol in symbol_spec is actually defined in file_path."""
+    """Verify every slash-separated symbol in symbol_spec is a real semantic definition."""
     if not file_path.is_file():
         return [symbol_spec]
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+    st = file_path.stat()
+    ck = (str(file_path), st.st_mtime_ns, st.st_size)
+    syms = [s.strip() for s in symbol_spec.split("/") if s.strip()]
+    if not syms:
+        return [symbol_spec]
+
+    if file_path.suffix == ".py":
+        defined = _PY_SYM_CACHE.get(ck)
+        if ck not in _PY_SYM_CACHE:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                tree = ast.parse(raw_text, filename=str(file_path))
+            except SyntaxError:
+                _PY_SYM_CACHE[ck] = None
+                return syms
+            defined = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    # Reject pass-only / docstring-only empty stubs
+                    stmts = [
+                        st_n for st_n in node.body
+                        if not (isinstance(st_n, ast.Expr) and isinstance(st_n.value, ast.Constant) and isinstance(st_n.value.value, str))
+                    ]
+                    if not stmts or (len(stmts) == 1 and isinstance(stmts[0], ast.Pass)):
+                        continue
+                    defined.add(node.name)
+            _PY_SYM_CACHE[ck] = defined
+        if defined is None:
+            return syms
+        return [s for s in syms if s not in defined]
+
     missing: list[str] = []
-    for raw_sym in symbol_spec.split("/"):
-        sym = raw_sym.strip()
-        if not sym:
-            continue
-        escaped = re.escape(sym)
-        if file_path.suffix == ".sh":
-            pat = re.compile(rf"^\s*(?:function\s+)?{escaped}\s*\(\s*\)", re.MULTILINE)
-        elif file_path.suffix == ".lean":
+    if file_path.suffix == ".rs":
+        sck = ("rs", str(file_path), st.st_mtime_ns, st.st_size)
+        text = _STRIP_CACHE.get(sck)
+        if text is None:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            text = _strip_rust_comments_and_strings(raw_text)
+            _STRIP_CACHE[sck] = text
+        for sym in syms:
+            escaped = re.escape(sym)
+            # Check non-empty body for fn items
+            fn_m = re.search(rf"\bfn\s+{escaped}\b[^{{;]*\{{", text)
+            if fn_m:
+                # Find matching closing brace and check body is non-empty
+                start = fn_m.end()
+                depth = 1
+                j = start
+                while j < len(text) and depth > 0:
+                    if text[j] == "{":
+                        depth += 1
+                    elif text[j] == "}":
+                        depth -= 1
+                    j += 1
+                body = text[start : j - 1].strip() if depth == 0 else "nonempty"
+                if not body:
+                    missing.append(sym)
+                continue
+            pat = re.compile(rf"\b(?:struct|enum|trait|const|type|static|mod)\s+{escaped}\b")
+            if not pat.search(text):
+                missing.append(sym)
+        return missing
+
+    if file_path.suffix == ".lean":
+        sck = ("lean", str(file_path), st.st_mtime_ns, st.st_size)
+        text = _STRIP_CACHE.get(sck)
+        if text is None:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            text = _strip_lean_comments_and_strings(raw_text)
+            _STRIP_CACHE[sck] = text
+        for sym in syms:
+            escaped = re.escape(sym)
             pat = re.compile(
                 rf"\b(?:def|theorem|lemma|structure|inductive|abbrev|noncomputable\s+def|private\s+def|private\s+theorem)\s+{escaped}\b"
             )
-        elif file_path.suffix == ".py":
-            pat = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{escaped}\b", re.MULTILINE)
-        elif file_path.suffix == ".rs":
-            pat = re.compile(
-                rf"\b(?:fn|struct|enum|trait|const|type|static|mod)\s+{escaped}\b"
-            )
-        else:
-            pat = re.compile(rf"\b{escaped}\b")
-        if not pat.search(text):
+            if not pat.search(text):
+                missing.append(sym)
+        return missing
+
+    if file_path.suffix == ".sh":
+        sck = ("sh", str(file_path), st.st_mtime_ns, st.st_size)
+        text = _STRIP_CACHE.get(sck)
+        if text is None:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            text = _strip_sh_comments(raw_text)
+            _STRIP_CACHE[sck] = text
+        for sym in syms:
+            escaped = re.escape(sym)
+            pat = re.compile(rf"^\s*(?:function\s+)?{escaped}\s*\(\s*\)", re.MULTILINE)
+            if not pat.search(text):
+                missing.append(sym)
+        return missing
+
+    raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+    for sym in syms:
+        if not re.search(rf"\b{re.escape(sym)}\b", raw_text):
             missing.append(sym)
     return missing
 

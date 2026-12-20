@@ -135,10 +135,11 @@ def compute_candidate_manifest(repo: Path) -> dict:
         h.update(frame)
 
     return {
-        "schema": "hova.candidate_manifest.1",
+        "schema": "hova.candidate_manifest.2",
         "file_count": len(entries),
         "candidate_sha256": h.hexdigest(),
-        "files_digest_only": True,
+        "files_digest_only": False,
+        "files": entries,
     }
 
 
@@ -295,13 +296,15 @@ def run_unit(
         status = "FAIL"
         reason = f"UNEXPECTED_RC_{rc}"
 
+    exe_resolved = shutil.which(argv[0], path=env.get("PATH")) if argv else None
     event = {
-        "schema": "hova.event.2",
+        "schema": "hova.event.3",
         "unit_id": uid,
         "group": spec.get("group", "suite"),
         "anchor": spec.get("anchor", uid),
         "phase": spec.get("phase", "R08"),
         "argv": argv,
+        "exe_path": exe_resolved or (argv[0] if argv else ""),
         "cwd": str(cwd),
         "run_id": run_id,
         "candidate_sha256": candidate_sha,
@@ -405,17 +408,21 @@ def main() -> int:
     ended_utc = utc_now()
     hist_events = [e for e in events if e.get("group") == "historical"]
     suite_events = [e for e in events if e.get("group") != "historical"]
+    cand_manifest_rel = "candidate_manifest.json"
+    atomic_write_text(run_dir / cand_manifest_rel, json.dumps(manifest_meta, indent=2) + "\n")
     manifest = {
-        "schema": "hova.run_manifest.2",
+        "schema": "hova.run_manifest.3",
         "run_id": run_id,
         "candidate_sha256": candidate_sha,
         "candidate_file_count": manifest_meta.get("file_count", -1),
+        "candidate_manifest_file": cand_manifest_rel,
         "git_head": git_head,
         "git_dirty": git_dirty,
         "toolchain_sha256": toolchain_sha,
         "toolchain_versions": toolchain_versions,
         "root_env_sha256": root_env_sha,
         "expected_plan_sha256": expected_plan_sha,
+        "options": {"plan": str(args.plan) if args.plan else "tools/expected_plan.json"},
         "started_utc": started_utc,
         "ended_utc": ended_utc,
         "total_duration_monotonic_ms": round((time.monotonic() - t_all) * 1000.0, 3),

@@ -390,16 +390,27 @@ pub fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
-    // F07: Track actual validation & emission independently (never copy opt_validated = opt_executed).
+    // F07/R07: Verify emitted .text bytes in the final ELF correspond directly to validated codegen output.
     let opt_requested = opts.opt_mode != "none";
     let opt_executed = opt_requested && opt_stats.proof_status == "theorem_available";
     let opt_transformed = opt_stats.folded_count > 0 || opt_stats.copied_count > 0;
     let opt_noop = opt_executed && !opt_transformed;
     let opt_validated = opt_requested && opt_stats.checker_verified;
-    let opt_emitted = opt_validated && !compiled.text.is_empty() && !exe_bytes.is_empty();
+    let text_in_elf = !compiled.text.is_empty()
+        && exe_bytes.len() >= compiled.text.len()
+        && exe_bytes
+            .windows(compiled.text.len())
+            .any(|w| w == compiled.text.as_slice());
+    let opt_emitted = opt_validated && text_in_elf;
+    let mut text_h: u64 = 0xcbf29ce484222325;
+    for &b in &compiled.text {
+        text_h ^= b as u64;
+        text_h = text_h.wrapping_mul(0x100000001b3);
+    }
+    let opt_text_digest = format!("fnv64:{:016x}:len={}", text_h, compiled.text.len());
 
     let report_text = format!(
-        "BUILD_REPORT\nsource={}\nsource_fp={}\ntarget={}\nentry_fn={}\nopt_mode={}\nopt_before_digest={}\nopt_after_digest={}\nopt_proof_status={}\nopt_checker_verified={}\nopt_checked_blocks={}\nopt_requested={}\nopt_executed={}\nopt_noop={}\nopt_transformed={}\nopt_validated={}\nopt_emitted={}\nopt_fold_status={}\nopt_fold_count={}\nopt_copy_status={}\nopt_copy_count={}\nfns={}\ntext_bytes={}\nobj_bytes={}\nexe_bytes={}\ne_entry=0x{:x}\ntrap_off={}\nspills={}\nmax_frame={}\npublish_mode=two_stage_prepare_then_rename\ncross_path_atomicity_note=separate_paths_use_prepare_then_rename_use_gen_dir_for_atomic_pointer\noutput={}\n",
+        "BUILD_REPORT\nsource={}\nsource_fp={}\ntarget={}\nentry_fn={}\nopt_mode={}\nopt_before_digest={}\nopt_after_digest={}\nopt_proof_status={}\nopt_checker_verified={}\nopt_checked_blocks={}\nopt_requested={}\nopt_executed={}\nopt_noop={}\nopt_transformed={}\nopt_validated={}\nopt_emitted={}\nopt_text_digest={}\nopt_fold_status={}\nopt_fold_count={}\nopt_copy_status={}\nopt_copy_count={}\nfns={}\ntext_bytes={}\nobj_bytes={}\nexe_bytes={}\ne_entry=0x{:x}\ntrap_off={}\nspills={}\nmax_frame={}\npublish_mode=two_stage_prepare_then_rename\ncross_path_atomicity_note=separate_paths_use_prepare_then_rename_use_gen_dir_for_atomic_pointer\noutput={}\n",
         opts.source_path,
         src_fp,
         target.name,
@@ -416,6 +427,7 @@ pub fn run_build(args: &[String]) -> ExitCode {
         opt_transformed,
         opt_validated,
         opt_emitted,
+        opt_text_digest,
         opt_stats.fold_status,
         opt_stats.folded_count,
         opt_stats.copy_status,

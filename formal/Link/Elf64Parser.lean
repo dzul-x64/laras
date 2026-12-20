@@ -120,8 +120,42 @@ def anyPhdrCoversEntry (bs : List UInt8) (phoff entsz entry : Nat) : Nat → Nat
     | none => false
     | some p => coversEntry entry p || anyPhdrCoversEntry bs phoff entsz entry (idx + 1) n
 
+/-- Check whether two 4096-byte-aligned virtual address spans overlap. -/
+def pagesOverlap (a b : Elf64Phdr) : Bool :=
+  if a.pMemsz == 0 || b.pMemsz == 0 then false
+  else
+    let aLo := a.pVaddr / 4096
+    let aHi := (a.pVaddr + a.pMemsz - 1) / 4096
+    let bLo := b.pVaddr / 4096
+    let bHi := (b.pVaddr + b.pMemsz - 1) / 4096
+    aLo ≤ bHi && bLo ≤ aHi
+
+/-- Two PT_LOAD segments sharing a 4096-byte page must not combine W and X permissions. -/
+def phdrPairSafe (a b : Elf64Phdr) : Bool :=
+  if a.pType != 1 || b.pType != 1 then true
+  else if !pagesOverlap a b then true
+  else (((a.pFlags ||| b.pFlags) &&& 3) != 3)
+
+/-- Check one PHDR `a` against all PHDRs `j ..< j + rem`. -/
+def checkPairAgainst (bs : List UInt8) (phoff entsz : Nat) (a : Elf64Phdr) : Nat → Nat → Bool
+  | _, 0 => true
+  | j, rem + 1 =>
+    match parsePhdr bs (phoff + j * entsz) with
+    | none => false
+    | some b => phdrPairSafe a b && checkPairAgainst bs phoff entsz a (j + 1) rem
+
+/-- Ensure no two PT_LOAD segments share a virtual page with combined W+X permissions. -/
+def noOverlappingRWXPages (bs : List UInt8) (phoff entsz total : Nat) : Nat → Nat → Bool
+  | _, 0 => true
+  | i, rem + 1 =>
+    match parsePhdr bs (phoff + i * entsz) with
+    | none => false
+    | some a =>
+      checkPairAgainst bs phoff entsz a 0 total &&
+      noOverlappingRWXPages bs phoff entsz total (i + 1) rem
+
 /-- Structural validity predicate for a baseline64 Linux x86-64 executable
-    validating EVERY program header in the table. -/
+    validating EVERY program header in the table and page-level W^X separation. -/
 def validBaseline64Exec (bs : List UInt8) : Bool :=
   match parseElf64Header bs with
   | none => false
@@ -134,7 +168,16 @@ def validBaseline64Exec (bs : List UInt8) : Bool :=
     h.ePhnum > 0 &&
     h.ePhoff + h.ePhnum * h.ePhentsize ≤ bs.length &&
     checkAllPhdrs bs h.ePhoff h.ePhentsize 0 h.ePhnum &&
+    noOverlappingRWXPages bs h.ePhoff h.ePhentsize h.ePhnum 0 h.ePhnum &&
     anyPhdrCoversEntry bs h.ePhoff h.ePhentsize h.eEntry 0 h.ePhnum
+
+/-- Theorem: two PT_LOAD segments (RX and RW) sharing a 4096-byte page are rejected. -/
+theorem overlapping_rx_rw_page_rejected :
+    phdrPairSafe
+      { pType := 1, pFlags := 5, pOffset := 0, pVaddr := 0x400000, pFilesz := 0x100, pMemsz := 0x100 }
+      { pType := 1, pFlags := 6, pOffset := 0x100, pVaddr := 0x400100, pFilesz := 0x100, pMemsz := 0x100 }
+    = false := by
+  decide
 
 /-- Theorem: a valid first PHDR followed by an invalid second PHDR is rejected. -/
 theorem valid_first_invalid_second_phdr_rejected (bs : List UInt8) (phoff entsz : Nat)
