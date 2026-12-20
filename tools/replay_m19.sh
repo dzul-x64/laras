@@ -137,12 +137,22 @@ if [[ "$rc_trap" -ne 132 ]]; then
 fi
 echo "PASS overflow_trap_preserved_under_opt_all (rc=132)"
 
-# Stripped proof during build must report missing_proof
+# Stripped proof during build must fail closed with rc=4 and publish zero artifact
 mkdir -p "$TMP/empty_proofs"
-HOVA_PROOF_DIR="$TMP/empty_proofs" "$HOVA" build "$TMP/copy_prog.hova" -o "$TMP/b_noproof" --fn f --args 10,25 --opt all --report "$TMP/r_noproof.txt" >/dev/null
-grep -q "opt_proof_status=missing_proof" "$TMP/r_noproof.txt"
-grep -q "opt_copy_status=missing_proof" "$TMP/r_noproof.txt"
-echo "PASS stripped_proof_reported_on_build"
+set +e
+noproof_out="$(HOVA_PROOF_DIR="$TMP/empty_proofs" "$HOVA" build "$TMP/copy_prog.hova" -o "$TMP/b_noproof" --fn f --args 10,25 --opt all --report "$TMP/r_noproof.txt" 2>&1)"
+rc_noproof=$?
+set -e
+if [[ "$rc_noproof" -ne 4 ]]; then
+  echo "FAIL stripped proof build expected rc=4, got rc=$rc_noproof: $noproof_out"
+  exit 1
+fi
+echo "$noproof_out" | grep -q "BUILD_ERR opt_proof_invalid: status=missing_proof"
+if [[ -e "$TMP/b_noproof" ]]; then
+  echo "FAIL stripped proof build published artifact $TMP/b_noproof"
+  exit 1
+fi
+echo "PASS stripped_proof_rejected_on_build (rc=4, no artifact)"
 
 echo "== [4/4] Lean opt_check translation validator + paired size check + M12 regression =="
 OPT_CHECK="$ROOT/formal/.lake/build/bin/opt_check"

@@ -132,7 +132,7 @@ for rel in ("tests/a4/corpus_inventory.json", "tests/a4/holdout_inventory.json")
     lines.append(f"{d}  {rel}")
 roots_p.write_text("\n".join(lines) + "\n")
 PY
-expect_rc "duplicate_identity_same_total" 14 "$TMP/c6" "REASON=DUPLICATE_PATH"
+expect_rc "duplicate_identity_same_total" 11 "$TMP/c6" "REASON=EXTERNAL_ANCHOR_MISMATCH"
 
 # 7. Symlink escape
 make_copy "$TMP/c7"

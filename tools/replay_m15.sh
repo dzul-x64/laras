@@ -67,15 +67,15 @@ mutate_reject() {
   fi
   echo "PASS neg_${label}_rejected"
 }
-mutate_reject "swapped_ir" '/^MIR|/s/0:add:8:none;/0:mul:8:none;/'
-mutate_reject "altered_cond" '/^MIR|/s/:carry;/:overflow;/'
+mutate_reject "swapped_ir" '/^MIR|/s/0:add:8:none:var,var;/0:mul:8:none:var,var;/'
+mutate_reject "altered_cond" '/^MIR|/s/:carry:none;/:overflow:none;/'
 mutate_reject "altered_width" '/^SIR|/s/|8,8|/|64,8|/'
 mutate_reject "wrong_abi_reg" '/^ALLOC|/s/|rdi,rsi|/|rax,rsi|/'
 mutate_reject "stale_target" 's/^TARGET|baseline64$/TARGET|riscv64Target/'
 mutate_reject "old_version_1" 's/^CERT_VERSION|3$/CERT_VERSION|1/'
 mutate_reject "old_version_2" 's/^CERT_VERSION|3$/CERT_VERSION|2/'
-mutate_reject "reordered_ast_sub" '/^AST|/s/|0:add:8:none/|0:sub:8:none/'
-mutate_reject "dropped_sir_op" '/^SIR|/s/0:add:8:none;/0:add:8:none;0:sub:8:none;/'
-mutate_reject "altered_const_tag" '/^AST|/s/0:add:8:none/0:add:8:none:c100/'
+mutate_reject "reordered_ast_sub" '/^AST|/s/|0:add:8:none:var,var/|0:sub:8:none:var,var/'
+mutate_reject "dropped_sir_op" '/^SIR|/s/0:add:8:none:var,var;/0:add:8:none:var,var;0:sub:8:none:var,var;/'
+mutate_reject "altered_const_tag" '/^AST|/s/0:add:8:none:var,var/0:add:8:none:lit_100/'
 
 echo "M15 replay OK (host_correspondence_v3=OK live_certs=4 neg_controls=10)"

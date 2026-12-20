@@ -35,6 +35,8 @@ EXIT_FILESET = 15
 EXIT_HASH_MISMATCH = 16
 EXIT_COUNT_MISMATCH = 17
 
+APPROVED_INVENTORY_ROOTS_SHA256 = "1efbaf3c8c52e670e0f98a42d52ae02bf973c64eef3d2e6a5e7852d5175fbd0b"
+
 
 def die(code: int, tag: str, msg: str, **fields: object) -> None:
     run_id = os.environ.get("HOVA_RUN_ID", "unset")
@@ -383,6 +385,54 @@ def verify_holdout(repo_root: Path, inv: dict) -> dict[str, int]:
     return {"holdout_files": holdout_count}
 
 
+def verify_external_anchor(
+    roots_path: Path,
+    external_roots_file: str | None,
+    external_roots_sha256: str | None,
+) -> None:
+    actual_sha, _ = sha256_file(roots_path)
+
+    # Always verify against the pinned approved historical inventory_roots.sha256 digest
+    if actual_sha != APPROVED_INVENTORY_ROOTS_SHA256:
+        die(
+            EXIT_ROOT_MISMATCH,
+            "EXTERNAL_ANCHOR_MISMATCH",
+            f"{roots_path}: digest {actual_sha} != pinned approved anchor {APPROVED_INVENTORY_ROOTS_SHA256}",
+            REL_PATH=str(roots_path),
+            EXPECTED_SHA256=APPROVED_INVENTORY_ROOTS_SHA256,
+            OBSERVED_SHA256=actual_sha,
+        )
+
+    if external_roots_file:
+        ext_p = Path(external_roots_file)
+        if not ext_p.is_file():
+            die(EXIT_MISSING_ROOT, "MISSING_EXTERNAL_ROOTS", f"missing external roots file {ext_p}")
+        if ext_p.is_symlink():
+            die(EXIT_UNSAFE_PATH, "SYMLINK_FORBIDDEN", f"external roots file is symlink: {ext_p}")
+        ext_sha, _ = sha256_file(ext_p)
+        if actual_sha != ext_sha:
+            die(
+                EXIT_ROOT_MISMATCH,
+                "EXTERNAL_ANCHOR_MISMATCH",
+                f"{roots_path}: digest {actual_sha} != external anchor file {ext_p} ({ext_sha})",
+                REL_PATH=str(roots_path),
+                EXPECTED_SHA256=ext_sha,
+                OBSERVED_SHA256=actual_sha,
+            )
+
+    if external_roots_sha256:
+        exp = check_sha_syntax(external_roots_sha256, "external_roots_sha256")
+        if actual_sha != exp:
+            die(
+                EXIT_ROOT_MISMATCH,
+                "EXTERNAL_ANCHOR_MISMATCH",
+                f"{roots_path}: digest {actual_sha} != external anchor sha256 {exp}",
+                REL_PATH=str(roots_path),
+                EXPECTED_SHA256=exp,
+                OBSERVED_SHA256=actual_sha,
+            )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="HOVA A4 strict corpus & holdout verifier")
     ap.add_argument("--root", default=".", help="repository root directory")
@@ -390,6 +440,21 @@ def main() -> int:
         "--roots-file",
         default="tests/a4/inventory_roots.sha256",
         help="pinned independent inventory root digest file (relative to --root or absolute)",
+    )
+    ap.add_argument(
+        "--external-roots-file",
+        default=os.environ.get("HOVA_EXTERNAL_ROOTS_FILE", ""),
+        help="optional external read-only authority copy of inventory_roots.sha256",
+    )
+    ap.add_argument(
+        "--external-roots-sha256",
+        default=os.environ.get("HOVA_EXTERNAL_ROOTS_SHA256", ""),
+        help="optional externally supplied SHA-256 of inventory_roots.sha256",
+    )
+    ap.add_argument(
+        "--manifest-out",
+        default="",
+        help="optional path to write separate corpus/case/holdout unit manifest JSON",
     )
     args = ap.parse_args()
 
@@ -399,11 +464,59 @@ def main() -> int:
         roots_path = repo_root / roots_path
 
     roots = load_root_digests(roots_path)
+    verify_external_anchor(
+        roots_path,
+        args.external_roots_file or None,
+        args.external_roots_sha256 or None,
+    )
     corpus_inv = verify_inventory_root(repo_root, roots, "tests/a4/corpus_inventory.json")
     holdout_inv = verify_inventory_root(repo_root, roots, "tests/a4/holdout_inventory.json")
 
     c_counts = verify_corpus(repo_root, corpus_inv)
     h_counts = verify_holdout(repo_root, holdout_inv)
+
+    if args.manifest_out:
+        out_p = Path(args.manifest_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        corpus_paths = [f["path"] for f in corpus_inv.get("files", [])]
+        pos_case_ids: list[str] = []
+        neg_case_ids: list[str] = []
+        ej_path = repo_root / corpus_inv["base_dir"] / corpus_inv["expected_json"]["path"]
+        ej = json.loads(ej_path.read_text(encoding="utf-8"))
+
+        def _collect(obj: object) -> None:
+            if isinstance(obj, dict):
+                if "id" in obj and ("file" in obj or "path" in obj):
+                    fval = str(obj.get("file", obj.get("path", "")))
+                    if fval.startswith("positive/"):
+                        pos_case_ids.append(obj["id"])
+                    elif fval.startswith("negative/"):
+                        neg_case_ids.append(obj["id"])
+                    return
+                for v in obj.values():
+                    _collect(v)
+            elif isinstance(obj, list):
+                for it in obj:
+                    _collect(it)
+
+        _collect(ej)
+        holdout_ids = [
+            {"path": f["path"], "sha256": f["sha256"], "bytes": f["bytes"]}
+            for f in holdout_inv.get("files", [])
+        ]
+        manifest = {
+            "schema": "hova.a4.manifest.1",
+            "approved_roots_sha256": APPROVED_INVENTORY_ROOTS_SHA256,
+            "corpus_file_count": c_counts["total_hova_files"],
+            "corpus_positive_files": c_counts["positive_files"],
+            "corpus_negative_files": c_counts["negative_files"],
+            "corpus_paths": sorted(corpus_paths),
+            "positive_case_ids": sorted(pos_case_ids),
+            "negative_case_ids": sorted(neg_case_ids),
+            "holdout_file_count": h_counts["holdout_files"],
+            "holdout_files": holdout_ids,
+        }
+        out_p.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     run_id = os.environ.get("HOVA_RUN_ID", "unset")
     total_cases = c_counts["positive_cases"] + c_counts["negative_cases"]

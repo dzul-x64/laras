@@ -17,14 +17,12 @@ def parseStrList (s : String) : List String :=
 
 def parseOp (s : String) : Option OpCert :=
   match s.splitOn ":" with
-  | [bid, kind, w, fc] =>
-    match bid.toNat?, w.toNat? with
-    | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := "" }
-    | _, _ => none
   | [bid, kind, w, fc, otag] =>
-    match bid.toNat?, w.toNat? with
-    | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := otag }
-    | _, _ => none
+    if otag.isEmpty then none
+    else
+      match bid.toNat?, w.toNat? with
+      | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := otag }
+      | _, _ => none
   | _ => none
 
 def parseOps (s : String) : Option (List OpCert) :=
