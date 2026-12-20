@@ -57,6 +57,48 @@ if [[ "$rc_dir" -ne 4 || "$rep_dir" != *"opt_fold=invalid_proof"* ]]; then
 fi
 echo "PASS report_dir_proof_rejected (rc=$rc_dir)"
 
+# A5 negative: two 1-byte fake .olean files MUST be rejected against pinned proof_root.sha256!
+mkdir -p "$TMP/onebyte_proofs/Opt"
+printf "x" > "$TMP/onebyte_proofs/Opt/Proofs.olean"
+printf "y" > "$TMP/onebyte_proofs/Opt/MirOpt.olean"
+set +e
+rep_1b="$(HOVA_PROOF_DIR="$TMP/onebyte_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
+rc_1b=$?
+set -e
+if [[ "$rc_1b" -ne 4 || "$rep_1b" != *"opt_fold=invalid_proof"* ]]; then
+  echo "FAIL report accepted 1-byte fake proof files (rc=$rc_1b): $rep_1b"
+  exit 1
+fi
+echo "PASS report_onebyte_fake_proof_rejected (rc=$rc_1b)"
+
+# A5 negative: swapped Opt/Proofs.olean and Opt/MirOpt.olean MUST be rejected!
+mkdir -p "$TMP/swap_proofs/Opt"
+cp "$ROOT/formal/.lake/build/lib/lean/Opt/MirOpt.olean" "$TMP/swap_proofs/Opt/Proofs.olean"
+cp "$ROOT/formal/.lake/build/lib/lean/Opt/Proofs.olean" "$TMP/swap_proofs/Opt/MirOpt.olean"
+set +e
+rep_sw="$(HOVA_PROOF_DIR="$TMP/swap_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
+rc_sw=$?
+set -e
+if [[ "$rc_sw" -ne 4 || "$rep_sw" != *"opt_fold=invalid_proof"* ]]; then
+  echo "FAIL report accepted swapped proof files (rc=$rc_sw): $rep_sw"
+  exit 1
+fi
+echo "PASS report_swapped_proof_rejected (rc=$rc_sw)"
+
+# A5 negative: truncated valid proof artifact MUST be rejected!
+mkdir -p "$TMP/trunc_proofs/Opt"
+head -c 64 "$ROOT/formal/.lake/build/lib/lean/Opt/Proofs.olean" > "$TMP/trunc_proofs/Opt/Proofs.olean"
+cp "$ROOT/formal/.lake/build/lib/lean/Opt/MirOpt.olean" "$TMP/trunc_proofs/Opt/MirOpt.olean"
+set +e
+rep_tr="$(HOVA_PROOF_DIR="$TMP/trunc_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
+rc_tr=$?
+set -e
+if [[ "$rc_tr" -ne 4 || "$rep_tr" != *"opt_fold=invalid_proof"* ]]; then
+  echo "FAIL report accepted truncated proof file (rc=$rc_tr): $rep_tr"
+  exit 1
+fi
+echo "PASS report_truncated_proof_rejected (rc=$rc_tr)"
+
 echo "== [3/4] Real hova build --opt none vs --opt all (transformed vs refused trap) =="
 cat >"$TMP/copy_prog.hova" <<'EOF'
 pub fn f(a: u64, b: u64) -> u64:

@@ -36,8 +36,15 @@ EXIT_HASH_MISMATCH = 16
 EXIT_COUNT_MISMATCH = 17
 
 
-def die(code: int, tag: str, msg: str) -> None:
+def die(code: int, tag: str, msg: str, **fields: object) -> None:
+    run_id = os.environ.get("HOVA_RUN_ID", "unset")
     print(f"A4_FAIL [{tag}] {msg}", file=sys.stderr)
+    extra = " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
+    print(
+        f"CORPUS_VERIFY_STATUS=FAIL CODE={code} REASON={tag} RUN_ID={run_id}"
+        + (f" {extra}" if extra else ""),
+        file=sys.stderr,
+    )
     sys.exit(code)
 
 
@@ -209,6 +216,11 @@ def verify_corpus(repo_root: Path, inv: dict) -> dict[str, int]:
                 EXIT_HASH_MISMATCH,
                 "HASH_MISMATCH",
                 f"{base_rel}/{rel}: expected ({exp_sha}, {exp_bytes}B), got ({act_sha}, {act_bytes}B)",
+                REL_PATH=f"{base_rel}/{rel}",
+                EXPECTED_SHA256=exp_sha,
+                OBSERVED_SHA256=act_sha,
+                EXPECTED_BYTES=exp_bytes,
+                OBSERVED_BYTES=act_bytes,
             )
         if kind == "positive":
             pos_files += 1
@@ -346,6 +358,11 @@ def verify_holdout(repo_root: Path, inv: dict) -> dict[str, int]:
                 EXIT_HASH_MISMATCH,
                 "HASH_MISMATCH",
                 f"{base_rel}/{rel}: expected ({exp_sha}, {exp_bytes}B), got ({act_sha}, {act_bytes}B)",
+                REL_PATH=f"{base_rel}/{rel}",
+                EXPECTED_SHA256=exp_sha,
+                OBSERVED_SHA256=act_sha,
+                EXPECTED_BYTES=exp_bytes,
+                OBSERVED_BYTES=act_bytes,
             )
         holdout_count += 1
 
@@ -388,13 +405,21 @@ def main() -> int:
     c_counts = verify_corpus(repo_root, corpus_inv)
     h_counts = verify_holdout(repo_root, holdout_inv)
 
+    run_id = os.environ.get("HOVA_RUN_ID", "unset")
+    total_cases = c_counts["positive_cases"] + c_counts["negative_cases"]
     print(
         "A4_OK "
         f"corpus_files={c_counts['total_hova_files']} "
         f"(pos={c_counts['positive_files']},neg={c_counts['negative_files']}) "
-        f"cases={c_counts['positive_cases'] + c_counts['negative_cases']} "
+        f"cases={total_cases} "
         f"(pos={c_counts['positive_cases']},neg={c_counts['negative_cases']}) "
         f"holdout_files={h_counts['holdout_files']}"
+    )
+    print(
+        f"CORPUS_VERIFY_STATUS=PASS CODE=0 REASON=OK RUN_ID={run_id} "
+        f"CORPUS_FILES={c_counts['total_hova_files']} "
+        f"CASES={total_cases} "
+        f"HOLDOUTS={h_counts['holdout_files']}"
     )
     return EXIT_OK
 

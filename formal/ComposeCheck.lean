@@ -1,5 +1,5 @@
 /-
-  M15 / A2 executable certificate checker reading CERT_VERSION|2 pipeline
+  M15 / A2 executable certificate checker reading CERT_VERSION|3 pipeline
   records emitted independently at each compiler stage by
   `hova export-correspondence`, checking them with `Compose.Corr.checkPipelineCorr`.
 -/
@@ -19,7 +19,11 @@ def parseOp (s : String) : Option OpCert :=
   match s.splitOn ":" with
   | [bid, kind, w, fc] =>
     match bid.toNat?, w.toNat? with
-    | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc }
+    | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := "" }
+    | _, _ => none
+  | [bid, kind, w, fc, otag] =>
+    match bid.toNat?, w.toNat? with
+    | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := otag }
     | _, _ => none
   | _ => none
 
@@ -28,44 +32,43 @@ def parseOps (s : String) : Option (List OpCert) :=
   else (s.splitOn ";").mapM parseOp
 
 def parseLine (line : String) (c : PipelineCert) : Except String PipelineCert :=
-  let parts := line.splitOn "|"
-  match parts with
+  match line.splitOn "|" with
   | ["CERT_VERSION", v] =>
     match v.toNat? with
     | some n => .ok { c with certVersion := n }
-    | none => .error s!"bad CERT_VERSION '{v}'"
+    | none => .error s!"invalid CERT_VERSION: {v}"
   | ["TARGET", t] => .ok { c with target := t }
   | ["OPT_MODE", m] => .ok { c with optMode := m }
   | ["DIGEST", d] => .ok { c with sourceDigest := d }
-  | ["AST", d, name, pcnt, pwidths, retw, rets, opsS] =>
-    match pcnt.toNat?, retw.toNat?, parseOps opsS with
-    | some pc, some rw, some ops =>
-      let sig : FnSigCert := { name := name, paramCount := pc, paramWidths := parseNatList pwidths,
-                               retWidth := rw, retSigned := rets == "true" }
-      .ok { c with astFns := c.astFns ++ [{ sig := sig, sourceDigest := d, ops := ops }] }
-    | _, _, _ => .error s!"malformed AST record: {line}"
-  | ["SIR", d, name, pcnt, pwidths, retw, rets, opsS] =>
-    match pcnt.toNat?, retw.toNat?, parseOps opsS with
-    | some pc, some rw, some ops =>
-      let sig : FnSigCert := { name := name, paramCount := pc, paramWidths := parseNatList pwidths,
-                               retWidth := rw, retSigned := rets == "true" }
-      .ok { c with sirFns := c.sirFns ++ [{ sig := sig, sourceDigest := d, ops := ops }] }
-    | _, _, _ => .error s!"malformed SIR record: {line}"
-  | ["MIR", d, name, pcnt, pwidths, retw, rets, opsS] =>
-    match pcnt.toNat?, retw.toNat?, parseOps opsS with
-    | some pc, some rw, some ops =>
-      let sig : FnSigCert := { name := name, paramCount := pc, paramWidths := parseNatList pwidths,
-                               retWidth := rw, retSigned := rets == "true" }
-      .ok { c with mirFns := c.mirFns ++ [{ sig := sig, sourceDigest := d, ops := ops }] }
-    | _, _, _ => .error s!"malformed MIR record: {line}"
-  | ["ALLOC", d, name, pcnt, pregs, spills, fsz, asp] =>
-    match pcnt.toNat?, spills.toNat?, fsz.toNat? with
-    | some pc, some sp, some fs =>
-      .ok { c with allocFns := c.allocFns ++ [{ name := name, sourceDigest := d, paramCount := pc,
-                                                paramRegs := parseStrList pregs, spillSlots := sp,
-                                                frameSize := fs, allowSpill := asp == "true" }] }
-    | _, _, _ => .error s!"malformed ALLOC record: {line}"
-  | _ => .error s!"unknown or malformed record: {line}"
+  | ["AST", dig, name, pc, pws, rw, rs, opsStr] =>
+    match pc.toNat?, rw.toNat?, parseOps opsStr with
+    | some pcount, some retw, some ops =>
+      let sig : FnSigCert := { name := name, paramCount := pcount, paramWidths := parseNatList pws, retWidth := retw, retSigned := (rs == "true") }
+      .ok { c with astFns := c.astFns ++ [{ sig := sig, sourceDigest := dig, ops := ops }] }
+    | _, _, _ => .error s!"malformed AST line: {line}"
+  | ["SIR", dig, name, pc, pws, rw, rs, opsStr] =>
+    match pc.toNat?, rw.toNat?, parseOps opsStr with
+    | some pcount, some retw, some ops =>
+      let sig : FnSigCert := { name := name, paramCount := pcount, paramWidths := parseNatList pws, retWidth := retw, retSigned := (rs == "true") }
+      .ok { c with sirFns := c.sirFns ++ [{ sig := sig, sourceDigest := dig, ops := ops }] }
+    | _, _, _ => .error s!"malformed SIR line: {line}"
+  | ["MIR", dig, name, pc, pws, rw, rs, opsStr] =>
+    match pc.toNat?, rw.toNat?, parseOps opsStr with
+    | some pcount, some retw, some ops =>
+      let sig : FnSigCert := { name := name, paramCount := pcount, paramWidths := parseNatList pws, retWidth := retw, retSigned := (rs == "true") }
+      .ok { c with mirFns := c.mirFns ++ [{ sig := sig, sourceDigest := dig, ops := ops }] }
+    | _, _, _ => .error s!"malformed MIR line: {line}"
+  | ["ALLOC", dig, name, pc, pregs, spills, fsz, allow] =>
+    match pc.toNat?, spills.toNat?, fsz.toNat? with
+    | some pcount, some sp, some frame =>
+      let al : AllocFnCert := {
+        name := name, sourceDigest := dig, paramCount := pcount,
+        paramRegs := parseStrList pregs, spillSlots := sp, frameSize := frame,
+        allowSpill := (allow == "true")
+      }
+      .ok { c with allocFns := c.allocFns ++ [al] }
+    | _, _, _ => .error s!"malformed ALLOC line: {line}"
+  | _ => .error s!"unknown cert line: {line}"
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -79,18 +82,19 @@ def main (args : List String) : IO UInt32 := do
       certVersion := 0, target := "", optMode := "",
       sourceDigest := "", astFns := [], sirFns := [], mirFns := [], allocFns := []
     }
-    let parsed := lines.foldlM (fun acc ln => parseLine ln acc) init
-    match parsed with
-    | .error err =>
-      IO.eprintln s!"CORR_CHECK_FAIL parse: {err}"
-      return 2
-    | .ok cert =>
-      if checkPipelineCorr cert then
-        IO.println s!"CORR_CHECK_OK v={cert.certVersion} target={cert.target} opt={cert.optMode} digest={cert.sourceDigest} fns={cert.astFns.length}"
-        return 0
-      else
-        IO.eprintln s!"CORR_CHECK_FAIL correspondence rejected for digest={cert.sourceDigest} target={cert.target} opt={cert.optMode}"
-        return 3
+    let mut cert := init
+    for l in lines do
+      match parseLine l cert with
+      | .ok c' => cert := c'
+      | .error e =>
+        IO.eprintln s!"CORR_CHECK_FAIL {e}"
+        return 2
+    if checkPipelineCorr cert then
+      IO.println s!"CORR_CHECK_OK v=3 target={cert.target} digest={cert.sourceDigest} fns={cert.astFns.length}"
+      return 0
+    else
+      IO.eprintln s!"CORR_CHECK_FAIL correspondence check rejected (v={cert.certVersion} target={cert.target} digest={cert.sourceDigest})"
+      return 3
   | _ =>
     IO.eprintln "usage: corr_check <cert-file>"
-    return 2
+    return 1

@@ -34,15 +34,16 @@ theorem bad_machine_rejected :
 theorem wx_always_rejected (p : Phdr) (hload : p.isLoad = true) (hnotdyn : p.isForbiddenSeg = false)
     (hwx : p.isWX = true) (fileLen : Nat)
     (hbounds : p.pOffset + p.pFilesz ≤ fileLen ∧ p.pFilesz ≤ p.pMemsz)
+    (hcong : p.pOffset % PAGE_SIZE = p.pVaddr % PAGE_SIZE)
     (halign : p.pAlign ≤ 1 ∨ (isPowerOfTwo p.pAlign = true ∧ p.pOffset % p.pAlign = p.pVaddr % p.pAlign)) :
     validatePhdrs fileLen [p] = .error (.writableExecutable 0) := by
   unfold validatePhdrs
   cases halign with
   | inl hle =>
-    simp [hnotdyn, hload, hwx, show ¬(p.pFilesz > p.pMemsz) by omega,
+    simp [hnotdyn, hload, hwx, hcong, show ¬(p.pFilesz > p.pMemsz) by omega,
           show ¬(p.pOffset + p.pFilesz > fileLen) by omega, show ¬(p.pAlign > 1) by omega]
   | inr hok =>
-    simp [hnotdyn, hload, hwx, show ¬(p.pFilesz > p.pMemsz) by omega,
+    simp [hnotdyn, hload, hwx, hcong, show ¬(p.pFilesz > p.pMemsz) by omega,
           show ¬(p.pOffset + p.pFilesz > fileLen) by omega, hok.1, hok.2]
 
 theorem wx_in_list_rejected (fileLen idx : Nat) (seen : List (Nat × Nat × Bool × Bool))
@@ -57,6 +58,7 @@ theorem wx_in_list_rejected (fileLen idx : Nat) (seen : List (Nat × Nat × Bool
     split <;> try simp
     split <;> try simp
     split <;> try simp
+    split <;> try simp
     split <;> simp
   | cons q qs ih =>
     simp only [List.cons_append]
@@ -64,6 +66,7 @@ theorem wx_in_list_rejected (fileLen idx : Nat) (seen : List (Nat × Nat × Bool
     split <;> try simp
     split
     · split <;> try simp
+      split <;> try simp
       split <;> try simp
       split <;> try simp
       split <;> try simp
@@ -97,6 +100,31 @@ theorem dynamic_segment_rejected :
 /-- A6: Page-level W/X alias between separate `PT_LOAD` segments is rejected. -/
 def rwAliasPhdr : Phdr :=
   { pType := PT_LOAD, pFlags := 6, pOffset := 4, pVaddr := 0x400004, pFilesz := 0, pMemsz := 4, pAlign := 4096 }
+
+/-- A6 (Reaudit 70de17e): Paired load-page congruence tests independent of `p_align`. -/
+def congruentAlign1Phdr : Phdr :=
+  { pType := PT_LOAD, pFlags := 5, pOffset := 0x100, pVaddr := 0x401100, pFilesz := 4, pMemsz := 4, pAlign := 1 }
+
+def mismatchAlign1Phdr : Phdr :=
+  { pType := PT_LOAD, pFlags := 5, pOffset := 0x100, pVaddr := 0x401000, pFilesz := 4, pMemsz := 4, pAlign := 1 }
+
+def mismatchAlign0Phdr : Phdr :=
+  { pType := PT_LOAD, pFlags := 5, pOffset := 0x100, pVaddr := 0x401000, pFilesz := 4, pMemsz := 4, pAlign := 0 }
+
+def mismatchAlign256Phdr : Phdr :=
+  { pType := PT_LOAD, pFlags := 5, pOffset := 0x100, pVaddr := 0x401000, pFilesz := 4, pMemsz := 4, pAlign := 256 }
+
+theorem page_congruent_align1_accepted :
+    validatePhdrs 0x200 [congruentAlign1Phdr] = .ok () := rfl
+
+theorem page_mismatch_align1_rejected :
+    validatePhdrs 0x200 [mismatchAlign1Phdr] = .error (.pageCongruenceMismatch 0) := rfl
+
+theorem page_mismatch_align0_rejected :
+    validatePhdrs 0x200 [mismatchAlign0Phdr] = .error (.pageCongruenceMismatch 0) := rfl
+
+theorem page_mismatch_align256_rejected :
+    validatePhdrs 0x200 [mismatchAlign256Phdr] = .error (.pageCongruenceMismatch 0) := rfl
 
 theorem wx_page_alias_rejected :
     validateArtifact 2 62 sampleText 0x400000 [validPhdr, rwAliasPhdr] sampleText =

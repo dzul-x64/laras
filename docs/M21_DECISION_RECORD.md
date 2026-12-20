@@ -1,14 +1,16 @@
-# M21 Decision Record (Final — A1–A7 Corrective Cycle, Jalur A)
+# M21 Decision Record (Reaudit 70de17e — Final Verdict: HOLD)
 
 - **Decision Date**: 2026-12-20
-- **Baseline Revision**: `6a10eaae4282fc61f95429f66fcfb5910e1eab7a`
-- **Candidate Snapshot SHA-256**: `e51bda6e7f42661ffe7837b14765ee9396de02152fd82de3f065d534d787eac7`
-- **Overall Verdict**: **Scoped PASS** *(authorized static Linux x86-64 `baseline64` profile; machine-checked loaded-bytes end-to-end semantic preservation scoped to the Jalur A `AdmittedProg` subset)*
+- **Historical Baseline (Appendix A)**: `6a10eaae4282fc61f95429f66fcfb5910e1eab7a`
+- **Reaudit Target Revision**: `70de17e8be53155b9f2e18d94f9007b1c9c2e63e`
+- **Candidate Input Snapshot SHA-256**: `420ebdd8ddfb7387c86fc8056852b2ac9b68d4d79f273a380759c67b5c1f4115`
+- **Overall Verdict**: **HOLD** *(supersedes the previous `7/7 CLOSED` / `Scoped PASS` record)*
 
-## Decision Rationale
-1. **All Corrective Findings Closed (`A1–A7: 7/7 CLOSED`)**:
-   - **A4, A3, A2, A5, A6, A7**: `CLOSED` and independently verified across clean Root A (Neon) and clean Root B (Helium Medium `03f4d623`).
-   - **A1 (Jalur A)**: `CLOSED` for the admitted loaded-bytes subset and independently re-audited by Helium Medium `816f7201` (`Scoped PASS`): circular `obsRefines` premise removed (archived under `HistoricalM18Counterexample`), `execLoadedElf` executes bytes decoded directly via `Encode.decodeOne` from the slice validated by `Link.entryFileOffsetAndEnd` / `Link.validateArtifact 2 62`, `connected_semantic_preservation_checkedAddU8` holds universally over all `65,536` `(u8, u8)` pairs, 4 distinct witnesses across 3 distinct byte artifacts pass (`normal 120+5=125`, `trap 255+1`, `branchSkip 42` vs trap, `boundedLoopSum 10=55`), 6 negative controls pass, and 15/15 `#print axioms` checks depend only on standard Lean axioms (`[propext, Classical.choice, Quot.sound]`) or zero axioms.
-2. **Deferred Features Preserved**: `relaxedWeakMemory`, `riscv64Target`, `aarch64Target`, and `avx512` remain strictly **DENIED** (`rc=3`, zero artifacts). No M22 work has begun.
-3. **Explicit Residual TCB**: Parser-to-AST refinement, GNU `ld`, Linux kernel ELF loader (`elfLoaderFaithful`), physical x86-64 CPU (`cpuX64Faithful`), static no-dynamic assumption (`staticNoDynamic`), and arbitrary native programs outside `AdmittedProg` remain explicitly disclosed in [M08_ASSUMPTIONS_AND_TCB.md](M08_ASSUMPTIONS_AND_TCB.md).
-4. **Non-Blocking Linter Notes**: 13 `unusedSimpArgs` linter warnings remain in `formal/Compose/Connected.lean` (0 warnings in `Encode` and `Opt`; 0 errors; 0 hygiene violations).
+## Summary
+- **A4, A2, A3, A5, A6, A7**: **`CLOSED`** and independently verified by Helium Medium (`ee7bb651` pre-fix oracle + `0b220aef` Root B & 10/10 A7 adjudicator challenges).
+- **A1**: **`UNPROVEN` (OPEN)** for the full promised M14–M21 profile. Cross-pairing of valid cert `Q` with program `P` is now fixed and proved rejected in `formal/Compose/Connected.lean` (17/17 standard/zero axioms), and the loaded-bytes theorem holds for all 65,536 `(u8, u8)` pairs of `checkedAddU8` plus 4 witnesses across 3 distinct artifacts. Because `AdmittedProg` does not cover arbitrary multi-function/spill/16-32-64-bit M14–M21 programs, the fail-closed decision rule requires **HOLD**.
+- **Deferred Features**: `relaxedWeakMemory`, `riscv64Target`, `aarch64Target`, and `avx512` remain strictly **DENIED** (`rc=3`, zero artifacts). No M22 work has begun.
+- **Deterministic Root A == Root B ELF Match**:
+  - `01_arith_u8_checked.hova`: `89ee7647a34314d68cbd22435ab9b6d1ec64f523eb38b48300b9ebf31d324ac6`
+  - `06_loop_sum_and_empty.hova`: `651544a72525ca92afe3abf1231fd45aaa37ab9de06795618582de2032cde36a`
+- **Machine-Readable Obligation Map**: [obligation_map.json](../tests/reaudit_70de17e/obligation_map.json)

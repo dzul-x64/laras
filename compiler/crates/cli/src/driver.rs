@@ -463,11 +463,37 @@ fn checked_in_width(w: hova_mir::isa::RegWidth, is_signed: bool, val: i128) -> b
     }
 }
 
+/// Verify proof artifact integrity against the pinned `formal/proof_root.sha256`
+/// using `sha256sum` (never accepts arbitrary 1-byte files, empty files, or directories).
 pub fn check_opt_proof_status() -> &'static str {
     let proof_dir = std::env::var("HOVA_PROOF_DIR")
         .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
+    let root_manifest = std::env::var("HOVA_PROOF_ROOT")
+        .unwrap_or_else(|_| String::from("formal/proof_root.sha256"));
     let base = std::path::Path::new(&proof_dir);
+
+    let mut expected: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    match fs::read_to_string(&root_manifest) {
+        Ok(content) => {
+            for line in content.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() == 2 && parts[0].len() == 64 {
+                    let key = parts[1].replace('\\', "/");
+                    if key.ends_with("Opt/Proofs.olean") {
+                        expected.insert(String::from("Opt/Proofs.olean"), parts[0].to_ascii_lowercase());
+                    } else if key.ends_with("Opt/MirOpt.olean") {
+                        expected.insert(String::from("Opt/MirOpt.olean"), parts[0].to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        Err(_) => return "missing_proof",
+    }
+
     for rel in ["Opt/Proofs.olean", "Opt/MirOpt.olean"] {
+        let Some(exp_sha) = expected.get(rel) else {
+            return "invalid_proof";
+        };
         let p = base.join(rel);
         match fs::metadata(&p) {
             Ok(meta) => {
@@ -476,6 +502,23 @@ pub fn check_opt_proof_status() -> &'static str {
                 }
             }
             Err(_) => return "missing_proof",
+        }
+        let out = std::process::Command::new("sha256sum")
+            .arg(&p)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let got_sha = stdout
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if got_sha != *exp_sha {
+                    return "invalid_proof";
+                }
+            }
+            _ => return "invalid_proof",
         }
     }
     "theorem_available"
@@ -1012,7 +1055,7 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
 
     let cfg = AllocConfig::default();
     let mut lines: Vec<String> = Vec::new();
-    lines.push(String::from("CERT_VERSION|2"));
+    lines.push(String::from("CERT_VERSION|3"));
     lines.push(String::from("TARGET|baseline64"));
     lines.push(String::from("OPT_MODE|none"));
     lines.push(format!("DIGEST|{}", digest));
@@ -1074,6 +1117,6 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
         eprintln!("CORR_EXPORT_ERR write '{}': {}", out_path, e);
         return ExitCode::from(1);
     }
-    println!("CORR_EXPORT_OK v=2 digest={} fns={} out={}", digest, mm.fns.len(), out_path);
+    println!("CORR_EXPORT_OK v=3 digest={} fns={} out={}", digest, mm.fns.len(), out_path);
     ExitCode::SUCCESS
 }

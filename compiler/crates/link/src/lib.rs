@@ -40,6 +40,7 @@ pub enum LinkError {
     AddressOverflow(usize),
     InvalidFileMemSize(usize),
     BadAlignment(usize),
+    PageCongruenceMismatch(usize),
     SegmentOutOfBounds(usize),
     WritableExecutable(usize),
     DynamicSegmentForbidden(usize),
@@ -162,6 +163,7 @@ pub fn validate_elf64_exec(bytes: &[u8], expected_text: &[u8]) -> Result<u64, Li
                 return Err(LinkError::BadAlignment(idx));
             }
         }
+        // A6: Checked arithmetic before slicing, rounding, or congruence checks.
         let seg_file_end = p
             .p_offset
             .checked_add(p.p_filesz)
@@ -174,6 +176,11 @@ pub fn validate_elf64_exec(bytes: &[u8], expected_text: &[u8]) -> Result<u64, Li
             .p_vaddr
             .checked_add(p.p_filesz)
             .ok_or(LinkError::AddressOverflow(idx))?;
+        // A6: Enforce 4096-byte load-page congruence independently of p_align
+        // (even when p_align is 0, 1, or a smaller power of two).
+        if (p.p_offset % PAGE_SIZE) != (p.p_vaddr % PAGE_SIZE) {
+            return Err(LinkError::PageCongruenceMismatch(idx));
+        }
         if seg_file_end > bytes.len() as u64 {
             return Err(LinkError::SegmentOutOfBounds(idx));
         }
@@ -374,6 +381,36 @@ mod tests {
         let mut tampered = ok.clone();
         tampered[off as usize + 2] ^= 0x02;
         assert_eq!(validate_elf64_exec(&tampered, &text), Err(LinkError::CodeMismatch));
+
+        // 12–15. A6 (Reaudit 70de17e): paired 4096-byte load-page congruence checks independent of p_align
+        let make_page_elf = |p_vaddr: u64, p_align: u64| -> Vec<u8> {
+            let mut buf = make_elf(&text, p_vaddr, &[(PT_LOAD, 5, 0x100, p_vaddr, 4, 4, p_align)]);
+            if buf.len() < 0x200 {
+                buf.resize(0x200, 0);
+            }
+            buf[0x100..0x104].copy_from_slice(&text);
+            buf
+        };
+        let cong_a1 = make_page_elf(0x401100, 1);
+        assert_eq!(validate_elf64_exec(&cong_a1, &text), Ok(0x401100));
+
+        let mis_a1 = make_page_elf(0x401000, 1);
+        assert_eq!(
+            validate_elf64_exec(&mis_a1, &text),
+            Err(LinkError::PageCongruenceMismatch(0))
+        );
+
+        let mis_a0 = make_page_elf(0x401000, 0);
+        assert_eq!(
+            validate_elf64_exec(&mis_a0, &text),
+            Err(LinkError::PageCongruenceMismatch(0))
+        );
+
+        let mis_a256 = make_page_elf(0x401000, 256);
+        assert_eq!(
+            validate_elf64_exec(&mis_a256, &text),
+            Err(LinkError::PageCongruenceMismatch(0))
+        );
 
         // 12. Wrong e_machine
         let mut bad_mach = ok.clone();

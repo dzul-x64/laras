@@ -25,6 +25,10 @@ import Link.Proofs
 #print axioms Link.extra_exec_segment_rejected
 #print axioms Link.invalid_file_mem_size_rejected
 #print axioms Link.bad_alignment_rejected
+#print axioms Link.page_congruent_align1_accepted
+#print axioms Link.page_mismatch_align1_rejected
+#print axioms Link.page_mismatch_align0_rejected
+#print axioms Link.page_mismatch_align256_rejected
 EOF
 (cd "$ROOT/formal" && lake env lean "$TMP/axioms_m17.lean")
 

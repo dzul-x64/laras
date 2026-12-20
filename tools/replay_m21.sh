@@ -23,7 +23,15 @@ fi
 echo "PASS reproducible_two_run_sha256=$sha1"
 
 echo "== [2/4] Frozen Helium corpus & holdout strict inventory gate (A4) =="
+set +e
 python3 "$ROOT/tools/verify_corpus_inventory.py" --root "$ROOT"
+a4_m21_rc=$?
+set -e
+echo "A4_M21_CHILD_RC=$a4_m21_rc"
+if [[ "$a4_m21_rc" -ne 0 ]]; then
+  echo "M21_ABORTED_AT=A4_GATE CHILD_RC=$a4_m21_rc" >&2
+  exit "$a4_m21_rc"
+fi
 echo "PASS corpus_and_holdout_inventory_verified"
 
 echo "== [3/4] Evaluator self-audit (5 injected fault controls) =="

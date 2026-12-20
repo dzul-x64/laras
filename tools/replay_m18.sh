@@ -28,6 +28,8 @@ import Compose.Connected
 #print axioms Compose.Connected.witness_bounded_loop_sum_10
 #print axioms Compose.Connected.distinct_witness_artifacts
 #print axioms Compose.Connected.cross_paired_source_elf_rejected
+#print axioms Compose.Connected.cross_paired_cert_Q_with_P_rejected
+#print axioms Compose.Connected.cross_paired_cert_P_with_Q_rejected
 #print axioms Compose.Connected.wrong_target_rejected
 #print axioms Compose.Connected.swapped_middle_stage_rejected
 #print axioms Compose.Connected.ud2_ne_int3_trap_site

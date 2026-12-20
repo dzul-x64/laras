@@ -47,6 +47,7 @@ inductive LinkError where
   | badHeader
   | invalidFileMemSize (idx : Nat)
   | badAlignment (idx : Nat)
+  | pageCongruenceMismatch (idx : Nat)
   | segmentOutOfBounds (idx : Nat)
   | writableExecutable (idx : Nat)
   | dynamicSegmentForbidden (idx : Nat)
@@ -86,6 +87,8 @@ def validatePhdrs (fileLen : Nat) (phdrs : List Phdr) (idx : Nat := 0)
         .error (.invalidFileMemSize idx)
       else if p.pAlign > 1 && (!isPowerOfTwo p.pAlign || p.pOffset % p.pAlign != p.pVaddr % p.pAlign) then
         .error (.badAlignment idx)
+      else if p.pOffset % PAGE_SIZE != p.pVaddr % PAGE_SIZE then
+        .error (.pageCongruenceMismatch idx)
       else if p.pOffset + p.pFilesz > fileLen then
         .error (.segmentOutOfBounds idx)
       else if p.isWX then

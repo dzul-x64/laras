@@ -31,15 +31,27 @@ SCRIPTS=(
 )
 
 echo "=== PRE-GATE A4 CORPUS & HOLDOUT INVENTORY ==="
+set +e
 python3 "$ROOT/tools/verify_corpus_inventory.py" --root "$ROOT"
+a4_rc=$?
+set -e
+echo "A4_PREGATE_CHILD_RC=$a4_rc"
+if [[ "$a4_rc" -ne 0 ]]; then
+  echo "AGGREGATE_ABORTED_AT=A4_PREGATE CHILD_RC=$a4_rc" >&2
+  exit "$a4_rc"
+fi
 
 FAILED=0
 for s in "${SCRIPTS[@]}"; do
   echo "=== REPLAY $s ==="
-  if "$ROOT/$s"; then
-    echo "STATUS $s: PASS"
+  set +e
+  "$ROOT/$s"
+  s_rc=$?
+  set -e
+  if [[ "$s_rc" -eq 0 ]]; then
+    echo "STATUS $s: PASS (rc=0)"
   else
-    echo "STATUS $s: FAIL"
+    echo "STATUS $s: FAIL (rc=$s_rc)"
     FAILED=$((FAILED + 1))
   fi
 done

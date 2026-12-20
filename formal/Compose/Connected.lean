@@ -323,10 +323,43 @@ structure ConnectedEvidence where
   entryAddr : Nat
   phdrs : List Phdr
 
-/-- Non-circular acceptance predicate over stage correspondence, emitted bytes,
-ELF64 validation, and distinct `ud2` vs `int3` trap encoding. -/
+/-- Canonical expected AST summary binding each `AdmittedProg` directly to its
+`CERT_VERSION 3` certificate (prevents cross-pairing valid cert Q with artifact P). -/
+def expectedAstSummary : AdmittedProg → List (String × List (String × String))
+  | .checkedAddU8 => [("checked_add_u8", [("add", "u8(p0,p1)")])]
+  | .branchSkipOverflow _ => [("branch_skip_overflow", [("add", "u8(p0,p1)")])]
+  | .boundedLoopSum => [("bounded_loop_sum", [("add", "i64(acc,i)")])]
+
+def branchSkipCert : PipelineCert :=
+  let sig : FnSigCert :=
+    { name := "branch_skip_overflow", paramCount := 3, paramWidths := [8, 8, 8], retWidth := 8, retSigned := false }
+  let ops : List OpCert :=
+    [{ blockId := 0, kind := "add", width := 8, flagCond := "carry", operandTag := "u8(p0,p1)" }]
+  { certVersion := 3, target := "baseline64", optMode := "none", sourceDigest := "digest_branch_skip"
+    astFns := [{ sig := sig, sourceDigest := "digest_branch_skip", ops := ops }]
+    sirFns := [{ sig := sig, sourceDigest := "digest_branch_skip", ops := ops }]
+    mirFns := [{ sig := sig, sourceDigest := "digest_branch_skip", ops := ops }]
+    allocFns := [{ name := "branch_skip_overflow", sourceDigest := "digest_branch_skip", paramCount := 3
+                   paramRegs := ["rdi", "rsi", "rdx"], spillSlots := 0, frameSize := 0, allowSpill := true }] }
+
+def loopSumCert : PipelineCert :=
+  let sig : FnSigCert :=
+    { name := "bounded_loop_sum", paramCount := 1, paramWidths := [64], retWidth := 64, retSigned := true }
+  let ops : List OpCert :=
+    [{ blockId := 0, kind := "add", width := 64, flagCond := "none", operandTag := "i64(acc,i)" }]
+  { certVersion := 3, target := "baseline64", optMode := "none", sourceDigest := "digest_loop_sum"
+    astFns := [{ sig := sig, sourceDigest := "digest_loop_sum", ops := ops }]
+    sirFns := [{ sig := sig, sourceDigest := "digest_loop_sum", ops := ops }]
+    mirFns := [{ sig := sig, sourceDigest := "digest_loop_sum", ops := ops }]
+    allocFns := [{ name := "bounded_loop_sum", sourceDigest := "digest_loop_sum", paramCount := 1
+                   paramRegs := ["rdi"], spillSlots := 0, frameSize := 0, allowSpill := true }] }
+
+/-- Non-circular acceptance predicate binding program `p` DIRECTLY to `ev.cert`,
+stage correspondence (`CERT_VERSION 3`), emitted bytes, ELF64 validation, and
+distinct `ud2` vs `int3` trap encoding. -/
 def checkActualChain (p : AdmittedProg) (ev : ConnectedEvidence) : Prop :=
   ev.cert.sourceDigest = ev.sourceDigest ∧
+  ev.cert.astFns.map (fun a => (a.sig.name, orderedCoreOps a.ops)) = expectedAstSummary p ∧
   checkPipelineCorr ev.cert = true ∧
   ev.textBytes = compileProg p ∧
   validateArtifact ev.eType ev.eMachine ev.elfBytes ev.entryAddr ev.phdrs ev.textBytes = .ok () ∧
@@ -601,7 +634,7 @@ theorem connected_semantic_preservation_checkedAddU8
         (initRegsFor .checkedAddU8 [x.val, y.val]) 10 =
       evalSource .checkedAddU8 [x.val, y.val]) := by
   rcases hprof with ⟨ht, he, hm⟩
-  rcases hchain with ⟨_, hcorr, htxt, hval, hud2⟩
+  rcases hchain with ⟨_, _, hcorr, htxt, hval, hud2⟩
   rw [he, hm, htxt] at hval
   rcases sliceEq_of_validateArtifact ev.elfBytes ev.entryAddr ev.phdrs (compileProg .checkedAddU8) hval
     with ⟨off, segEnd, hent, hslice⟩
@@ -641,8 +674,9 @@ theorem addU8_chain_accepted : checkActualChain .checkedAddU8 addU8Evidence := b
     simp [addU8Evidence, mkEvidence, compile_checkedAddU8_bytes, mkValidPhdr,
           validateArtifact, validatePhdrs, Phdr.isForbiddenSeg, Phdr.isLoad, Phdr.isWX,
           Phdr.isWrite, Phdr.isExec, isPowerOfTwo, checkPageOverlap,
-          entryFileOffsetAndEnd, sliceEq, PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_TLS, PF_X, PF_W]
-  exact ⟨rfl, correspondence_valid_witness, rfl, hval, Encode.ud2_ne_int3_bytes⟩
+          entryFileOffsetAndEnd, sliceEq, PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_TLS, PF_X, PF_W,
+          PAGE_SIZE]
+  exact ⟨rfl, rfl, correspondence_valid_witness, rfl, hval, Encode.ud2_ne_int3_bytes⟩
 
 /-- Witness 1: Normal run `checkedAddU8(120, 5)` executed from loaded ELF bytes = `.normalVal 125`. -/
 theorem witness_normal_120_5 :
@@ -673,7 +707,7 @@ When `cond = 1`, skips trap and returns `.normalVal 42`. When `cond = 0`, execut
 def branchSkipEvidence : ConnectedEvidence :=
   let t := compileProg (.branchSkipOverflow 42)
   { targetName := "baseline64", eType := 2, eMachine := 62,
-    sourceDigest := "digest_branch_skip", cert := validCert,
+    sourceDigest := "digest_branch_skip", cert := branchSkipCert,
     textBytes := t, elfBytes := t, entryAddr := 0x401000, phdrs := [mkValidPhdr t] }
 
 theorem branchSkip_bytes :
@@ -802,7 +836,7 @@ theorem witness_branch_skip_overflow_taken_trap :
 def loopSumEvidence : ConnectedEvidence :=
   let t := compileProg .boundedLoopSum
   { targetName := "baseline64", eType := 2, eMachine := 62,
-    sourceDigest := "digest_loop_sum", cert := validCert,
+    sourceDigest := "digest_loop_sum", cert := loopSumCert,
     textBytes := t, elfBytes := t, entryAddr := 0x401000, phdrs := [mkValidPhdr t] }
 
 theorem witness_bounded_loop_sum_10 :
@@ -827,6 +861,27 @@ theorem cross_paired_source_elf_rejected :
   have hd : "digest_add_u8" = "other_program_digest" := h.1
   exact (by decide : "digest_add_u8" ≠ "other_program_digest") hd
 
+/-- A1 (Reaudit 70de17e): Pairing a complete internally valid cert for Q (`branchSkipCert`)
+with program P (`.checkedAddU8`) and P's valid ELF MUST be rejected! -/
+theorem cross_paired_cert_Q_with_P_rejected :
+    ¬ checkActualChain .checkedAddU8
+      { addU8Evidence with sourceDigest := "digest_branch_skip", cert := branchSkipCert } := by
+  intro h
+  have hbind := h.2.1
+  exact (by decide :
+    branchSkipCert.astFns.map (fun a => (a.sig.name, orderedCoreOps a.ops)) ≠
+    expectedAstSummary .checkedAddU8) hbind
+
+/-- A1 (Reaudit 70de17e): Reversed cross-pairing (valid cert for `.checkedAddU8` with `.branchSkipOverflow 42`). -/
+theorem cross_paired_cert_P_with_Q_rejected :
+    ¬ checkActualChain (.branchSkipOverflow 42)
+      { branchSkipEvidence with sourceDigest := "digest_add_u8", cert := validCert } := by
+  intro h
+  have hbind := h.2.1
+  exact (by decide :
+    validCert.astFns.map (fun a => (a.sig.name, orderedCoreOps a.ops)) ≠
+    expectedAstSummary (.branchSkipOverflow 42)) hbind
+
 theorem wrong_target_rejected :
     ¬ profileSupported "riscv64Target" 2 62 := by
   intro h
@@ -839,7 +894,7 @@ theorem swapped_middle_stage_rejected :
         cert := { validCert with
                   mirFns := [{ sig := sampleAddSig, sourceDigest := "digest_add_u8", ops := sampleMulOps }] } } := by
   intro h
-  have hc := h.2.1
+  have hc := h.2.2.1
   rw [swapped_ir_rejected] at hc
   cases hc
 
@@ -854,10 +909,11 @@ theorem tampered_loaded_elf_rejected :
     ¬ checkActualChain .checkedAddU8
       { addU8Evidence with elfBytes := [0x00, 0xC8, 0x70, 0x01, 0xC3, 0x0F, 0x0B] } := by
   intro h
-  have hv := h.2.2.2.1
+  have hv := h.2.2.2.2.1
   simp [addU8Evidence, mkEvidence, compile_checkedAddU8_bytes, mkValidPhdr,
         validateArtifact, validatePhdrs, Phdr.isForbiddenSeg, Phdr.isLoad, Phdr.isWX,
         Phdr.isWrite, Phdr.isExec, isPowerOfTwo, checkPageOverlap,
-        entryFileOffsetAndEnd, sliceEq, PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_TLS, PF_X, PF_W] at hv
+        entryFileOffsetAndEnd, sliceEq, PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_TLS, PF_X, PF_W,
+        PAGE_SIZE] at hv
 
 end Compose.Connected
