@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 HOVA="$ROOT/compiler/target/release/hova"
 CORPUS="$ROOT/tests/m14_m21/helium_corpus/positive"
 TMP="$(mktemp -d)"
@@ -21,12 +21,41 @@ if [[ "$rep_ok" != *"opt_fold=theorem_available"* || "$rep_ok" == *"opt_fold_sou
 fi
 echo "PASS report_with_proof: $rep_ok"
 
+set +e
 rep_miss="$(HOVA_PROOF_DIR="$TMP/empty_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
-if [[ "$rep_miss" != *"opt_fold=missing_proof"* || "$rep_miss" != *"opt_copy=missing_proof"* ]]; then
-  echo "FAIL report did not detect stripped proof: $rep_miss"
+rc_miss=$?
+set -e
+if [[ "$rc_miss" -ne 4 || "$rep_miss" != *"opt_fold=missing_proof"* || "$rep_miss" != *"opt_copy=missing_proof"* ]]; then
+  echo "FAIL report did not detect stripped proof (rc=$rc_miss): $rep_miss"
   exit 1
 fi
-echo "PASS report_missing_proof: $rep_miss"
+echo "PASS report_missing_proof (rc=$rc_miss): $rep_miss"
+
+# A5 negative: empty file instead of real proof .olean
+mkdir -p "$TMP/zero_proofs/Opt"
+: > "$TMP/zero_proofs/Opt/Proofs.olean"
+: > "$TMP/zero_proofs/Opt/MirOpt.olean"
+set +e
+rep_zero="$(HOVA_PROOF_DIR="$TMP/zero_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
+rc_zero=$?
+set -e
+if [[ "$rc_zero" -ne 4 || "$rep_zero" != *"opt_fold=invalid_proof"* ]]; then
+  echo "FAIL report accepted empty proof file (rc=$rc_zero): $rep_zero"
+  exit 1
+fi
+echo "PASS report_empty_proof_rejected (rc=$rc_zero)"
+
+# A5 negative: directory instead of regular file
+mkdir -p "$TMP/dir_proofs/Opt/Proofs.olean" "$TMP/dir_proofs/Opt/MirOpt.olean"
+set +e
+rep_dir="$(HOVA_PROOF_DIR="$TMP/dir_proofs" "$HOVA" report "$CORPUS/01_arith_u8_checked.hova")"
+rc_dir=$?
+set -e
+if [[ "$rc_dir" -ne 4 || "$rep_dir" != *"opt_fold=invalid_proof"* ]]; then
+  echo "FAIL report accepted directory-as-proof (rc=$rc_dir): $rep_dir"
+  exit 1
+fi
+echo "PASS report_dir_proof_rejected (rc=$rc_dir)"
 
 echo "== [3/4] Real hova build --opt none vs --opt all (transformed vs refused trap) =="
 cat >"$TMP/copy_prog.hova" <<'EOF'
@@ -73,10 +102,42 @@ grep -q "opt_proof_status=missing_proof" "$TMP/r_noproof.txt"
 grep -q "opt_copy_status=missing_proof" "$TMP/r_noproof.txt"
 echo "PASS stripped_proof_reported_on_build"
 
-echo "== [4/4] Paired size check (unopt vs opt) & M12 regression =="
+echo "== [4/4] Lean opt_check translation validator + paired size check + M12 regression =="
+OPT_CHECK="$ROOT/formal/.lake/build/bin/opt_check"
+(cd "$ROOT/formal" && lake build opt_check >/dev/null)
+cat >"$TMP/opt_valid.cert" <<'EOF'
+MODE|all
+BEFORE|movi:0:8:120;movi:1:8:5;bin:add:2:0:1:8:false:false
+AFTER|movi:0:8:120;movi:1:8:5;movi:2:8:125
+EOF
+"$OPT_CHECK" "$TMP/opt_valid.cert" >/dev/null
+echo "PASS opt_check_valid_in_range_fold"
+
+cat >"$TMP/opt_flag_bad.cert" <<'EOF'
+MODE|fold
+BEFORE|movi:0:8:255;movi:1:8:1;bin:add:2:0:1:8:false:true
+AFTER|movi:0:8:255;movi:1:8:1;movi:2:8:0
+EOF
+if "$OPT_CHECK" "$TMP/opt_flag_bad.cert" >/dev/null 2>&1; then
+  echo "FAIL opt_check accepted unsafe flag-producing fold!"
+  exit 1
+fi
+echo "PASS opt_check_refused_flag_fold"
+
+cat >"$TMP/opt_ovf_bad.cert" <<'EOF'
+MODE|fold
+BEFORE|movi:0:8:200;movi:1:8:100;bin:add:2:0:1:8:false:false
+AFTER|movi:0:8:200;movi:1:8:100;movi:2:8:44
+EOF
+if "$OPT_CHECK" "$TMP/opt_ovf_bad.cert" >/dev/null 2>&1; then
+  echo "FAIL opt_check accepted overflowing fold!"
+  exit 1
+fi
+echo "PASS opt_check_refused_overflow_fold"
+
 sz_none="$(wc -c < "$TMP/b_none")"
 sz_all="$(wc -c < "$TMP/b_all")"
 echo "BENCH copy_prog exe_bytes: opt_none=$sz_none opt_all=$sz_all"
-"$ROOT/tools/replay_m12.sh" >/dev/null 2>&1 || true
+"$ROOT/tools/replay_m12.sh"
 
-echo "M19 replay OK (real_opt_passes=OK honest_report=OK stripped_proof_detected=OK)"
+echo "M19 replay OK (real_opt_passes=OK honest_report=OK stripped_proof_detected=OK opt_check=OK)"

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 HOVA="$ROOT/compiler/target/release/hova"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -16,19 +16,24 @@ if grep -rnE '\b(sorry|admit|axiom|partial|unsafe|native_decide)\b' "$ROOT/forma
 fi
 cat >"$TMP/axioms_m17.lean" <<'EOF'
 import Link.Proofs
+#print axioms Link.wx_always_rejected
 #print axioms Link.wx_in_list_rejected
 #print axioms Link.text_crossing_segment_end_rejected
 #print axioms Link.ambiguous_exec_mapping_rejected
 #print axioms Link.dynamic_segment_rejected
+#print axioms Link.wx_page_alias_rejected
+#print axioms Link.extra_exec_segment_rejected
+#print axioms Link.invalid_file_mem_size_rejected
+#print axioms Link.bad_alignment_rejected
 EOF
 (cd "$ROOT/formal" && lake env lean "$TMP/axioms_m17.lean")
 
-echo "== [2/3] Rust hova-link tests (8 tamper controls incl. F04) =="
+echo "== [2/3] Rust hova-link tests (12 synthetic A6 controls) =="
 (cd "$ROOT/compiler" && cargo test -p hova-link --locked --offline --quiet && cargo build --release --locked --offline >/dev/null)
-echo "rust_link_tamper_tests=OK (8 controls)"
+echo "rust_link_tamper_tests=OK (12 controls)"
 
 echo "== [3/3] Replay M07 real linked ELF64 check =="
 "$ROOT/tools/replay_m07.sh" >/dev/null
 echo "PASS m07_real_elf_verified"
 
-echo "M17 replay OK (elf64_exec_f04_closed=OK tampers_rejected=8)"
+echo "M17 replay OK (elf64_exec_a6_closed=OK tampers_rejected=12)"

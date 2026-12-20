@@ -60,12 +60,14 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             orig,
         } => {
             let w = RegWidth::of_scalar(*ty);
+            let signed = is_signed(*ty);
             match op_name.as_str() {
                 "add" => out.push(MirInstr::Add {
                     dst: *dst,
                     lhs: *lhs,
                     rhs: *rhs,
                     w,
+                    is_signed: signed,
                     must_consume_flags: false,
                     orig: *orig,
                 }),
@@ -74,6 +76,7 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
                     lhs: *lhs,
                     rhs: *rhs,
                     w,
+                    is_signed: signed,
                     must_consume_flags: false,
                     orig: *orig,
                 }),
@@ -82,7 +85,7 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
                     lhs: *lhs,
                     rhs: *rhs,
                     w,
-                    is_signed: is_signed(*ty),
+                    is_signed: signed,
                     must_consume_flags: false,
                     orig: *orig,
                 }),
@@ -165,6 +168,7 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
                     lhs: *lhs,
                     rhs: *rhs,
                     w,
+                    is_signed: signed,
                     must_consume_flags: true,
                     orig: *orig,
                 }),
@@ -173,6 +177,7 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
                     lhs: *lhs,
                     rhs: *rhs,
                     w,
+                    is_signed: signed,
                     must_consume_flags: true,
                     orig: *orig,
                 }),

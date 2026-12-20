@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 HOVA="$ROOT/compiler/target/release/hova"
 SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
 TMP="$(mktemp -d)"

@@ -92,4 +92,33 @@ mod tests {
         let bytes = encode_seq(&seq).unwrap();
         assert_eq!(decode_seq(&bytes), Some(seq.to_vec()));
     }
+
+    #[test]
+    fn a3_width_signedness_instrs_roundtrip() {
+        let seq = [
+            X64Instr::Movsx64Al,
+            X64Instr::Movzx64Ax,
+            X64Instr::Movsx64Ax,
+            X64Instr::Mov32Eax,
+            X64Instr::Movsxd64Eax,
+            X64Instr::Add16AxCx,
+            X64Instr::Sub16AxCx,
+            X64Instr::Add32EaxEcx,
+            X64Instr::Sub32EaxEcx,
+            X64Instr::Mul8Cl,
+            X64Instr::Imul8Cl,
+            X64Instr::Mul16Cx,
+            X64Instr::Imul16Cx,
+            X64Instr::Mul32Ecx,
+            X64Instr::Imul32Ecx,
+            X64Instr::Mul64Rcx,
+            X64Instr::Imul64Rcx,
+        ];
+        for ins in seq {
+            let bytes = encode_one(ins).unwrap();
+            assert_eq!(decode_one(&bytes), Some((ins, &[][..])), "roundtrip failed for {:?}", ins);
+        }
+        let all = encode_seq(&seq).unwrap();
+        assert_eq!(decode_seq(&all), Some(seq.to_vec()));
+    }
 }

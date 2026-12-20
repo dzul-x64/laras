@@ -147,6 +147,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
                             lhs: 0,
                             rhs: 1,
                             w: RegWidth::W8,
+                            is_signed: false,
                             must_consume_flags: true,
                             orig: 1,
                         },
@@ -155,6 +156,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
                             lhs: 0,
                             rhs: 1,
                             w: RegWidth::W8,
+                            is_signed: false,
                             must_consume_flags: false,
                             orig: 2,
                         },
@@ -178,5 +180,50 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             ],
         };
         assert_eq!(validate_mir_fn(BASELINE64, &clobber), Err(MirValError::FlagClobber(0)));
+    }
+
+    #[test]
+    fn a3_exhaustive_u8_and_i8_all_65536_pairs() {
+        use crate::isa::{eval_add_flags, eval_imul_flags, eval_sub_flags, wrap_s};
+        // Exhaustive u8 (65,536 pairs each): checked add, sub, mul, wrapping add.
+        for a in 0u16..=255 {
+            for b in 0u16..=255 {
+                let (add_r, add_fl) = eval_add_flags(RegWidth::W8, a as i128, b as i128);
+                let math_add = (a as i128) + (b as i128);
+                assert_eq!(add_r, math_add.rem_euclid(256));
+                assert_eq!(add_fl.cf, math_add > 255);
+
+                let (sub_r, sub_fl) = eval_sub_flags(RegWidth::W8, a as i128, b as i128);
+                let math_sub = (a as i128) - (b as i128);
+                assert_eq!(sub_r, math_sub.rem_euclid(256));
+                assert_eq!(sub_fl.cf, math_sub < 0);
+
+                let (mul_r, mul_fl) = eval_imul_flags(RegWidth::W8, a as i128, b as i128, false);
+                let math_mul = (a as i128) * (b as i128);
+                assert_eq!(mul_r, math_mul.rem_euclid(256));
+                assert_eq!(mul_fl.cf, math_mul > 255);
+                assert_eq!(mul_fl.of, math_mul > 255);
+            }
+        }
+        // Exhaustive i8 (65,536 pairs each): checked add, sub, mul.
+        for a in -128i16..=127 {
+            for b in -128i16..=127 {
+                let (add_r, add_fl) = eval_add_flags(RegWidth::W8, a as i128, b as i128);
+                let math_add = (a as i128) + (b as i128);
+                assert_eq!(wrap_s(RegWidth::W8, add_r), wrap_s(RegWidth::W8, math_add));
+                assert_eq!(add_fl.of, !(-128..=127).contains(&math_add));
+
+                let (sub_r, sub_fl) = eval_sub_flags(RegWidth::W8, a as i128, b as i128);
+                let math_sub = (a as i128) - (b as i128);
+                assert_eq!(wrap_s(RegWidth::W8, sub_r), wrap_s(RegWidth::W8, math_sub));
+                assert_eq!(sub_fl.of, !(-128..=127).contains(&math_sub));
+
+                let (mul_r, mul_fl) = eval_imul_flags(RegWidth::W8, a as i128, b as i128, true);
+                let math_mul = (a as i128) * (b as i128);
+                assert_eq!(wrap_s(RegWidth::W8, mul_r), wrap_s(RegWidth::W8, math_mul));
+                assert_eq!(mul_fl.of, !(-128..=127).contains(&math_mul));
+                assert_eq!(mul_fl.cf, !(-128..=127).contains(&math_mul));
+            }
+        }
     }
 }

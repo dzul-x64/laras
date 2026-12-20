@@ -202,8 +202,8 @@ fn emit_mir_fn(
     let fn_label = format!("fn_{}", f.name);
     let epilogue_label = format!("fn_{}_epilogue", f.name);
 
-    // Reserve two extra stack slots for scratch saving rax/rcx around 8-bit flag ops.
-    let total_slots = alloc.spill_slots + 2;
+    // Reserve three extra stack slots for saving rax/rcx/rdx around width/flag ops.
+    let total_slots = alloc.spill_slots + 3;
     let frame_bytes = {
         let raw = total_slots * 8;
         let rem = raw % 16;
@@ -215,6 +215,7 @@ fn emit_mir_fn(
     };
     let save_rax_disp = -(((alloc.spill_slots + 1) * 8) as i64);
     let save_rcx_disp = -(((alloc.spill_slots + 2) * 8) as i64);
+    let save_rdx_disp = -(((alloc.spill_slots + 3) * 8) as i64);
 
     items.push(Item::Label(fn_label));
     // Standard SysV prologue
@@ -224,15 +225,33 @@ fn emit_mir_fn(
         items.push(Item::Instr(X64Instr::SubRspImm32(frame_bytes as i64)));
     }
 
-    // Move incoming SysV parameters into their allocated locations (if not already there).
+    // Move incoming SysV parameters into their allocated locations and normalize
+    // narrow widths according to explicit signedness.
     if f.params.len() > SYSV_PARAM_REGS.len() {
         return Err(CodegenError::TooManyArgs(f.params.len()));
     }
-    for (idx, (v, _w, _signed)) in f.params.iter().enumerate() {
+    for (idx, (v, w, signed)) in f.params.iter().enumerate() {
         let abi_reg = SYSV_PARAM_REGS[idx];
         let loc = lookup_loc(&alloc.assignments, *v).ok_or(CodegenError::MissingVReg(*v))?;
-        if loc != Loc::Phys(abi_reg) {
-            emit_store_loc(items, loc, phys_reg_num(abi_reg));
+        let abi_hw = phys_reg_num(abi_reg);
+        if *w != RegWidth::W64 {
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: abi_hw }));
+            emit_extend_rax(items, *w, *signed);
+            items.push(Item::Instr(X64Instr::Mov64RR {
+                dst: SCRATCH_A,
+                src: 0,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_loc(items, loc, SCRATCH_A);
+        } else if loc != Loc::Phys(abi_reg) {
+            emit_store_loc(items, loc, abi_hw);
         }
     }
 
@@ -256,6 +275,7 @@ fn emit_mir_fn(
                 &alloc.assignments,
                 save_rax_disp,
                 save_rcx_disp,
+                save_rdx_disp,
             )?;
         }
         emit_mir_term(
@@ -277,12 +297,25 @@ fn emit_mir_fn(
     Ok(())
 }
 
+fn emit_extend_rax(items: &mut Vec<Item>, w: RegWidth, is_signed: bool) {
+    match (w, is_signed) {
+        (RegWidth::W8, false) => items.push(Item::Instr(X64Instr::Movzx64Al)),
+        (RegWidth::W8, true) => items.push(Item::Instr(X64Instr::Movsx64Al)),
+        (RegWidth::W16, false) => items.push(Item::Instr(X64Instr::Movzx64Ax)),
+        (RegWidth::W16, true) => items.push(Item::Instr(X64Instr::Movsx64Ax)),
+        (RegWidth::W32, false) => items.push(Item::Instr(X64Instr::Mov32Eax)),
+        (RegWidth::W32, true) => items.push(Item::Instr(X64Instr::Movsxd64Eax)),
+        (RegWidth::W64, _) => {}
+    }
+}
+
 fn emit_mir_instr(
     items: &mut Vec<Item>,
     ins: &MirInstr,
     assigns: &[(VReg, Loc)],
     save_rax_disp: i64,
     save_rcx_disp: i64,
+    save_rdx_disp: i64,
 ) -> Result<(), CodegenError> {
     match ins {
         MirInstr::MovImm { dst, val, .. } => {
@@ -293,35 +326,15 @@ fn emit_mir_instr(
             emit_load_vreg(items, assigns, *src, SCRATCH_A)?;
             emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
         }
-        MirInstr::Add { dst, lhs, rhs, w, .. } => {
-            if *w == RegWidth::W8 {
-                // Save rax/rcx, use real hardware 8-bit add al, cl to produce exact CF/OF/ZF/SF.
-                // Note: mov / load / store do NOT modify RFLAGS.
-                items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
-                    src: 0,
-                    disp: save_rax_disp,
-                }));
-                items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
-                    src: 1,
-                    disp: save_rcx_disp,
-                }));
-                emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
-                emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
-                items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
-                items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
-                items.push(Item::Instr(X64Instr::Add8RR { dst: 0, src: 1 }));
-                items.push(Item::Instr(X64Instr::Movzx64Al));
-                items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
-                items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
-                    dst: 1,
-                    disp: save_rcx_disp,
-                }));
-                items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
-                    dst: 0,
-                    disp: save_rax_disp,
-                }));
-                emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
-            } else {
+        MirInstr::Add {
+            dst,
+            lhs,
+            rhs,
+            w,
+            is_signed,
+            ..
+        } => {
+            if *w == RegWidth::W64 {
                 emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
                 emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
                 items.push(Item::Instr(X64Instr::Add64RR {
@@ -329,10 +342,9 @@ fn emit_mir_instr(
                     src: SCRATCH_B,
                 }));
                 emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
-            }
-        }
-        MirInstr::Sub { dst, lhs, rhs, w, .. } => {
-            if *w == RegWidth::W8 {
+            } else {
+                // Save rax/rcx, execute exact-width add on rax/rcx, zero/sign-extend
+                // without modifying RFLAGS (movzx/movsx/mov/load/store preserve RFLAGS).
                 items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
                     src: 0,
                     disp: save_rax_disp,
@@ -345,8 +357,14 @@ fn emit_mir_instr(
                 emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
                 items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
                 items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
-                items.push(Item::Instr(X64Instr::Sub8RR { dst: 0, src: 1 }));
-                items.push(Item::Instr(X64Instr::Movzx64Al));
+                let op = match *w {
+                    RegWidth::W8 => X64Instr::Add8RR { dst: 0, src: 1 },
+                    RegWidth::W16 => X64Instr::Add16AxCx,
+                    RegWidth::W32 => X64Instr::Add32EaxEcx,
+                    RegWidth::W64 => unreachable!(),
+                };
+                items.push(Item::Instr(op));
+                emit_extend_rax(items, *w, *is_signed);
                 items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
                 items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
                     dst: 1,
@@ -357,7 +375,17 @@ fn emit_mir_instr(
                     disp: save_rax_disp,
                 }));
                 emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
-            } else {
+            }
+        }
+        MirInstr::Sub {
+            dst,
+            lhs,
+            rhs,
+            w,
+            is_signed,
+            ..
+        } => {
+            if *w == RegWidth::W64 {
                 emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
                 emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
                 items.push(Item::Instr(X64Instr::Sub64RR {
@@ -365,14 +393,91 @@ fn emit_mir_instr(
                     src: SCRATCH_B,
                 }));
                 emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+            } else {
+                items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                    src: 0,
+                    disp: save_rax_disp,
+                }));
+                items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                    src: 1,
+                    disp: save_rcx_disp,
+                }));
+                emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
+                emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
+                items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
+                items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
+                let op = match *w {
+                    RegWidth::W8 => X64Instr::Sub8RR { dst: 0, src: 1 },
+                    RegWidth::W16 => X64Instr::Sub16AxCx,
+                    RegWidth::W32 => X64Instr::Sub32EaxEcx,
+                    RegWidth::W64 => unreachable!(),
+                };
+                items.push(Item::Instr(op));
+                emit_extend_rax(items, *w, *is_signed);
+                items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+                items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                    dst: 1,
+                    disp: save_rcx_disp,
+                }));
+                items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                    dst: 0,
+                    disp: save_rax_disp,
+                }));
+                emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
             }
         }
-        MirInstr::Imul { dst, lhs, rhs, .. } => {
+        MirInstr::Imul {
+            dst,
+            lhs,
+            rhs,
+            w,
+            is_signed,
+            ..
+        } => {
+            // Use exact-width one-operand MUL (unsigned, checks high part != 0) or
+            // IMUL (signed, checks result != sign-extension of low part).
+            // Save/restore rax, rcx, rdx via stack so implicit clobbers cannot corrupt
+            // live registers and RFLAGS (CF/OF) is preserved until Jcc/Setcc.
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 1,
+                disp: save_rcx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 2,
+                disp: save_rdx_disp,
+            }));
             emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
             emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
-            items.push(Item::Instr(X64Instr::Imul64RR {
-                dst: SCRATCH_A,
-                src: SCRATCH_B,
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
+            let op = match (*w, *is_signed) {
+                (RegWidth::W8, false) => X64Instr::Mul8Cl,
+                (RegWidth::W8, true) => X64Instr::Imul8Cl,
+                (RegWidth::W16, false) => X64Instr::Mul16Cx,
+                (RegWidth::W16, true) => X64Instr::Imul16Cx,
+                (RegWidth::W32, false) => X64Instr::Mul32Ecx,
+                (RegWidth::W32, true) => X64Instr::Imul32Ecx,
+                (RegWidth::W64, false) => X64Instr::Mul64Rcx,
+                (RegWidth::W64, true) => X64Instr::Imul64Rcx,
+            };
+            items.push(Item::Instr(op));
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 2,
+                disp: save_rdx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 1,
+                disp: save_rcx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
             }));
             emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
         }
@@ -466,7 +571,7 @@ fn emit_mir_term(
 fn emit_start_stub(
     items: &mut Vec<Item>,
     entry_fn: &MirFn,
-    cli_args: &[i64],
+    cli_args: &[i128],
     print_result: bool,
 ) -> Result<(), CodegenError> {
     if cli_args.len() > SYSV_PARAM_REGS.len() {
@@ -476,7 +581,7 @@ fn emit_start_stub(
     // Align stack to 16 bytes for SysV entry.
     for (idx, &val) in cli_args.iter().enumerate() {
         let reg_hw = phys_reg_num(SYSV_PARAM_REGS[idx]);
-        emit_load_imm(items, reg_hw, val as i128);
+        emit_load_imm(items, reg_hw, val);
     }
     items.push(Item::Call(format!("fn_{}", entry_fn.name)));
 
@@ -657,7 +762,7 @@ pub fn compile_to_text(
     target: &TargetProfile,
     fns: &[(&MirFn, &ValidatedAlloc)],
     entry_name: &str,
-    cli_args: &[i64],
+    cli_args: &[i128],
     print_result: bool,
 ) -> Result<CompiledCode, CodegenError> {
     if !target.authorized {

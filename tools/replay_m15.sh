@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 HOVA="$ROOT/compiler/target/release/hova"
 CORR_CHECK="$ROOT/formal/.lake/build/bin/corr_check"
 CORPUS="$ROOT/tests/m14_m21/helium_corpus/positive"
@@ -45,37 +45,25 @@ for f in \
   "$CORR_CHECK" "$cert"
 done
 
-echo "== [4/4] Negative controls (swapped IR, altered branch cond, altered typed width, wrong ABI reg) =="
+echo "== [4/4] Negative controls (cmp -s guarded: swapped IR, altered cond, altered width, wrong ABI, stale target, old version) =="
 BASE="$TMP/01_arith_u8_checked.hova.cert"
-# 1. Swapped IR (add -> mul in MIR line)
-sed 's/^MIR|\(.*\):add:\(.*\)$/MIR|\1:mul:\2/' "$BASE" >"$TMP/neg_swap.cert"
-if "$CORR_CHECK" "$TMP/neg_swap.cert" >/dev/null 2>&1; then
-  echo "FAIL swapped IR accepted"; exit 1
-fi
-echo "PASS neg_swapped_ir_rejected"
+mutate_reject() {
+  local label="$1" expr="$2"
+  local out="$TMP/${label}.cert"
+  sed "$expr" "$BASE" >"$out"
+  if cmp -s "$BASE" "$out"; then
+    echo "FAIL mutation '$label' was a no-op"; exit 1
+  fi
+  if "$CORR_CHECK" "$out" >/dev/null 2>&1; then
+    echo "FAIL mutation '$label' accepted by corr_check"; exit 1
+  fi
+  echo "PASS neg_${label}_rejected"
+}
+mutate_reject "swapped_ir" '/^MIR|/s/0:add:8:none;/0:mul:8:none;/'
+mutate_reject "altered_cond" '/^MIR|/s/:carry;/:overflow;/'
+mutate_reject "altered_width" '/^SIR|/s/|8,8|/|64,8|/'
+mutate_reject "wrong_abi_reg" '/^ALLOC|/s/|rdi,rsi|/|rax,rsi|/'
+mutate_reject "stale_target" 's/^TARGET|baseline64$/TARGET|riscv64Target/'
+mutate_reject "old_version" 's/^CERT_VERSION|2$/CERT_VERSION|1/'
 
-# 2. Altered branch/flag condition (carry -> overflow in MIR line)
-sed 's/^\(MIR|.*\):carry;/\1:overflow;/' "$BASE" >"$TMP/neg_cond.cert"
-if cmp -s "$BASE" "$TMP/neg_cond.cert"; then
-  echo "FAIL neg_cond mutation did not modify cert"; exit 1
-fi
-if "$CORR_CHECK" "$TMP/neg_cond.cert" >/dev/null 2>&1; then
-  echo "FAIL altered condition accepted"; exit 1
-fi
-echo "PASS neg_altered_cond_rejected"
-
-# 3. Altered typed operand width (8 -> 64 in SIR line)
-sed 's/^SIR|\(.*\)|8,8|/SIR|\1|64,8|/' "$BASE" >"$TMP/neg_width.cert"
-if "$CORR_CHECK" "$TMP/neg_width.cert" >/dev/null 2>&1; then
-  echo "FAIL altered typed width accepted"; exit 1
-fi
-echo "PASS neg_altered_width_rejected"
-
-# 4. Wrong ABI parameter register (rdi,rsi -> rax,rsi in ALLOC line)
-sed 's/|rdi,rsi|/|rax,rsi|/' "$BASE" >"$TMP/neg_abi.cert"
-if "$CORR_CHECK" "$TMP/neg_abi.cert" >/dev/null 2>&1; then
-  echo "FAIL wrong ABI reg accepted"; exit 1
-fi
-echo "PASS neg_wrong_abi_reg_rejected"
-
-echo "M15 replay OK (host_correspondence=OK live_certs=4 neg_controls=4)"
+echo "M15 replay OK (host_correspondence_v2=OK live_certs=4 neg_controls=6)"

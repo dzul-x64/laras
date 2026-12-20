@@ -11,10 +11,14 @@ inductive X64Instr where
   | int3
   | add8RR (dst src : Fin 4)
   | add64RR (dst src : Fin 16)
+  | sub64RR (dst src : Fin 16)
+  | cmp64RR (lhs rhs : Fin 16)
   | mov64Imm32 (dst : Fin 16) (imm : Int)
   | jmpRel8 (disp : Int)
   | jcRel8 (disp : Int)
   | joRel8 (disp : Int)
+  | jzRel8 (disp : Int)
+  | jleRel8 (disp : Int)
   | jmpRel32 (disp : Int)
   | jeRel32 (disp : Int)
   | movAlImm8 (imm : UInt8)
@@ -68,6 +72,8 @@ def encodeOne (ins : X64Instr) : Except EncodeError (List UInt8) :=
   | .int3 => .ok [0xCC]
   | .add8RR dst src => .ok [0x00, modrmRegReg src.val dst.val]
   | .add64RR dst src => .ok [rexW src.val dst.val, 0x01, modrmRegReg src.val dst.val]
+  | .sub64RR dst src => .ok [rexW src.val dst.val, 0x29, modrmRegReg src.val dst.val]
+  | .cmp64RR lhs rhs => .ok [rexW rhs.val lhs.val, 0x39, modrmRegReg rhs.val lhs.val]
   | .mov64Imm32 dst imm =>
     if isInt32 imm then
       .ok ([rexW 0 dst.val, 0xC7, modrmRegReg 0 dst.val] ++ encodeInt32LE imm)
@@ -80,6 +86,12 @@ def encodeOne (ins : X64Instr) : Except EncodeError (List UInt8) :=
     else .error (.rel8OutOfRange disp)
   | .joRel8 disp =>
     if isInt8 disp then .ok [0x70, encodeInt8 disp]
+    else .error (.rel8OutOfRange disp)
+  | .jzRel8 disp =>
+    if isInt8 disp then .ok [0x74, encodeInt8 disp]
+    else .error (.rel8OutOfRange disp)
+  | .jleRel8 disp =>
+    if isInt8 disp then .ok [0x7E, encodeInt8 disp]
     else .error (.rel8OutOfRange disp)
   | .jmpRel32 disp =>
     if isInt32 disp then .ok (0xE9 :: encodeInt32LE disp)
@@ -117,6 +129,8 @@ def decodeOne (bytes : List UInt8) : Option (X64Instr × List UInt8) :=
   | 0xEB :: d :: rest => some (.jmpRel8 (decodeInt8 d), rest)
   | 0x72 :: d :: rest => some (.jcRel8 (decodeInt8 d), rest)
   | 0x70 :: d :: rest => some (.joRel8 (decodeInt8 d), rest)
+  | 0x74 :: d :: rest => some (.jzRel8 (decodeInt8 d), rest)
+  | 0x7E :: d :: rest => some (.jleRel8 (decodeInt8 d), rest)
   | 0xE9 :: b0 :: b1 :: b2 :: b3 :: rest =>
     some (.jmpRel32 (decodeInt32LE b0 b1 b2 b3), rest)
   | 0x0F :: 0x84 :: b0 :: b1 :: b2 :: b3 :: rest =>
@@ -132,6 +146,34 @@ def decodeOne (bytes : List UInt8) : Option (X64Instr × List UInt8) :=
       if h1 : rm < 16 then
         if h2 : reg < 16 then
           some (.add64RR ⟨rm, h1⟩ ⟨reg, h2⟩, rest)
+        else none
+      else none
+    else none
+  | rex :: 0x29 :: modrm :: rest =>
+    let rv := rex.toNat
+    let m := modrm.toNat
+    if rv ≥ 0x48 && rv ≤ 0x4D && rv != 0x4A && rv != 0x4B && m ≥ 0xC0 then
+      let rBit := if (rv &&& 4) != 0 then 8 else 0
+      let bBit := if (rv &&& 1) != 0 then 8 else 0
+      let reg := rBit + (m - 0xC0) / 8
+      let rm := bBit + (m - 0xC0) % 8
+      if h1 : rm < 16 then
+        if h2 : reg < 16 then
+          some (.sub64RR ⟨rm, h1⟩ ⟨reg, h2⟩, rest)
+        else none
+      else none
+    else none
+  | rex :: 0x39 :: modrm :: rest =>
+    let rv := rex.toNat
+    let m := modrm.toNat
+    if rv ≥ 0x48 && rv ≤ 0x4D && rv != 0x4A && rv != 0x4B && m ≥ 0xC0 then
+      let rBit := if (rv &&& 4) != 0 then 8 else 0
+      let bBit := if (rv &&& 1) != 0 then 8 else 0
+      let reg := rBit + (m - 0xC0) / 8
+      let rm := bBit + (m - 0xC0) % 8
+      if h1 : rm < 16 then
+        if h2 : reg < 16 then
+          some (.cmp64RR ⟨rm, h1⟩ ⟨reg, h2⟩, rest)
         else none
       else none
     else none

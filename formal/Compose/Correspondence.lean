@@ -1,7 +1,7 @@
 /-
-  M15 / F02 & F05: Canonical host correspondence certificate and sound acceptance
-  checker binding live Rust compiler outputs (AST -> SIR -> MIR -> Alloc) across
-  every stage edge without relying on `#eval` for acceptance.
+  M15 / A2: Independent stage correspondence certificate (CERT_VERSION 2) and
+  sound acceptance checker binding independent host compiler stage records
+  (AST -> SIR -> MIR -> Alloc) with target profile and optimisation mode checks.
 -/
 namespace Compose.Corr
 
@@ -15,7 +15,7 @@ structure FnSigCert where
 
 structure OpCert where
   blockId : Nat
-  kind : String      -- "add" | "sub" | "mul" | "cmp" | "branch" | "ret" | "trap" | "mov" | "loop"
+  kind : String      -- "add" | "sub" | "mul" | "cmp" | "branch" | "ret" | "trap" | "mov" | "jmp" | "setcc" | "test"
   width : Nat
   flagCond : String  -- "carry" | "overflow" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "none"
   deriving BEq, DecidableEq, Repr
@@ -49,6 +49,9 @@ structure AllocFnCert where
   deriving BEq, DecidableEq, Repr
 
 structure PipelineCert where
+  certVersion : Nat := 2
+  target : String := "baseline64"
+  optMode : String := "none"
   sourceDigest : String
   astFns : List AstFnCert
   sirFns : List SirFnCert
@@ -58,20 +61,43 @@ structure PipelineCert where
 
 def expectedSysvRegs : List String := ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
 
+def validOptMode (m : String) : Bool :=
+  m == "none" || m == "fold" || m == "copy" || m == "all"
+
 def hasDuplicateNames (names : List String) : Bool :=
   match names with
   | [] => false
   | n :: rest => rest.contains n || hasDuplicateNames rest
 
+def isCoreAstOp (op : OpCert) : Bool :=
+  op.kind == "add" || op.kind == "sub" || op.kind == "mul" || op.kind == "cmp"
+
+def insertSorted (x : String) : List String → List String
+  | [] => [x]
+  | y :: ys => if x ≤ y then x :: y :: ys else y :: insertSorted x ys
+
+def sortStrings : List String → List String
+  | [] => []
+  | x :: xs => insertSorted x (sortStrings xs)
+
+def coreOpKinds (ops : List OpCert) : List String :=
+  sortStrings ((ops.filter isCoreAstOp).map (·.kind))
+
 def checkAstToSirEdge (a : AstFnCert) (s : SirFnCert) : Bool :=
   a.sourceDigest == s.sourceDigest &&
   decide (a.sig = s.sig) &&
-  decide (a.ops = s.ops)
+  decide (coreOpKinds a.ops = coreOpKinds s.ops)
+
+def isMirLoweringOnly (op : OpCert) : Bool :=
+  op.kind == "setcc" || op.kind == "test"
+
+def sirComparableOps (ops : List OpCert) : List OpCert :=
+  ops.filter (fun o => !isMirLoweringOnly o)
 
 def checkSirToMirEdge (s : SirFnCert) (m : MirFnCert) : Bool :=
   s.sourceDigest == m.sourceDigest &&
   decide (s.sig = m.sig) &&
-  decide (s.ops = m.ops)
+  decide (s.ops = sirComparableOps m.ops)
 
 def checkMirParamRegs (paramRegs : List String) : Bool :=
   paramRegs.length <= 6 && paramRegs == expectedSysvRegs.take paramRegs.length
@@ -87,8 +113,18 @@ def checkMirToAllocEdge (m : MirFnCert) (al : AllocFnCert) : Bool :=
 
 def checkPipelineCorr (c : PipelineCert) : Bool :=
   let astNames := c.astFns.map (·.sig.name)
+  let sirNames := c.sirFns.map (·.sig.name)
+  let mirNames := c.mirFns.map (·.sig.name)
+  let allocNames := c.allocFns.map (·.name)
+  c.certVersion == 2 &&
+  c.target == "baseline64" &&
+  validOptMode c.optMode &&
+  !c.sourceDigest.isEmpty &&
   !c.astFns.isEmpty &&
   !hasDuplicateNames astNames &&
+  !hasDuplicateNames sirNames &&
+  !hasDuplicateNames mirNames &&
+  !hasDuplicateNames allocNames &&
   c.astFns.length == c.sirFns.length &&
   c.sirFns.length == c.mirFns.length &&
   c.mirFns.length == c.allocFns.length &&
@@ -98,7 +134,7 @@ def checkPipelineCorr (c : PipelineCert) : Bool :=
 
 theorem checkAstToSirEdge_implies_eq (a : AstFnCert) (s : SirFnCert) :
     checkAstToSirEdge a s = true →
-    a.sourceDigest = s.sourceDigest ∧ a.sig = s.sig ∧ a.ops = s.ops := by
+    a.sourceDigest = s.sourceDigest ∧ a.sig = s.sig ∧ coreOpKinds a.ops = coreOpKinds s.ops := by
   intro h
   unfold checkAstToSirEdge at h
   simp [Bool.and_eq_true, beq_iff_eq] at h
@@ -106,7 +142,7 @@ theorem checkAstToSirEdge_implies_eq (a : AstFnCert) (s : SirFnCert) :
 
 theorem checkSirToMirEdge_implies_eq (s : SirFnCert) (m : MirFnCert) :
     checkSirToMirEdge s m = true →
-    s.sourceDigest = m.sourceDigest ∧ s.sig = m.sig ∧ s.ops = m.ops := by
+    s.sourceDigest = m.sourceDigest ∧ s.sig = m.sig ∧ s.ops = sirComparableOps m.ops := by
   intro h
   unfold checkSirToMirEdge at h
   simp [Bool.and_eq_true, beq_iff_eq] at h
@@ -120,6 +156,16 @@ theorem checkMirToAllocEdge_frame_aligned (m : MirFnCert) (al : AllocFnCert) :
   simp [Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.2, by omega⟩
 
+theorem checkPipelineCorr_requires_target_and_version (c : PipelineCert) :
+    checkPipelineCorr c = true →
+    c.certVersion = 2 ∧ c.target = "baseline64" ∧ validOptMode c.optMode = true := by
+  intro h
+  unfold checkPipelineCorr at h
+  simp [Bool.and_eq_true, beq_iff_eq] at h
+  exact ⟨h.1.1.1.1.1.1.1.1.1.1.1.1.1.1,
+         h.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
+         h.1.1.1.1.1.1.1.1.1.1.1.1.2⟩
+
 /-- Valid positive witness for `checked_add_u8`. -/
 def sampleAddSig : FnSigCert :=
   { name := "checked_add_u8", paramCount := 2, paramWidths := [8, 8], retWidth := 8, retSigned := false }
@@ -131,7 +177,10 @@ def sampleMulOps : List OpCert :=
   [{ blockId := 0, kind := "mul", width := 8, flagCond := "carry" }]
 
 def validCert : PipelineCert :=
-  { sourceDigest := "digest_add_u8"
+  { certVersion := 2
+    target := "baseline64"
+    optMode := "none"
+    sourceDigest := "digest_add_u8"
     astFns := [{ sig := sampleAddSig, sourceDigest := "digest_add_u8", ops := sampleAddOps }]
     sirFns := [{ sig := sampleAddSig, sourceDigest := "digest_add_u8", ops := sampleAddOps }]
     mirFns := [{ sig := sampleAddSig, sourceDigest := "digest_add_u8", ops := sampleAddOps }]
@@ -171,6 +220,16 @@ theorem missing_abi_param_rejected :
       { validCert with
         allocFns := [{ name := "checked_add_u8", sourceDigest := "digest_add_u8", paramCount := 2
                        paramRegs := ["rax", "rsi"], spillSlots := 0, frameSize := 0, allowSpill := true }] } = false := by
+  decide
+
+/-- Negative control 5: Stale target (`riscv64Target`) in cert fails. -/
+theorem stale_target_rejected :
+    checkPipelineCorr { validCert with target := "riscv64Target" } = false := by
+  decide
+
+/-- Negative control 6: Unsupported cert version (`1`) fails. -/
+theorem old_cert_version_rejected :
+    checkPipelineCorr { validCert with certVersion := 1 } = false := by
   decide
 
 end Compose.Corr

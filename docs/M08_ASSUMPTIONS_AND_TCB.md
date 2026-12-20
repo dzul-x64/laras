@@ -37,3 +37,10 @@
   - x86-64 CPU executes emitted instructions per Intel/AMD architectural specification.
   - Lean 4.37.1 kernel / runtime and Rust 1.100.1 compiler toolchain.
   - Source parser ingestion (until full parser-to-AST refinement proof exists).
+
+
+## A1–A7 Corrective Addendum (2026-12-20)
+- **A6 Loader Policy**: Static `baseline64` ELF64 validator enforces no `PT_DYNAMIC`/`PT_INTERP`/`PT_TLS`, checked 64-bit math, `p_filesz <= p_memsz`, power-of-two `p_align`, strict W^X, no overlapping `PT_LOAD` page intervals / W+X page aliasing, unique executable `PT_LOAD` covering `[e_entry, e_entry+text.len())`, no extra exec segments, and byte-for-byte code match.
+- **A1 TCB Disclosure**: Circular `obsRefines` premise removed (`HistoricalM18Counterexample`). Non-circular proof covers the delimited `checked_add_u8` vertical slice (`65,536` pairs). Parser-to-AST refinement, GNU `ld`, Linux kernel ELF loader, x86-64 CPU, and arbitrary-program native x86-64 instruction simulation outside the modeled slice remain in residual TCB / unproved scope.
+
+- **A1 Jalur A Update (2026-12-20)**: `execLoadedElf` decodes and executes bytes directly via `Encode.decodeOne` from the slice validated by `Link.entryFileOffsetAndEnd`, covering `AdmittedProg` (universal 65,536-pair `checkedAddU8`, `branchSkipOverflow`, `boundedLoopSum`). Residual TCB remains: parser-to-AST refinement, GNU `ld`, Linux kernel ELF loader, physical x86-64 CPU, and arbitrary programs outside `AdmittedProg`.

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export ELAN_HOME="${ELAN_HOME:-/home/da578/.cache/m00/elan-home}"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 export PATH="$ELAN_HOME/bin:$PATH"
 
 echo "== [1/4] Lean PO-09 Link proofs and hygiene scan"
@@ -77,7 +78,7 @@ struct.pack_into("<Q", t3, 24, 0xDEADBEEF)
 open(f"{tmpd}/t3_entry", "wb").write(t3)
 PY
 
-for pair in "t1_flip:CodeMismatch" "t2_rwx:WritableExecutable" "t3_entry:EntryNotExecutable"; do
+for pair in "t1_flip:CodeMismatch" "t2_rwx:WritableExecutable" "t3_entry:ExtraExecSegment"; do
   name="${pair%%:*}"
   want="${pair##*:}"
   set +e

@@ -4,3 +4,4 @@ import Mir.Validate
 import Mir.Lower
 import Mir.Eval
 import Mir.Proofs
+import Mir.WidthSigned

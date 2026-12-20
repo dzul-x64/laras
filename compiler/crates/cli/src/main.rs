@@ -355,14 +355,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let proof_dir = env::var("HOVA_PROOF_DIR")
-                .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
-            let opt_proof_path = std::path::Path::new(&proof_dir).join("Opt/Proofs.olean");
-            let opt_theorem_status = if opt_proof_path.exists() {
-                "theorem_available"
-            } else {
-                "missing_proof"
-            };
+            let opt_theorem_status = driver::check_opt_proof_status();
             println!(
                 "REPORT_OK format_idempotent={} fns={} sir_blocks={} sir_instrs={} mir_blocks={} mir_instrs={} spills={} frame={} spill_traffic={} abi_traffic={} opt_fold={} opt_copy={} opt_pass_applied=false",
                 idemp,
@@ -378,6 +371,9 @@ fn main() -> ExitCode {
                 opt_theorem_status,
                 opt_theorem_status
             );
+            if opt_theorem_status != "theorem_available" {
+                return ExitCode::from(4);
+            }
             ExitCode::SUCCESS
         }
         "check-syntax" => {

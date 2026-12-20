@@ -174,4 +174,24 @@ theorem decodeInt8_encodeInt8_range (x : Int) (hlo : -128 ≤ x) (hhi : x ≤ 12
   · have hm : (((x % 256) + 256) % 256).toNat = x.toNat := by omega
     simp; omega
 
+theorem decode_encode_jzRel8 (d : Int) (hlo : -128 ≤ d) (hhi : d ≤ 127) :
+    (encodeOne (.jzRel8 d)).toOption.bind decodeOne = some (.jzRel8 d, []) := by
+  have his : isInt8 d = true := by simp [isInt8, hlo, hhi]
+  simp [encodeOne, his, Except.toOption, Option.bind, decodeOne, decodeInt8_encodeInt8_range d hlo hhi]
+
+theorem decode_encode_jleRel8 (d : Int) (hlo : -128 ≤ d) (hhi : d ≤ 127) :
+    (encodeOne (.jleRel8 d)).toOption.bind decodeOne = some (.jleRel8 d, []) := by
+  have his : isInt8 d = true := by simp [isInt8, hlo, hhi]
+  simp [encodeOne, his, Except.toOption, Option.bind, decodeOne, decodeInt8_encodeInt8_range d hlo hhi]
+
+theorem decode_encode_sub64_witness :
+    (encodeOne (.sub64RR ⟨0, by decide⟩ ⟨1, by decide⟩)).toOption.bind decodeOne =
+      some (.sub64RR ⟨0, by decide⟩ ⟨1, by decide⟩, []) := by
+  simp [encodeOne, Except.toOption, Option.bind, decodeOne, rexW, modrmRegReg]
+
+theorem decode_encode_cmp64_witness :
+    (encodeOne (.cmp64RR ⟨1, by decide⟩ ⟨7, by decide⟩)).toOption.bind decodeOne =
+      some (.cmp64RR ⟨1, by decide⟩ ⟨7, by decide⟩, []) := by
+  simp [encodeOne, Except.toOption, Option.bind, decodeOne, rexW, modrmRegReg]
+
 end Encode

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export ELAN_HOME="${ELAN_HOME:-/home/da578/.cache/m00/elan-home}"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 export PATH="$ELAN_HOME/bin:$PATH"
 
 echo "== [1/4] Lean PO-06 proofs, regalloc_check build and hygiene scan"

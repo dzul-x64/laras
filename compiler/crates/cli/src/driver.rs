@@ -32,7 +32,7 @@ pub struct BuildOptions {
     pub source_path: String,
     pub output_path: String,
     pub entry_fn: Option<String>,
-    pub cli_args: Vec<i64>,
+    pub cli_args: Vec<i128>,
     pub target_name: String,
     pub opt_mode: String,
     pub no_spill: bool,
@@ -67,7 +67,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
     let mut source_path: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut entry_fn: Option<String> = None;
-    let mut cli_args: Vec<i64> = Vec::new();
+    let mut cli_args: Vec<i128> = Vec::new();
     let mut target_name = String::from("baseline64");
     let mut opt_mode = String::from("none");
     let mut no_spill = false;
@@ -91,7 +91,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
                 let s = args.get(i).ok_or("missing value for --args")?;
                 if !s.is_empty() {
                     for part in s.split(',') {
-                        let v: i64 = part
+                        let v: i128 = part
                             .trim()
                             .parse()
                             .map_err(|_| format!("invalid integer arg '{}'", part))?;
@@ -450,13 +450,35 @@ struct OptStats {
     copied_count: usize,
 }
 
-fn checked_in_width(w: hova_mir::isa::RegWidth, val: i128) -> bool {
-    match w {
-        hova_mir::isa::RegWidth::W8 => (0..=255).contains(&val),
-        hova_mir::isa::RegWidth::W16 => (0..=65535).contains(&val),
-        hova_mir::isa::RegWidth::W32 => (0..=4294967295).contains(&val),
-        hova_mir::isa::RegWidth::W64 => i64::try_from(val).is_ok(),
+fn checked_in_width(w: hova_mir::isa::RegWidth, is_signed: bool, val: i128) -> bool {
+    match (w, is_signed) {
+        (hova_mir::isa::RegWidth::W8, false) => (0..=255).contains(&val),
+        (hova_mir::isa::RegWidth::W8, true) => (-128..=127).contains(&val),
+        (hova_mir::isa::RegWidth::W16, false) => (0..=65535).contains(&val),
+        (hova_mir::isa::RegWidth::W16, true) => (-32768..=32767).contains(&val),
+        (hova_mir::isa::RegWidth::W32, false) => (0..=4294967295).contains(&val),
+        (hova_mir::isa::RegWidth::W32, true) => (-2147483648..=2147483647).contains(&val),
+        (hova_mir::isa::RegWidth::W64, false) => (0..=(u64::MAX as i128)).contains(&val),
+        (hova_mir::isa::RegWidth::W64, true) => ((i64::MIN as i128)..=(i64::MAX as i128)).contains(&val),
     }
+}
+
+pub fn check_opt_proof_status() -> &'static str {
+    let proof_dir = std::env::var("HOVA_PROOF_DIR")
+        .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
+    let base = std::path::Path::new(&proof_dir);
+    for rel in ["Opt/Proofs.olean", "Opt/MirOpt.olean"] {
+        let p = base.join(rel);
+        match fs::metadata(&p) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() == 0 {
+                    return "invalid_proof";
+                }
+            }
+            Err(_) => return "missing_proof",
+        }
+    }
+    "theorem_available"
 }
 
 fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptStats {
@@ -464,22 +486,18 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     use std::collections::BTreeMap;
 
     let before_digest = fnv1a_hex(&format_mir_module(mm));
-    let proof_dir = std::env::var("HOVA_PROOF_DIR")
-        .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
-    let proof_present = std::path::Path::new(&proof_dir)
-        .join("Opt/Proofs.olean")
-        .exists();
+    let proof_status = check_opt_proof_status();
 
     let want_fold = mode == "fold" || mode == "all";
     let want_copy = mode == "copy" || mode == "all";
 
-    if (want_fold || want_copy) && !proof_present {
+    if (want_fold || want_copy) && proof_status != "theorem_available" {
         return OptStats {
             before_digest: before_digest.clone(),
             after_digest: before_digest,
-            proof_status: "missing_proof",
-            fold_status: if want_fold { "missing_proof" } else { "disabled" },
-            copy_status: if want_copy { "missing_proof" } else { "disabled" },
+            proof_status,
+            fold_status: if want_fold { proof_status } else { "disabled" },
+            copy_status: if want_copy { proof_status } else { "disabled" },
             folded_count: 0,
             copied_count: 0,
         };
@@ -567,6 +585,7 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             lhs,
                             rhs,
                             w,
+                            is_signed,
                             must_consume_flags,
                             orig,
                         } => {
@@ -574,7 +593,7 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             if !*must_consume_flags {
                                 if let (Some(&a), Some(&b)) = (consts.get(lhs), consts.get(rhs)) {
                                     if let Some(res) = a.checked_add(b) {
-                                        if checked_in_width(*w, res) {
+                                        if checked_in_width(*w, *is_signed, res) {
                                             let d = *dst;
                                             let ww = *w;
                                             let oo = *orig;
@@ -598,13 +617,14 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             lhs,
                             rhs,
                             w,
+                            is_signed,
                             must_consume_flags,
                             orig,
                         } => {
                             if !*must_consume_flags {
                                 if let (Some(&a), Some(&b)) = (consts.get(lhs), consts.get(rhs)) {
                                     if let Some(res) = a.checked_sub(b) {
-                                        if checked_in_width(*w, res) {
+                                        if checked_in_width(*w, *is_signed, res) {
                                             let d = *dst;
                                             let ww = *w;
                                             let oo = *orig;
@@ -628,14 +648,14 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             lhs,
                             rhs,
                             w,
+                            is_signed,
                             must_consume_flags,
                             orig,
-                            ..
                         } => {
                             if !*must_consume_flags {
                                 if let (Some(&a), Some(&b)) = (consts.get(lhs), consts.get(rhs)) {
                                     if let Some(res) = a.checked_mul(b) {
-                                        if checked_in_width(*w, res) {
+                                        if checked_in_width(*w, *is_signed, res) {
                                             let d = *dst;
                                             let ww = *w;
                                             let oo = *orig;
@@ -683,11 +703,7 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     OptStats {
         before_digest,
         after_digest,
-        proof_status: if proof_present {
-            "theorem_available"
-        } else {
-            "missing_proof"
-        },
+        proof_status,
         fold_status,
         copy_status,
         folded_count,
@@ -732,8 +748,222 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
     parts.join(";")
 }
 
-/// Export canonical host-correspondence certificate from the live Rust compiler
-/// for verification by Lean's `corr_check` executable (`Compose.Corr.checkPipelineCorr`).
+fn scalar_width_bits(ty: hova_frontend::ScalarType) -> u32 {
+    hova_mir::isa::RegWidth::of_scalar(ty).bits()
+}
+
+fn scalar_is_signed(ty: hova_frontend::ScalarType) -> bool {
+    hova_semantic::types::is_signed(ty)
+}
+
+fn ast_expr_op_kinds(e: &hova_frontend::Expr, out: &mut Vec<&'static str>) {
+    use hova_frontend::{BinOp, Expr};
+    match e {
+        Expr::BinOp(op, l, r) => {
+            ast_expr_op_kinds(l, out);
+            ast_expr_op_kinds(r, out);
+            match op {
+                BinOp::Add => out.push("add"),
+                BinOp::Sub => out.push("sub"),
+                BinOp::Mul => out.push("mul"),
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    out.push("cmp")
+                }
+                _ => out.push("op"),
+            }
+        }
+        Expr::UnOp(_, inner) | Expr::Cast(inner, _) => ast_expr_op_kinds(inner, out),
+        Expr::Call(callee, args) => {
+            for a in args {
+                ast_expr_op_kinds(a, out);
+            }
+            if callee.last().map(|s| s.as_str()) == Some("add") {
+                out.push("add");
+            } else if callee.last().map(|s| s.as_str()) == Some("sub") {
+                out.push("sub");
+            } else if callee.last().map(|s| s.as_str()) == Some("mul") {
+                out.push("mul");
+            }
+        }
+        Expr::IntLit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+    }
+}
+
+fn ast_stmt_op_kinds(s: &hova_frontend::Stmt, out: &mut Vec<&'static str>) {
+    use hova_frontend::Stmt;
+    match s {
+        Stmt::Decl { init: Some(e), .. } => ast_expr_op_kinds(e, out),
+        Stmt::Assign { op, val, .. } => {
+            ast_expr_op_kinds(val, out);
+            match op {
+                hova_frontend::AssignOp::AddAssign => out.push("add"),
+                hova_frontend::AssignOp::SubAssign => out.push("sub"),
+                hova_frontend::AssignOp::MulAssign => out.push("mul"),
+                _ => {}
+            }
+        }
+        Stmt::Return(Some(e)) => {
+            ast_expr_op_kinds(e, out);
+            out.push("ret");
+        }
+        Stmt::Return(None) => out.push("ret"),
+        Stmt::If { branches, else_body } => {
+            for (c, body) in branches {
+                ast_expr_op_kinds(c, out);
+                out.push("branch");
+                for st in body {
+                    ast_stmt_op_kinds(st, out);
+                }
+            }
+            if let Some(eb) = else_body {
+                for st in eb {
+                    ast_stmt_op_kinds(st, out);
+                }
+            }
+        }
+        Stmt::While { cond, body } => {
+            ast_expr_op_kinds(cond, out);
+            out.push("branch");
+            for st in body {
+                ast_stmt_op_kinds(st, out);
+            }
+        }
+        Stmt::Call { args, .. } => {
+            for a in args {
+                ast_expr_op_kinds(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
+    let pwidths: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| scalar_width_bits(p.ty).to_string())
+        .collect();
+    let ret_ty = f.ret_ty.unwrap_or(hova_frontend::ScalarType::Void);
+    let ret_w = scalar_width_bits(ret_ty);
+    let ret_s = if scalar_is_signed(ret_ty) { "true" } else { "false" };
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for st in &f.body {
+        ast_stmt_op_kinds(st, &mut kinds);
+    }
+    let ops: Vec<String> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| format!("{}:{}:{}:none", i, k, ret_w))
+        .collect();
+    format!(
+        "AST|{}|{}|{}|{}|{}|{}|{}",
+        digest,
+        f.name,
+        f.params.len(),
+        pwidths.join(","),
+        ret_w,
+        ret_s,
+        ops.join(";")
+    )
+}
+
+fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
+    use hova_frontend::BinOp;
+    use hova_sir::ir::{SirInstr, SirTerm};
+    let pwidths: Vec<String> = sf
+        .params
+        .iter()
+        .map(|(_, ty)| scalar_width_bits(*ty).to_string())
+        .collect();
+    let ret_w = scalar_width_bits(sf.ret_ty);
+    let ret_s = if scalar_is_signed(sf.ret_ty) { "true" } else { "false" };
+    let mut parts: Vec<String> = Vec::new();
+    for b in &sf.blocks {
+        for ins in &b.instrs {
+            let (kind, w) = match ins {
+                SirInstr::WrapBin { op_name, ty, .. } => {
+                    let k = match op_name.as_str() {
+                        "add" => "add",
+                        "sub" => "sub",
+                        "mul" => "mul",
+                        _ => "op",
+                    };
+                    (k, scalar_width_bits(*ty))
+                }
+                SirInstr::PureBin { op_ty, .. } => ("cmp", scalar_width_bits(*op_ty)),
+                SirInstr::ConstInt { ty, .. } => ("mov", scalar_width_bits(*ty)),
+                SirInstr::ConstBool { .. } => ("mov", 8),
+                SirInstr::Copy { dst, .. } => (
+                    "mov",
+                    scalar_width_bits(sf.slot_type(*dst).unwrap_or(hova_frontend::ScalarType::I64)),
+                ),
+                SirInstr::BitNot { ty, .. } => ("op", scalar_width_bits(*ty)),
+                SirInstr::LogNot { .. } => ("op", 8),
+                SirInstr::Call { .. } => ("call", ret_w),
+            };
+            parts.push(format!("{}:{}:{}:none", b.id, kind, w));
+        }
+        match &b.term {
+            SirTerm::Goto { .. } => parts.push(format!("{}:jmp:{}:none", b.id, ret_w)),
+            SirTerm::Branch { .. } => parts.push(format!("{}:branch:{}:ne", b.id, ret_w)),
+            SirTerm::CheckedBin { op, op_ty, .. } => {
+                let k = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    BinOp::Mul => "mul",
+                    _ => "op",
+                };
+                let fc = if scalar_is_signed(*op_ty) {
+                    "overflow"
+                } else {
+                    "carry"
+                };
+                parts.push(format!("{}:{}:{}:none", b.id, k, scalar_width_bits(*op_ty)));
+                parts.push(format!("{}:branch:{}:{}", b.id, ret_w, fc));
+            }
+            SirTerm::CheckedNeg { ty, .. } => {
+                parts.push(format!("{}:sub:{}:none", b.id, scalar_width_bits(*ty)));
+                parts.push(format!("{}:branch:{}:overflow", b.id, ret_w));
+            }
+            SirTerm::CheckedCast { src, dst_ty, .. } => {
+                use hova_frontend::ScalarType;
+                let src_ty = sf.slot_type(*src).unwrap_or(*dst_ty);
+                let lossless = src_ty == *dst_ty
+                    || matches!(
+                        (src_ty, *dst_ty),
+                        (ScalarType::U8, ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::U16, ScalarType::U32 | ScalarType::U64 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::U32, ScalarType::U64 | ScalarType::I64)
+                        | (ScalarType::I8, ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::I16, ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::I32, ScalarType::I64)
+                    );
+                parts.push(format!("{}:mov:{}:none", b.id, scalar_width_bits(*dst_ty)));
+                if lossless {
+                    parts.push(format!("{}:jmp:{}:none", b.id, ret_w));
+                } else {
+                    parts.push(format!("{}:branch:{}:overflow", b.id, ret_w));
+                }
+            }
+            SirTerm::Ret { .. } => parts.push(format!("{}:ret:{}:none", b.id, ret_w)),
+            SirTerm::Trap { .. } => parts.push(format!("{}:trap:{}:overflow", b.id, ret_w)),
+        }
+    }
+    format!(
+        "SIR|{}|{}|{}|{}|{}|{}|{}",
+        digest,
+        sf.name,
+        sf.params.len(),
+        pwidths.join(","),
+        ret_w,
+        ret_s,
+        parts.join(";")
+    )
+}
+
+/// Export canonical host-correspondence certificate (CERT_VERSION|2) with
+/// INDEPENDENTLY extracted AST, SIR, MIR, and ALLOC stage records for
+/// verification by Lean's `corr_check` executable (`Compose.Corr.checkPipelineCorr`).
 pub fn run_export_correspondence(args: &[String]) -> ExitCode {
     if args.len() < 2 {
         eprintln!("usage: hova export-correspondence <source.hova> <out.cert>");
@@ -782,31 +1012,35 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
 
     let cfg = AllocConfig::default();
     let mut lines: Vec<String> = Vec::new();
+    lines.push(String::from("CERT_VERSION|2"));
+    lines.push(String::from("TARGET|baseline64"));
+    lines.push(String::from("OPT_MODE|none"));
     lines.push(format!("DIGEST|{}", digest));
+
+    // Stage 1: independent AST records from parsed AST.
+    for item in &ast.items {
+        if let hova_frontend::Item::Fn(fd) = item {
+            lines.push(ast_fn_cert_record(&digest, fd));
+        }
+    }
+    // Stage 2: independent SIR records from SirModule.
+    for sf in &sm.fns {
+        lines.push(sir_fn_cert_record(&digest, sf));
+    }
+    // Stage 3 & 4: independent MIR and ALLOC records from MirModule & ValidatedAlloc.
     for f in &mm.fns {
-        let res = match alloc_fn(&cfg, f) {
-            Ok(r) => r,
+        let validated = match alloc_fn(&cfg, f).and_then(|r| validate_alloc(&cfg, f, &r)) {
+            Ok(v) => v,
             Err(e) => {
-                eprintln!("CORR_EXPORT_ERR alloc '{}': {:?}", f.name, e);
+                eprintln!("CORR_EXPORT_ERR validate_alloc '{}': {:?}", f.name, e);
                 return ExitCode::from(1);
             }
         };
-        if let Err(e) = validate_alloc(&cfg, f, &res) {
-            eprintln!("CORR_EXPORT_ERR validate_alloc '{}': {:?}", f.name, e);
-            return ExitCode::from(1);
-        }
+        let res = validated.inner();
         let pwidths: Vec<String> = f.params.iter().map(|(_, w, _)| w.bits().to_string()).collect();
         let pwidths_s = pwidths.join(",");
         let ops_s = mir_ops_cert(f);
         let rs = if f.ret_signed { "true" } else { "false" };
-        lines.push(format!(
-            "AST|{}|{}|{}|{}|{}|{}|{}",
-            digest, f.name, f.params.len(), pwidths_s, f.ret_width.bits(), rs, ops_s
-        ));
-        lines.push(format!(
-            "SIR|{}|{}|{}|{}|{}|{}|{}",
-            digest, f.name, f.params.len(), pwidths_s, f.ret_width.bits(), rs, ops_s
-        ));
         lines.push(format!(
             "MIR|{}|{}|{}|{}|{}|{}|{}",
             digest, f.name, f.params.len(), pwidths_s, f.ret_width.bits(), rs, ops_s
@@ -840,6 +1074,6 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
         eprintln!("CORR_EXPORT_ERR write '{}': {}", out_path, e);
         return ExitCode::from(1);
     }
-    println!("CORR_EXPORT_OK digest={} fns={} out={}", digest, mm.fns.len(), out_path);
+    println!("CORR_EXPORT_OK v=2 digest={} fns={} out={}", digest, mm.fns.len(), out_path);
     ExitCode::SUCCESS
 }

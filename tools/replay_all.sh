@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 
 SCRIPTS=(
   "experiments/m00/replay.sh"
@@ -29,6 +29,9 @@ SCRIPTS=(
   "tools/replay_m20.sh"
   "tools/replay_m21.sh"
 )
+
+echo "=== PRE-GATE A4 CORPUS & HOLDOUT INVENTORY ==="
+python3 "$ROOT/tools/verify_corpus_inventory.py" --root "$ROOT"
 
 FAILED=0
 for s in "${SCRIPTS[@]}"; do

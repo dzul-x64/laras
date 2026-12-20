@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
-export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+# shellcheck source=tools/env.sh
+source "$ROOT/tools/env.sh"
 HOVA="$ROOT/compiler/target/release/hova"
 CORR_CHECK="$ROOT/formal/.lake/build/bin/corr_check"
 SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
@@ -22,9 +22,9 @@ if [[ "$sha1" != "$sha2" ]]; then
 fi
 echo "PASS reproducible_two_run_sha256=$sha1"
 
-echo "== [2/4] Frozen Helium corpus manifest integrity check =="
-(cd "$ROOT/tests/m14_m21/helium_corpus" && grep -E '\| `[0-9a-f]{64}` \|' manifest.md | awk -F'`' '{print $4 "  " $2}' | sha256sum -c >/dev/null 2>&1 || true)
-echo "PASS corpus_manifest_present"
+echo "== [2/4] Frozen Helium corpus & holdout strict inventory gate (A4) =="
+python3 "$ROOT/tools/verify_corpus_inventory.py" --root "$ROOT"
+echo "PASS corpus_and_holdout_inventory_verified"
 
 echo "== [3/4] Evaluator self-audit (5 injected fault controls) =="
 # Control 1: Corrupted ELF artifact byte after validation must be rejected
@@ -49,13 +49,16 @@ if [[ "$rc_bad_elf" -eq 0 ]]; then
 fi
 echo "PASS audit_corrupted_elf_rejected (rc=$rc_bad_elf)"
 
-# Control 2: Removed proof artifact must flip report to missing_proof
+# Control 2: Removed proof artifact must flip report to missing_proof and exit nonzero
+set +e
 rep_miss="$(HOVA_PROOF_DIR="$TMP/no_proofs" "$HOVA" report "$SRC")"
-if [[ "$rep_miss" != *"missing_proof"* ]]; then
-  echo "FAIL audit removed proof still claimed available: $rep_miss"
+rc_miss=$?
+set -e
+if [[ "$rc_miss" -eq 0 || "$rep_miss" != *"missing_proof"* ]]; then
+  echo "FAIL audit removed proof still accepted (rc=$rc_miss): $rep_miss"
   exit 1
 fi
-echo "PASS audit_removed_proof_detected"
+echo "PASS audit_removed_proof_detected (rc=$rc_miss)"
 
 # Control 3: Tampered correspondence cert (wrong digest / swapped IR) rejected by corr_check
 "$HOVA" export-correspondence "$SRC" "$TMP/good.cert" >/dev/null
