@@ -1,3 +1,6 @@
+mod codegen;
+mod driver;
+
 use std::env;
 use std::fs;
 use std::process::ExitCode;
@@ -19,7 +22,11 @@ fn usage() {
     eprintln!("  hova emit-sir <file>");
     eprintln!("  hova eval-sir <file> <fn> [arg1,arg2,...]");
     eprintln!("  hova emit-mir <file>");
-    eprintln!("  hova eval-mir <file> <fn> [arg1,arg2,...]");
+    eprintln!("  hova build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]");
+    eprintln!("  hova report <file>");
+    eprintln!("  hova check-policies");
+    eprintln!("  [LEGACY RESEARCH FIXTURE] hova emit-runnable <out.o> <a> <b>");
+    eprintln!("  [LEGACY RESEARCH FIXTURE] hova verify-runnable <exe> <a> <b>");
 }
 
 fn parse_arg_val(ty: ScalarType, s: &str) -> Option<Val> {
@@ -40,6 +47,12 @@ fn parse_arg_val(ty: ScalarType, s: &str) -> Option<Val> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "build" {
+        return driver::run_build(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "export-correspondence" {
+        return driver::run_export_correspondence(&args[2..]);
+    }
     if args.len() >= 2 && args[1] == "check-policies" {
         use hova_abi::{check_cache_valid, check_qualified_call, AbiError, AbiType, CacheEntry, FnSig};
         use hova_ext::{check_atomic_load_order, check_simd_lane, require_authorized, ExtRow, MemOrder};
@@ -187,6 +200,7 @@ fn main() -> ExitCode {
         }
     }
     if cmd == "emit-runnable" && args.len() >= 5 {
+        eprintln!("[LEGACY RESEARCH FIXTURE] emit-runnable uses a fixed M08 checked-add template; use 'hova build' for real compilation");
         use hova_encode::elf::{emit_elf64_rel, validate_elf64_rel};
         use hova_encode::x64::{decode_seq, encode_seq, X64Instr};
         let a: u8 = match args[3].parse() {
@@ -228,6 +242,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cmd == "verify-runnable" && args.len() >= 5 {
+        eprintln!("[LEGACY RESEARCH FIXTURE] verify-runnable checks a fixed M08 checked-add template; use 'hova build' for real compilation");
         use hova_encode::x64::{encode_seq, X64Instr};
         use hova_link::validate_elf64_exec;
         let a: u8 = match args[3].parse() {
@@ -323,7 +338,7 @@ fn main() -> ExitCode {
             for f in &mm.fns {
                 match hova_regalloc::linear::alloc_fn(&cfg, f) {
                     Ok(res) => {
-                        if let Err(e) = hova_regalloc::linear::validate_alloc(&cfg, &res) {
+                        if let Err(e) = hova_regalloc::linear::validate_alloc(&cfg, f, &res) {
                             println!("REPORT regalloc=ERR {}", e.to_str_repr());
                             return ExitCode::from(1);
                         }
@@ -340,8 +355,16 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            let proof_dir = env::var("HOVA_PROOF_DIR")
+                .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
+            let opt_proof_path = std::path::Path::new(&proof_dir).join("Opt/Proofs.olean");
+            let opt_theorem_status = if opt_proof_path.exists() {
+                "theorem_available"
+            } else {
+                "missing_proof"
+            };
             println!(
-                "REPORT_OK format_idempotent={} fns={} sir_blocks={} sir_instrs={} mir_blocks={} mir_instrs={} spills={} frame={} spill_traffic={} abi_traffic={} opt_fold_sound=true opt_copy_sound=true",
+                "REPORT_OK format_idempotent={} fns={} sir_blocks={} sir_instrs={} mir_blocks={} mir_instrs={} spills={} frame={} spill_traffic={} abi_traffic={} opt_fold={} opt_copy={} opt_pass_applied=false",
                 idemp,
                 mm.fns.len(),
                 sir_blocks,
@@ -351,7 +374,9 @@ fn main() -> ExitCode {
                 total_spills,
                 max_frame,
                 total_spill_traffic,
-                total_abi_traffic
+                total_abi_traffic,
+                opt_theorem_status,
+                opt_theorem_status
             );
             ExitCode::SUCCESS
         }
@@ -594,12 +619,12 @@ fn main() -> ExitCode {
                         println!("REJECT {}", e.to_str_repr());
                         ok = false;
                     }
-                    Ok(res) => match hova_regalloc::linear::validate_alloc(&cfg, &res) {
+                    Ok(res) => match hova_regalloc::linear::validate_alloc(&cfg, f, &res) {
                         Err(e) => {
                             println!("REJECT {}", e.to_str_repr());
                             ok = false;
                         }
-                        Ok(()) => {
+                        Ok(_validated) => {
                             println!("{}: {}", f.name, res.to_str_repr());
                         }
                     },

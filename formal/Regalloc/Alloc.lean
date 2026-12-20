@@ -69,6 +69,7 @@ inductive RegallocError where
   | illegalHigh8 (vreg : VReg) (r : PhysReg) (hasRex : Bool)
   | badAbiReturn (vreg : VReg) (got : Loc)
   | badAbiParam (vreg : VReg) (expected : PhysReg) (got : Loc)
+  | unsupportedExtraParam (idx : Nat) (vreg : VReg)
   | callBoundaryClobber (vreg : VReg) (r : PhysReg)
   deriving Repr, DecidableEq, Inhabited
 
@@ -81,6 +82,7 @@ def RegallocError.toStr : RegallocError → String
   | .illegalHigh8 v r rex => s!"ILLEGAL_HIGH8 v{v} {Loc.toStr (.phys r)} rex={rex}"
   | .badAbiReturn v got => s!"BAD_ABI_RET v{v} {got.toStr}"
   | .badAbiParam v exp got => s!"BAD_ABI_PARAM v{v} exp={Loc.toStr (.phys exp)} got={got.toStr}"
+  | .unsupportedExtraParam idx v => s!"UNSUPPORTED_EXTRA_PARAM idx={idx} v{v}"
   | .callBoundaryClobber v r => s!"CALL_CLOBBER v{v} {Loc.toStr (.phys r)}"
 
 /-- Round frame size up to a 16-byte System V ABI alignment boundary. -/
@@ -124,17 +126,40 @@ def touchAll (ranges : List LiveRange) (vs : List VReg) (pos : Nat) : List LiveR
   vs.foldl (fun acc v => touchRange acc v pos) ranges
 
 /-- Compute linear-order live ranges for a MIR function. -/
+def extendBackEdgesOnce (bbBounds : List (Nat × Nat × Nat × List Nat)) (rs : List LiveRange) : List LiveRange :=
+  bbBounds.foldl (fun cur (_, bStart, bEnd, succs) =>
+    succs.foldl (fun cur2 succId =>
+      match bbBounds.find? (fun (id, _, _, _) => id == succId) with
+      | some (_, sStart, _, _) =>
+        if sStart <= bStart then
+          cur2.map (fun r =>
+            if r.start < sStart && r.finish >= sStart && r.finish < bEnd then
+              { r with finish := bEnd }
+            else r)
+        else cur2
+      | none => cur2) cur) rs
+
+def extendBackEdges (bbBounds : List (Nat × Nat × Nat × List Nat)) : Nat → List LiveRange → List LiveRange
+  | 0, rs => rs
+  | n + 1, rs =>
+    let rs' := extendBackEdgesOnce bbBounds rs
+    if rs' == rs then rs else extendBackEdges bbBounds n rs'
+
 def computeLiveRanges (f : MirFn) : List LiveRange :=
   let paramVs := f.params.map (fun (v, _, _) => v)
   let r0 := touchAll [] paramVs 0
-  let stepBlock := fun (st : List LiveRange × Nat) (b : MirBlock) =>
-    let (rs, pos) := st
+  let stepBlock := fun (st : List LiveRange × Nat × List (Nat × Nat × Nat × List Nat)) (b : MirBlock) =>
+    let (rs, pos, bounds) := st
+    let bStart := pos
     let (rs', pos') := b.instrs.foldl
       (fun (acc : List LiveRange × Nat) ins =>
         (touchAll acc.1 (instrVRegs ins) acc.2, acc.2 + 1))
       (rs, pos)
-    (touchAll rs' (termVRegs b.term) pos', pos' + 1)
-  (f.blocks.foldl stepBlock (r0, 1)).1
+    let rs'' := touchAll rs' (termVRegs b.term) pos'
+    let bEnd := pos'
+    (rs'', pos' + 1, bounds ++ [(b.id, bStart, bEnd, MirTerm.succs b.term)])
+  let (rsFinal, _, bounds) := f.blocks.foldl stepBlock (r0, 1, [])
+  extendBackEdges bounds (f.blocks.length + 1) rsFinal
 
 def lookupLoc (assigns : List (VReg × Loc)) (v : VReg) : Option Loc :=
   (assigns.find? (fun p => p.1 == v)).map (fun p => p.2)
@@ -233,9 +258,25 @@ def checkConflicts (ranges : List LiveRange) (assigns : List (VReg × Loc)) : Ex
         | .ok () => go rs
   go ranges
 
-/-- Independently validate a register allocation result against live ranges,
-spill policy, slot bounds, and 16-byte frame alignment. -/
-def validateAlloc (cfg : AllocConfig) (res : AllocResult) : Except RegallocError Unit :=
+/-- Enforce System V AMD64 fixed parameter register placement when `cfg.requireFixedAbi` is true.
+Rejects parameters beyond the 6 register slots instead of silently truncating with `zip`. -/
+def checkFixedAbi (cfg : AllocConfig) (f : MirFn) (assigns : List (VReg × Loc)) :
+    Except RegallocError Unit :=
+  if !cfg.requireFixedAbi then .ok ()
+  else
+    let rec go (idx : Nat) : List (VReg × RegWidth × Bool) → List PhysReg → Except RegallocError Unit
+      | [], _ => .ok ()
+      | (v, _, _) :: _, [] => .error (.unsupportedExtraParam idx v)
+      | (v, _, _) :: ps, abiReg :: rs =>
+        match lookupLoc assigns v with
+        | none => .error (.missingAssignment v)
+        | some (.phys r) =>
+          if r == abiReg then go (idx + 1) ps rs
+          else .error (.badAbiParam v abiReg (.phys r))
+        | some loc => .error (.badAbiParam v abiReg loc)
+    go 0 f.params sysvParamRegs
+
+def validateAlloc (cfg : AllocConfig) (f : MirFn) (res : AllocResult) : Except RegallocError Unit :=
   if res.frameSize % 16 != 0 then
     .error (.badFrameAlignment res.frameSize)
   else
@@ -250,7 +291,10 @@ def validateAlloc (cfg : AllocConfig) (res : AllocResult) : Except RegallocError
         | .phys _ => checkAssigns rest
     match checkAssigns res.assignments with
     | .error e => .error e
-    | .ok () => checkConflicts res.liveRanges res.assignments
+    | .ok () =>
+      match checkConflicts res.liveRanges res.assignments with
+      | .error e => .error e
+      | .ok () => checkFixedAbi cfg f res.assignments
 
 /-- Validate a `high8` view request against REX prefix and register restrictions. -/
 def checkHigh8Alloc (v : VReg) (r : PhysReg) (hasRex : Bool) : Except RegallocError Unit :=
@@ -272,22 +316,6 @@ def checkCallBoundary (liveAcrossCall : List VReg) (assigns : List (VReg × Loc)
         .error (.callBoundaryClobber v r)
       else
         checkCallBoundary vs assigns
-
-/-- Enforce System V AMD64 fixed parameter register placement when `cfg.requireFixedAbi` is true. -/
-def checkFixedAbi (cfg : AllocConfig) (f : MirFn) (assigns : List (VReg × Loc)) :
-    Except RegallocError Unit :=
-  if !cfg.requireFixedAbi then .ok ()
-  else
-    let rec go : List ((VReg × RegWidth × Bool) × PhysReg) → Except RegallocError Unit
-      | [] => .ok ()
-      | ((v, _, _), abiReg) :: rest =>
-        match lookupLoc assigns v with
-        | none => .error (.missingAssignment v)
-        | some (.phys r) =>
-          if r == abiReg then go rest
-          else .error (.badAbiParam v abiReg (.phys r))
-        | some loc => .error (.badAbiParam v abiReg loc)
-    go (f.params.zip sysvParamRegs)
 
 def allocResultToStr (res : AllocResult) : String :=
   let asStr := String.intercalate ", " (res.assignments.map fun (v, l) => s!"v{v}->{l.toStr}")

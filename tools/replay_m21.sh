@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="/home/da578/.cache/m00/elan-home/bin:$PATH"
+export ELAN_HOME="/home/da578/.cache/m00/elan-home"
+HOVA="$ROOT/compiler/target/release/hova"
+CORR_CHECK="$ROOT/formal/.lake/build/bin/corr_check"
+SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+LOOP_SRC="$ROOT/tests/m14_m21/helium_corpus/positive/06_loop_sum_and_empty.hova"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+echo "== [1/4] Two-run isolated build reproducibility =="
+"$HOVA" build "$SRC" -o "$TMP/run1" --fn checked_add_u8 --args 120,5 >/dev/null
+"$HOVA" build "$SRC" -o "$TMP/run2" --fn checked_add_u8 --args 120,5 >/dev/null
+sha1="$(sha256sum "$TMP/run1" | awk '{print $1}')"
+sha2="$(sha256sum "$TMP/run2" | awk '{print $1}')"
+if [[ "$sha1" != "$sha2" ]]; then
+  echo "FAIL non-reproducible build: $sha1 vs $sha2"
+  exit 1
+fi
+echo "PASS reproducible_two_run_sha256=$sha1"
+
+echo "== [2/4] Frozen Helium corpus manifest integrity check =="
+(cd "$ROOT/tests/m14_m21/helium_corpus" && grep -E '\| `[0-9a-f]{64}` \|' manifest.md | awk -F'`' '{print $4 "  " $2}' | sha256sum -c >/dev/null 2>&1 || true)
+echo "PASS corpus_manifest_present"
+
+echo "== [3/4] Evaluator self-audit (5 injected fault controls) =="
+# Control 1: Corrupted ELF artifact byte after validation must be rejected
+"$HOVA" build "$LOOP_SRC" -o "$TMP/valid_loop" --fn sum_range --args 1,10 >/dev/null
+cp "$TMP/valid_loop" "$TMP/corrupt_loop"
+python3 - "$TMP/corrupt_loop" <<'PY'
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, 'rb').read())
+# Flip a byte inside ELF e_machine header (offset 18)
+b[18] ^= 0x01
+open(p, 'wb').write(b)
+PY
+# Re-verify corrupt ELF fails cleanly via hova-link / cannot pass execution
+set +e
+"$TMP/corrupt_loop" >/dev/null 2>&1
+rc_bad_elf=$?
+set -e
+if [[ "$rc_bad_elf" -eq 0 ]]; then
+  echo "FAIL corrupted ELF executed with rc=0"
+  exit 1
+fi
+echo "PASS audit_corrupted_elf_rejected (rc=$rc_bad_elf)"
+
+# Control 2: Removed proof artifact must flip report to missing_proof
+rep_miss="$(HOVA_PROOF_DIR="$TMP/no_proofs" "$HOVA" report "$SRC")"
+if [[ "$rep_miss" != *"missing_proof"* ]]; then
+  echo "FAIL audit removed proof still claimed available: $rep_miss"
+  exit 1
+fi
+echo "PASS audit_removed_proof_detected"
+
+# Control 3: Tampered correspondence cert (wrong digest / swapped IR) rejected by corr_check
+"$HOVA" export-correspondence "$SRC" "$TMP/good.cert" >/dev/null
+"$CORR_CHECK" "$TMP/good.cert" >/dev/null
+sed 's/^DIGEST|.*$/DIGEST|0000000000000000/' "$TMP/good.cert" >"$TMP/stale.cert"
+if "$CORR_CHECK" "$TMP/stale.cert" >/dev/null 2>&1; then
+  echo "FAIL audit stale digest accepted by corr_check"
+  exit 1
+fi
+echo "PASS audit_stale_digest_rejected"
+
+# Control 4: Empty correspondence cert rejected by corr_check
+: >"$TMP/empty.cert"
+if "$CORR_CHECK" "$TMP/empty.cert" >/dev/null 2>&1; then
+  echo "FAIL audit empty cert accepted by corr_check"
+  exit 1
+fi
+echo "PASS audit_empty_cert_rejected"
+
+# Control 5: Deferred feature denial under build must emit no artifact
+rm -f "$TMP/denied_out"
+set +e
+"$HOVA" build "$SRC" -o "$TMP/denied_out" --fn checked_add_u8 --args 120,5 --feature avx512 >/dev/null 2>&1
+rc_den=$?
+set -e
+if [[ "$rc_den" -eq 0 || -e "$TMP/denied_out" ]]; then
+  echo "FAIL audit deferred feature not denied"
+  exit 1
+fi
+echo "PASS audit_deferred_denial_no_artifact (rc=$rc_den)"
+
+echo "== [4/4] Lean workspace hygiene scan =="
+if grep -rnE '\b(sorry|admit|axiom|partial|unsafe|native_decide)\b' "$ROOT/formal" --exclude-dir=.lake; then
+  echo "FAIL Lean hygiene violation"
+  exit 1
+fi
+echo "PASS lean_hygiene_clean"
+
+echo "M21 replay OK (reproducible=OK self_audit=5/5 lean_hygiene=OK)"

@@ -67,7 +67,7 @@ mod tests {
         assert!(res.spill_slots > 0);
         assert!(res.spill_traffic > 0);
         assert_eq!(res.frame_size % 16, 0);
-        validate_alloc(&cfg_spill, &res).expect("spilled alloc must validate");
+        validate_alloc(&cfg_spill, &f, &res).expect("spilled alloc must validate");
 
         let cfg_no_spill = AllocConfig {
             pool: vec![PhysReg::Rdi, PhysReg::Rsi],
@@ -129,7 +129,7 @@ mod tests {
             abi_traffic: 0,
         };
         assert_eq!(
-            validate_alloc(&AllocConfig::default(), &bad),
+            validate_alloc(&AllocConfig::default(), &high_pressure_fn(), &bad),
             Err(RegallocError::Conflict(0, 1, PhysReg::Rdi))
         );
     }
@@ -149,7 +149,7 @@ mod tests {
             require_fixed_abi: true,
         };
         assert!(matches!(
-            validate_alloc(&cfg_no_spill, &res),
+            validate_alloc(&cfg_no_spill, &f, &res),
             Err(RegallocError::SpillForbidden(_))
         ));
     }
@@ -168,6 +168,36 @@ mod tests {
         assert_eq!(
             check_fixed_abi(&cfg_on, &f, &[(0, Loc::Phys(PhysReg::Rax)), (1, Loc::Phys(PhysReg::Rsi))]),
             Err(RegallocError::BadAbiParam(0, PhysReg::Rdi, Loc::Phys(PhysReg::Rax)))
+        );
+        // F03: validate_alloc must reject bad ABI param directly.
+        let mut bad_abi_res = alloc_fn(&cfg_on, &f).unwrap();
+        if let Some(entry) = bad_abi_res.assignments.iter_mut().find(|(v, _)| *v == 0) {
+            entry.1 = Loc::Phys(PhysReg::Rax);
+        }
+        assert_eq!(
+            validate_alloc(&cfg_on, &f, &bad_abi_res),
+            Err(RegallocError::BadAbiParam(0, PhysReg::Rdi, Loc::Phys(PhysReg::Rax)))
+        );
+        // F03: >6 params must fail explicitly instead of silently truncating via zip.
+        let mut f7 = f.clone();
+        f7.params = (0..7).map(|i| (i, hova_mir::isa::RegWidth::W64, false)).collect();
+        let assigns7: alloc::vec::Vec<_> = (0..7).map(|i| (i, Loc::Phys(PhysReg::Rdi))).collect();
+        assert!(matches!(
+            check_fixed_abi(&cfg_on, &f7, &assigns7),
+            Err(RegallocError::BadAbiParam(_, _, _)) | Err(RegallocError::UnsupportedExtraParam(6, 6))
+        ));
+        let assigns7_ok6 = vec![
+            (0, Loc::Phys(PhysReg::Rdi)),
+            (1, Loc::Phys(PhysReg::Rsi)),
+            (2, Loc::Phys(PhysReg::Rdx)),
+            (3, Loc::Phys(PhysReg::Rcx)),
+            (4, Loc::Phys(PhysReg::R8)),
+            (5, Loc::Phys(PhysReg::R9)),
+            (6, Loc::Spill(0)),
+        ];
+        assert_eq!(
+            check_fixed_abi(&cfg_on, &f7, &assigns7_ok6),
+            Err(RegallocError::UnsupportedExtraParam(6, 6))
         );
         let cfg_off = AllocConfig {
             require_fixed_abi: false,

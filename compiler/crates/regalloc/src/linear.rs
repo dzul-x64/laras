@@ -173,6 +173,7 @@ pub enum RegallocError {
     IllegalHigh8(VReg, PhysReg, bool),
     BadAbiReturn(VReg, Loc),
     BadAbiParam(VReg, PhysReg, Loc),
+    UnsupportedExtraParam(usize, VReg),
     CallBoundaryClobber(VReg, PhysReg),
 }
 
@@ -197,10 +198,28 @@ impl RegallocError {
             RegallocError::BadAbiParam(v, exp, got) => {
                 format!("BAD_ABI_PARAM v{} exp={} got={}", v, phys_reg_name(*exp), got.to_str_repr())
             }
+            RegallocError::UnsupportedExtraParam(idx, v) => {
+                format!("UNSUPPORTED_EXTRA_PARAM idx={} v{}", idx, v)
+            }
             RegallocError::CallBoundaryClobber(v, r) => {
                 format!("CALL_CLOBBER v{} {}", v, phys_reg_name(*r))
             }
         }
+    }
+}
+
+/// Proof-carrying wrapper around an `AllocResult` that has passed `validate_alloc`
+/// (frame alignment, spill bounds, no-spill enforcement, conflict freedom, and
+/// mandatory fixed SysV ABI parameter checking with no silent zip truncation).
+/// Private inner field prevents unchecked construction outside `validate_alloc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedAlloc {
+    inner: AllocResult,
+}
+
+impl ValidatedAlloc {
+    pub fn inner(&self) -> &AllocResult {
+        &self.inner
     }
 }
 
@@ -263,7 +282,9 @@ pub fn compute_live_ranges(f: &MirFn) -> Vec<LiveRange> {
         touch_range(&mut ranges, *v, 0);
     }
     let mut pos = 1usize;
+    let mut bb_bounds: Vec<(usize, usize, usize, Vec<usize>)> = Vec::with_capacity(f.blocks.len());
     for b in &f.blocks {
+        let start = pos;
         for ins in &b.instrs {
             for v in instr_vregs(ins) {
                 touch_range(&mut ranges, v, pos);
@@ -273,7 +294,29 @@ pub fn compute_live_ranges(f: &MirFn) -> Vec<LiveRange> {
         for v in term_vregs(&b.term) {
             touch_range(&mut ranges, v, pos);
         }
+        let end = pos;
         pos += 1;
+        bb_bounds.push((b.id, start, end, b.term.succs()));
+    }
+    // Extend live ranges across loop back-edges: if a vreg is defined before or at
+    // a loop header and used at/after the header, keep it live through the back-edge.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(_bid, b_start, b_end, ref succs) in &bb_bounds {
+            for &succ_id in succs {
+                if let Some(&(_, s_start, _, _)) = bb_bounds.iter().find(|(id, _, _, _)| *id == succ_id) {
+                    if s_start <= b_start {
+                        for r in &mut ranges {
+                            if r.start < s_start && r.finish >= s_start && r.finish < b_end {
+                                r.finish = b_end;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     ranges
 }
@@ -365,7 +408,11 @@ pub fn alloc_fn(cfg: &AllocConfig, f: &MirFn) -> Result<AllocResult, RegallocErr
     })
 }
 
-pub fn validate_alloc(cfg: &AllocConfig, res: &AllocResult) -> Result<(), RegallocError> {
+pub fn validate_alloc(
+    cfg: &AllocConfig,
+    f: &MirFn,
+    res: &AllocResult,
+) -> Result<ValidatedAlloc, RegallocError> {
     if res.frame_size % 16 != 0 {
         return Err(RegallocError::BadFrameAlignment(res.frame_size));
     }
@@ -394,7 +441,9 @@ pub fn validate_alloc(cfg: &AllocConfig, res: &AllocResult) -> Result<(), Regall
             }
         }
     }
-    Ok(())
+    // F03 fix: mandatory fixed ABI check inside validate_alloc with no silent zip truncation.
+    check_fixed_abi(cfg, f, &res.assignments)?;
+    Ok(ValidatedAlloc { inner: res.clone() })
 }
 
 pub fn check_high8_alloc(v: VReg, r: PhysReg, has_rex: bool) -> Result<(), RegallocError> {
@@ -413,7 +462,10 @@ pub fn check_fixed_abi(
     if !cfg.require_fixed_abi {
         return Ok(());
     }
-    for ((v, _, _), &abi_reg) in f.params.iter().zip(SYSV_PARAM_REGS.iter()) {
+    for (idx, (v, _, _)) in f.params.iter().enumerate() {
+        let abi_reg = *SYSV_PARAM_REGS
+            .get(idx)
+            .ok_or(RegallocError::UnsupportedExtraParam(idx, *v))?;
         match lookup_loc(assigns, *v) {
             None => return Err(RegallocError::MissingAssignment(*v)),
             Some(Loc::Phys(r)) if r == abi_reg => {}

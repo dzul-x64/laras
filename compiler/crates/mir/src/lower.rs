@@ -208,6 +208,43 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
             reason: *reason,
             orig: *orig,
         }),
+        SirTerm::CheckedCast {
+            dst,
+            src,
+            dst_ty,
+            ok_next,
+            orig,
+            ..
+        } => {
+            if let Some(src_ty) = f.slot_type(*src) {
+                let lossless_widen = src_ty == *dst_ty
+                    || matches!(
+                        (src_ty, *dst_ty),
+                        (ScalarType::U8, ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                            | (ScalarType::U16, ScalarType::U32 | ScalarType::U64 | ScalarType::I32 | ScalarType::I64)
+                            | (ScalarType::U32, ScalarType::U64 | ScalarType::I64)
+                            | (ScalarType::I8, ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                            | (ScalarType::I16, ScalarType::I32 | ScalarType::I64)
+                            | (ScalarType::I32, ScalarType::I64)
+                    );
+                if lossless_widen {
+                    out.push(MirInstr::Mov {
+                        dst: *dst,
+                        src: *src,
+                        w: RegWidth::of_scalar(*dst_ty),
+                        orig: *orig,
+                    });
+                    return Ok(MirTerm::Jmp {
+                        target: *ok_next,
+                        orig: *orig,
+                    });
+                }
+            }
+            Err(format!(
+                "unsupported non-widening CheckedCast to {:?} in baseline",
+                dst_ty
+            ))
+        }
         other => Err(format!("unsupported SIR term in M04 baseline: {:?}", other)),
     }
 }

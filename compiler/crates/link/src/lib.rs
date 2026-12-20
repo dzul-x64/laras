@@ -10,6 +10,8 @@ pub const EV_CURRENT: u8 = 1;
 pub const ET_EXEC: u16 = 2;
 pub const EM_X86_64: u16 = 62;
 pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 
@@ -34,7 +36,10 @@ pub enum LinkError {
     TruncatedPhdrTable,
     SegmentOutOfBounds(usize),
     WritableExecutable(usize),
+    DynamicSegmentForbidden(usize),
+    AmbiguousExecMapping(usize),
     EntryNotExecutable,
+    TextExceedsExecSegment,
     CodeMismatch,
 }
 
@@ -102,41 +107,55 @@ pub fn parse_phdrs(bytes: &[u8]) -> Result<(u64, Vec<Phdr>), LinkError> {
 
 /// Validate an ELF64 executable produced by a pinned linker:
 /// - `ET_EXEC` / `EM_X86_64` / ELF64 LE
+/// - Rejects unmodelled dynamic loading (`PT_DYNAMIC`, `PT_INTERP`)
 /// - Every `PT_LOAD` segment fits in file and satisfies `p_filesz <= p_memsz`
 /// - Strict W^X: no `PT_LOAD` segment is simultaneously writable and executable
-/// - `e_entry` lies inside an executable `PT_LOAD` segment
+/// - Rejects ambiguous/overlapping executable `PT_LOAD` mappings covering `e_entry`
+/// - F04 fix: `off + expected_text.len()` must fit inside the MATCHED executable
+///   `PT_LOAD` segment (`p_offset + p_filesz`), not merely inside `bytes.len()`
 /// - Bytes at `entry_file_offset` match `expected_text` byte-for-byte
 pub fn validate_elf64_exec(bytes: &[u8], expected_text: &[u8]) -> Result<u64, LinkError> {
     let (e_entry, phdrs) = parse_phdrs(bytes)?;
-    let mut entry_off: Option<usize> = None;
+    let mut entry_match: Option<(usize, usize)> = None; // (file_off, seg_file_end)
 
     for (idx, p) in phdrs.iter().enumerate() {
+        if p.p_type == PT_DYNAMIC || p.p_type == PT_INTERP {
+            return Err(LinkError::DynamicSegmentForbidden(idx));
+        }
         if p.p_type != PT_LOAD {
             continue;
         }
-        let end = p
+        let seg_file_end = p
             .p_offset
             .checked_add(p.p_filesz)
             .ok_or(LinkError::SegmentOutOfBounds(idx))?;
-        if end > bytes.len() as u64 || p.p_filesz > p.p_memsz {
+        if seg_file_end > bytes.len() as u64 || p.p_filesz > p.p_memsz {
             return Err(LinkError::SegmentOutOfBounds(idx));
         }
         if (p.p_flags & PF_W) != 0 && (p.p_flags & PF_X) != 0 {
             return Err(LinkError::WritableExecutable(idx));
         }
-        if entry_off.is_none()
-            && (p.p_flags & PF_X) != 0
-            && p.p_vaddr <= e_entry
-            && e_entry < p.p_vaddr.saturating_add(p.p_filesz)
-        {
-            entry_off = Some((p.p_offset + (e_entry - p.p_vaddr)) as usize);
+        let seg_vaddr_end = p.p_vaddr.saturating_add(p.p_filesz);
+        if (p.p_flags & PF_X) != 0 && p.p_vaddr <= e_entry && e_entry < seg_vaddr_end {
+            if entry_match.is_some() {
+                return Err(LinkError::AmbiguousExecMapping(idx));
+            }
+            let off = p
+                .p_offset
+                .checked_add(e_entry - p.p_vaddr)
+                .ok_or(LinkError::SegmentOutOfBounds(idx))? as usize;
+            entry_match = Some((off, seg_file_end as usize));
         }
     }
 
-    let off = entry_off.ok_or(LinkError::EntryNotExecutable)?;
+    let (off, seg_file_end) = entry_match.ok_or(LinkError::EntryNotExecutable)?;
     let end = off
         .checked_add(expected_text.len())
-        .ok_or(LinkError::CodeMismatch)?;
+        .ok_or(LinkError::TextExceedsExecSegment)?;
+    // F04 fix: expected text must be strictly contained within the executable segment.
+    if end > seg_file_end {
+        return Err(LinkError::TextExceedsExecSegment);
+    }
     if end > bytes.len() || &bytes[off..end] != expected_text {
         return Err(LinkError::CodeMismatch);
     }
@@ -197,6 +216,61 @@ mod tests {
         assert_eq!(
             validate_elf64_exec(&bad_entry, &text),
             Err(LinkError::EntryNotExecutable)
+        );
+
+        // F04: Matching file bytes extending past matched executable PT_LOAD p_filesz
+        let mut short_seg = exec.clone();
+        let short_filesz = (120 + text.len() - 2) as u64;
+        short_seg[64 + 32..64 + 40].copy_from_slice(&short_filesz.to_le_bytes());
+        assert_eq!(
+            validate_elf64_exec(&short_seg, &text),
+            Err(LinkError::TextExceedsExecSegment)
+        );
+
+        // F04: Truncated header
+        assert_eq!(validate_elf64_exec(&exec[..32], &text), Err(LinkError::TooShort));
+
+        // F04: Bad machine (e_machine = 3, x86-32)
+        let mut bad_mach = exec.clone();
+        bad_mach[18..20].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(validate_elf64_exec(&bad_mach, &text), Err(LinkError::BadMachine(3)));
+
+        // F04: Forbidden PT_DYNAMIC segment
+        let mut with_dyn = vec![0u8; 64 + 112 + text.len()];
+        with_dyn[0..4].copy_from_slice(&ELF_MAGIC);
+        with_dyn[4] = ELFCLASS64;
+        with_dyn[5] = ELFDATA2LSB;
+        with_dyn[6] = EV_CURRENT;
+        with_dyn[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        with_dyn[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        with_dyn[24..32].copy_from_slice(&(0x400000u64 + 176).to_le_bytes());
+        with_dyn[32..40].copy_from_slice(&64u64.to_le_bytes());
+        with_dyn[52..54].copy_from_slice(&64u16.to_le_bytes());
+        with_dyn[54..56].copy_from_slice(&56u16.to_le_bytes());
+        with_dyn[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let tot = with_dyn.len() as u64;
+        with_dyn[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        with_dyn[68..72].copy_from_slice(&5u32.to_le_bytes());
+        with_dyn[96..104].copy_from_slice(&tot.to_le_bytes());
+        with_dyn[104..112].copy_from_slice(&tot.to_le_bytes());
+        with_dyn[120..124].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        with_dyn[176..].copy_from_slice(&text);
+        assert_eq!(
+            validate_elf64_exec(&with_dyn, &text),
+            Err(LinkError::DynamicSegmentForbidden(1))
+        );
+
+        // F04: Ambiguous overlapping executable PT_LOAD segments covering e_entry
+        let mut amb = with_dyn.clone();
+        amb[120..124].copy_from_slice(&PT_LOAD.to_le_bytes());
+        amb[124..128].copy_from_slice(&5u32.to_le_bytes());
+        amb[136..144].copy_from_slice(&0x400000u64.to_le_bytes());
+        amb[152..160].copy_from_slice(&tot.to_le_bytes());
+        amb[160..168].copy_from_slice(&tot.to_le_bytes());
+        amb[64 + 16..64 + 24].copy_from_slice(&0x400000u64.to_le_bytes());
+        assert_eq!(
+            validate_elf64_exec(&amb, &text),
+            Err(LinkError::AmbiguousExecMapping(1))
         );
     }
 }

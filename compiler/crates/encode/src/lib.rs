@@ -2,6 +2,7 @@
 extern crate alloc;
 
 pub mod elf;
+pub mod target;
 pub mod x64;
 
 #[cfg(test)]

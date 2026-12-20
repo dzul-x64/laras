@@ -31,7 +31,7 @@ while IFS= read -r dep; do
   if [ -z "$dep" ]; then
     continue
   fi
-  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
+  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
     echo "FAIL unexpected external dependency: $dep"
     exit 1
   fi

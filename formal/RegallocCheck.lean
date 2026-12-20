@@ -57,7 +57,7 @@ def runAlloc (src : String) (allowSpill : Bool) (poolN : Nat) : IO UInt32 := do
                 IO.println s!"REJECT {e.toStr}"
                 ok := false
               | .ok res =>
-                match validateAlloc cfg res with
+                match validateAlloc cfg f res with
                 | .error e =>
                   IO.println s!"REJECT {e.toStr}"
                   ok := false

@@ -43,7 +43,7 @@ theorem po10_checked_add_u8_end_to_end :
         | .error r => .trap r) ∧
     -- 4. Register allocation validity (0 spills, 16-byte aligned frame)
     (match allocFn {} checkedAddU8Mir with
-     | .ok res => res.spillSlots = 0 ∧ validateAlloc {} res = .ok ()
+     | .ok res => res.spillSlots = 0 ∧ validateAlloc {} checkedAddU8Mir res = .ok ()
      | .error _ => False) ∧
     -- 5. x86-64 encoding round-trip + distinct trap (ud2) vs breakpoint (int3)
     ((∀ dst src : Fin 4,
@@ -103,7 +103,7 @@ def runCheckedAddU8Pipeline (m : Source.Module) : Bool :=
             match allocFn {} f with
             | .error _ => false
             | .ok res =>
-              match validateAlloc {} res with
+              match validateAlloc {} f res with
               | .ok () => res.spillSlots == 0 && res.frameSize % 16 == 0
               | .error _ => false
           | _ => false
@@ -130,10 +130,12 @@ def runSirToAllocChecked (sf : SirFn) (mf : MirFn) : Bool :=
       match allocFn {} mf with
       | .error _ => false
       | .ok res =>
-        match validateAlloc {} res with
+        match validateAlloc {} mf res with
         | .ok () => res.spillSlots == 0 && res.frameSize % 16 == 0
         | .error _ => false
 
+/-- Fixture regression check (superseded for live host correspondence by
+`Compose.Corr.checkPipelineCorr` in `Compose/Correspondence.lean`). -/
 theorem po10_actual_pipeline_compiles :
     runSirToAllocChecked checkedAddU8Sir checkedAddU8Mir = true := rfl
 
