@@ -1,0 +1,80 @@
+name: HOVA v0.1 independent replay
+run-name: HOVA v0.1 • ${{ inputs.candidate }}
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full 40-character commit SHA of the compiler
+        required: true
+        type: string
+        default: ee176d7392bc4ee56784ee29ff8d7f7494c3fb39
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SUBJECT: ${{ inputs.candidate }}
+      DEFAULT_REF: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check independent ref and exact SHA
+        shell: bash
+        run: |
+          set -eu
+          mkdir evidence
+          echo 'BLOCKED - setup or observation incomplete' > evidence/status.txt
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_REF"
+          [[ "$SUBJECT" =~ ^[0-9a-f]{40}$ ]]
+          printf 'observer=%s\ncandidate=%s\nactor=%s\nrun=%s/%s\n' "$GITHUB_SHA" "$SUBJECT" "$GITHUB_ACTOR" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > evidence/identity.txt
+      - name: Trusted observer from workflow commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: observer
+          persist-credentials: false
+          sparse-checkout: .github/hova-v01
+      - name: Independent candidate checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.candidate }}
+          path: candidate
+          persist-credentials: false
+      - name: Verify frozen inputs and prepare isolated host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$SUBJECT"
+          git -C candidate status --porcelain --untracked-files=all > evidence/status.git
+          test ! -s evidence/status.git
+          git -C candidate rev-parse HEAD HEAD^{tree} >> evidence/identity.txt
+          obs="$PWD/observer/.github/hova-v01"
+          (cd "$obs/frozen" && sha256sum -c SHA256SUMS) > evidence/input-check.txt
+          sha256sum "$obs/replay.py" "$obs/Dockerfile" >> evidence/identity.txt
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup run 1.100.1 rustc --print sysroot > "$RUNNER_TEMP/hova-sysroot"
+          docker build -t hova-observer "$obs"
+          docker image inspect --format '{{.Id}}' hova-observer >> evidence/identity.txt
+      - name: D0–D5 frozen replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network=none --read-only --cap-add=SYS_PTRACE \
+            --security-opt=no-new-privileges --pids-limit=256 --ulimit core=0 \
+            --tmpfs /tmp:rw,exec,nosuid,size=4g \
+            -v "$PWD/candidate/compiler:/src/compiler:ro" \
+            -v "$(cat "$RUNNER_TEMP/hova-sysroot"):/rust:ro" \
+            -v "$PWD/evidence:/evidence:rw" hova-observer > evidence/observer.log 2>&1
+      - name: Publish raw reviewer evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hova-v01-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Scope of decision
+        if: always()
+        run: |
+          cat evidence/status.txt >> "$GITHUB_STEP_SUMMARY"
+          echo 'Reviewer must inspect D0–D5 before DONE. RELEASE HOLD.' >> "$GITHUB_STEP_SUMMARY"
