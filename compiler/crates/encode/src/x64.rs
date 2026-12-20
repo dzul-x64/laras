@@ -38,6 +38,11 @@ pub enum X64Instr {
     Imul32Ecx,
     Mul64Rcx,
     Imul64Rcx,
+    Cqo,
+    Div64Rcx,
+    Idiv64Rcx,
+    Clc,
+    Stc,
     PushRbp,
     PopRbp,
     MovRbpRsp,
@@ -333,6 +338,11 @@ pub fn encode_one(ins: X64Instr) -> Result<Vec<u8>, EncodeError> {
         X64Instr::Imul32Ecx => Ok(vec![0xF7, 0xE9]),
         X64Instr::Mul64Rcx => Ok(vec![0x48, 0xF7, 0xE1]),
         X64Instr::Imul64Rcx => Ok(vec![0x48, 0xF7, 0xE9]),
+        X64Instr::Cqo => Ok(vec![0x48, 0x99]),
+        X64Instr::Div64Rcx => Ok(vec![0x48, 0xF7, 0xF1]),
+        X64Instr::Idiv64Rcx => Ok(vec![0x48, 0xF7, 0xF9]),
+        X64Instr::Clc => Ok(vec![0xF8]),
+        X64Instr::Stc => Ok(vec![0xF9]),
     }
 }
 
@@ -368,6 +378,11 @@ pub fn decode_one(bytes: &[u8]) -> Option<(X64Instr, &[u8])> {
         [0xF7, 0xE9, rest @ ..] => Some((X64Instr::Imul32Ecx, rest)),
         [0x48, 0xF7, 0xE1, rest @ ..] => Some((X64Instr::Mul64Rcx, rest)),
         [0x48, 0xF7, 0xE9, rest @ ..] => Some((X64Instr::Imul64Rcx, rest)),
+        [0x48, 0x99, rest @ ..] => Some((X64Instr::Cqo, rest)),
+        [0x48, 0xF7, 0xF1, rest @ ..] => Some((X64Instr::Div64Rcx, rest)),
+        [0x48, 0xF7, 0xF9, rest @ ..] => Some((X64Instr::Idiv64Rcx, rest)),
+        [0xF8, rest @ ..] => Some((X64Instr::Clc, rest)),
+        [0xF9, rest @ ..] => Some((X64Instr::Stc, rest)),
         [0x0F, op, 0xC0, rest @ ..] if (0x90..=0x9F).contains(op) => {
             Some((X64Instr::SetccAl(op - 0x90), rest))
         }

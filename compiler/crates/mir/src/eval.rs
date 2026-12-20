@@ -89,6 +89,72 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                     }
                     _ => return SirOutcome::Fault(format!("undef imul operand")),
                 },
+                MirInstr::Rem {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    is_signed,
+                    ..
+                } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        let min_s = -(1i128 << (w.bits() - 1));
+                        let trap = if *is_signed {
+                            let sa = wrap_s(*w, a);
+                            let sb = wrap_s(*w, b);
+                            sb == 0 || (sa == min_s && sb == -1)
+                        } else {
+                            wrap_u(*w, b) == 0
+                        };
+                        if trap {
+                            flags.cf = true;
+                        } else {
+                            let res = if *is_signed {
+                                wrap_s(*w, a) % wrap_s(*w, b)
+                            } else {
+                                wrap_u(*w, a) % wrap_u(*w, b)
+                            };
+                            set_reg(&mut regs, *dst, wrap_u(*w, res));
+                            flags.cf = false;
+                        }
+                    }
+                    _ => return SirOutcome::Fault(format!("undef rem operand")),
+                },
+                MirInstr::Call {
+                    dst,
+                    callee,
+                    args,
+                    ..
+                } => {
+                    if fuel == 0 {
+                        return SirOutcome::Trap(TrapReason::FuelExhausted);
+                    }
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        let Some(v) = get_reg(&regs, *a) else {
+                            return SirOutcome::Fault(format!("undef call arg v{}", a));
+                        };
+                        arg_vals.push(v);
+                    }
+                    match eval_mir_fn(m, callee, &arg_vals, fuel - 1) {
+                        SirOutcome::Val(Val::Int(_, n)) => {
+                            if let Some(d) = dst {
+                                set_reg(&mut regs, *d, n);
+                            }
+                        }
+                        SirOutcome::Val(Val::Bool(b)) => {
+                            if let Some(d) = dst {
+                                set_reg(&mut regs, *d, if b { 1 } else { 0 });
+                            }
+                        }
+                        SirOutcome::Val(Val::Void) => {
+                            if let Some(d) = dst {
+                                set_reg(&mut regs, *d, 0);
+                            }
+                        }
+                        other => return other,
+                    }
+                }
                 MirInstr::Cmp { lhs, rhs, w, .. } => {
                     match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
                         (Some(a), Some(b)) => {

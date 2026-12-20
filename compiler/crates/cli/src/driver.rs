@@ -855,6 +855,14 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::Imul { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
             format!("bin:mul:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
         }
+        MirInstr::Rem { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:rem:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Call { dst, callee, args, .. } => {
+            let arg_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let dst_s = dst.map(|d| d.to_string()).unwrap_or_else(|| String::from("_"));
+            format!("other:call:{}:{}:{}", dst_s, callee, arg_s.join(","))
+        }
         MirInstr::Cmp { lhs, rhs, w, .. } => format!("other:cmp_{}:{}:{}", w.bits(), lhs, rhs),
         MirInstr::Test { src, w, .. } => format!("other:test_{}:{}", w.bits(), src),
         MirInstr::Setcc { dst, cc, .. } => format!("other:setcc_{}:{}", cc.as_str(), dst),
@@ -958,7 +966,8 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                         }
                         MirInstr::Add { dst, lhs, rhs, .. }
                         | MirInstr::Sub { dst, lhs, rhs, .. }
-                        | MirInstr::Imul { dst, lhs, rhs, .. } => {
+                        | MirInstr::Imul { dst, lhs, rhs, .. }
+                        | MirInstr::Rem { dst, lhs, rhs, .. } => {
                             if let Some(&r) = aliases.get(lhs) {
                                 if r != *lhs {
                                     *lhs = r;
@@ -973,6 +982,20 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             }
                             aliases.retain(|_, v| *v != *dst);
                             aliases.remove(dst);
+                        }
+                        MirInstr::Call { dst, args, .. } => {
+                            for a in args.iter_mut() {
+                                if let Some(&r) = aliases.get(a) {
+                                    if r != *a {
+                                        *a = r;
+                                        copied_count += 1;
+                                    }
+                                }
+                            }
+                            if let Some(d) = dst {
+                                aliases.retain(|_, v| *v != *d);
+                                aliases.remove(d);
+                            }
                         }
                         MirInstr::Cmp { lhs, rhs, .. } => {
                             if let Some(&r) = aliases.get(lhs) {
@@ -1105,8 +1128,11 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             }
                             consts.remove(dst);
                         }
-                        MirInstr::Setcc { dst, .. } => {
+                        MirInstr::Setcc { dst, .. } | MirInstr::Rem { dst, .. } => {
                             consts.remove(dst);
+                        }
+                        MirInstr::Call { dst: Some(d), .. } => {
+                            consts.remove(d);
                         }
                         _ => {}
                     }
@@ -1199,6 +1225,20 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                     vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
                     tmp_ord += 1;
                     ("mul", w.bits(), t)
+                }
+                MirInstr::Rem { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("rem", w.bits(), t)
+                }
+                MirInstr::Call { dst, callee, args, .. } => {
+                    let t = format!("{}:{}", callee, args.len());
+                    if let Some(d) = dst {
+                        vreg_tags.insert(*d, format!("tmp_{}", tmp_ord));
+                        tmp_ord += 1;
+                    }
+                    ("call", 64, t)
                 }
                 MirInstr::Cmp { lhs, rhs, w, .. } => {
                     let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));

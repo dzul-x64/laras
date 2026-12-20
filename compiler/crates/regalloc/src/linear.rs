@@ -245,6 +245,14 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
         MirInstr::Add { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
         MirInstr::Sub { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
         MirInstr::Imul { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::Rem { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::Call { dst, args, .. } => {
+            let mut v = args.clone();
+            if let Some(d) = dst {
+                v.push(*d);
+            }
+            v
+        }
         MirInstr::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
         MirInstr::Test { src, .. } => vec![*src],
         MirInstr::Setcc { dst, .. } => vec![*dst],
@@ -376,15 +384,45 @@ fn pick_free_reg(
     })
 }
 
+pub fn compute_call_positions(f: &MirFn) -> Vec<usize> {
+    let mut call_positions = Vec::new();
+    let mut pos = 1usize;
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            if matches!(ins, MirInstr::Call { .. }) {
+                call_positions.push(pos);
+            }
+            pos += 1;
+        }
+        pos += 1;
+    }
+    call_positions
+}
+
 pub fn alloc_fn(cfg: &AllocConfig, f: &MirFn) -> Result<AllocResult, RegallocError> {
     let ranges = sort_ranges(compute_live_ranges(f));
+    let call_positions = compute_call_positions(f);
     let mut active: Vec<(LiveRange, PhysReg)> = Vec::new();
     let mut assigns: Vec<(VReg, Loc)> = Vec::new();
     let mut spills = 0usize;
 
     for r in &ranges {
         active.retain(|(ar, _)| ar.finish >= r.start);
-        if let Some(reg) = pick_free_reg(&cfg.pool, &active, r) {
+        let is_param = f.params.iter().any(|(pv, _, _)| *pv == r.vreg);
+        let crosses_call =
+            !is_param && call_positions.iter().any(|&cp| r.start < cp && r.finish > cp);
+        let chosen = if crosses_call {
+            let callee_pool: Vec<PhysReg> = cfg
+                .pool
+                .iter()
+                .copied()
+                .filter(|reg| !CALLER_SAVED_REGS.contains(reg))
+                .collect();
+            pick_free_reg(&callee_pool, &active, r)
+        } else {
+            pick_free_reg(&cfg.pool, &active, r)
+        };
+        if let Some(reg) = chosen {
             active.push((*r, reg));
             assigns.push((r.vreg, Loc::Phys(reg)));
         } else if cfg.allow_spill {
@@ -443,6 +481,17 @@ pub fn validate_alloc(
     }
     // F03 fix: mandatory fixed ABI check inside validate_alloc with no silent zip truncation.
     check_fixed_abi(cfg, f, &res.assignments)?;
+    let call_positions = compute_call_positions(f);
+    if !call_positions.is_empty() {
+        let mut live_across = Vec::new();
+        for r in &res.live_ranges {
+            let is_param = f.params.iter().any(|(pv, _, _)| *pv == r.vreg);
+            if !is_param && call_positions.iter().any(|&cp| r.start < cp && r.finish > cp) {
+                live_across.push(r.vreg);
+            }
+        }
+        check_call_boundary(&live_across, &res.assignments)?;
+    }
     Ok(ValidatedAlloc { inner: res.clone() })
 }
 

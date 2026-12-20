@@ -117,6 +117,20 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             });
             Ok(())
         }
+        SirInstr::Call {
+            dst,
+            callee,
+            args,
+            orig,
+        } => {
+            out.push(MirInstr::Call {
+                dst: *dst,
+                callee: callee.clone(),
+                args: args.clone(),
+                orig: *orig,
+            });
+            Ok(())
+        }
         other => Err(format!("unsupported SIR instr in M04 baseline: {:?}", other)),
     }
 }
@@ -157,7 +171,9 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
         } => {
             let w = RegWidth::of_scalar(*op_ty);
             let signed = is_signed(*op_ty);
-            let cc = if signed {
+            let cc = if *op == BinOp::Rem {
+                CondCode::Carry
+            } else if signed {
                 CondCode::Overflow
             } else {
                 CondCode::Carry
@@ -182,6 +198,15 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
                     orig: *orig,
                 }),
                 BinOp::Mul => out.push(MirInstr::Imul {
+                    dst: *dst,
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    w,
+                    is_signed: signed,
+                    must_consume_flags: true,
+                    orig: *orig,
+                }),
+                BinOp::Rem => out.push(MirInstr::Rem {
                     dst: *dst,
                     lhs: *lhs,
                     rhs: *rhs,

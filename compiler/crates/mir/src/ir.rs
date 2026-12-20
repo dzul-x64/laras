@@ -51,6 +51,21 @@ pub enum MirInstr {
         must_consume_flags: bool,
         orig: OriginId,
     },
+    Rem {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Call {
+        dst: Option<VReg>,
+        callee: String,
+        args: Vec<VReg>,
+        orig: OriginId,
+    },
     Cmp {
         lhs: VReg,
         rhs: VReg,
@@ -89,6 +104,8 @@ impl MirInstr {
             Self::Add { .. }
                 | Self::Sub { .. }
                 | Self::Imul { .. }
+                | Self::Rem { .. }
+                | Self::Call { .. }
                 | Self::Cmp { .. }
                 | Self::Test { .. }
         )
@@ -107,6 +124,9 @@ impl MirInstr {
                 must_consume_flags, ..
             }
             | Self::Imul {
+                must_consume_flags, ..
+            }
+            | Self::Rem {
                 must_consume_flags, ..
             } => *must_consume_flags,
             Self::Cmp { .. } | Self::Test { .. } => true,
@@ -265,6 +285,49 @@ pub fn format_mir_fn(f: &MirFn) -> String {
                         if *must_consume_flags { " [fl]" } else { "" },
                         orig
                     ));
+                }
+                MirInstr::Rem {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    is_signed,
+                    must_consume_flags,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  rem.{}.{} v{}, v{}, v{}{} @{}\n",
+                        w.as_str(),
+                        if *is_signed { "s" } else { "u" },
+                        dst,
+                        lhs,
+                        rhs,
+                        if *must_consume_flags { " [fl]" } else { "" },
+                        orig
+                    ));
+                }
+                MirInstr::Call {
+                    dst,
+                    callee,
+                    args,
+                    orig,
+                } => {
+                    let arg_s: Vec<String> = args.iter().map(|a| format!("v{}", a)).collect();
+                    match dst {
+                        Some(d) => out.push_str(&format!(
+                            "  v{} = call {}({}) @{}\n",
+                            d,
+                            callee,
+                            arg_s.join(", "),
+                            orig
+                        )),
+                        None => out.push_str(&format!(
+                            "  call {}({}) @{}\n",
+                            callee,
+                            arg_s.join(", "),
+                            orig
+                        )),
+                    }
                 }
                 MirInstr::Cmp { lhs, rhs, w, orig } => {
                     out.push_str(&format!("  cmp.{} v{}, v{} @{}\n", w.as_str(), lhs, rhs, orig));
