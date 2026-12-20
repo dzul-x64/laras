@@ -528,6 +528,48 @@ impl<'a> Parser<'a> {
                 "'var'",
                 "use 'mut name := expr' instead of 'var'",
             )),
+            TokenKind::Ident(ref name)
+                if matches!(name.as_str(), "requires" | "ensures" | "invariant" | "decreases")
+                    && !matches!(
+                        self.peek_kind(1),
+                        Some(TokenKind::Sym(":" | ":=" | "(" | "."))
+                    )
+                    && !matches!(
+                        self.peek_kind(1),
+                        Some(TokenKind::Sym(s)) if AssignOp::from_str(s).is_some()
+                    ) =>
+            {
+                let kw = name.clone();
+                self.advance();
+                let e = self.parse_disj()?;
+                self.expect_newline()?;
+                match kw.as_str() {
+                    "requires" => Ok(Stmt::Requires(e)),
+                    "ensures" => Ok(Stmt::Ensures(e)),
+                    "invariant" => Ok(Stmt::Invariant(e)),
+                    _ => Ok(Stmt::Decreases(e)),
+                }
+            }
+            TokenKind::Ident(ref name)
+                if name == "ghost" && matches!(self.peek_kind(1), Some(TokenKind::Ident(_))) =>
+            {
+                self.advance(); // ghost
+                let gname = self.expect_ident()?;
+                let ty = if matches!(self.peek().kind, TokenKind::Sym(":")) {
+                    self.advance();
+                    Some(self.expect_scalar_type()?)
+                } else {
+                    None
+                };
+                self.expect_sym(":=")?;
+                let init = self.parse_disj()?;
+                self.expect_newline()?;
+                Ok(Stmt::GhostDecl {
+                    name: gname,
+                    ty,
+                    init,
+                })
+            }
             TokenKind::Ident(name) => {
                 match self.peek_kind(1).cloned() {
                     Some(TokenKind::Sym(":")) => {

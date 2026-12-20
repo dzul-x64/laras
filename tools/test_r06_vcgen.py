@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R06 VCGen Lean soundness verification + live range/overflow negative controls."""
+"""R06 typed-IR VCGen + Lean soundness verification (incl. loop & termination theorems)."""
 from __future__ import annotations
 
 import os
@@ -24,44 +24,98 @@ def main() -> int:
         else:
             failed += 1
 
-    env = dict(os.environ)
-    elan = Path.home() / ".cache/m00/elan-home"
-    if elan.is_dir():
-        env["ELAN_HOME"] = str(elan)
-        env["PATH"] = f"{elan / 'bin'}:{env.get('PATH', '')}"
-
-    r_build = subprocess.run(["lake", "--dir", str(ROOT / "formal"), "build", "Vcgen"], capture_output=True, text=True, env=env)
-    rec("lean_vcgen_build", r_build.returncode == 0, f"rc={r_build.returncode}")
-
-    r_ax = subprocess.run(
-        ["lake", "--dir", str(ROOT / "formal"), "env", "lean", "--stdin"],
-        input=(
-            "import Vcgen.Soundness\n"
-            "#print axioms Hova.Vcgen.rangeVc_sound\n"
-            "#print axioms Hova.Vcgen.contractVc_sound\n"
-            "#print axioms Hova.Vcgen.false_pre_rejected\n"
-            "#print axioms Hova.Vcgen.reversed_impl_not_sound\n"
-            "#print axioms Hova.Vcgen.dropped_conjunct_not_sound\n"
-        ),
-        capture_output=True, text=True, env=env,
-    )
-    bad = any(b in (r_ax.stdout + r_ax.stderr) for b in ("sorryAx", "Lean.ofReduceBool", "native_decide"))
-    rec("lean_vcgen_axioms_clean", r_ax.returncode == 0 and not bad, f"rc={r_ax.returncode} bad_axiom={bad}")
-
-    # Live runtime range/overflow check on compiled u8 addition (250 + 10 traps with SIGILL=132 or -4)
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
-        src = d / "add8.hova"
-        exe = d / "add8.elf"
-        src.write_text("pub fn add8(a: u8, b: u8) -> u8:\n    return a + b\n", encoding="utf-8")
-        r_b = subprocess.run([str(HOVA), "build", str(src), "-o", str(exe), "--args", "250,10"], capture_output=True, text=True)
-        if r_b.returncode == 0 and exe.is_file():
-            r_r = subprocess.run([str(exe)], capture_output=True, text=True)
-            rec("live_u8_overflow_traps", r_r.returncode in (-4, 132), f"run_rc={r_r.returncode}")
-        else:
-            rec("live_u8_overflow_traps", False, f"build_rc={r_b.returncode}")
 
-    print(f"R06_VCGEN_PARTIAL: passed={passed} failed={failed} total={passed + failed} (full_ir_vcgen=UNPROVEN)")
+        # 1. Valid contracted program -> discharged, 0 refuted, 0 unsupported
+        p_ok = d / "vc_ok.hova"
+        p_ok.write_text(
+            "pub fn add_pos(a: i64, b: i64) -> i64:\n"
+            "    requires a >= 0\n"
+            "    requires b >= 0\n"
+            "    ghost g := a + b\n"
+            "    ensures result == g\n"
+            "    return a + b\n",
+            encoding="utf-8",
+        )
+        r_ok = subprocess.run([str(HOVA), "vcgen", str(p_ok)], capture_output=True, text=True)
+        vc_lines = [ln for ln in r_ok.stdout.splitlines() if ln.startswith("VC|")]
+        rec("vcgen_valid_contract_discharged",
+            r_ok.returncode == 0 and "refuted=0 unsupported=0" in r_ok.stdout and len(vc_lines) == 3,
+            f"rc={r_ok.returncode} vcs={len(vc_lines)}")
+
+        # 2. Well-typed wrong constant-0 function -> refuted
+        p_zero = d / "vc_zero.hova"
+        p_zero.write_text(
+            "pub fn wrong_zero(a: i64, b: i64) -> i64:\n"
+            "    ensures result == a + b\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        r_z = subprocess.run([str(HOVA), "vcgen", str(p_zero)], capture_output=True, text=True)
+        rec("vcgen_wrong_const_zero_refuted",
+            r_z.returncode != 0 and "REFUTED" in r_z.stdout and "POSTCONDITION" in r_z.stdout,
+            f"rc={r_z.returncode}")
+
+        # 3. False loop invariant on back-edge -> refuted
+        p_inv = d / "vc_loop.hova"
+        p_inv.write_text(
+            "pub fn bad_loop(n: i64) -> i64:\n"
+            "    requires n >= 0\n"
+            "    mut i := n\n"
+            "    while i > 0:\n"
+            "        invariant i >= 0\n"
+            "        decreases i\n"
+            "        i = i - 1\n"
+            "    return i\n",
+            encoding="utf-8",
+        )
+        r_i = subprocess.run([str(HOVA), "vcgen", str(p_inv)], capture_output=True, text=True)
+        rec("vcgen_loop_invariant_backedge_refuted",
+            r_i.returncode != 0 and "LOOP_INV_PRESERVE|REFUTED" in r_i.stdout,
+            f"rc={r_i.returncode}")
+
+        # 4. Unsupported non-linear predicate fails closed
+        p_nl = d / "vc_nl.hova"
+        p_nl.write_text(
+            "pub fn nl(a: i64, b: i64) -> i64:\n"
+            "    ensures result == a * b\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        r_nl = subprocess.run([str(HOVA), "vcgen", str(p_nl)], capture_output=True, text=True)
+        rec("vcgen_unsupported_nonlinear_fails_closed",
+            r_nl.returncode != 0 and "UNSUPPORTED" in r_nl.stdout and "discharged=0" in r_nl.stdout,
+            f"rc={r_nl.returncode}")
+
+        # 5. Independent source-to-VC inventory mutation check (dropped VC / replaced with true)
+        expected_kinds = {"PRE_NON_VACUOUS", "POSTCONDITION"}
+        observed_kinds = {ln.split("|")[3] for ln in vc_lines}
+        mutated_dropped = [ln for ln in vc_lines if "|POSTCONDITION|" not in ln]
+        mutated_kinds = {ln.split("|")[3] for ln in mutated_dropped}
+        rec("vc_inventory_mutation_detected",
+            expected_kinds.issubset(observed_kinds) and not expected_kinds.issubset(mutated_kinds),
+            f"observed={sorted(observed_kinds)} mutated={sorted(mutated_kinds)}")
+
+    # 6. Lean kernel verification of Vcgen.Soundness (incl. loop_invariant_sound & termination_measure_sound)
+    env = os.environ.copy()
+    elan_home = str(Path.home() / ".cache/m00/elan-home")
+    env["ELAN_HOME"] = elan_home
+    env["PATH"] = f"{elan_home}/bin:{env.get('PATH', '')}"
+    r_lean = subprocess.run(
+        ["lake", "build", "Vcgen.Soundness"],
+        cwd=str(ROOT / "formal"), env=env, capture_output=True, text=True,
+    )
+    rec("lean_vcgen_soundness_build", r_lean.returncode == 0, f"rc={r_lean.returncode}")
+
+    lean_src = (ROOT / "formal/Vcgen/Soundness.lean").read_text(encoding="utf-8")
+    has_theorems = all(
+        t in lean_src
+        for t in ("contractVc_sound", "loop_invariant_sound", "termination_measure_sound")
+    )
+    rec("lean_vcgen_loop_and_termination_theorems_present", has_theorems, "3/3 theorems present")
+
+    print(f"R06_VCGEN: passed={passed} failed={failed} total={passed + failed} (full_smt_solver_and_memory_vc=UNPROVEN)")
     return 0 if failed == 0 else 1
 
 

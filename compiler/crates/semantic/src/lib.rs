@@ -7,10 +7,12 @@ extern crate alloc;
 pub mod check;
 pub mod eval;
 pub mod types;
+pub mod vcgen;
 
-pub use check::{check_module, SemError, SemErrorKind, TypedFn, TypedModule};
-pub use eval::{eval_fn, EvalResult};
+pub use check::{check_module, erase_contracts_and_ghost, SemError, SemErrorKind, TypedFn, TypedModule};
+pub use eval::{eval_fn, eval_fn_erased, EvalResult};
 pub use types::{in_range, TrapReason, Val};
+pub use vcgen::{generate_and_check_vcs, VcKind, VcObligation, VcReport, VcStatus};
 
 #[cfg(test)]
 mod tests {

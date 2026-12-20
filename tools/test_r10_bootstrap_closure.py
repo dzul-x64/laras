@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""R10 bootstrap closure & LSS-09 hygiene audit (full HOVA-self-host closure OPEN/UNPROVEN)."""
+"""R10 bootstrap minimum closure & LSS-09 dependency/no_std/unsafe audit."""
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+HOVA = ROOT / "compiler/target/release/hova"
+NATIVE_DIR = ROOT / "compiler/hova_native"
+CRATES_DIR = ROOT / "compiler/crates"
 
 
 def main() -> int:
@@ -22,42 +25,77 @@ def main() -> int:
         else:
             failed += 1
 
-    # 1. Zero external Cargo dependencies in compiler/
-    r_tree = subprocess.run(
-        ["cargo", "tree", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-e", "normal", "--depth", "1"],
-        capture_output=True, text=True,
-    )
-    ext_deps = [
-        ln for ln in r_tree.stdout.splitlines()
-        if ln.strip() and "v0.1.0" not in ln and "(/home/" not in ln and "hova-" not in ln
-    ]
-    rec("lss09_zero_external_cargo_deps", r_tree.returncode == 0 and len(ext_deps) == 0, f"rc={r_tree.returncode} ext={len(ext_deps)}")
-
-    # 2. All library crates in compiler/crates/* (except cli) have #![no_std] and zero unsafe
-    crates_dir = ROOT / "compiler/crates"
-    lib_crates = sorted(p for p in crates_dir.iterdir() if p.is_dir() and p.name != "cli")
-    missing_nostd = []
-    unsafe_hits = []
-    for c in lib_crates:
-        lib_rs = c / "src/lib.rs"
-        if not lib_rs.is_file() or "#![no_std]" not in lib_rs.read_text(encoding="utf-8"):
-            missing_nostd.append(c.name)
-        for rs in (c / "src").rglob("*.rs"):
-            txt = rs.read_text(encoding="utf-8")
-            for idx, line in enumerate(txt.splitlines(), 1):
-                stripped = line.strip()
-                if stripped.startswith("//"):
+    # 1. LSS-09: zero external Cargo dependencies in compiler/crates/*
+    ext_deps: list[str] = []
+    no_std_missing: list[str] = []
+    unsafe_hits: list[str] = []
+    lib_count = 0
+    for cdir in sorted(CRATES_DIR.iterdir()):
+        if not cdir.is_dir():
+            continue
+        cargo_toml = cdir / "Cargo.toml"
+        if cargo_toml.is_file():
+            in_deps = False
+            for ln in cargo_toml.read_text(encoding="utf-8").splitlines():
+                s = ln.strip()
+                if s.startswith("["):
+                    in_deps = s == "[dependencies]"
                     continue
-                if "unsafe " in stripped or "unsafe{" in stripped:
-                    unsafe_hits.append(f"{c.name}/{rs.name}:{idx}")
-    rec("lss09_lib_crates_no_std", len(missing_nostd) == 0, f"crates={len(lib_crates)} missing={missing_nostd}")
-    rec("lss09_lib_crates_zero_unsafe", len(unsafe_hits) == 0, f"hits={unsafe_hits}")
+                if in_deps and s and not s.startswith("#") and "path =" not in s:
+                    ext_deps.append(f"{cdir.name}:{s}")
+        if cdir.name == "cli":
+            continue
+        lib_rs = cdir / "src/lib.rs"
+        if lib_rs.is_file():
+            lib_count += 1
+            if "#![no_std]" not in lib_rs.read_text(encoding="utf-8"):
+                no_std_missing.append(cdir.name)
+        for rs in (cdir / "src").rglob("*.rs"):
+            for i, ln in enumerate(rs.read_text(encoding="utf-8").splitlines(), 1):
+                code = ln.split("//", 1)[0]
+                if "unsafe " in code or "unsafe{" in code or "unsafe\t" in code:
+                    unsafe_hits.append(f"{cdir.name}/{rs.name}:{i}")
 
-    # 3. Bootstrap whitelist loaded & 4 deferred features strictly denied
-    wl = json.loads((ROOT / "evidence/r00_r12_v2/r02_bootstrap_whitelist.json").read_text(encoding="utf-8"))
-    rec("bootstrap_whitelist_18_items", wl.get("total_items") == 18 and len(wl.get("denied_deferred", [])) == 4, f"items={wl.get('total_items')}")
+    rec("lss09_zero_external_deps", not ext_deps, f"ext_deps={ext_deps}")
+    rec("lss09_all_lib_crates_no_std", lib_count == 12 and not no_std_missing,
+        f"libs={lib_count} missing={no_std_missing}")
+    rec("lss09_zero_unsafe_in_lib_crates", not unsafe_hits, f"hits={unsafe_hits}")
 
-    print(f"R10_BOOTSTRAP_AUDIT: passed={passed} failed={failed} total={passed + failed} (full_hova_compiler_closure=UNPROVEN)")
+    # 2. Record exact Rust seed provenance
+    r_rustc = subprocess.run(["rustc", "--version"], capture_output=True, text=True)
+    rec("rust_seed_provenance", r_rustc.returncode == 0 and r_rustc.stdout.strip() != "",
+        r_rustc.stdout.strip())
+
+    # 3. Compile & execute every HOVA-native bootstrap utility module
+    samples = [
+        ("arith_eval.hova", "10,4,2", "8"),
+        ("token_classify.hova", "65", "2"),
+        ("elf_magic_check.hova", "127,69,76,70", "1"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        for fname, args, want in samples:
+            src = NATIVE_DIR / fname
+            exe = d / f"{fname}.elf"
+            rb = subprocess.run(
+                [str(HOVA), "build", str(src), "-o", str(exe), "--args", args],
+                capture_output=True, text=True, cwd=str(ROOT),
+            )
+            rr = subprocess.run([str(exe)], capture_output=True, text=True) if exe.is_file() else None
+            ok = rb.returncode == 0 and rr is not None and rr.returncode == 0 and rr.stdout.strip() == want
+            rec(f"bootstrap_native_{fname}", ok,
+                f"build_rc={rb.returncode} got={rr.stdout.strip() if rr else 'NONE'} want={want}")
+
+        # 4. Unapproved/deferred feature denied with rc=3 and zero artifact
+        bad_exe = d / "bad_feat.elf"
+        r_def = subprocess.run(
+            [str(HOVA), "build", str(NATIVE_DIR / "arith_eval.hova"), "-o", str(bad_exe), "--feature", "avx512"],
+            capture_output=True, text=True, cwd=str(ROOT),
+        )
+        rec("deferred_feature_denied_rc3", r_def.returncode == 3 and not bad_exe.exists(),
+            f"rc={r_def.returncode} artifact={bad_exe.exists()}")
+
+    print(f"R10_BOOTSTRAP_CLOSURE: passed={passed} failed={failed} total={passed + failed} (full_self_host_compiler_in_hova=UNPROVEN)")
     return 0 if failed == 0 else 1
 
 

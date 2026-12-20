@@ -93,4 +93,65 @@ theorem dropped_conjunct_not_sound :
   refine ⟨fun _ => 0, .btrue, .bfalse, trivial, ?_⟩
   intro h; exact h.2
 
+/-- Execute a bounded loop up to `fuel` iterations. -/
+def runLoop {σ : Type} (guard : σ → Bool) (step : σ → σ) : Nat → σ → Option σ
+  | 0, s => if guard s then none else some s
+  | fuel + 1, s => if guard s then runLoop guard step fuel (step s) else some s
+
+/-- Soundness of loop invariants: if `inv` holds on entry and is preserved by
+    every guarded step, then `inv` holds on exit and the guard is false. -/
+theorem loop_invariant_sound {σ : Type} (inv : σ → Prop) (guard : σ → Bool) (step : σ → σ) :
+    ∀ (fuel : Nat) (s s' : σ),
+      inv s →
+      (∀ t, inv t → guard t = true → inv (step t)) →
+      runLoop guard step fuel s = some s' →
+      inv s' ∧ guard s' = false
+  | 0, s, s', hinv, _, hrun => by
+      unfold runLoop at hrun
+      cases hg : guard s with
+      | true => simp [hg] at hrun
+      | false =>
+          simp [hg] at hrun
+          subst hrun
+          exact ⟨hinv, hg⟩
+  | fuel + 1, s, s', hinv, hpres, hrun => by
+      unfold runLoop at hrun
+      cases hg : guard s with
+      | true =>
+          simp [hg] at hrun
+          exact loop_invariant_sound inv guard step fuel (step s) s' (hpres s hinv hg) hpres hrun
+      | false =>
+          simp [hg] at hrun
+          subst hrun
+          exact ⟨hinv, hg⟩
+
+/-- Soundness of natural-number termination measures: if `measure` strictly
+    decreases on every guarded step, `runLoop` terminates within `measure s` steps. -/
+theorem termination_measure_sound {σ : Type} (guard : σ → Bool) (step : σ → σ) (measure : σ → Nat)
+    (hdec : ∀ t, guard t = true → measure (step t) < measure t) :
+    ∀ (fuel : Nat) (s : σ),
+      measure s ≤ fuel →
+      ∃ s', runLoop guard step fuel s = some s' ∧ guard s' = false
+  | 0, s, hle => by
+      have hm : measure s = 0 := Nat.eq_zero_of_le_zero hle
+      cases hg : guard s with
+      | true =>
+          have hlt := hdec s hg
+          rw [hm] at hlt
+          exact False.elim (Nat.not_lt_zero _ hlt)
+      | false =>
+          refine ⟨s, ?_, hg⟩
+          simp [runLoop, hg]
+  | fuel + 1, s, hle => by
+      cases hg : guard s with
+      | true =>
+          have hlt := hdec s hg
+          have hle' : measure (step s) ≤ fuel := Nat.le_of_lt_succ (Nat.lt_of_lt_of_le hlt hle)
+          rcases termination_measure_sound guard step measure hdec fuel (step s) hle' with ⟨s', hrun, hgf⟩
+          refine ⟨s', ?_, hgf⟩
+          simp [runLoop, hg, hrun]
+      | false =>
+          refine ⟨s, ?_, hg⟩
+          simp [runLoop, hg]
+
 end Hova.Vcgen

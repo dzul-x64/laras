@@ -272,21 +272,64 @@ fn exec_stmt(
         }
         TypedStmt::While { cond, body } => {
             let mut rem = f;
+            let mut prev_measure: Option<i128> = None;
             loop {
                 if rem == 0 {
                     return Err(TrapReason::FuelExhausted);
                 }
                 rem -= 1;
+                // Check loop invariants on entry and after every iteration.
+                for bs in body {
+                    if let TypedStmt::Invariant(inv) = bs {
+                        match eval_expr(m, rem, env, inv)? {
+                            Val::Bool(true) => {}
+                            Val::Bool(false) => return Err(TrapReason::ContractViolation),
+                            _ => return Err(TrapReason::ContractViolation),
+                        }
+                    }
+                }
                 match eval_expr(m, rem, env, cond)? {
                     Val::Bool(false) => return Ok(Flow::Next),
-                    Val::Bool(true) => match exec_stmts(m, rem, env, body)? {
-                        Flow::Next | Flow::Continue => continue,
-                        Flow::Break => return Ok(Flow::Next),
-                        other => return Ok(other),
-                    },
+                    Val::Bool(true) => {
+                        for bs in body {
+                            if let TypedStmt::Decreases(dec) = bs {
+                                match eval_expr(m, rem, env, dec)? {
+                                    Val::Int(_, v) => {
+                                        if v < 0 {
+                                            return Err(TrapReason::ContractViolation);
+                                        }
+                                        if let Some(prev) = prev_measure {
+                                            if v >= prev {
+                                                return Err(TrapReason::ContractViolation);
+                                            }
+                                        }
+                                        prev_measure = Some(v);
+                                    }
+                                    _ => return Err(TrapReason::ContractViolation),
+                                }
+                            }
+                        }
+                        match exec_stmts(m, rem, env, body)? {
+                            Flow::Next | Flow::Continue => continue,
+                            Flow::Break => return Ok(Flow::Next),
+                            other => return Ok(other),
+                        }
+                    }
                     _ => return Err(TrapReason::Overflow),
                 }
             }
+        }
+        TypedStmt::Requires(e) => {
+            match eval_expr(m, f, env, e)? {
+                Val::Bool(true) => Ok(Flow::Next),
+                _ => Err(TrapReason::ContractViolation),
+            }
+        }
+        TypedStmt::Ensures(_) | TypedStmt::Invariant(_) | TypedStmt::Decreases(_) => Ok(Flow::Next),
+        TypedStmt::GhostDecl { id, ty, init, .. } => {
+            let v = eval_expr(m, f, env, init)?;
+            env_set(env, *id, widen_val(*ty, v));
+            Ok(Flow::Next)
         }
         TypedStmt::Break => Ok(Flow::Break),
         TypedStmt::Continue => Ok(Flow::Continue),
@@ -366,7 +409,24 @@ pub fn eval_fn(m: &TypedModule, fn_name: &str, args: &[Val], fuel: usize) -> Eva
     }
     match exec_fn_body(m, fuel, &mut env0, &fn_decl.body, &fn_decl.body) {
         Err(t) => EvalResult::Trap(t),
-        Ok(Flow::Return(v)) => EvalResult::Val(v),
+        Ok(Flow::Return(v)) => {
+            env_set(&mut env0, fn_decl.result_id, v);
+            for s in &fn_decl.body {
+                if let TypedStmt::Ensures(post) = s {
+                    match eval_expr(m, fuel, &env0, post) {
+                        Ok(Val::Bool(true)) => {}
+                        _ => return EvalResult::Trap(TrapReason::ContractViolation),
+                    }
+                }
+            }
+            EvalResult::Val(v)
+        }
         Ok(_) => EvalResult::Val(Val::Void),
     }
+}
+
+/// Evaluate a function after erasing all contracts and ghost declarations.
+pub fn eval_fn_erased(m: &TypedModule, fn_name: &str, args: &[Val], fuel: usize) -> EvalResult {
+    let erased = crate::check::erase_contracts_and_ghost(m);
+    eval_fn(&erased, fn_name, args, fuel)
 }

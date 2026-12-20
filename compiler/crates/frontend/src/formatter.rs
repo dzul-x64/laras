@@ -148,6 +148,42 @@ fn format_stmt(level: usize, s: &Stmt, out: &mut String) {
             out.push_str(&as_.join(", "));
             out.push_str(")\n");
         }
+        Stmt::Requires(e) => {
+            out.push_str(&ind);
+            out.push_str("requires ");
+            out.push_str(&format_expr(e));
+            out.push('\n');
+        }
+        Stmt::Ensures(e) => {
+            out.push_str(&ind);
+            out.push_str("ensures ");
+            out.push_str(&format_expr(e));
+            out.push('\n');
+        }
+        Stmt::Invariant(e) => {
+            out.push_str(&ind);
+            out.push_str("invariant ");
+            out.push_str(&format_expr(e));
+            out.push('\n');
+        }
+        Stmt::Decreases(e) => {
+            out.push_str(&ind);
+            out.push_str("decreases ");
+            out.push_str(&format_expr(e));
+            out.push('\n');
+        }
+        Stmt::GhostDecl { name, ty, init } => {
+            out.push_str(&ind);
+            out.push_str("ghost ");
+            out.push_str(name);
+            if let Some(t) = ty {
+                out.push_str(": ");
+                out.push_str(t.as_str());
+            }
+            out.push_str(" := ");
+            out.push_str(&format_expr(init));
+            out.push('\n');
+        }
     }
 }
 

@@ -210,6 +210,15 @@ pub enum Stmt {
         callee: Vec<String>,
         args: Vec<Expr>,
     },
+    Requires(Expr),
+    Ensures(Expr),
+    Invariant(Expr),
+    Decreases(Expr),
+    GhostDecl {
+        name: String,
+        ty: Option<ScalarType>,
+        init: Expr,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +372,13 @@ fn stmt_fingerprint(s: &Stmt) -> String {
                 let as_: Vec<String> = args.iter().map(expr_fingerprint).collect();
                 format!("(callstmt {} {})", cs, as_.join(" "))
             }
+        }
+        Stmt::Requires(e) => format!("(requires {})", expr_fingerprint(e)),
+        Stmt::Ensures(e) => format!("(ensures {})", expr_fingerprint(e)),
+        Stmt::Invariant(e) => format!("(invariant {})", expr_fingerprint(e)),
+        Stmt::Decreases(e) => format!("(decreases {})", expr_fingerprint(e)),
+        Stmt::GhostDecl { name, ty, init } => {
+            format!("(ghost {} {} {})", name, opt_ty_str(*ty), expr_fingerprint(init))
         }
     }
 }

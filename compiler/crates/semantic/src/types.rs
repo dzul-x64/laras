@@ -86,6 +86,7 @@ pub enum TrapReason {
     ShiftOutOfRange,
     ConvOverflow,
     FuelExhausted,
+    ContractViolation,
 }
 
 impl TrapReason {
@@ -96,6 +97,7 @@ impl TrapReason {
             Self::ShiftOutOfRange => "SHIFT_OOB",
             Self::ConvOverflow => "CONV_OVERFLOW",
             Self::FuelExhausted => "FUEL_EXHAUSTED",
+            Self::ContractViolation => "CONTRACT_VIOLATION",
         }
     }
 }

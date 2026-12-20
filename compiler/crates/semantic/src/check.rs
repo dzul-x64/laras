@@ -22,6 +22,8 @@ pub enum SemErrorKind {
     BadJump,
     PubRet,
     VoidValue,
+    GhostEscape,
+    VacuousPrecondition,
 }
 
 impl SemErrorKind {
@@ -36,6 +38,8 @@ impl SemErrorKind {
             Self::BadJump => "SEM_BAD_JUMP",
             Self::PubRet => "SEM_PUB_RET",
             Self::VoidValue => "SEM_VOID_VALUE",
+            Self::GhostEscape => "E3101",
+            Self::VacuousPrecondition => "E3102",
         }
     }
 }
@@ -119,6 +123,16 @@ pub enum TypedStmt {
         callee: String,
         args: Vec<TypedExpr>,
     },
+    Requires(TypedExpr),
+    Ensures(TypedExpr),
+    Invariant(TypedExpr),
+    Decreases(TypedExpr),
+    GhostDecl {
+        id: BindingId,
+        name: String,
+        ty: ScalarType,
+        init: TypedExpr,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +140,8 @@ pub struct TypedFn {
     pub is_pub: bool,
     pub name: String,
     pub params: Vec<(BindingId, ScalarType)>,
+    pub param_names: Vec<(BindingId, String)>,
+    pub result_id: BindingId,
     pub ret_ty: ScalarType,
     pub body: Vec<TypedStmt>,
 }
@@ -155,6 +171,7 @@ struct BindingInfo {
     name: String,
     id: BindingId,
     is_mut: bool,
+    is_ghost: bool,
     ty: ScalarType,
 }
 
@@ -184,6 +201,8 @@ struct CheckState<'a> {
     inferred_ret: Option<ScalarType>,
     labels_in: Vec<(String, InitSet)>,
     seen_labels: Vec<String>,
+    in_spec_context: bool,
+    result_id: BindingId,
     fn_sigs: &'a [FnSig],
     consts: &'a [TypedConst],
 }
@@ -286,6 +305,12 @@ fn check_expr(
         Expr::BoolLit(b) => Ok(TypedExpr::BoolLit(*b)),
         Expr::Var(name) => {
             if let Some(bi) = st.lookup_binding(name) {
+                if bi.is_ghost && !st.in_spec_context {
+                    return Err(SemError::new(
+                        SemErrorKind::GhostEscape,
+                        format!("executable code cannot depend on ghost variable '{}'", name),
+                    ));
+                }
                 if st.reachable && !init_contains(&st.init, bi.id) {
                     return Err(SemError::new(
                         SemErrorKind::UninitRead,
@@ -293,6 +318,15 @@ fn check_expr(
                     ));
                 }
                 Ok(TypedExpr::Var(bi.id, bi.ty))
+            } else if name == "result" && st.in_spec_context {
+                if let Some(rt) = st.ret_ty {
+                    Ok(TypedExpr::Var(st.result_id, rt))
+                } else {
+                    Err(SemError::new(
+                        SemErrorKind::TypeMismatch,
+                        "'result' used in function without explicit return type",
+                    ))
+                }
             } else if let Some(c) = st.lookup_const(name) {
                 Ok(c.val.clone())
             } else {
@@ -539,6 +573,7 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                         name: name.clone(),
                         id,
                         is_mut: *is_mut,
+                        is_ghost: false,
                         ty: fty,
                     });
                     Ok(TypedStmt::Decl {
@@ -571,6 +606,7 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                         name: name.clone(),
                         id,
                         is_mut: *is_mut,
+                        is_ghost: false,
                         ty: fty,
                     });
                     init_add(&mut st.init, id);
@@ -817,6 +853,107 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                 )),
             }
         }
+        Stmt::Requires(e) => {
+            let prev = st.in_spec_context;
+            st.in_spec_context = true;
+            let res = check_expr(st, Some(ScalarType::Bool), e);
+            st.in_spec_context = prev;
+            let te = res?;
+            if te.ty() != ScalarType::Bool {
+                return Err(SemError::new(
+                    SemErrorKind::TypeMismatch,
+                    format!("requires predicate must be bool, got {}", te.ty().as_str()),
+                ));
+            }
+            if is_const_false(&te) {
+                return Err(SemError::new(
+                    SemErrorKind::VacuousPrecondition,
+                    "vacuous false precondition is rejected",
+                ));
+            }
+            Ok(TypedStmt::Requires(te))
+        }
+        Stmt::Ensures(e) => {
+            let prev = st.in_spec_context;
+            st.in_spec_context = true;
+            let res = check_expr(st, Some(ScalarType::Bool), e);
+            st.in_spec_context = prev;
+            let te = res?;
+            if te.ty() != ScalarType::Bool {
+                return Err(SemError::new(
+                    SemErrorKind::TypeMismatch,
+                    format!("ensures predicate must be bool, got {}", te.ty().as_str()),
+                ));
+            }
+            Ok(TypedStmt::Ensures(te))
+        }
+        Stmt::Invariant(e) => {
+            let prev = st.in_spec_context;
+            st.in_spec_context = true;
+            let res = check_expr(st, Some(ScalarType::Bool), e);
+            st.in_spec_context = prev;
+            let te = res?;
+            if te.ty() != ScalarType::Bool {
+                return Err(SemError::new(
+                    SemErrorKind::TypeMismatch,
+                    format!("invariant predicate must be bool, got {}", te.ty().as_str()),
+                ));
+            }
+            Ok(TypedStmt::Invariant(te))
+        }
+        Stmt::Decreases(e) => {
+            let prev = st.in_spec_context;
+            st.in_spec_context = true;
+            let res = check_expr(st, None, e);
+            st.in_spec_context = prev;
+            let te = res?;
+            if !is_int_type(te.ty()) {
+                return Err(SemError::new(
+                    SemErrorKind::TypeMismatch,
+                    format!("decreases measure must be integer, got {}", te.ty().as_str()),
+                ));
+            }
+            Ok(TypedStmt::Decreases(te))
+        }
+        Stmt::GhostDecl { name, ty, init } => {
+            let prev = st.in_spec_context;
+            st.in_spec_context = true;
+            let res = check_expr(st, *ty, init);
+            st.in_spec_context = prev;
+            let te = res?;
+            if te.ty() == ScalarType::Void {
+                return Err(SemError::new(
+                    SemErrorKind::VoidValue,
+                    format!("ghost binding '{}' cannot have type void", name),
+                ));
+            }
+            let fty = match *ty {
+                Some(t) if can_widen(te.ty(), t) => t,
+                Some(_) => {
+                    return Err(SemError::new(
+                        SemErrorKind::TypeMismatch,
+                        format!("cannot initialize ghost {} with {}", name, te.ty().as_str()),
+                    ));
+                }
+                None => te.ty(),
+            };
+            let id = st.next_id;
+            st.next_id += 1;
+            st.scopes.last_mut().expect("scope").push(BindingInfo {
+                name: name.clone(),
+                id,
+                is_mut: false,
+                is_ghost: true,
+                ty: fty,
+            });
+            init_add(&mut st.init, id);
+            Ok(TypedStmt::GhostDecl {
+                id,
+                name: name.clone(),
+                ty: fty,
+                init: te,
+            })
+        }
     }
 }
 
@@ -835,6 +972,7 @@ fn check_fn(
     let mut param_scope = Vec::new();
     let mut init = Vec::new();
     let mut tparams = Vec::new();
+    let mut param_names = Vec::new();
     for p in &f.params {
         if p.ty == ScalarType::Void {
             return Err(SemError::new(
@@ -852,12 +990,15 @@ fn check_fn(
             name: p.name.clone(),
             id: next_id,
             is_mut: false,
+            is_ghost: false,
             ty: p.ty,
         });
         init.push(next_id);
         tparams.push((next_id, p.ty));
+        param_names.push((next_id, p.name.clone()));
         next_id += 1;
     }
+    let result_id = usize::MAX - 1;
     let mut seen_labels = Vec::new();
     collect_labels(&f.body, &mut seen_labels);
     let mut st = CheckState {
@@ -870,6 +1011,8 @@ fn check_fn(
         inferred_ret: f.ret_ty,
         labels_in: Vec::new(),
         seen_labels,
+        in_spec_context: false,
+        result_id,
         fn_sigs: sigs,
         consts,
     };
@@ -879,9 +1022,98 @@ fn check_fn(
         is_pub: f.is_pub,
         name: f.name.clone(),
         params: tparams,
+        param_names,
+        result_id,
         ret_ty,
         body: tbody,
     })
+}
+
+/// Check whether a typed expression statically folds to boolean `false`.
+pub fn is_const_false(expr: &TypedExpr) -> bool {
+    match expr {
+        TypedExpr::BoolLit(false) => true,
+        TypedExpr::UnOp(UnOp::LogNot, a, _) => match a.as_ref() {
+            TypedExpr::BoolLit(true) => true,
+            _ => false,
+        },
+        TypedExpr::BinOp(op, a, b, _, _) => match (a.as_ref(), b.as_ref()) {
+            (TypedExpr::IntLit(_, x), TypedExpr::IntLit(_, y)) => match op {
+                BinOp::Eq => x != y,
+                BinOp::Ne => x == y,
+                BinOp::Lt => x >= y,
+                BinOp::Le => x > y,
+                BinOp::Gt => x <= y,
+                BinOp::Ge => x < y,
+                _ => false,
+            },
+            (TypedExpr::BoolLit(x), TypedExpr::BoolLit(y)) => match op {
+                BinOp::And => !(*x && *y),
+                BinOp::Or => !(*x || *y),
+                BinOp::Eq => x != y,
+                BinOp::Ne => x == y,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn erase_stmts(stmts: &[TypedStmt]) -> Vec<TypedStmt> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match s {
+            TypedStmt::Requires(_)
+            | TypedStmt::Ensures(_)
+            | TypedStmt::Invariant(_)
+            | TypedStmt::Decreases(_)
+            | TypedStmt::GhostDecl { .. } => continue,
+            TypedStmt::If {
+                branches,
+                else_body,
+            } => {
+                let nb = branches
+                    .iter()
+                    .map(|(c, b)| (c.clone(), erase_stmts(b)))
+                    .collect();
+                let ne = else_body.as_ref().map(|b| erase_stmts(b));
+                out.push(TypedStmt::If {
+                    branches: nb,
+                    else_body: ne,
+                });
+            }
+            TypedStmt::While { cond, body } => {
+                out.push(TypedStmt::While {
+                    cond: cond.clone(),
+                    body: erase_stmts(body),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+/// Erase all specification contracts (`requires`/`ensures`/`invariant`/`decreases`)
+/// and `ghost` declarations from a typed module prior to lowering to executable SIR/MIR/ELF.
+pub fn erase_contracts_and_ghost(m: &TypedModule) -> TypedModule {
+    TypedModule {
+        consts: m.consts.clone(),
+        fns: m
+            .fns
+            .iter()
+            .map(|f| TypedFn {
+                is_pub: f.is_pub,
+                name: f.name.clone(),
+                params: f.params.clone(),
+                param_names: f.param_names.clone(),
+                result_id: f.result_id,
+                ret_ty: f.ret_ty,
+                body: erase_stmts(&f.body),
+            })
+            .collect(),
+    }
 }
 
 pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
@@ -900,6 +1132,8 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                     inferred_ret: None,
                     labels_in: Vec::new(),
                     seen_labels: Vec::new(),
+                    in_spec_context: false,
+                    result_id: usize::MAX - 1,
                     fn_sigs: &[],
                     consts: &consts,
                 };

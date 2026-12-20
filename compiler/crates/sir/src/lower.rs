@@ -584,6 +584,11 @@ fn lower_stmt(st: &mut LowerState, stmt: &TypedStmt) {
                 orig,
             });
         }
+        TypedStmt::Requires(_)
+        | TypedStmt::Ensures(_)
+        | TypedStmt::Invariant(_)
+        | TypedStmt::Decreases(_)
+        | TypedStmt::GhostDecl { .. } => {}
     }
 }
 
@@ -669,6 +674,8 @@ pub fn lower_fn(f: &TypedFn) -> SirFn {
 }
 
 pub fn lower_module(m: &TypedModule) -> SirModule {
+    let erased = hova_semantic::check::erase_contracts_and_ghost(m);
+    let m = &erased;
     SirModule {
         fns: m.fns.iter().map(lower_fn).collect(),
     }

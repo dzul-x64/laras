@@ -426,6 +426,38 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "vcgen" => match check_module(&module) {
+            Ok(tm) => {
+                let rep = hova_semantic::generate_and_check_vcs(&tm);
+                for ob in &rep.obligations {
+                    println!(
+                        "VC|{}|{}|{}|{}|{}|{}",
+                        ob.id,
+                        ob.fn_name,
+                        ob.kind.as_str(),
+                        ob.status.as_str(),
+                        ob.formula,
+                        ob.reason
+                    );
+                }
+                println!(
+                    "VCGEN_SUMMARY discharged={} refuted={} unsupported={} total={}",
+                    rep.discharged,
+                    rep.refuted,
+                    rep.unsupported,
+                    rep.obligations.len()
+                );
+                if rep.refuted == 0 && rep.unsupported == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                println!("{}", e);
+                ExitCode::from(1)
+            }
+        },
         "emit-sir" => {
             let tm = match check_module(&module) {
                 Ok(m) => m,
