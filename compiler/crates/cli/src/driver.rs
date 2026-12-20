@@ -10,8 +10,9 @@
 //! `aarch64Target`, `avx512`) and unknown identifiers are rejected before
 //! performing compilation or creating any output artifact.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +41,7 @@ pub struct BuildOptions {
     pub print_result: bool,
     pub features: Vec<String>,
     pub report_path: Option<String>,
+    pub gen_dir: Option<String>,
 }
 
 fn check_feature_policy(feat: &str) -> Result<(), String> {
@@ -75,6 +77,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
     let mut print_result = true;
     let mut features: Vec<String> = Vec::new();
     let mut report_path: Option<String> = None;
+    let mut gen_dir: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -122,6 +125,10 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
                 i += 1;
                 report_path = Some(args.get(i).ok_or("missing value for --report")?.clone());
             }
+            "--gen-dir" => {
+                i += 1;
+                gen_dir = Some(args.get(i).ok_or("missing value for --gen-dir")?.clone());
+            }
             other if !other.starts_with('-') && source_path.is_none() => {
                 source_path = Some(String::from(other));
             }
@@ -152,6 +159,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
         print_result,
         features,
         report_path,
+        gen_dir,
     })
 }
 
@@ -192,6 +200,12 @@ pub fn run_build(args: &[String]) -> ExitCode {
             eprintln!("{}", e);
             return ExitCode::from(3);
         }
+    }
+
+    // Guard 1b (F06): Validate all destinations BEFORE compilation/writes.
+    if let Err(e) = validate_destinations(&opts.source_path, &opts.output_path, opts.report_path.as_deref()) {
+        eprintln!("BUILD_ERR dest_conflict: {}", e);
+        return ExitCode::from(1);
     }
 
     // Read source.
@@ -376,56 +390,61 @@ pub fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
-    // Publish atomically via sibling temp file + rename only after validation passes.
-    if let Err(e) = atomic_publish(&opts.output_path, &exe_bytes, true) {
+    // F07: Track actual validation & emission independently (never copy opt_validated = opt_executed).
+    let opt_requested = opts.opt_mode != "none";
+    let opt_executed = opt_requested && opt_stats.proof_status == "theorem_available";
+    let opt_transformed = opt_stats.folded_count > 0 || opt_stats.copied_count > 0;
+    let opt_noop = opt_executed && !opt_transformed;
+    let opt_validated = opt_requested && opt_stats.checker_verified;
+    let opt_emitted = opt_validated && !exe_bytes.is_empty();
+
+    let report_text = format!(
+        "BUILD_REPORT\nsource={}\nsource_fp={}\ntarget={}\nentry_fn={}\nopt_mode={}\nopt_before_digest={}\nopt_after_digest={}\nopt_proof_status={}\nopt_checker_verified={}\nopt_checked_blocks={}\nopt_requested={}\nopt_executed={}\nopt_noop={}\nopt_transformed={}\nopt_validated={}\nopt_emitted={}\nopt_fold_status={}\nopt_fold_count={}\nopt_copy_status={}\nopt_copy_count={}\nfns={}\ntext_bytes={}\nobj_bytes={}\nexe_bytes={}\ne_entry=0x{:x}\ntrap_off={}\nspills={}\nmax_frame={}\npublish_mode=two_stage_prepare_then_rename\ncross_path_atomicity_note=separate_paths_use_prepare_then_rename_use_gen_dir_for_atomic_pointer\noutput={}\n",
+        opts.source_path,
+        src_fp,
+        target.name,
+        entry_name,
+        opts.opt_mode,
+        opt_stats.before_digest,
+        opt_stats.after_digest,
+        opt_stats.proof_status,
+        opt_stats.checker_verified,
+        opt_stats.checked_blocks,
+        opt_requested,
+        opt_executed,
+        opt_noop,
+        opt_transformed,
+        opt_validated,
+        opt_emitted,
+        opt_stats.fold_status,
+        opt_stats.folded_count,
+        opt_stats.copy_status,
+        opt_stats.copied_count,
+        compiled.fn_count,
+        compiled.text.len(),
+        obj_bytes.len(),
+        exe_bytes.len(),
+        e_entry,
+        compiled.trap_off,
+        total_spills,
+        max_frame,
+        opts.output_path
+    );
+
+    // F06: Two-stage prepare-then-commit across ELF and optional report.
+    // Neither destination is renamed until ALL stages succeed.
+    if let Err(e) = publish_generation_tx(
+        &opts.output_path,
+        &exe_bytes,
+        opts.report_path.as_deref(),
+        report_text.as_bytes(),
+        opts.gen_dir.as_deref(),
+    ) {
         let _ = fs::remove_dir_all(&stage);
         eprintln!("BUILD_ERR publish '{}': {}", opts.output_path, e);
         return ExitCode::from(1);
     }
     let _ = fs::remove_dir_all(&stage);
-
-    if let Some(rp) = &opts.report_path {
-        let opt_requested = opts.opt_mode != "none";
-        let opt_executed = opt_requested && opt_stats.proof_status == "theorem_available";
-        let opt_transformed = opt_stats.folded_count > 0 || opt_stats.copied_count > 0;
-        let opt_noop = opt_executed && !opt_transformed;
-        let opt_validated = opt_executed;
-        let opt_emitted = opt_executed;
-        let report = format!(
-            "BUILD_REPORT\nsource={}\nsource_fp={}\ntarget={}\nentry_fn={}\nopt_mode={}\nopt_before_digest={}\nopt_after_digest={}\nopt_proof_status={}\nopt_requested={}\nopt_executed={}\nopt_noop={}\nopt_transformed={}\nopt_validated={}\nopt_emitted={}\nopt_fold_status={}\nopt_fold_count={}\nopt_copy_status={}\nopt_copy_count={}\nfns={}\ntext_bytes={}\nobj_bytes={}\nexe_bytes={}\ne_entry=0x{:x}\ntrap_off={}\nspills={}\nmax_frame={}\noutput={}\n",
-            opts.source_path,
-            src_fp,
-            target.name,
-            entry_name,
-            opts.opt_mode,
-            opt_stats.before_digest,
-            opt_stats.after_digest,
-            opt_stats.proof_status,
-            opt_requested,
-            opt_executed,
-            opt_noop,
-            opt_transformed,
-            opt_validated,
-            opt_emitted,
-            opt_stats.fold_status,
-            opt_stats.folded_count,
-            opt_stats.copy_status,
-            opt_stats.copied_count,
-            compiled.fn_count,
-            compiled.text.len(),
-            obj_bytes.len(),
-            exe_bytes.len(),
-            e_entry,
-            compiled.trap_off,
-            total_spills,
-            max_frame,
-            opts.output_path
-        );
-        if let Err(e) = atomic_publish(rp, report.as_bytes(), false) {
-            eprintln!("BUILD_ERR write report '{}': {}", rp, e);
-            return ExitCode::from(1);
-        }
-    }
 
     println!(
         "BUILD_OK target={} fn={} source_fp={} fns={} text_bytes={} exe_bytes={} e_entry=0x{:x} trap_off={} spills={} out={}",
@@ -460,6 +479,8 @@ struct OptStats {
     copy_status: &'static str,
     folded_count: usize,
     copied_count: usize,
+    checker_verified: bool,
+    checked_blocks: usize,
 }
 
 fn checked_in_width(w: hova_mir::isa::RegWidth, is_signed: bool, val: i128) -> bool {
@@ -478,7 +499,62 @@ fn checked_in_width(w: hova_mir::isa::RegWidth, is_signed: bool, val: i128) -> b
 const APPROVED_PROOF_ROOT_SHA256: &str =
     "d60422af6a6470bab061e85a6fa6582419542eb33e7a08ace8774dcbf19296bb";
 
-fn atomic_publish(target_path: &str, bytes: &[u8], executable: bool) -> Result<(), String> {
+fn canonical_dest_key(p: &str) -> Result<PathBuf, String> {
+    let path = Path::new(p);
+    let parent = match path.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("parent '{}' unavailable: {}", parent.display(), e))?;
+    let fname = path
+        .file_name()
+        .ok_or_else(|| format!("destination '{}' has no file name", p))?;
+    Ok(canon_parent.join(fname))
+}
+
+fn validate_destinations(
+    source_path: &str,
+    output_path: &str,
+    report_path: Option<&str>,
+) -> Result<(), String> {
+    let src_canon = fs::canonicalize(source_path)
+        .map_err(|e| format!("source '{}' unavailable: {}", source_path, e))?;
+    let out_key = canonical_dest_key(output_path)?;
+    if out_key == src_canon {
+        return Err(format!("output '{}' aliases source '{}'", output_path, source_path));
+    }
+    let src_meta = fs::metadata(&src_canon).ok();
+    let out_meta = fs::metadata(&out_key).ok();
+    if let (Some(sm), Some(om)) = (&src_meta, &out_meta) {
+        if sm.dev() == om.dev() && sm.ino() == om.ino() {
+            return Err(format!("output '{}' hardlink-aliases source '{}'", output_path, source_path));
+        }
+    }
+    if let Some(rp) = report_path {
+        let rep_key = canonical_dest_key(rp)?;
+        if rep_key == src_canon {
+            return Err(format!("report '{}' aliases source '{}'", rp, source_path));
+        }
+        if rep_key == out_key {
+            return Err(format!("report '{}' aliases output '{}'", rp, output_path));
+        }
+        let rep_meta = fs::metadata(&rep_key).ok();
+        if let (Some(rm), Some(sm)) = (&rep_meta, &src_meta) {
+            if rm.dev() == sm.dev() && rm.ino() == sm.ino() {
+                return Err(format!("report '{}' hardlink-aliases source '{}'", rp, source_path));
+            }
+        }
+        if let (Some(rm), Some(om)) = (&rep_meta, &out_meta) {
+            if rm.dev() == om.dev() && rm.ino() == om.ino() {
+                return Err(format!("report '{}' hardlink-aliases output '{}'", rp, output_path));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_exclusive_file(target_path: &str, bytes: &[u8], executable: bool) -> Result<PathBuf, String> {
     let dest = Path::new(target_path);
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -491,18 +567,26 @@ fn atomic_publish(target_path: &str, bytes: &[u8], executable: bool) -> Result<(
     let pid = std::process::id();
     let stage = parent.join(format!(".hova_stage_{}_{}.tmp", pid, nanos));
 
-    if let Err(e) = fs::write(&stage, bytes) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stage)
+        .map_err(|e| format!("create exclusive stage '{}': {}", stage.display(), e))?;
+    if let Err(e) = file.write_all(bytes) {
         let _ = fs::remove_file(&stage);
         return Err(format!("write stage: {}", e));
     }
+    if let Err(e) = file.sync_all() {
+        let _ = fs::remove_file(&stage);
+        return Err(format!("sync stage: {}", e));
+    }
+    drop(file);
+
     let written = fs::metadata(&stage).map(|m| m.len()).unwrap_or(0);
     if written != bytes.len() as u64 {
         let _ = fs::remove_file(&stage);
-        return Err(format!(
-            "stage size mismatch: expected {}, got {}",
-            bytes.len(),
-            written
-        ));
+        return Err(format!("stage size mismatch: expected {}, got {}", bytes.len(), written));
     }
     if executable {
         if let Ok(meta) = fs::metadata(&stage) {
@@ -514,9 +598,105 @@ fn atomic_publish(target_path: &str, bytes: &[u8], executable: bool) -> Result<(
             }
         }
     }
-    if let Err(e) = fs::rename(&stage, dest) {
-        let _ = fs::remove_file(&stage);
-        return Err(format!("rename stage: {}", e));
+    Ok(stage)
+}
+
+fn publish_generation_tx(
+    output_path: &str,
+    exe_bytes: &[u8],
+    report_path: Option<&str>,
+    report_bytes: &[u8],
+    gen_dir: Option<&str>,
+) -> Result<(), String> {
+    // Phase 1: Stage ALL destinations exclusively before committing any.
+    let exe_stage = stage_exclusive_file(output_path, exe_bytes, true)?;
+    let rep_stage = if let Some(rp) = report_path {
+        match stage_exclusive_file(rp, report_bytes, false) {
+            Ok(s) => Some((rp, s)),
+            Err(e) => {
+                let _ = fs::remove_file(&exe_stage);
+                return Err(format!("stage report '{}': {}", rp, e));
+            }
+        }
+    } else {
+        None
+    };
+
+    // Optional atomic generation pointer (--gen-dir)
+    if let Some(gd) = gen_dir {
+        let gd_path = Path::new(gd);
+        if let Err(e) = fs::create_dir_all(gd_path) {
+            let _ = fs::remove_file(&exe_stage);
+            if let Some((_, rs)) = &rep_stage {
+                let _ = fs::remove_file(rs);
+            }
+            return Err(format!("create gen-dir '{}': {}", gd, e));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let gen_name = format!("gen_{}_{}", std::process::id(), nanos);
+        let gen_sub = gd_path.join(&gen_name);
+        if let Err(e) = fs::create_dir(&gen_sub) {
+            let _ = fs::remove_file(&exe_stage);
+            if let Some((_, rs)) = &rep_stage {
+                let _ = fs::remove_file(rs);
+            }
+            return Err(format!("create gen subdir '{}': {}", gen_sub.display(), e));
+        }
+        let g_exe = gen_sub.join("app.elf").to_string_lossy().into_owned();
+        let g_rep = gen_sub.join("build.report").to_string_lossy().into_owned();
+        let ge_s = stage_exclusive_file(&g_exe, exe_bytes, true);
+        let gr_s = stage_exclusive_file(&g_rep, report_bytes, false);
+        match (ge_s, gr_s) {
+            (Ok(es), Ok(rs)) => {
+                let _ = fs::rename(&es, &g_exe);
+                let _ = fs::rename(&rs, &g_rep);
+                let tmp_link = gd_path.join(format!(".current_tmp_{}", nanos));
+                let cur_link = gd_path.join("current");
+                if let Err(e) = std::os::unix::fs::symlink(&gen_name, &tmp_link) {
+                    let _ = fs::remove_file(&exe_stage);
+                    if let Some((_, rs2)) = &rep_stage {
+                        let _ = fs::remove_file(rs2);
+                    }
+                    return Err(format!("symlink gen current: {}", e));
+                }
+                if let Err(e) = fs::rename(&tmp_link, &cur_link) {
+                    let _ = fs::remove_file(&tmp_link);
+                    let _ = fs::remove_file(&exe_stage);
+                    if let Some((_, rs2)) = &rep_stage {
+                        let _ = fs::remove_file(rs2);
+                    }
+                    return Err(format!("swap gen current: {}", e));
+                }
+            }
+            (ge, gr) => {
+                if let Ok(es) = ge { let _ = fs::remove_file(es); }
+                if let Ok(rs) = gr { let _ = fs::remove_file(rs); }
+                let _ = fs::remove_dir_all(&gen_sub);
+                let _ = fs::remove_file(&exe_stage);
+                if let Some((_, rs2)) = &rep_stage {
+                    let _ = fs::remove_file(rs2);
+                }
+                return Err(String::from("failed staging generation directory"));
+            }
+        }
+    }
+
+    // Phase 2: Commit staged files.
+    if let Err(e) = fs::rename(&exe_stage, Path::new(output_path)) {
+        let _ = fs::remove_file(&exe_stage);
+        if let Some((_, rs)) = &rep_stage {
+            let _ = fs::remove_file(rs);
+        }
+        return Err(format!("rename exe stage: {}", e));
+    }
+    if let Some((rp, rs)) = rep_stage {
+        if let Err(e) = fs::rename(&rs, Path::new(rp)) {
+            let _ = fs::remove_file(&rs);
+            return Err(format!("rename report stage: {}", e));
+        }
     }
     Ok(())
 }
@@ -621,6 +801,78 @@ pub fn check_opt_proof_status() -> &'static str {
     "theorem_available"
 }
 
+fn resolve_opt_check_path() -> PathBuf {
+    let base = if let Ok(dir) = std::env::var("HOVA_PROOF_DIR") {
+        PathBuf::from(dir)
+    } else {
+        PathBuf::from("formal/.lake/build/lib/lean")
+    };
+    base.parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("bin/opt_check"))
+        .unwrap_or_else(|| PathBuf::from("formal/.lake/build/bin/opt_check"))
+}
+
+fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
+    use hova_mir::ir::MirInstr;
+    match ins {
+        MirInstr::MovImm { dst, w, val, .. } => format!("movi:{}:{}:{}", dst, w.bits(), val),
+        MirInstr::Mov { dst, src, w, .. } => format!("mov:{}:{}:{}", dst, src, w.bits()),
+        MirInstr::Add { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:add:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Sub { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:sub:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Imul { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:mul:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Cmp { w, .. } => format!("other:cmp_{}:_", w.bits()),
+        MirInstr::Test { w, .. } => format!("other:test_{}:_", w.bits()),
+        MirInstr::Setcc { dst, .. } => format!("other:setcc:{}", dst),
+        MirInstr::Avx2Vadd { dst, .. } => format!("other:avx2:{}", dst),
+    }
+}
+
+fn serialize_mir_block_for_opt_check(bb: &hova_mir::ir::MirBlock) -> String {
+    bb.instrs
+        .iter()
+        .map(serialize_mir_instr_for_opt_check)
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn invoke_opt_check_on_pairs(mode: &str, pairs: &[(String, String)]) -> Result<usize, &'static str> {
+    let checker = resolve_opt_check_path();
+    let stage = private_temp_dir("optcheck").map_err(|_| "invalid_proof")?;
+    let mut checked = 0usize;
+    for (idx, (before, after)) in pairs.iter().enumerate() {
+        let cert_path = stage.join(format!("block_{}.cert", idx));
+        let cert_body = format!("MODE|{}\nBEFORE|{}\nAFTER|{}\n", mode, before, after);
+        if fs::write(&cert_path, cert_body.as_bytes()).is_err() {
+            let _ = fs::remove_dir_all(&stage);
+            return Err("invalid_proof");
+        }
+        let out = Command::new(&checker).arg(&cert_path).output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                if !stdout.contains("OPT_CHECK_OK") {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err("invalid_proof");
+                }
+                checked += 1;
+            }
+            _ => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err("checker_rejected");
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&stage);
+    Ok(checked)
+}
+
 fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptStats {
     use hova_mir::ir::{format_mir_module, MirInstr};
     use std::collections::BTreeMap;
@@ -640,8 +892,19 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
             copy_status: if want_copy { proof_status } else { "disabled" },
             folded_count: 0,
             copied_count: 0,
+            checker_verified: false,
+            checked_blocks: 0,
         };
     }
+
+    let before_blocks: Vec<String> = if want_fold || want_copy {
+        mm.fns
+            .iter()
+            .flat_map(|f| f.blocks.iter().map(serialize_mir_block_for_opt_check))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut folded_count = 0usize;
     let mut copied_count = 0usize;
@@ -825,8 +1088,25 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     }
 
     let after_digest = fnv1a_hex(&format_mir_module(mm));
+    let (final_proof_status, checker_verified, checked_blocks) = if want_fold || want_copy {
+        let after_blocks: Vec<String> = mm
+            .fns
+            .iter()
+            .flat_map(|f| f.blocks.iter().map(serialize_mir_block_for_opt_check))
+            .collect();
+        let pairs: Vec<(String, String)> = before_blocks.into_iter().zip(after_blocks).collect();
+        match invoke_opt_check_on_pairs(mode, &pairs) {
+            Ok(n) => ("theorem_available", true, n),
+            Err(err_status) => (err_status, false, 0),
+        }
+    } else {
+        (proof_status, false, 0)
+    };
+
     let fold_status = if !want_fold {
         "disabled"
+    } else if !checker_verified {
+        final_proof_status
     } else if folded_count > 0 {
         "applied_transformed"
     } else {
@@ -834,6 +1114,8 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     };
     let copy_status = if !want_copy {
         "disabled"
+    } else if !checker_verified {
+        final_proof_status
     } else if copied_count > 0 {
         "applied_transformed"
     } else {
@@ -843,11 +1125,13 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     OptStats {
         before_digest,
         after_digest,
-        proof_status,
+        proof_status: final_proof_status,
         fold_status,
         copy_status,
         folded_count,
         copied_count,
+        checker_verified,
+        checked_blocks,
     }
 }
 
@@ -855,38 +1139,44 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
     use hova_mir::ir::{MirInstr, MirTerm};
     use std::collections::BTreeMap;
     let mut vreg_tags: BTreeMap<usize, String> = BTreeMap::new();
-    for (v, _, _) in &f.params {
-        vreg_tags.insert(*v, String::from("var"));
+    for (idx, (v, _, _)) in f.params.iter().enumerate() {
+        vreg_tags.insert(*v, format!("p{}", idx));
     }
     let get_tag = |m: &BTreeMap<usize, String>, v: usize| -> String {
-        m.get(&v).cloned().unwrap_or_else(|| String::from("expr"))
+        m.get(&v).cloned().unwrap_or_else(|| format!("v{}", v))
     };
+    let mut tmp_ord = 0usize;
     let mut parts: Vec<String> = Vec::new();
     for b in &f.blocks {
         for ins in &b.instrs {
             let (kind, w, otag) = match ins {
                 MirInstr::Add { dst, lhs, rhs, w, .. } => {
                     let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
-                    vreg_tags.insert(*dst, String::from("expr"));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
                     ("add", w.bits(), t)
                 }
                 MirInstr::Sub { dst, lhs, rhs, w, .. } => {
                     let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
-                    vreg_tags.insert(*dst, String::from("expr"));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
                     ("sub", w.bits(), t)
                 }
                 MirInstr::Imul { dst, lhs, rhs, w, .. } => {
                     let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
-                    vreg_tags.insert(*dst, String::from("expr"));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
                     ("mul", w.bits(), t)
                 }
                 MirInstr::Cmp { lhs, rhs, w, .. } => {
                     let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    tmp_ord += 1;
                     ("cmp", w.bits(), t)
                 }
                 MirInstr::Test { w, .. } => ("test", w.bits(), String::from("none")),
-                MirInstr::Mov { dst, w, .. } => {
-                    vreg_tags.insert(*dst, String::from("var"));
+                MirInstr::Mov { dst, src, w, .. } => {
+                    let src_tag = get_tag(&vreg_tags, *src);
+                    vreg_tags.insert(*dst, src_tag);
                     ("mov", w.bits(), String::from("none"))
                 }
                 MirInstr::MovImm { dst, val, w, .. } => {
@@ -894,7 +1184,7 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                     ("mov", w.bits(), String::from("none"))
                 }
                 MirInstr::Setcc { dst, .. } => {
-                    vreg_tags.insert(*dst, String::from("expr"));
+                    vreg_tags.insert(*dst, format!("t_{}", dst));
                     ("setcc", 8, String::from("none"))
                 }
                 MirInstr::Avx2Vadd { .. } => ("avx2", 256, String::from("none")),
@@ -929,22 +1219,20 @@ fn scalar_is_signed(ty: hova_frontend::ScalarType) -> bool {
     hova_semantic::types::is_signed(ty)
 }
 
-fn ast_expr_tag(e: &hova_frontend::Expr) -> String {
-    match e {
-        hova_frontend::Expr::IntLit(n) => format!("lit_{}", n),
-        hova_frontend::Expr::BoolLit(b) => format!("bool_{}", b),
-        hova_frontend::Expr::Var(_) | hova_frontend::Expr::Cast(_, _) => String::from("var"),
-        _ => String::from("expr"),
-    }
-}
-
-fn ast_expr_op_kinds(e: &hova_frontend::Expr, out: &mut Vec<(&'static str, String)>) {
+fn ast_expr_op_kinds(
+    e: &hova_frontend::Expr,
+    pmap: &std::collections::BTreeMap<String, String>,
+    tmp_ord: &mut usize,
+    out: &mut Vec<(&'static str, String)>,
+) -> String {
     use hova_frontend::{BinOp, Expr};
     match e {
         Expr::BinOp(op, l, r) => {
-            ast_expr_op_kinds(l, out);
-            ast_expr_op_kinds(r, out);
-            let otag = format!("{},{}", ast_expr_tag(l), ast_expr_tag(r));
+            let lt = ast_expr_op_kinds(l, pmap, tmp_ord, out);
+            let rt = ast_expr_op_kinds(r, pmap, tmp_ord, out);
+            let otag = format!("{},{}", lt, rt);
+            let me = format!("tmp_{}", *tmp_ord);
+            *tmp_ord += 1;
             match op {
                 BinOp::Add => out.push(("add", otag)),
                 BinOp::Sub => out.push(("sub", otag)),
@@ -954,72 +1242,105 @@ fn ast_expr_op_kinds(e: &hova_frontend::Expr, out: &mut Vec<(&'static str, Strin
                 }
                 _ => out.push(("op", otag)),
             }
+            me
         }
-        Expr::UnOp(_, inner) | Expr::Cast(inner, _) => ast_expr_op_kinds(inner, out),
+        Expr::UnOp(_, inner) => ast_expr_op_kinds(inner, pmap, tmp_ord, out),
+        Expr::Cast(inner, _) => ast_expr_op_kinds(inner, pmap, tmp_ord, out),
         Expr::Call(callee, args) => {
+            let mut atags: Vec<String> = Vec::new();
             for a in args {
-                ast_expr_op_kinds(a, out);
+                atags.push(ast_expr_op_kinds(a, pmap, tmp_ord, out));
             }
-            let otag = if args.len() == 2 {
-                format!("{},{}", ast_expr_tag(&args[0]), ast_expr_tag(&args[1]))
+            let otag = if atags.len() == 2 {
+                format!("{},{}", atags[0], atags[1])
             } else {
                 String::from("none")
             };
+            let me = format!("tmp_{}", *tmp_ord);
             if callee.last().map(|s| s.as_str()) == Some("add") {
+                *tmp_ord += 1;
                 out.push(("add", otag));
             } else if callee.last().map(|s| s.as_str()) == Some("sub") {
+                *tmp_ord += 1;
                 out.push(("sub", otag));
             } else if callee.last().map(|s| s.as_str()) == Some("mul") {
+                *tmp_ord += 1;
                 out.push(("mul", otag));
             }
+            me
         }
-        Expr::IntLit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(n) => format!("lit_{}", n),
+        Expr::BoolLit(b) => format!("bool_{}", b),
+        Expr::Var(name) => pmap.get(name).cloned().unwrap_or_else(|| format!("l_{}", name)),
     }
 }
 
-fn ast_stmt_op_kinds(s: &hova_frontend::Stmt, out: &mut Vec<(&'static str, String)>) {
+fn ast_stmt_op_kinds(
+    s: &hova_frontend::Stmt,
+    pmap: &mut std::collections::BTreeMap<String, String>,
+    tmp_ord: &mut usize,
+    out: &mut Vec<(&'static str, String)>,
+) {
     use hova_frontend::Stmt;
     match s {
-        Stmt::Decl { init: Some(e), .. } => ast_expr_op_kinds(e, out),
-        Stmt::Assign { op, val, .. } => {
-            ast_expr_op_kinds(val, out);
-            let otag = format!("var,{}", ast_expr_tag(val));
+        Stmt::Decl { name, init: Some(e), .. } => {
+            let rhs = ast_expr_op_kinds(e, pmap, tmp_ord, out);
+            pmap.insert(name.clone(), rhs);
+        }
+        Stmt::Assign { name, op, val, .. } => {
+            let vt = ast_expr_op_kinds(val, pmap, tmp_ord, out);
+            let tgt = pmap.get(name).cloned().unwrap_or_else(|| format!("l_{}", name));
+            let otag = format!("{},{}", tgt, vt);
             match op {
-                hova_frontend::AssignOp::AddAssign => out.push(("add", otag)),
-                hova_frontend::AssignOp::SubAssign => out.push(("sub", otag)),
-                hova_frontend::AssignOp::MulAssign => out.push(("mul", otag)),
-                _ => {}
+                hova_frontend::AssignOp::AddAssign => {
+                    out.push(("add", otag));
+                    pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
+                    *tmp_ord += 1;
+                }
+                hova_frontend::AssignOp::SubAssign => {
+                    out.push(("sub", otag));
+                    pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
+                    *tmp_ord += 1;
+                }
+                hova_frontend::AssignOp::MulAssign => {
+                    out.push(("mul", otag));
+                    pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
+                    *tmp_ord += 1;
+                }
+                _ => {
+                    pmap.insert(name.clone(), vt);
+                }
             }
         }
         Stmt::Return(Some(e)) => {
-            ast_expr_op_kinds(e, out);
+            let _ = ast_expr_op_kinds(e, pmap, tmp_ord, out);
             out.push(("ret", String::from("none")));
         }
         Stmt::Return(None) => out.push(("ret", String::from("none"))),
         Stmt::If { branches, else_body } => {
             for (c, body) in branches {
-                ast_expr_op_kinds(c, out);
+                let _ = ast_expr_op_kinds(c, pmap, tmp_ord, out);
                 out.push(("branch", String::from("none")));
                 for st in body {
-                    ast_stmt_op_kinds(st, out);
+                    ast_stmt_op_kinds(st, pmap, tmp_ord, out);
                 }
             }
             if let Some(eb) = else_body {
                 for st in eb {
-                    ast_stmt_op_kinds(st, out);
+                    ast_stmt_op_kinds(st, pmap, tmp_ord, out);
                 }
             }
         }
         Stmt::While { cond, body } => {
-            ast_expr_op_kinds(cond, out);
+            let _ = ast_expr_op_kinds(cond, pmap, tmp_ord, out);
             out.push(("branch", String::from("none")));
             for st in body {
-                ast_stmt_op_kinds(st, out);
+                ast_stmt_op_kinds(st, pmap, tmp_ord, out);
             }
         }
         Stmt::Call { args, .. } => {
             for a in args {
-                ast_expr_op_kinds(a, out);
+                let _ = ast_expr_op_kinds(a, pmap, tmp_ord, out);
             }
         }
         _ => {}
@@ -1027,6 +1348,10 @@ fn ast_stmt_op_kinds(s: &hova_frontend::Stmt, out: &mut Vec<(&'static str, Strin
 }
 
 fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
+    let mut pmap: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (idx, p) in f.params.iter().enumerate() {
+        pmap.insert(p.name.clone(), format!("p{}", idx));
+    }
     let pwidths: Vec<String> = f
         .params
         .iter()
@@ -1036,8 +1361,9 @@ fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
     let ret_w = scalar_width_bits(ret_ty);
     let ret_s = if scalar_is_signed(ret_ty) { "true" } else { "false" };
     let mut kinds: Vec<(&'static str, String)> = Vec::new();
+    let mut tmp_ord = 0usize;
     for st in &f.body {
-        ast_stmt_op_kinds(st, &mut kinds);
+        ast_stmt_op_kinds(st, &mut pmap, &mut tmp_ord, &mut kinds);
     }
     let ops: Vec<String> = kinds
         .into_iter()
@@ -1061,11 +1387,11 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
     use hova_sir::ir::{SirInstr, SirTerm};
     use std::collections::BTreeMap;
     let mut slot_tags: BTreeMap<usize, String> = BTreeMap::new();
-    for (s, _) in &sf.params {
-        slot_tags.insert(*s, String::from("var"));
+    for (idx, (s, _)) in sf.params.iter().enumerate() {
+        slot_tags.insert(*s, format!("p{}", idx));
     }
     let get_tag = |m: &BTreeMap<usize, String>, s: usize| -> String {
-        m.get(&s).cloned().unwrap_or_else(|| String::from("expr"))
+        m.get(&s).cloned().unwrap_or_else(|| format!("s{}", s))
     };
     let pwidths: Vec<String> = sf
         .params
@@ -1074,13 +1400,15 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
         .collect();
     let ret_w = scalar_width_bits(sf.ret_ty);
     let ret_s = if scalar_is_signed(sf.ret_ty) { "true" } else { "false" };
+    let mut tmp_ord = 0usize;
     let mut parts: Vec<String> = Vec::new();
     for b in &sf.blocks {
         for ins in &b.instrs {
             let (kind, w, otag) = match ins {
                 SirInstr::WrapBin { dst, op_name, lhs, rhs, ty, .. } => {
                     let t = format!("{},{}", get_tag(&slot_tags, *lhs), get_tag(&slot_tags, *rhs));
-                    slot_tags.insert(*dst, String::from("expr"));
+                    slot_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
                     let k = match op_name.as_str() {
                         "add" => "add",
                         "sub" => "sub",
@@ -1091,7 +1419,8 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                 }
                 SirInstr::PureBin { dst, lhs, rhs, op_ty, .. } => {
                     let t = format!("{},{}", get_tag(&slot_tags, *lhs), get_tag(&slot_tags, *rhs));
-                    slot_tags.insert(*dst, String::from("expr"));
+                    slot_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
                     ("cmp", scalar_width_bits(*op_ty), t)
                 }
                 SirInstr::ConstInt { dst, val, ty, .. } => {
@@ -1102,8 +1431,9 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                     slot_tags.insert(*dst, format!("bool_{}", val));
                     ("mov", 8, String::from("none"))
                 }
-                SirInstr::Copy { dst, .. } => {
-                    slot_tags.insert(*dst, String::from("var"));
+                SirInstr::Copy { dst, src, .. } => {
+                    let src_tag = get_tag(&slot_tags, *src);
+                    slot_tags.insert(*dst, src_tag);
                     (
                         "mov",
                         scalar_width_bits(sf.slot_type(*dst).unwrap_or(hova_frontend::ScalarType::I64)),
@@ -1111,16 +1441,16 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                     )
                 }
                 SirInstr::BitNot { dst, ty, .. } => {
-                    slot_tags.insert(*dst, String::from("expr"));
+                    slot_tags.insert(*dst, format!("t_{}", dst));
                     ("op", scalar_width_bits(*ty), String::from("none"))
                 }
                 SirInstr::LogNot { dst, .. } => {
-                    slot_tags.insert(*dst, String::from("expr"));
+                    slot_tags.insert(*dst, format!("t_{}", dst));
                     ("op", 8, String::from("none"))
                 }
                 SirInstr::Call { dst, .. } => {
                     if let Some(d) = dst {
-                        slot_tags.insert(*d, String::from("expr"));
+                        slot_tags.insert(*d, format!("t_{}", d));
                     }
                     ("call", ret_w, String::from("none"))
                 }
@@ -1132,7 +1462,8 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
             SirTerm::Branch { .. } => parts.push(format!("{}:branch:{}:ne:none", b.id, ret_w)),
             SirTerm::CheckedBin { dst, op, lhs, rhs, op_ty, .. } => {
                 let t = format!("{},{}", get_tag(&slot_tags, *lhs), get_tag(&slot_tags, *rhs));
-                slot_tags.insert(*dst, String::from("expr"));
+                slot_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                tmp_ord += 1;
                 let k = match op {
                     BinOp::Add => "add",
                     BinOp::Sub => "sub",
@@ -1148,14 +1479,14 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                 parts.push(format!("{}:branch:{}:{}:none", b.id, ret_w, fc));
             }
             SirTerm::CheckedNeg { dst, ty, .. } => {
-                slot_tags.insert(*dst, String::from("expr"));
+                slot_tags.insert(*dst, format!("t_{}", dst));
                 parts.push(format!("{}:sub:{}:none:none", b.id, scalar_width_bits(*ty)));
                 parts.push(format!("{}:branch:{}:overflow:none", b.id, ret_w));
             }
             SirTerm::CheckedCast { dst, src, dst_ty, .. } => {
                 use hova_frontend::ScalarType;
                 let src_ty = sf.slot_type(*src).unwrap_or(*dst_ty);
-                slot_tags.insert(*dst, String::from("var"));
+                slot_tags.insert(*dst, get_tag(&slot_tags, *src));
                 let lossless = src_ty == *dst_ty
                     || matches!(
                         (src_ty, *dst_ty),

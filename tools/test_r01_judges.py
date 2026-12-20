@@ -3,7 +3,7 @@
 
 Runs isolated temp copies only (never mutates the live checkout) and logs
 every variant's exit code, first cause, and assertion outcome to
-evidence/r00_r12/replay/r01_post_fix_probe.log.
+evidence/r00_r12_v2/replay/r01_post_fix_probe.log.
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERIFIER = ROOT / "tools/verify_corpus_inventory.py"
 ADJUDICATOR = ROOT / "tools/adjudicate_a1_a7.py"
-LOG_PATH = ROOT / "evidence/r00_r12/replay/r01_post_fix_probe.log"
-MANIFEST_OUT = ROOT / "evidence/r00_r12/replay/r01_a4_unit_manifest.json"
+LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r01_post_fix_probe.log"
+MANIFEST_OUT = ROOT / "evidence/r00_r12_v2/replay/r01_a4_unit_manifest.json"
 
 
 def sha256_file(p: Path) -> str:
@@ -209,7 +209,7 @@ def main() -> int:
         rc, out = run_a7(base, test_only=True)
         record(
             "A7_valid_test_only_control",
-            rc == 0 and out["verdict"] == "Scoped PASS" and out["release_authorised"] is False and out["policy_mode"] == "TEST_ONLY",
+            rc == 0 and out["verdict"] == "SYNTHETIC_PASS_NOT_AUTHORISED" and out["release_authorised"] is False and out["policy_mode"] == "TEST_ONLY_SYNTHETIC",
             f"rc={rc} verdict={out['verdict']} release_authorised={out['release_authorised']}",
         )
 
@@ -239,7 +239,7 @@ def main() -> int:
         rc, out = run_a7(m)
         record(
             "A7.1_retry_laundering",
-            rc == 1 and any("RETRY_" in e for e in out["errors"]),
+            rc == 1 and any("MULTIPLE_ATTEMPTS_FOR_LOGICAL_CASE" in e for e in out["errors"]),
             f"rc={rc} errors={out['errors'][:2]}",
         )
 
@@ -250,7 +250,7 @@ def main() -> int:
         rc, out = run_a7(m)
         record(
             "A7.2_single_obs_missing_required_counts",
-            rc == 1 and "MISSING_REQUIRED_COUNTS" in out["errors"],
+            rc == 1 and "MISSING_OR_EMPTY_REQUIRED_COUNTS" in out["errors"],
             f"rc={rc} errors={out['errors'][:2]}",
         )
 
@@ -260,7 +260,7 @@ def main() -> int:
         rc, out = run_a7(m)
         record(
             "A7.2_duplicate_key",
-            rc == 1 and any("DUPLICATE_KEY" in e for e in out["errors"]),
+            rc == 1 and any("DUPLICATE_OBSERVATION_KEY" in e for e in out["errors"]),
             f"rc={rc} errors={out['errors'][:2]}",
         )
 
@@ -273,7 +273,7 @@ def main() -> int:
         rc, out = run_a7(m)
         record(
             "A7.2_omission_plus_extra_constant_total",
-            rc == 1 and any("DENOMINATOR_MISMATCH" in e for e in out["errors"]) and any("UNCOUNTED_EXTRA_OBSERVATIONS" in e for e in out["errors"]),
+            rc == 1 and any("DENOMINATOR_MISMATCH" in e for e in out["errors"]) and any("REQUIRED_CASES_MISMATCH" in e for e in out["errors"]),
             f"rc={rc} errors={out['errors'][:2]}",
         )
 
@@ -303,7 +303,7 @@ def main() -> int:
         rc, out = run_a7(m)
         record(
             "A7.2_removed_proof_dependency",
-            rc == 1 and any("MISSING_THEOREM_DEPENDENCY" in e for e in out["errors"]),
+            rc == 1 and any("MISSING_REQUIRED_THEOREM_DEPENDENCIES" in e for e in out["errors"]),
             f"rc={rc} errors={out['errors'][:2]}",
         )
 
@@ -320,7 +320,7 @@ def main() -> int:
         rc, out = run_a7(base, test_only=True)
         record(
             "A7_restored_valid_control",
-            rc == 0 and out["verdict"] == "Scoped PASS",
+            rc == 0 and out["verdict"] == "SYNTHETIC_PASS_NOT_AUTHORISED",
             f"rc={rc} verdict={out['verdict']}",
         )
 

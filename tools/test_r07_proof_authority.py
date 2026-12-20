@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOVA = ROOT / "compiler/target/debug/hova"
 GOOD_FIX = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
-LOG_PATH = ROOT / "evidence/r00_r12/replay/r07_proof_authority.log"
+LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r07_proof_authority.log"
 
 
 def sha256_file(p: Path) -> str:

@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOVA = ROOT / "compiler/target/debug/hova"
 FIXTURE = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
-LOG_PATH = ROOT / "evidence/r00_r12/replay/r02_deferred_and_m13.log"
+LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r02_deferred_and_m13.log"
 
 DEFERRED = ["avx512", "aarch64Target", "riscv64Target", "relaxedWeakMemory"]
 TARGET_IDS = ["aarch64Target", "riscv64Target"]
@@ -105,6 +105,26 @@ def main() -> int:
                 r.returncode == 3 and not fresh_out.exists(),
                 f"rc={r.returncode} exists={fresh_out.exists()} msg={msg[:120]}",
             )
+
+    # 5. Live F04 capability reconciliation (arities 0..=7, standalone ABI separated from CLI)
+    r_cap = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools/generate_r02_artifacts.py")],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    rec("F04_live_capability_matrix", r_cap.returncode == 0, f"rc={r_cap.returncode}")
+
+    # 6. Arity 7 must reject with UnsupportedExtraParam and preserve existing output
+    with tempfile.TemporaryDirectory() as td7:
+        d7 = Path(td7)
+        p7 = d7 / "a7.hova"
+        o7 = d7 / "a7.elf"
+        p7.write_text("pub fn f(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64) -> u64:\n    return p0 + p6\n", encoding="utf-8")
+        o7.write_bytes(b"KEEP_EXISTING")
+        r7 = subprocess.run([str(HOVA), "build", str(p7), "-o", str(o7), "--target", "baseline64", "--args", "1,2,3,4,5,6,7"], capture_output=True, text=True, cwd=str(ROOT))
+        msg7 = (r7.stdout + r7.stderr).strip()
+        rec("F04_cli_arity_7_rejected_preserves_existing", r7.returncode != 0 and "UnsupportedExtraParam" in msg7 and o7.read_bytes() == b"KEEP_EXISTING", f"rc={r7.returncode}")
 
     summary = f"R02_SEMANTICS_DEFERRED: passed={passed} failed={failed} total={passed + failed}"
     lines.append(summary)

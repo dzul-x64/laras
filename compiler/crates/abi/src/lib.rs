@@ -78,6 +78,48 @@ pub fn check_cache_valid(
     }
 }
 
+/// Versioned target descriptor for R09 backend qualification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetDescriptor {
+    pub id: &'static str,
+    pub version: u32,
+    pub arch: &'static str,
+    pub os: &'static str,
+    pub abi: &'static str,
+    pub arg_regs: &'static [&'static str],
+    pub ret_reg: &'static str,
+    pub callee_saved: &'static [&'static str],
+    pub caller_saved: &'static [&'static str],
+    pub implicit_clobbers: &'static [&'static str],
+    pub stack_align_bytes: usize,
+    pub allow_spill: bool,
+}
+
+pub const X86_64_LINUX_SYSV_V1: TargetDescriptor = TargetDescriptor {
+    id: "x86_64-linux-sysv-v1",
+    version: 1,
+    arch: "x86_64",
+    os: "linux",
+    abi: "SysV_AMD64",
+    arg_regs: &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+    ret_reg: "rax",
+    callee_saved: &["rbx", "rbp", "r12", "r13", "r14", "r15"],
+    caller_saved: &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
+    implicit_clobbers: &["rflags", "rax", "rdx"],
+    stack_align_bytes: 16,
+    allow_spill: false,
+};
+
+pub fn validate_frame_alignment(desc: &TargetDescriptor, frame_bytes: usize, spills: usize) -> Result<(), AbiError> {
+    if !desc.allow_spill && spills > 0 {
+        return Err(AbiError::SignatureDrift(String::from("unexpected_spill_under_no_spill_policy")));
+    }
+    if frame_bytes % desc.stack_align_bytes != 0 {
+        return Err(AbiError::SignatureDrift(String::from("unaligned_stack_frame")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

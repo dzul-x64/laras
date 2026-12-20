@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOVA = ROOT / "compiler/target/release/hova"
 CORR_CHECK = ROOT / "formal/.lake/build/bin/corr_check"
-LOG_PATH = ROOT / "evidence/r00_r12/replay/r03_a2_mutations.log"
+LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r03_a2_mutations.log"
 
 
 def export_cert(src_path: Path, cert_path: Path) -> subprocess.CompletedProcess:
@@ -65,6 +65,7 @@ def main() -> int:
         ("add_const", "pub fn f(x: u64) -> u64:\n    return x + 1\n", "pub fn f(x: u64) -> u64:\n    return x + 100\n"),
         ("checked_u8_order", "pub fn f() -> u8:\n    return (250 + 10) - 10\n", "pub fn f() -> u8:\n    return (250 - 10) + 10\n"),
         ("same_sig_add_vs_sub", "pub fn f(a: u64, b: u64) -> u64:\n    return a + b\n", "pub fn f(a: u64, b: u64) -> u64:\n    return a - b\n"),
+        ("signed_ab_vs_ba_swap", "pub fn f(a: i64, b: i64) -> i64:\n    return a - b\n", "pub fn f(a: i64, b: i64) -> i64:\n    return b - a\n"),
     ]
 
     with tempfile.TemporaryDirectory() as td:

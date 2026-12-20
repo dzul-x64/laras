@@ -15,10 +15,20 @@ def parseStrList (s : String) : List String :=
   if s.isEmpty then []
   else s.splitOn ","
 
+def isGenericPlaceholderTag (t : String) : Bool :=
+  let s := t.trimAscii.toString
+  s.isEmpty || s == "var" || s == "expr" || s == "unknown"
+
+def hasValidOperandTag (otag : String) : Bool :=
+  if otag.isEmpty then false
+  else
+    let parts := otag.splitOn ","
+    parts.all (fun p => !isGenericPlaceholderTag p)
+
 def parseOp (s : String) : Option OpCert :=
   match s.splitOn ":" with
   | [bid, kind, w, fc, otag] =>
-    if otag.isEmpty then none
+    if !hasValidOperandTag otag then none
     else
       match bid.toNat?, w.toNat? with
       | some b, some width => some { blockId := b, kind := kind, width := width, flagCond := fc, operandTag := otag }

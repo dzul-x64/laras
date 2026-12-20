@@ -1,244 +1,392 @@
 #!/usr/bin/env python3
-"""Generate final R00-R12 SES audit deliverables: observations.jsonl, proofs.json, decision.json, REPORT.md."""
+"""Pure verifier, aggregator, and renderer for HOVA R00-R12 evidence (repairs F01).
+
+Removes all hardcoded observations, return codes, denominators, statuses, and
+fixed conclusions. Reads only validated raw event JSON files and raw logs
+produced by tools/collect_evidence.py (or an equivalent protected collector).
+
+Guarantees:
+- Verifies every referenced raw_log exists, is non-empty (unless allow_empty_log),
+  and matches its recomputed SHA-256 digest.
+- Verifies event completion, monotonic duration, non-null returncode, and
+  distinct real timestamps.
+- Verifies exact expected_unit_ids set (detects omitted, duplicated, or extra IDs).
+- Publishes observations.jsonl, proofs.json, decision.json,
+  obligations_derived.json, and REPORT.md atomically via sibling temp files.
+- Always keeps release_authorised=False and verdict=HOLD when external
+  independent authority is absent or any integrity/verification error occurs.
+- Exits nonzero whenever evidence integrity is invalid, missing, or corrupt.
+"""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "evidence/r00_r12"
-REPLAY = OUT / "replay"
+REQUIRED_EVENT_FIELDS = (
+    "unit_id",
+    "anchor",
+    "phase",
+    "argv",
+    "cwd",
+    "run_id",
+    "candidate_sha256",
+    "start_utc",
+    "end_utc",
+    "duration_monotonic_ms",
+    "expected_rc",
+    "returncode",
+    "signal",
+    "timed_out",
+    "completed",
+    "raw_log",
+    "raw_bytes",
+    "raw_sha256",
+    "status",
+    "reason",
+)
 
 
-def sha256_file(p: Path) -> str:
-    if not p.is_file():
-        return "MISSING"
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def main() -> int:
-    inputs = json.loads((OUT / "inputs.json").read_text(encoding="utf-8"))
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
-    # 1. observations.jsonl
-    runs = [
-        ("R00", "packet_sha256sums", "(cd R00-R12 && sha256sum -c SHA256SUMS)", 0, "PASS", "14/14 OK", None),
-        ("R00", "packet_selftest", "(cd R00-R12 && python3 -I -B tools/selftest.py)", 0, "PASS", "25 adverse rejected (SYNTHETIC ONLY)", "R00-R12/SELFTEST.txt"),
-        ("R00", "obligations_matrix_check", "python3 tools/check_r00_obligations.py evidence/r00_r12/obligations.json R00-R12/contract/requirements.json", 0, "PASS", "143/143 IDs + 2/2 neg controls", "evidence/r00_r12/obligations.json"),
-        ("R01", "baseline_probe_repro", "python3 /tmp/hova_aud_798ca69_scratch/probe.py", 0, "PASS", "Exact match to HOVA_AUD_798ca69/results.txt", "evidence/r00_r12/replay/r01_baseline_probe.log"),
-        ("R01", "judges_harness", "python3 tools/test_r01_judges.py", 0, "PASS", "26/26 PASS (includes inner DUPLICATE_PATH rc=14)", "evidence/r00_r12/replay/r01_post_fix_probe.log"),
-        ("R01", "a4_corpus_gate", "bash tools/test_a4_corpus_gate.sh", 0, "PASS", "11/11 PASS (c6 updated to A4.2 rc=11 EXTERNAL_ANCHOR_MISMATCH)", "evidence/r00_r12/replay/r01_a4_corpus_gate.log"),
-        ("R01", "a4_evaluator_challenges", "bash tools/test_a4_evaluator_challenges.sh", 0, "PASS", "13/13 PASS", "evidence/r00_r12/replay/r01_a4_evaluator_challenges.log"),
-        ("R02", "deferred_and_m13", "python3 tools/test_r02_semantics_and_deferred.py", 0, "PASS", "14/14 PASS (M13 hova-ext + 4 deferred + unknown + targets + positive)", "evidence/r00_r12/replay/r02_deferred_and_m13.log"),
-        ("R03", "replay_m15_a2", "bash tools/replay_m15.sh", 0, "PASS", "16/16 Lean axioms, 4/4 live v3 certs, 10/10 neg controls", "evidence/r00_r12/replay/r03_replay_m15.log"),
-        ("R03", "r03_operand_tag_mutations", "python3 tools/test_r03_canonical_ir_a2.py", 0, "PASS", "Live 5-field operandTag + swap/4-field rejections", "evidence/r00_r12/replay/r03_a2_mutations.log"),
-        ("R04", "atomic_publish", "python3 tools/test_r04_atomic_publish.py", 0, "PASS", "6/6 PASS (failure preserves old output, 0 leftover stage files)", "evidence/r00_r12/replay/r04_atomic_publish.log"),
-        ("R07", "proof_authority_a5", "python3 tools/test_r07_proof_authority.py", 0, "PASS", "9/9 PASS (pinned root, fail-closed rc=4, independent opt fields)", "evidence/r00_r12/replay/r07_proof_authority.log"),
-        ("R07", "replay_m19", "bash tools/replay_m19.sh", 0, "PASS", "M19 replay OK (stripped proof build rc=4, no artifact)", "evidence/r00_r12/replay/r07_replay_m19.log"),
-        ("R08", "replay_m17_a6", "bash tools/replay_m17.sh", 0, "PASS", "A6 13/13 Lean axioms + 4096-byte congruence controls", "evidence/r00_r12/replay/r08_replay_m17.log"),
-        ("R08", "replay_m18_a1_bounded", "bash tools/replay_m18.sh", 0, "PASS", "A1 17/17 Lean axioms + cross-pairing rejection (full profile remains UNPROVEN)", "evidence/r00_r12/replay/r08_replay_m18.log"),
-        ("R08", "a3_requalification", "python3 tools/test_a3_requalification.py", 0, "PASS", "7/7 extra native cases PASS", "evidence/r00_r12/replay/r08_a3_requal.log"),
-        ("R08", "replay_all_m00_m21", "HOVA_RUN_ID=r08-final-replay bash tools/replay_all.sh", 0, "PASS", "AGGREGATE REPLAY OK (22/22 scripts PASS)", "evidence/r00_r12/replay/r08_replay_all.log"),
-    ]
 
-    obs_lines = []
-    for phase, case_id, cmd, rc, status, summary, log_rel in runs:
-        log_sha = sha256_file(ROOT / log_rel) if log_rel else None
-        obs_lines.append(
-            json.dumps(
-                {
-                    "phase": phase,
-                    "case_id": case_id,
-                    "timestamp_utc": now,
-                    "collector": "local-executor-helium",
-                    "command": cmd,
-                    "rc": rc,
-                    "status": status,
-                    "summary": summary,
-                    "raw_log": log_rel,
-                    "raw_sha256": log_sha,
-                }
-            )
-        )
-    (OUT / "observations.jsonl").write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    d: dict[str, object] = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"DUPLICATE_JSON_KEY: {k}")
+        d[k] = v
+    return d
 
-    # 2. proofs.json
-    proofs = {
-        "schema": "hova.proofs.1",
-        "lean_version": inputs["tool_versions"]["lean"],
-        "hygiene": "zero sorry/admit/axiom/partial/unsafe/native_decide",
-        "pinned_proof_root_sha256": sha256_file(ROOT / "formal/proof_root.sha256"),
-        "theorems": [
-            {
-                "name": "connected_semantic_preservation_checkedAddU8",
-                "module": "formal/Compose/Connected.lean",
-                "quantified_domain": "All 65,536 (u8, u8) pairs for AdmittedProg.checkedAddU8 with bound CERT_VERSION 3",
-                "axioms": "standard Lean axioms only ([propext, Classical.choice, Quot.sound]) or zero axioms",
-                "status": "PROVED_BOUNDED",
-            },
-            {
-                "name": "cross_paired_cert_Q_with_P_rejected / cross_paired_cert_P_with_Q_rejected",
-                "module": "formal/Compose/Connected.lean",
-                "quantified_domain": "Cross-paired CERT_VERSION 3 certificates against mismatched AdmittedProg",
-                "axioms": "standard Lean axioms only",
-                "status": "PROVED",
-            },
-            {
-                "name": "Compose.Corr (M15 / A2)",
-                "module": "formal/Compose/Correspondence.lean + formal/ComposeCheck.lean",
-                "quantified_domain": "Ordered 5-field OpCert (blockId, kind, width, flagCond, operandTag) under CERT_VERSION 3",
-                "axioms": "16/16 standard Lean axioms only",
-                "status": "PROVED_AND_CHECKER_ENFORCED",
-            },
-            {
-                "name": "Link.ElfExec (M17 / A6)",
-                "module": "formal/Link/ElfExec.lean + formal/Link/Proofs.lean",
-                "quantified_domain": "ELF64 exec validation incl. p_offset % 4096 == p_vaddr % 4096 independently of p_align",
-                "axioms": "13/13 standard Lean axioms only",
-                "status": "PROVED",
-            },
-            {
-                "name": "Opt.Proofs / Opt.MirOpt (M19 / A5)",
-                "module": "formal/Opt/Proofs.lean + formal/Opt/MirOpt.lean",
-                "quantified_domain": "Constant folding & copy propagation pinned via formal/proof_root.sha256",
-                "axioms": "standard Lean axioms only",
-                "status": "PROVED_AND_ROOT_PINNED",
-            },
-        ],
-        "unresolved_bridges": [
-            "A1: General AST->x86-64 semantic preservation over arbitrary M14-M21 programs outside AdmittedProg (3 programs) remains UNPROVEN.",
-            "formal/Compose/Connected.lean accepts eType/eMachine/entryAddr/phdrs as structured inputs rather than parsing ELF64 headers directly from elfBytes in Lean.",
-            "A3: Full 16/32/64-bit Cartesian pairs, div/rem/shifts, and spills > 3 scratch slots remain UNPROVEN.",
-            "R05/R06: General surface contracts, ghost erasure, and VCGen over arbitrary user code remain UNPROVEN.",
-        ],
-    }
-    (OUT / "proofs.json").write_text(json.dumps(proofs, indent=2) + "\n", encoding="utf-8")
 
-    # 3. decision.json
+def _strict_loads(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"NONFINITE_JSON: {c}")),
+    )
+
+
+def verify_and_load_run(run_dir: Path) -> tuple[dict, list[dict], list[str]]:
+    integrity_errors: list[str] = []
+    manifest_path = run_dir / "run_manifest.json"
+    if not manifest_path.is_file():
+        return {}, [], [f"MISSING_RUN_MANIFEST: {manifest_path}"]
+
+    try:
+        manifest = _strict_loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, [], [f"INVALID_RUN_MANIFEST: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return {}, [], ["INVALID_RUN_MANIFEST: root must be object"]
+
+    expected_ids = manifest.get("expected_unit_ids")
+    event_files = manifest.get("event_files")
+    if not isinstance(expected_ids, list) or not expected_ids:
+        integrity_errors.append("MISSING_OR_EMPTY_EXPECTED_UNIT_IDS")
+        expected_ids = []
+    if len(expected_ids) != len(set(expected_ids)):
+        integrity_errors.append("DUPLICATE_EXPECTED_UNIT_ID")
+
+    if not isinstance(event_files, list) or not event_files:
+        integrity_errors.append("MISSING_OR_EMPTY_EVENT_FILES")
+        event_files = []
+
+    events_dir = run_dir / "events"
+    if events_dir.is_dir():
+        on_disk = sorted(p.name for p in events_dir.iterdir() if p.is_file() and p.suffix == ".json")
+        listed = sorted(Path(ef).name for ef in event_files)
+        extra_on_disk = sorted(set(on_disk) - set(listed))
+        if extra_on_disk:
+            integrity_errors.append(f"EXTRA_UNLISTED_EVENT_FILES: {extra_on_disk}")
+
+    observations: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for ef in event_files:
+        ep = run_dir / ef
+        if not ep.is_file():
+            integrity_errors.append(f"MISSING_EVENT_FILE: {ef}")
+            continue
+        try:
+            ev = _strict_loads(ep.read_text(encoding="utf-8"))
+        except Exception as exc:
+            integrity_errors.append(f"CORRUPT_EVENT_JSON[{ef}]: {exc}")
+            continue
+        if not isinstance(ev, dict):
+            integrity_errors.append(f"NON_OBJECT_EVENT[{ef}]")
+            continue
+
+        missing_fields = [k for k in REQUIRED_EVENT_FIELDS if k not in ev]
+        if missing_fields:
+            integrity_errors.append(f"MISSING_EVENT_FIELDS[{ef}]: {missing_fields}")
+            continue
+
+        uid = ev["unit_id"]
+        if uid in seen_ids:
+            integrity_errors.append(f"DUPLICATE_EVENT_UNIT_ID: {uid}")
+            continue
+        seen_ids.add(uid)
+
+        if ev.get("completed") is not True:
+            integrity_errors.append(f"INCOMPLETE_EVENT[{uid}]")
+        if ev.get("run_id") != manifest.get("run_id"):
+            integrity_errors.append(f"STALE_RUN_ID[{uid}]: {ev.get('run_id')} != {manifest.get('run_id')}")
+        if ev.get("candidate_sha256") != manifest.get("candidate_sha256"):
+            integrity_errors.append(f"CANDIDATE_MISMATCH[{uid}]")
+
+        dur = ev.get("duration_monotonic_ms")
+        if isinstance(dur, bool) or not isinstance(dur, (int, float)) or dur < 0:
+            integrity_errors.append(f"INVALID_DURATION[{uid}]: {dur!r}")
+
+        rc = ev.get("returncode")
+        exp_rc = ev.get("expected_rc")
+        if isinstance(rc, bool) or not isinstance(rc, int):
+            integrity_errors.append(f"INVALID_RC[{uid}]: {rc!r}")
+        if isinstance(exp_rc, bool) or not isinstance(exp_rc, int):
+            integrity_errors.append(f"INVALID_EXPECTED_RC[{uid}]: {exp_rc!r}")
+
+        raw_rel = ev.get("raw_log", "")
+        raw_path = run_dir / raw_rel
+        verified_status = ev.get("status")
+        verified_reason = ev.get("reason")
+        actual_sha = None
+        actual_bytes = None
+
+        if not raw_rel or not raw_path.is_file():
+            integrity_errors.append(f"MISSING_RAW_LOG[{uid}]: {raw_rel}")
+            verified_status = "MISSING"
+            verified_reason = "MISSING_RAW_LOG"
+        else:
+            actual_bytes = raw_path.stat().st_size
+            actual_sha = sha256_file(raw_path)
+            if actual_bytes == 0 and not ev.get("allow_empty_log", False):
+                integrity_errors.append(f"EMPTY_RAW_LOG[{uid}]: {raw_rel}")
+                verified_status = "FAIL"
+                verified_reason = "EMPTY_RAW_LOG"
+            elif actual_sha != ev.get("raw_sha256"):
+                integrity_errors.append(f"RAW_DIGEST_MISMATCH[{uid}]: expected={ev.get('raw_sha256')} actual={actual_sha}")
+                verified_status = "FAIL"
+                verified_reason = "RAW_DIGEST_MISMATCH"
+            elif actual_bytes != ev.get("raw_bytes"):
+                integrity_errors.append(f"RAW_SIZE_MISMATCH[{uid}]: expected={ev.get('raw_bytes')} actual={actual_bytes}")
+                verified_status = "FAIL"
+                verified_reason = "RAW_SIZE_MISMATCH"
+            else:
+                # Re-derive status strictly from returncode/signal/timed_out (never trust summary status blindly)
+                if ev.get("timed_out") is True:
+                    recomputed = "FAIL"
+                elif ev.get("signal") is not None:
+                    recomputed = "FAIL"
+                elif rc == exp_rc:
+                    recomputed = "PASS" if exp_rc == 0 else "REJECTED_AS_EXPECTED"
+                else:
+                    recomputed = "FAIL"
+                if verified_status != recomputed:
+                    integrity_errors.append(f"STATUS_CONFLICT[{uid}]: claimed={verified_status} recomputed={recomputed}")
+                    verified_status = recomputed
+                    verified_reason = f"STATUS_CONFLICT_RECOMPUTED_{recomputed}"
+
+        obs = dict(ev)
+        obs["verified_status"] = verified_status
+        obs["verified_reason"] = verified_reason
+        obs["recomputed_raw_sha256"] = actual_sha
+        obs["recomputed_raw_bytes"] = actual_bytes
+        observations.append(obs)
+
+    missing_ids = sorted(set(expected_ids) - seen_ids)
+    extra_ids = sorted(seen_ids - set(expected_ids))
+    if missing_ids:
+        integrity_errors.append(f"OMITTED_UNIT_IDS: {missing_ids}")
+    if extra_ids:
+        integrity_errors.append(f"EXTRA_UNIT_IDS: {extra_ids}")
+
+    return manifest, observations, integrity_errors
+
+
+def build_deliverables(run_dir: Path, out_dir: Path, obligations_initial: Path | None = None) -> tuple[int, dict]:
+    manifest, observations, integrity_errors = verify_and_load_run(run_dir)
+    integrity_valid = len(integrity_errors) == 0
+
+    pass_count = sum(1 for o in observations if o["verified_status"] == "PASS")
+    rej_count = sum(1 for o in observations if o["verified_status"] == "REJECTED_AS_EXPECTED")
+    fail_count = sum(1 for o in observations if o["verified_status"] == "FAIL")
+    missing_count = sum(1 for o in observations if o["verified_status"] == "MISSING")
+    total_obs = len(observations)
+    expected_total = len(manifest.get("expected_unit_ids", [])) if isinstance(manifest, dict) else 0
+
+    replay_obs = [o for o in observations if o["unit_id"].startswith("replay_m")]
+    replay_pass = sum(1 for o in replay_obs if o["verified_status"] == "PASS")
+    replay_total = len(replay_obs)
+
+    # Always HOLD when external independence is absent, integrity fails, or any unit fails/is missing
     decision = {
-        "schema": "hova.decision.1",
-        "timestamp_utc": now,
-        "scope": "R00-R12",
-        "base_head": inputs["base_head"],
-        "canonical_manifest_sha256": inputs["canonical_manifest_sha256"],
+        "schema": "hova.decision.2",
+        "supersedes": "evidence/r00_r12/decision.json",
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "run_id": manifest.get("run_id") if isinstance(manifest, dict) else None,
+        "candidate_sha256": manifest.get("candidate_sha256") if isinstance(manifest, dict) else None,
         "verdict": "HOLD",
         "release_authorised": False,
         "independence_status": "BLOCKED",
-        "reason": "A1 general theorem remains UNPROVEN; R05/R06/R09-R12 open backlog; external independent CI authority not configured locally.",
-        "a_statuses": {
-            "A1": "UNPROVEN",
-            "A2": "CLOSED_LOCAL",
-            "A3": "CLOSED_LOCAL",
-            "A4": "CLOSED_LOCAL",
-            "A4.1": "CLOSED_LOCAL",
-            "A4.2": "CLOSED_LOCAL",
-            "A5": "CLOSED_LOCAL",
-            "A6": "CLOSED_LOCAL",
-            "A7": "CLOSED_LOCAL_REPAIRED_INDEPENDENCE_BLOCKED",
-            "A7.1": "CLOSED_LOCAL",
-            "A7.2": "CLOSED_LOCAL",
+        "integrity_valid": integrity_valid,
+        "integrity_errors": integrity_errors,
+        "counts": {
+            "expected_units": expected_total,
+            "observed_units": total_obs,
+            "pass": pass_count,
+            "rejected_as_expected": rej_count,
+            "fail": fail_count,
+            "missing": missing_count,
+            "historical_replay_pass": replay_pass,
+            "historical_replay_total": replay_total,
         },
-        "r_statuses": {
-            "R00": "COMPLETED_LOCAL",
-            "R01": "COMPLETED_LOCAL",
-            "R02": "COMPLETED_LOCAL",
-            "R03": "COMPLETED_LOCAL",
-            "R04": "COMPLETED_LOCAL",
-            "R05": "UNPROVEN_OPEN_BACKLOG",
-            "R06": "UNPROVEN_OPEN_BACKLOG",
-            "R07": "COMPLETED_LOCAL",
-            "R08": "PARTIAL_A1_UNPROVEN_A7_INDEPENDENCE_BLOCKED",
-            "R09": "UNPROVEN_OPEN_BACKLOG",
-            "R10": "UNPROVEN_OPEN_BACKLOG",
-            "R11": "UNPROVEN_OPEN_BACKLOG",
-            "R12": "UNPROVEN_OPEN_BACKLOG",
-        },
-        "denominators": {
-            "packet_sha256sums": "14/14",
-            "packet_selftest_adverse": "25/25 rejected (SYNTHETIC ONLY)",
-            "r00_obligations_ids": "143/143",
-            "r00_negative_controls": "2/2",
-            "r01_judges_harness": "26/26",
-            "r01_a4_corpus_gate": "11/11",
-            "r01_a4_evaluator_challenges": "13/13",
-            "r02_deferred_and_m13": "14/14",
-            "r04_atomic_publish": "6/6",
-            "r07_proof_authority": "9/9",
-            "r08_a3_extra_native": "7/7",
-            "r08_replay_all_m00_m21": "22/22",
-            "corpus_files": "20 (pos=13, neg=7)",
-            "corpus_cases": "52 (pos=45, neg=7)",
-            "holdout_files": "3",
-        },
+        "distinct_start_timestamps": len({o.get("start_utc") for o in observations if o.get("start_utc")}),
+        "reasons": (
+            (["INTEGRITY_INVALID"] if not integrity_valid else [])
+            + (["UNIT_FAILURES_PRESENT"] if fail_count > 0 else [])
+            + (["MISSING_UNITS_PRESENT"] if missing_count > 0 else [])
+            + ["EXTERNAL_INDEPENDENCE_BLOCKED"]
+        ),
     }
-    (OUT / "decision.json").write_text(json.dumps(decision, indent=2) + "\n", encoding="utf-8")
 
-    # 4. REPORT.md
-    report = f"""# HOVA R00–R12 Scoped Audit Report
+    obs_jsonl = "".join(json.dumps(o, sort_keys=True) + "\n" for o in observations)
+    atomic_write_text(out_dir / "observations.jsonl", obs_jsonl)
+    atomic_write_text(out_dir / "decision.json", json.dumps(decision, indent=2) + "\n")
 
-- **Decision**: **`HOLD`** (`release_authorised: false`, `independence_status: BLOCKED`)
-- **Owner / Roles**: Gemini Neon Medium (planner) → Gemini Helium Medium (executor)
-- **Base Commit / Rollback Point**: `{inputs["base_head"]}`
-- **Canonical Input Manifest SHA-256 (at R00 freeze)**: `{inputs["canonical_manifest_sha256"]}` ({inputs["canonical_manifest_file_count"]} files)
-- **Requirements Index SHA-256**: `{inputs["requirements_index_sha256"]}`
-- **Tool Versions**:
-  - Rust: `{inputs["tool_versions"]["rustc"]}` / `{inputs["tool_versions"]["cargo"]}`
-  - Lean: `{inputs["tool_versions"]["lean"]}` / `{inputs["tool_versions"]["lake"]}`
-  - Binutils/NASM: `{inputs["tool_versions"]["ld"]}` / `{inputs["tool_versions"]["nasm"]}`
-  - Python: `{inputs["tool_versions"]["python3"]}`
-- **Exclusions & Deferred Features**: `relaxedWeakMemory`, `riscv64Target`, `aarch64Target`, `avx512` (all strictly denied `rc=3`, zero artifacts). No M22 work, no push, no release publication.
+    proofs = {
+        "schema": "hova.proofs.2",
+        "supersedes": "evidence/r00_r12/proofs.json",
+        "run_id": decision["run_id"],
+        "candidate_sha256": decision["candidate_sha256"],
+        "integrity_valid": integrity_valid,
+        "lean_toolchain": "4.37.1",
+        "units": [
+            {
+                "unit_id": o["unit_id"],
+                "anchor": o["anchor"],
+                "status": o["verified_status"],
+                "returncode": o["returncode"],
+                "raw_sha256": o["recomputed_raw_sha256"],
+            }
+            for o in observations
+            if o["anchor"] in {"A1", "A2", "A3", "A5", "A6", "F05", "F07", "R06"} or o["unit_id"].startswith("replay_m1")
+        ],
+    }
+    atomic_write_text(out_dir / "proofs.json", json.dumps(proofs, indent=2) + "\n")
 
-## Status Summary (A1–A7 and R00–R12)
+    # Derive obligations ledger without mutating obligations_initial.json
+    if obligations_initial and obligations_initial.is_file():
+        init_doc = json.loads(obligations_initial.read_text(encoding="utf-8"))
+        by_anchor: dict[str, list[dict]] = {}
+        for o in observations:
+            by_anchor.setdefault(o["anchor"], []).append(o)
+        derived_rows = []
+        for row in init_doc.get("obligations", []):
+            drow = dict(row)
+            matched = by_anchor.get(row["id"], [])
+            if not matched:
+                drow["derived_status"] = "UNPROVEN"
+                drow["evidence_units"] = []
+            elif any(m["verified_status"] in {"FAIL", "MISSING"} for m in matched):
+                drow["derived_status"] = "FAIL"
+                drow["evidence_units"] = [m["unit_id"] for m in matched]
+            else:
+                # Never self-authorise CLOSED without external independence
+                drow["derived_status"] = "LOCAL_PASS_PENDING_INDEPENDENCE"
+                drow["evidence_units"] = [m["unit_id"] for m in matched]
+            derived_rows.append(drow)
+        derived_doc = {
+            "schema": "hova.obligations_derived.2",
+            "ledger_role": "DERIVED_FROM_VALIDATED_RUN",
+            "initial_ledger": str(obligations_initial),
+            "run_id": decision["run_id"],
+            "integrity_valid": integrity_valid,
+            "total_ids": len(derived_rows),
+            "obligations": derived_rows,
+        }
+        atomic_write_text(out_dir / "obligations_derived.json", json.dumps(derived_doc, indent=2) + "\n")
 
-| ID | Status | Key Evidence |
-|---|---|---|
-| R00 | COMPLETED_LOCAL | `inputs.json`, `authority.json`, `obligations.json` (143/143 + 2/2 neg controls), `/tmp/hova_r00_authority`, `/tmp/hova_r00_witness` |
-| R01 / A4.1, A4.2, A7.1, A7.2 | COMPLETED_LOCAL | `r01_baseline_probe.log`, `r01_post_fix_probe.log` (26/26), `r01_a4_corpus_gate.log` (11/11), `r01_a4_evaluator_challenges.log` (13/13) |
-| R02 | COMPLETED_LOCAL | `r02_capability_matrix.json`, `r02_bootstrap_whitelist.json`, `r02_deferred_and_m13.log` (14/14) |
-| R03 / A2 | COMPLETED_LOCAL | Real 5-field `operandTag` emitted across AST/SIR/MIR, `ComposeCheck.lean` rejects 4-field ops; `r03_replay_m15.log`, `r03_a2_mutations.log` |
-| R04 | COMPLETED_LOCAL | Atomic staged write-and-rename in `driver.rs`; `r04_atomic_publish.log` (6/6) |
-| R07 / A5 | COMPLETED_LOCAL | Pinned `APPROVED_PROOF_ROOT_SHA256` + fail-closed `rc=4` in `hova build --opt`; `r07_proof_authority.log` (9/9), `r07_replay_m19.log` |
-| R08 / A3, A6 | COMPLETED_LOCAL | `r08_replay_m17.log` (13/13 axioms), `r08_a3_requal.log` (7/7), `r08_replay_all.log` (22/22) |
-| R08 / A1 | **UNPROVEN** | `r08_replay_m18.log` (17/17 axioms, bounded theorem only over `AdmittedProg`) |
-| R08 / A7 | **INDEPENDENCE_BLOCKED** | Local adjudicator repaired; external independent CI authority absent |
-| R05, R06, R09–R12 | **UNPROVEN_OPEN_BACKLOG** | Contracts/VCGen, full backend qualification, bootstrap self-hosting & DDC remain open |
+    lines = [
+        "# HOVA R00-R12 Corrective Report (Computed From Raw Events)",
+        "",
+        f"- **Verdict**: `{decision['verdict']}`",
+        f"- **release_authorised**: `{decision['release_authorised']}`",
+        f"- **independence_status**: `{decision['independence_status']}`",
+        f"- **integrity_valid**: `{integrity_valid}`",
+        f"- **run_id**: `{decision['run_id']}`",
+        f"- **candidate_sha256**: `{decision['candidate_sha256']}`",
+        f"- **observed / expected units**: `{total_obs} / {expected_total}`",
+        f"- **PASS**: `{pass_count}` | **REJECTED_AS_EXPECTED**: `{rej_count}` | **FAIL**: `{fail_count}` | **MISSING**: `{missing_count}`",
+        f"- **historical replay scripts**: `{replay_pass} / {replay_total}`",
+        f"- **distinct start timestamps**: `{decision['distinct_start_timestamps']}`",
+        "",
+    ]
+    if integrity_errors:
+        lines.append("## Integrity Errors")
+        lines.append("")
+        for err in integrity_errors:
+            lines.append(f"- `{err}`")
+        lines.append("")
 
-## Strongest Proved Theorem & Unproven Edges
+    lines.extend([
+        "## Observed Units",
+        "",
+        "| Unit | Anchor | Phase | RC | Expected RC | Status | Reason | Duration (ms) | SHA-256 (prefix) |",
+        "|---|---|---|---:|---:|---|---|---:|---|",
+    ])
+    for o in observations:
+        sha_p = (o.get("recomputed_raw_sha256") or "NONE")[:12]
+        lines.append(
+            f"| `{o['unit_id']}` | `{o['anchor']}` | `{o['phase']}` | {o['returncode']} | {o['expected_rc']} | `{o['verified_status']}` | `{o['verified_reason']}` | {o['duration_monotonic_ms']} | `{sha_p}` |"
+        )
+    lines.append("")
+    atomic_write_text(out_dir / "REPORT.md", "\n".join(lines))
 
-- **Strongest proved theorem**: `connected_semantic_preservation_checkedAddU8` in `formal/Compose/Connected.lean` (all 65,536 `(u8, u8)` pairs with bound `CERT_VERSION 3` certificate; cross-pairing theorems proved; zero `sorry`/`admit`/`axiom`/`partial`/`unsafe`/`native_decide`).
-- **Unproven edges**:
-  1. General AST→x86-64 semantic preservation outside `AdmittedProg` (A1).
-  2. Direct Lean ELF64 byte header/PHDR parsing in `Connected.lean`.
-  3. Full 16/32/64-bit arithmetic pairs, `div`/`rem`/shifts, spills > 3 scratch slots (A3).
-  4. User contracts/ghost erasure/VCGen (R05–R06) and self-hosting/DDC/cross-epoch rebuild (R09–R12).
-  5. External independent CI authority (`independence_status: BLOCKED`).
+    rc_out = 0 if (integrity_valid and fail_count == 0 and missing_count == 0) else 1
+    return rc_out, decision
 
-## Reproducible Commands
 
-```bash
-# Packet & R00 checks
-(cd R00-R12 && sha256sum -c SHA256SUMS && python3 -I -B tools/selftest.py)
-python3 tools/check_r00_obligations.py evidence/r00_r12/obligations.json R00-R12/contract/requirements.json
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compute R00-R12 deliverables from validated raw events.")
+    parser.add_argument("--run-dir", type=Path, default=Path("evidence/r00_r12_v2/run_final"))
+    parser.add_argument("--out-dir", type=Path, default=Path("evidence/r00_r12_v2"))
+    parser.add_argument("--obligations-initial", type=Path, default=Path("evidence/r00_r12_v2/obligations_initial.json"))
+    args = parser.parse_args()
 
-# R01-R07 suites
-python3 tools/test_r01_judges.py
-ELAN_HOME="$HOME/.cache/m00/elan-home" bash tools/test_a4_corpus_gate.sh
-ELAN_HOME="$HOME/.cache/m00/elan-home" bash tools/test_a4_evaluator_challenges.sh
-python3 tools/test_r02_semantics_and_deferred.py
-python3 tools/test_r03_canonical_ir_a2.py
-python3 tools/test_r04_atomic_publish.py
-python3 tools/test_r07_proof_authority.py
-
-# R08 full M00-M21 replay
-ELAN_HOME="$HOME/.cache/m00/elan-home" HOVA_RUN_ID="r08-final-replay" bash tools/replay_all.sh
-```
-"""
-    (OUT / "REPORT.md").write_text(report, encoding="utf-8")
-    print("Final SES deliverables generated: observations.jsonl, proofs.json, decision.json, REPORT.md")
-    return 0
+    rc, decision = build_deliverables(args.run_dir, args.out_dir, args.obligations_initial)
+    print(json.dumps({
+        "verdict": decision["verdict"],
+        "integrity_valid": decision["integrity_valid"],
+        "counts": decision["counts"],
+        "integrity_errors": decision["integrity_errors"][:10],
+    }, indent=2))
+    return rc
 
 
 if __name__ == "__main__":

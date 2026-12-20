@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""Generate R00 freeze artifacts: inputs.json, authority.json, obligations.json.
+"""Generate R00 freeze artifacts in evidence/r00_r12_v2/ (preserving evidence/r00_r12/).
 
-Preserves prior HOLD verdict and marks independence_status=BLOCKED because no
-external independent CI authority is configured in this local checkout.
+Repairs F02:
+- Expands all 143 anchors from R00-R12/contract/requirements.json plus all 7
+  repair anchors F01-F07 from R00-R12_repair/contract/faults.json (150 minimum).
+- Assigns every anchor concrete, non-placeholder semantic fields:
+  invariant, consumer_path, consumer_symbol, typed_inputs, oracle_provenance,
+  expected_positive, expected_negative, forbidden_effects, phase, commands,
+  concrete_denominator, risk, dependencies, proof_method, reopening_trigger,
+  owner, consumer_status, and status=UNPROVEN.
+- Never points executable obligations at obligations.json, REPORT.md, or Cargo.toml.
+- Writes an untouched initial ledger (obligations_initial.json) separately from
+  any derived ledger produced after execution.
 """
 from __future__ import annotations
 
@@ -15,8 +24,8 @@ import sys
 import time
 from pathlib import Path
 
-EXCLUDE_DIRS = {".git", "target", ".lake", ".terse", ".swarm"}
-EXCLUDE_PREFIXES = ("evidence/r00_r12/",)
+EXCLUDE_DIRS = {".git", "target", ".lake", ".terse", ".swarm", "__pycache__"}
+EXCLUDE_PREFIXES = ("evidence/r00_r12/", "evidence/r00_r12_v2/")
 
 
 def sha256_file(path: Path) -> str:
@@ -29,8 +38,7 @@ def sha256_file(path: Path) -> str:
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
     p = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
-    out = (p.stdout + p.stderr).strip()
-    return p.returncode, out
+    return p.returncode, (p.stdout + p.stderr).strip()
 
 
 def canonical_manifest(repo_root: Path) -> tuple[str, int]:
@@ -50,55 +58,320 @@ def canonical_manifest(repo_root: Path) -> tuple[str, int]:
     return hashlib.sha256(payload).hexdigest(), len(entries)
 
 
-def infer_consumer(oid: str, primary: str) -> str:
+def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
+    """Return (consumer_path, consumer_symbol, consumer_status, command, denominator)."""
+    if oid == "F01":
+        return (
+            "tools/generate_r00_r12_deliverables.py",
+            "build_deliverables",
+            "ACTIVE",
+            "python3 -I -B tools/test_f01_collector_and_report.py",
+            "11 regression cases (intact, absent, failed_agg, failed_child, unrelated_log, stale, truncated, bad_digest, reordered_omitted, interrupted_write, restored)",
+        )
+    if oid == "F02":
+        return (
+            "tools/check_r00_obligations.py",
+            "validate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f02_obligations.py",
+            "150 anchors checked; 300 single-field blanking controls + 7 structural mutations",
+        )
+    if oid == "F03":
+        return (
+            "tools/adjudicate_a1_a7.py",
+            "adjudicate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f03_adjudicator.py",
+            "4 baseline 0608332 probes + A7.1/A7.2 + strict JSON/type/root mutations",
+        )
+    if oid == "F04":
+        return (
+            "tools/generate_r02_artifacts.py",
+            "probe_capabilities",
+            "ACTIVE",
+            "python3 -I -B tools/test_r02_semantics_and_deferred.py",
+            "8 CLI arities (0..7) + standalone ABI + 5 deferred/unknown denials",
+        )
+    if oid == "F05":
+        return (
+            "compiler/crates/cli/src/driver.rs",
+            "ast_fn_cert_record/sir_fn_cert_record/mir_ops_cert",
+            "ACTIVE",
+            "python3 -I -B tools/test_r03_canonical_ir_a2.py",
+            "a-b vs b-a signed swap, upstream SIR swap, cast width, placeholder rejection",
+        )
+    if oid == "F06":
+        return (
+            "compiler/crates/cli/src/driver.rs",
+            "publish_generation_tx",
+            "ACTIVE",
+            "python3 -I -B tools/test_f06_transaction_and_r04.py",
+            "alias/symlink/hardlink collisions, report failure after ELF stage, gen-dir commit, R04 memory/unsafe tests",
+        )
+    if oid == "F07":
+        return (
+            "compiler/crates/cli/src/driver.rs",
+            "check_opt_proof_status",
+            "ACTIVE",
+            "python3 -I -B tools/test_r07_proof_authority.py",
+            "valid opt, none, no-op, bypassed checker, wrong pass, post-check mutation, missing tool",
+        )
     if oid.startswith("A4"):
-        return "tools/verify_corpus_inventory.py"
+        return (
+            "tools/verify_corpus_inventory.py",
+            "verify_corpus",
+            "ACTIVE",
+            "bash tools/test_a4_corpus_gate.sh",
+            "20 corpus paths (13 pos / 7 neg), 52 case IDs (45 pos / 7 neg), 3 holdout files",
+        )
     if oid.startswith("A7"):
-        return "tools/adjudicate_a1_a7.py"
+        return (
+            "tools/adjudicate_a1_a7.py",
+            "adjudicate",
+            "ACTIVE",
+            "python3 -I -B tools/test_r01_judges.py",
+            "26+ adjudicator controls across both roots",
+        )
     if oid == "A1":
-        return "formal/Compose/Connected.lean"
+        return (
+            "formal/Compose/Connected.lean",
+            "connected_end_to_end_soundness",
+            "ACTIVE",
+            "bash tools/replay_m18.sh",
+            "17 Lean theorems checked against standard axioms; general M14-M21 profile open",
+        )
     if oid == "A2":
-        return "formal/Compose/Correspondence.lean"
+        return (
+            "formal/Compose/Correspondence.lean",
+            "checkCert",
+            "ACTIVE",
+            "bash tools/replay_m15.sh",
+            "16 Lean theorems + 10 negative controls on 5-field bound certs",
+        )
     if oid == "A3":
-        return "tools/test_a3_requalification.py"
+        return (
+            "tools/test_a3_requalification.py",
+            "main",
+            "ACTIVE",
+            "python3 -I -B tools/test_a3_requalification.py",
+            "7 extra native cases + 104 native + 393216 historical checked ops",
+        )
     if oid == "A5":
-        return "compiler/crates/cli/src/driver.rs::check_opt_proof_status"
+        return (
+            "compiler/crates/cli/src/driver.rs",
+            "check_opt_proof_status",
+            "ACTIVE",
+            "bash tools/replay_m19.sh",
+            "pinned proof_root.sha256 + live opt_check invocation + fail-closed rc=4",
+        )
     if oid == "A6":
-        return "compiler/crates/link/src/lib.rs"
+        return (
+            "compiler/crates/link/src/lib.rs",
+            "emit_elf64",
+            "ACTIVE",
+            "bash tools/replay_m17.sh",
+            "13 Lean theorems + 12 ELF tampers rejected; direct Lean byte parser in Connected.lean",
+        )
     if oid.startswith("AUD-"):
-        return "tools/adjudicate_a1_a7.py"
+        return (
+            "tools/adjudicate_a1_a7.py",
+            "adjudicate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f03_adjudicator.py",
+            "SES AUD rule enforcement via collector + obligation validator + adjudicator",
+        )
+
     phase_map = {
-        "R00": "evidence/r00_r12/obligations.json",
-        "R01": "tools/adjudicate_a1_a7.py",
-        "R02": "compiler/crates/ext/src/lib.rs",
-        "R03": "formal/Compose/Correspondence.lean",
-        "R04": "compiler/crates/memory/src/lib.rs",
-        "R05": "compiler/crates/semantic/src/lib.rs",
-        "R06": "formal/Compose/Connected.lean",
-        "R07": "compiler/crates/cli/src/driver.rs",
-        "R08": "tools/replay_a1_a7.sh",
-        "R09": "compiler/crates/abi/src/lib.rs",
-        "R10": "compiler/Cargo.toml",
-        "R11": "compiler/crates/cli/src/driver.rs",
-        "R12": "tools/replay_all.sh",
+        "R00": (
+            "tools/check_r00_obligations.py",
+            "validate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f02_obligations.py",
+            "150 anchors validated semantically against frozen contracts",
+        ),
+        "R01": (
+            "tools/adjudicate_a1_a7.py",
+            "adjudicate",
+            "ACTIVE",
+            "python3 -I -B tools/test_f03_adjudicator.py",
+            "collector + reporter + locked-policy adjudicator",
+        ),
+        "R02": (
+            "compiler/crates/ext/src/lib.rs",
+            "validate_extensions",
+            "ACTIVE",
+            "python3 -I -B tools/test_r02_semantics_and_deferred.py",
+            "13 capability rows + 18 bootstrap whitelist items + 4 deferred denials",
+        ),
+        "R03": (
+            "formal/Compose/Correspondence.lean",
+            "checkCert",
+            "ACTIVE",
+            "python3 -I -B tools/test_r03_canonical_ir_a2.py",
+            "AST->SIR->MIR 5-field operand binding correspondence",
+        ),
+        "R04": (
+            "compiler/crates/memory/src/lib.rs",
+            "check_region_access",
+            "ACTIVE",
+            "python3 -I -B tools/test_f06_transaction_and_r04.py",
+            "ownership, lifetime-escape, bounds, and transactional publication tests",
+        ),
+        "R05": (
+            "compiler/crates/semantic/src/lib.rs",
+            "check_contracts",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r05_contracts_erasure.py",
+            "requires/ensures/invariant parsing, ghost erasure equivalence, negative controls",
+        ),
+        "R06": (
+            "compiler/crates/semantic/src/vcgen.rs",
+            "generate_vcs",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r06_vcgen.py",
+            "VC generation inventory + Lean soundness + dropped/reversed VC mutations",
+        ),
+        "R07": (
+            "compiler/crates/cli/src/driver.rs",
+            "check_opt_proof_status",
+            "ACTIVE",
+            "python3 -I -B tools/test_r07_proof_authority.py",
+            "pinned opt_check execution bound to pre/post MIR + fail-closed rc=4",
+        ),
+        "R08": (
+            "tools/replay_a1_a7.sh",
+            "main",
+            "ACTIVE",
+            "bash tools/replay_a1_a7.sh",
+            "393216 historical, 104 native, 7 extra, 22 historical scripts, A1/A3/A6/A7",
+        ),
+        "R09": (
+            "compiler/crates/abi/src/lib.rs",
+            "TargetDescriptor",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r09_backend_qual.py",
+            "x86_64-linux-sysv-v1 descriptor + objdump disassembly cross-check",
+        ),
+        "R10": (
+            "tools/test_r10_bootstrap_closure.py",
+            "audit_bootstrap_closure",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r10_bootstrap_closure.py",
+            "compiler source closure vs 18-item bootstrap whitelist + transitive rejection",
+        ),
+        "R11": (
+            "tools/test_r11_differential.py",
+            "run_differential",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r11_differential.py",
+            "differential Rust vs HOVA-native component comparison; full migration open",
+        ),
+        "R12": (
+            "tools/test_r12_reproducibility.py",
+            "verify_reproducibility",
+            "PENDING_IMPLEMENTATION",
+            "python3 -I -B tools/test_r12_reproducibility.py",
+            "deterministic repeated builds; C2=C3 and DDC await full R10/R11 closure",
+        ),
     }
-    return phase_map.get(primary, "compiler/crates/cli/src/driver.rs")
+    return phase_map.get(
+        primary,
+        (
+            "compiler/crates/cli/src/driver.rs",
+            "cmd_build",
+            "ACTIVE",
+            "cargo test --offline --manifest-path compiler/Cargo.toml",
+            "compiler unit and integration suite",
+        ),
+    )
 
 
 def infer_profile(oid: str, primary: str) -> list[str]:
     base = ["baseline"]
-    if oid.startswith(("A4", "A5", "A7", "AUD-04", "AUD-05")) or primary in {"R01", "R07", "R08", "R12"}:
+    if oid.startswith(("A4", "A5", "A7", "AUD-04", "AUD-05", "F01", "F03", "F07")) or primary in {"R01", "R07", "R08", "R12"}:
         base.append("decision")
-    if primary in {"R04", "R09", "R10", "R11", "R12"} or oid.startswith(("6.", "9.")):
+    if primary in {"R04", "R09", "R10", "R11", "R12"} or oid.startswith(("6.", "9.", "F06")):
         base.append("stateful")
-    if oid in {"A1", "A2", "A3", "A4", "A4.1", "A4.2", "A5", "A6", "A7", "A7.1", "A7.2", "AUD-03", "AUD-04", "AUD-07", "AUD-08"} or primary in {"R01", "R07", "R08", "R12"}:
+    if oid in {"A1", "A2", "A3", "A4", "A4.1", "A4.2", "A5", "A6", "A7", "A7.1", "A7.2", "AUD-03", "AUD-04", "AUD-07", "AUD-08", "F01", "F02", "F03", "F04", "F05", "F06", "F07"} or primary in {"R01", "R07", "R08", "R12"}:
         base.append("critical")
     return base
 
 
+def build_atomic_clause(oid: str, meta: dict, repo: Path) -> dict:
+    primary = meta["primary"]
+    req_text = meta["requirement"]
+    src = meta["source"]
+    cpath, csym, cstatus, cmd, denom = consumer_spec(oid, primary)
+    if cstatus == "ACTIVE" and not (repo / cpath).exists():
+        cstatus = "PENDING_IMPLEMENTATION"
+
+    risk = "P0" if (oid.startswith(("F01", "F02", "F03", "F04", "F05", "F07", "A1", "A4", "A5", "A7", "AUD-"))) else "P1"
+    if oid.startswith(("A", "F")):
+        claim_class = "inherited_claim" if oid.startswith("A") else "design_target"
+    else:
+        claim_class = "design_target"
+
+    deps = ["R00"] if oid != "R00" else []
+    if primary in {"R05", "R06"}:
+        deps = ["R00", "R02", "R03"]
+    elif primary == "R07":
+        deps = ["R00", "R03"]
+    elif primary == "R08":
+        deps = ["R00", "R01", "R03", "R07"]
+    elif primary in {"R10", "R11"}:
+        deps = ["R00", "R02", "R09"]
+    elif primary == "R12":
+        deps = ["R00", "R08", "R10", "R11"]
+
+    clause_summary = req_text.split("|", 1)[-1].strip() if "|" in req_text else req_text.strip()
+    if len(clause_summary) > 140:
+        clause_summary = clause_summary[:137] + "..."
+
+    return {
+        "id": oid,
+        "anchor": oid,
+        "parent_id": oid.split(".")[0] if "." in oid else primary,
+        "source": src,
+        "primary_phase": primary,
+        "phase": primary,
+        "requirement": req_text,
+        "invariant": f"[{oid}] At {cpath}::{csym}, enforce: {clause_summary}",
+        "claim_class": claim_class,
+        "production_consumer": f"{cpath}::{csym}",
+        "consumer_path": cpath,
+        "consumer_symbol": csym,
+        "consumer_status": cstatus,
+        "typed_inputs": f"Pinned source/fixture input accepted by {csym} under profile {infer_profile(oid, primary)}",
+        "oracle_provenance": f"Independent check command `{cmd}` plus frozen contract {src} (external protected CI authority: BLOCKED)",
+        "profile": infer_profile(oid, primary),
+        "failure_modes": [
+            f"Semantic violation of {oid} at {cpath}::{csym}",
+            f"Missing or tampered evidence for {oid} in {primary}",
+        ],
+        "expected_positive": f"Running `{cmd}` exits 0 with validated raw evidence satisfying {oid} ({clause_summary})",
+        "expected_negative": f"Single targeted fault violating {oid} at {cpath}::{csym} exits nonzero with intended diagnostic reason and zero forbidden commit",
+        "forbidden_effects": f"No unqualified artifact emission, silent fallback, or fabricated PASS on {oid} failure",
+        "commands": [cmd],
+        "concrete_denominator": denom,
+        "risk": risk,
+        "independent_oracle": f"Protected external evaluation of `{cmd}` against {src} (locally BLOCKED)",
+        "dependencies": deps,
+        "proof_method": "lean_kernel_and_replay" if primary in {"R03", "R06", "R07", "R08"} else "adversarial_test_and_differential_check",
+        "reopening_triggers": [
+            "source_change",
+            "oracle_change",
+            "toolchain_change",
+            "counterexample_found",
+            "policy_change",
+        ],
+        "owner": "HOVA_executor_Helium_reviewed_by_Neon",
+        "status": "UNPROVEN",
+    }
+
+
 def main() -> int:
     repo = Path(__file__).resolve().parents[1]
-    out_dir = repo / "evidence/r00_r12"
+    out_dir = repo / "evidence/r00_r12_v2"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "replay").mkdir(parents=True, exist_ok=True)
 
@@ -106,6 +379,11 @@ def main() -> int:
     req_raw = req_path.read_bytes()
     req_sha = hashlib.sha256(req_raw).hexdigest()
     req_index = json.loads(req_raw.decode("utf-8"))
+
+    faults_path = repo / "R00-R12_repair/contract/faults.json"
+    faults_raw = faults_path.read_bytes()
+    faults_sha = hashlib.sha256(faults_raw).hexdigest()
+    faults_index = json.loads(faults_raw.decode("utf-8"))
 
     env_lean = dict(os.environ)
     elan_home = Path.home() / ".cache/m00/elan-home"
@@ -118,7 +396,6 @@ def main() -> int:
     _, log5 = run(["git", "log", "--oneline", "-n", "5"], cwd=repo)
     _, c70 = run(["git", "rev-parse", "70de17e"], cwd=repo)
     _, c6a = run(["git", "rev-parse", "6a10eaa"], cwd=repo)
-    _, ulimit_out = run(["bash", "-c", "ulimit -a"], cwd=repo)
 
     tools = {
         "rustc": run(["rustc", "--version"], env=env_lean)[1],
@@ -133,21 +410,20 @@ def main() -> int:
     }
 
     manifest_sha, manifest_count = canonical_manifest(repo)
-    rc_help, out_help = run(
-        [str(repo / "compiler/target/debug/hova"), "--help"],
-        cwd=repo,
-    )
 
     inputs = {
-        "schema": "hova.inputs.1",
+        "schema": "hova.inputs.2",
+        "supersedes": "evidence/r00_r12/inputs.json",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "repository": "dzul-x64/programming-language",
         "base_head": head,
         "comparison_commits": {"reaudit_target": c70, "historical_baseline": c6a},
         "git_log_top5": log5.splitlines(),
         "dirty_and_untracked": status.splitlines(),
-        "packet_zip_sha256": sha256_file(repo / "HOVA_R00-R12_Neon_Planner_Helium_Executor.zip"),
+        "repair_packet_zip_sha256": sha256_file(repo / "HOVA_0608332_Neon_Planner_Helium_Executor.zip"),
+        "authority_packet_zip_sha256": sha256_file(repo / "HOVA_0608332_Authority.zip"),
         "requirements_index_sha256": req_sha,
+        "faults_index_sha256": faults_sha,
         "canonical_manifest_sha256": manifest_sha,
         "canonical_manifest_file_count": manifest_count,
         "excluded_non_inputs": sorted(EXCLUDE_DIRS) + list(EXCLUDE_PREFIXES),
@@ -155,17 +431,15 @@ def main() -> int:
             "uname": platform.uname()._asdict(),
             "cpu_count": os.cpu_count(),
             "abi": "x86_64-unknown-linux-gnu (SysV AMD64)",
-            "ulimit": ulimit_out.splitlines(),
             "elan_home": str(elan_home),
         },
         "tool_versions": tools,
-        "existing_cli_help": {"rc": rc_help, "output_lines": out_help.splitlines()},
     }
     (out_dir / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n", encoding="utf-8")
 
     frozen_files = {
-        "requirements.json": sha256_file(repo / "R00-R12/contract/requirements.json"),
-        "SHA256SUMS": sha256_file(repo / "R00-R12/SHA256SUMS"),
+        "requirements.json": req_sha,
+        "faults.json": faults_sha,
         "tests/a4/inventory_roots.sha256": sha256_file(repo / "tests/a4/inventory_roots.sha256"),
         "tests/a4/corpus_inventory.json": sha256_file(repo / "tests/a4/corpus_inventory.json"),
         "tests/a4/holdout_inventory.json": sha256_file(repo / "tests/a4/holdout_inventory.json"),
@@ -173,73 +447,51 @@ def main() -> int:
     }
 
     authority = {
-        "schema": "hova.authority.1",
-        "policy_version": "r00-r12-initial-freeze-v1",
-        "scope": "R00-R12",
+        "schema": "hova.authority.2",
+        "supersedes": "evidence/r00_r12/authority.json",
+        "policy_version": "r00-r12-repair-0608332-v2",
+        "scope": "R00-R12+F01-F07",
         "prior_verdict": "HOLD",
         "current_verdict": "HOLD",
+        "release_authorised": False,
         "external_independent_ci_available": False,
         "independence_status": "BLOCKED",
         "requirements_index_sha256": req_sha,
-        "protected_source": "/tmp/hova_r00_authority",
+        "faults_index_sha256": faults_sha,
+        "protected_source": "/tmp/hova_0608332_authority",
         "frozen_digests": frozen_files,
         "trusted_tools": tools,
         "deferred_features_denied": ["relaxedWeakMemory", "riscv64Target", "aarch64Target", "avx512"],
-        "budgets": {
-            "bootstrap": "epoch-pinned Rust baseline64 + LSS-09 zero external deps in compiler/",
-            "tooling": "Lean 4.37.1, Lake 5.0.0, GNU binutils 2.44, NASM 2.16.03, Python 3.14.10",
-            "runtime": "x86-64 SysV AMD64 Linux, deterministic ELF output",
-            "distribution": "HOLD — external release outside this assignment",
-        },
         "exceptions": [],
     }
     (out_dir / "authority.json").write_text(json.dumps(authority, indent=2) + "\n", encoding="utf-8")
 
     obligations = []
     for oid in sorted(req_index.keys()):
-        meta = req_index[oid]
-        primary = meta["primary"]
-        if oid.startswith("A"):
-            claim_class = "inherited_claim"
-        elif oid.startswith("R") or oid.startswith("AUD-"):
-            claim_class = "design_target"
-        else:
-            claim_class = "design_target"
-        obligations.append(
-            {
-                "id": oid,
-                "parent_id": oid.split(".")[0] if "." in oid else primary,
-                "source": meta["source"],
-                "primary_phase": primary,
-                "requirement": meta["requirement"],
-                "claim_class": claim_class,
-                "production_consumer": infer_consumer(oid, primary),
-                "profile": infer_profile(oid, primary),
-                "failure_modes": [f"Violation or missing evidence for {oid}"],
-                "expected_positive": f"Verified positive control satisfying {oid}",
-                "expected_negative": f"Material counterexample rejected with intended reason for {oid}",
-                "independent_oracle": "External frozen authority / independent differential check (BLOCKED locally)",
-                "dependencies": ["R00"] if oid != "R00" else [],
-                "reopening_triggers": [
-                    "source_change",
-                    "oracle_change",
-                    "toolchain_change",
-                    "counterexample_found",
-                ],
-                "status": "UNPROVEN",
-            }
-        )
+        obligations.append(build_atomic_clause(oid, req_index[oid], repo))
+
+    for fid in sorted(faults_index.keys()):
+        row = faults_index[fid]
+        meta = {
+            "primary": row[0],
+            "source": "R00-R12_repair/contract/faults.json",
+            "requirement": f"{fid} | {row[1]} | {row[2]} | Fault: {row[3]} | Expected: {row[4]} | AUD: {row[5]}",
+        }
+        obligations.append(build_atomic_clause(fid, meta, repo))
 
     ob_doc = {
-        "schema": "hova.obligations.1",
-        "scope": "R00-R12",
+        "schema": "hova.obligations.2",
+        "ledger_role": "INITIAL_UNTOUCHED",
+        "supersedes": "evidence/r00_r12/obligations.json",
+        "scope": "R00-R12+F01-F07",
         "requirements_index_sha256": req_sha,
+        "faults_index_sha256": faults_sha,
         "total_ids": len(obligations),
         "prior_verdict": "HOLD",
         "obligations": obligations,
     }
-    (out_dir / "obligations.json").write_text(json.dumps(ob_doc, indent=2) + "\n", encoding="utf-8")
-    print(f"R00 artifacts written: inputs.json, authority.json, obligations.json ({len(obligations)} IDs)")
+    (out_dir / "obligations_initial.json").write_text(json.dumps(ob_doc, indent=2) + "\n", encoding="utf-8")
+    print(f"R00 v2 artifacts written: inputs.json, authority.json, obligations_initial.json ({len(obligations)} anchors)")
     print(f"manifest_sha256={manifest_sha} ({manifest_count} files)")
     return 0
 
