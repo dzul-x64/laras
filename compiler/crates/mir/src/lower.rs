@@ -93,6 +93,24 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             }
             Ok(())
         }
+        SirInstr::BitNot { dst, src, ty, orig } => {
+            out.push(MirInstr::BitNot {
+                dst: *dst,
+                src: *src,
+                w: RegWidth::of_scalar(*ty),
+                is_signed: is_signed(*ty),
+                orig: *orig,
+            });
+            Ok(())
+        }
+        SirInstr::LogNot { dst, src, orig } => {
+            out.push(MirInstr::LogNot {
+                dst: *dst,
+                src: *src,
+                orig: *orig,
+            });
+            Ok(())
+        }
         SirInstr::PureBin {
             dst,
             op,
@@ -101,13 +119,51 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             op_ty,
             orig,
         } => {
-            let Some(cc) = cmp_op_to_cond(*op, is_signed(*op_ty)) else {
+            let w = RegWidth::of_scalar(*op_ty);
+            let signed = is_signed(*op_ty);
+            match op {
+                BinOp::BitAnd => {
+                    out.push(MirInstr::BitAnd {
+                        dst: *dst,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        w,
+                        is_signed: signed,
+                        orig: *orig,
+                    });
+                    return Ok(());
+                }
+                BinOp::BitOr => {
+                    out.push(MirInstr::BitOr {
+                        dst: *dst,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        w,
+                        is_signed: signed,
+                        orig: *orig,
+                    });
+                    return Ok(());
+                }
+                BinOp::BitXor => {
+                    out.push(MirInstr::BitXor {
+                        dst: *dst,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        w,
+                        is_signed: signed,
+                        orig: *orig,
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let Some(cc) = cmp_op_to_cond(*op, signed) else {
                 return Err(format!("unsupported pureBin op '{}' in M04 baseline", op.as_str()));
             };
             out.push(MirInstr::Cmp {
                 lhs: *lhs,
                 rhs: *rhs,
-                w: RegWidth::of_scalar(*op_ty),
+                w,
                 orig: *orig,
             });
             out.push(MirInstr::Setcc {
@@ -171,7 +227,7 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
         } => {
             let w = RegWidth::of_scalar(*op_ty);
             let signed = is_signed(*op_ty);
-            let cc = if *op == BinOp::Rem {
+            let cc = if matches!(op, BinOp::Rem | BinOp::Div | BinOp::Shl | BinOp::Shr) {
                 CondCode::Carry
             } else if signed {
                 CondCode::Overflow
@@ -215,6 +271,43 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
                     must_consume_flags: true,
                     orig: *orig,
                 }),
+                BinOp::Div => out.push(MirInstr::Div {
+                    dst: *dst,
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    w,
+                    is_signed: signed,
+                    must_consume_flags: true,
+                    orig: *orig,
+                }),
+                BinOp::Shl => {
+                    let rhs_ty = f.slot_type(*rhs).unwrap_or(*op_ty);
+                    out.push(MirInstr::Shl {
+                        dst: *dst,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        w,
+                        is_signed: signed,
+                        rhs_w: RegWidth::of_scalar(rhs_ty),
+                        rhs_signed: is_signed(rhs_ty),
+                        must_consume_flags: true,
+                        orig: *orig,
+                    });
+                }
+                BinOp::Shr => {
+                    let rhs_ty = f.slot_type(*rhs).unwrap_or(*op_ty);
+                    out.push(MirInstr::Shr {
+                        dst: *dst,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        w,
+                        is_signed: signed,
+                        rhs_w: RegWidth::of_scalar(rhs_ty),
+                        rhs_signed: is_signed(rhs_ty),
+                        must_consume_flags: true,
+                        orig: *orig,
+                    });
+                }
                 other => {
                     return Err(format!(
                         "unsupported checkedBin op '{}' in M04 baseline",
@@ -224,6 +317,29 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
             }
             Ok(MirTerm::Jcc {
                 cc,
+                then_bb: *trap_bb,
+                else_bb: *ok_next,
+                orig: *orig,
+            })
+        }
+        SirTerm::CheckedNeg {
+            dst,
+            src,
+            ty,
+            ok_next,
+            trap_bb,
+            orig,
+        } => {
+            out.push(MirInstr::Neg {
+                dst: *dst,
+                src: *src,
+                w: RegWidth::of_scalar(*ty),
+                is_signed: is_signed(*ty),
+                must_consume_flags: true,
+                orig: *orig,
+            });
+            Ok(MirTerm::Jcc {
+                cc: CondCode::Overflow,
                 then_bb: *trap_bb,
                 else_bb: *ok_next,
                 orig: *orig,
@@ -243,37 +359,48 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
             src,
             dst_ty,
             ok_next,
+            trap_bb,
             orig,
-            ..
         } => {
-            if let Some(src_ty) = f.slot_type(*src) {
-                let lossless_widen = src_ty == *dst_ty
-                    || matches!(
-                        (src_ty, *dst_ty),
-                        (ScalarType::U8, ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
-                            | (ScalarType::U16, ScalarType::U32 | ScalarType::U64 | ScalarType::I32 | ScalarType::I64)
-                            | (ScalarType::U32, ScalarType::U64 | ScalarType::I64)
-                            | (ScalarType::I8, ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
-                            | (ScalarType::I16, ScalarType::I32 | ScalarType::I64)
-                            | (ScalarType::I32, ScalarType::I64)
-                    );
-                if lossless_widen {
-                    out.push(MirInstr::Mov {
-                        dst: *dst,
-                        src: *src,
-                        w: RegWidth::of_scalar(*dst_ty),
-                        orig: *orig,
-                    });
-                    return Ok(MirTerm::Jmp {
-                        target: *ok_next,
-                        orig: *orig,
-                    });
-                }
+            let src_ty = f.slot_type(*src).unwrap_or(*dst_ty);
+            let lossless_widen = src_ty == *dst_ty
+                || matches!(
+                    (src_ty, *dst_ty),
+                    (ScalarType::U8, ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::U16, ScalarType::U32 | ScalarType::U64 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::U32, ScalarType::U64 | ScalarType::I64)
+                        | (ScalarType::I8, ScalarType::I16 | ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::I16, ScalarType::I32 | ScalarType::I64)
+                        | (ScalarType::I32, ScalarType::I64)
+                );
+            if lossless_widen {
+                out.push(MirInstr::Mov {
+                    dst: *dst,
+                    src: *src,
+                    w: RegWidth::of_scalar(*dst_ty),
+                    orig: *orig,
+                });
+                return Ok(MirTerm::Jmp {
+                    target: *ok_next,
+                    orig: *orig,
+                });
             }
-            Err(format!(
-                "unsupported non-widening CheckedCast to {:?} in baseline",
-                dst_ty
-            ))
+            out.push(MirInstr::Cast {
+                dst: *dst,
+                src: *src,
+                src_w: RegWidth::of_scalar(src_ty),
+                src_signed: is_signed(src_ty),
+                dst_w: RegWidth::of_scalar(*dst_ty),
+                dst_signed: is_signed(*dst_ty),
+                must_consume_flags: true,
+                orig: *orig,
+            });
+            Ok(MirTerm::Jcc {
+                cc: CondCode::Carry,
+                then_bb: *trap_bb,
+                else_bb: *ok_next,
+                orig: *orig,
+            })
         }
         other => Err(format!("unsupported SIR term in M04 baseline: {:?}", other)),
     }

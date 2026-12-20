@@ -19,6 +19,12 @@ pub enum X64Instr {
     Cmp64RR { lhs: u8, rhs: u8 },
     Test64RR { a: u8, b: u8 },
     Xor64RR { dst: u8, src: u8 },
+    And64RR { dst: u8, src: u8 },
+    Or64RR { dst: u8, src: u8 },
+    Not64R { dst: u8 },
+    Shl64RaxCl,
+    Shr64RaxCl,
+    Sar64RaxCl,
     SetccAl(u8),
     Movzx64Al,
     Movsx64Al,
@@ -219,6 +225,33 @@ pub fn encode_one(ins: X64Instr) -> Result<Vec<u8>, EncodeError> {
             }
             Ok(vec![rex_w(src, dst), 0x31, modrm_reg_reg(src, dst)])
         }
+        X64Instr::And64RR { dst, src } => {
+            if dst >= 16 {
+                return Err(EncodeError::InvalidRegister(dst));
+            }
+            if src >= 16 {
+                return Err(EncodeError::InvalidRegister(src));
+            }
+            Ok(vec![rex_w(src, dst), 0x21, modrm_reg_reg(src, dst)])
+        }
+        X64Instr::Or64RR { dst, src } => {
+            if dst >= 16 {
+                return Err(EncodeError::InvalidRegister(dst));
+            }
+            if src >= 16 {
+                return Err(EncodeError::InvalidRegister(src));
+            }
+            Ok(vec![rex_w(src, dst), 0x09, modrm_reg_reg(src, dst)])
+        }
+        X64Instr::Not64R { dst } => {
+            if dst >= 16 {
+                return Err(EncodeError::InvalidRegister(dst));
+            }
+            Ok(vec![rex_w(0, dst), 0xF7, modrm_reg_reg(2, dst)])
+        }
+        X64Instr::Shl64RaxCl => Ok(vec![0x48, 0xD3, 0xE0]),
+        X64Instr::Shr64RaxCl => Ok(vec![0x48, 0xD3, 0xE8]),
+        X64Instr::Sar64RaxCl => Ok(vec![0x48, 0xD3, 0xF8]),
         X64Instr::SetccAl(cc) => Ok(vec![0x0F, 0x90 + (cc & 0x0F), 0xC0]),
         X64Instr::Movzx64Al => Ok(vec![0x48, 0x0F, 0xB6, 0xC0]),
         X64Instr::PushRbp => Ok(vec![0x55]),
@@ -418,6 +451,42 @@ pub fn decode_one(bytes: &[u8]) -> Option<(X64Instr, &[u8])> {
             let rm = (m - 0xC0) % 8;
             if rm < 4 && reg < 4 {
                 Some((X64Instr::Add8RR { dst: rm, src: reg }, rest))
+            } else {
+                None
+            }
+        }
+        [0x48, 0xD3, 0xE0, rest @ ..] => Some((X64Instr::Shl64RaxCl, rest)),
+        [0x48, 0xD3, 0xE8, rest @ ..] => Some((X64Instr::Shr64RaxCl, rest)),
+        [0x48, 0xD3, 0xF8, rest @ ..] => Some((X64Instr::Sar64RaxCl, rest)),
+        [rex, 0xF7, m, rest @ ..]
+            if (*rex == 0x48 || *rex == 0x49) && *m >= 0xD0 && *m <= 0xD7 =>
+        {
+            let b_bit = if (*rex & 1) != 0 { 8 } else { 0 };
+            let dst = b_bit + (m - 0xD0);
+            Some((X64Instr::Not64R { dst }, rest))
+        }
+        [rex, 0x21, m, rest @ ..]
+            if (0x48..=0x4D).contains(rex) && *rex != 0x4A && *rex != 0x4B && *m >= 0xC0 =>
+        {
+            let r_bit = if (*rex & 4) != 0 { 8 } else { 0 };
+            let b_bit = if (*rex & 1) != 0 { 8 } else { 0 };
+            let reg = r_bit + (m - 0xC0) / 8;
+            let rm = b_bit + (m - 0xC0) % 8;
+            if rm < 16 && reg < 16 {
+                Some((X64Instr::And64RR { dst: rm, src: reg }, rest))
+            } else {
+                None
+            }
+        }
+        [rex, 0x09, m, rest @ ..]
+            if (0x48..=0x4D).contains(rex) && *rex != 0x4A && *rex != 0x4B && *m >= 0xC0 =>
+        {
+            let r_bit = if (*rex & 4) != 0 { 8 } else { 0 };
+            let b_bit = if (*rex & 1) != 0 { 8 } else { 0 };
+            let reg = r_bit + (m - 0xC0) / 8;
+            let rm = b_bit + (m - 0xC0) % 8;
+            if rm < 16 && reg < 16 {
+                Some((X64Instr::Or64RR { dst: rm, src: reg }, rest))
             } else {
                 None
             }

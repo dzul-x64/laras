@@ -22,6 +22,9 @@ pub enum SemErrorKind {
     BadJump,
     PubRet,
     VoidValue,
+    Duplicate,
+    MissingReturn,
+    UnresolvedReturn,
     GhostEscape,
     VacuousPrecondition,
 }
@@ -38,6 +41,9 @@ impl SemErrorKind {
             Self::BadJump => "SEM_BAD_JUMP",
             Self::PubRet => "SEM_PUB_RET",
             Self::VoidValue => "SEM_VOID_VALUE",
+            Self::Duplicate => "SEM_DUPLICATE",
+            Self::MissingReturn => "SEM_MISSING_RETURN",
+            Self::UnresolvedReturn => "SEM_UNRESOLVED_RETURN",
             Self::GhostEscape => "E3101",
             Self::VacuousPrecondition => "E3102",
         }
@@ -456,6 +462,16 @@ fn check_expr(
             if (is_int_type(*dst) && is_int_type(te.ty()))
                 || (*dst == ScalarType::Bool && te.ty() == ScalarType::Bool)
             {
+                if is_int_type(*dst) && is_int_type(te.ty()) {
+                    if let Some(v) = eval_const_int(&te) {
+                        if !in_range(*dst, v) {
+                            return Err(SemError::new(
+                                SemErrorKind::LitRange,
+                                format!("constant cast value {} out of range for {}", v, dst.as_str()),
+                            ));
+                        }
+                    }
+                }
                 Ok(TypedExpr::Cast(Box::new(te), *dst))
             } else {
                 Err(SemError::new(
@@ -513,7 +529,12 @@ fn check_expr(
                     }
                     targs.push(ta);
                 }
-                let rt = sig.ret_ty.unwrap_or(ScalarType::Void);
+                let rt = sig.ret_ty.ok_or_else(|| {
+                    SemError::new(
+                        SemErrorKind::UnresolvedReturn,
+                        format!("unresolved return type for '{}'", name),
+                    )
+                })?;
                 return Ok(TypedExpr::Call(name.clone(), targs, rt));
             }
             Err(SemError::new(
@@ -749,11 +770,12 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
             }
             let pre_init = st.init.clone();
             let prev_loop = st.in_loop;
+            let prev_reach = st.reachable;
             st.in_loop = true;
             let tb = check_block(st, body)?;
             st.in_loop = prev_loop;
             st.init = pre_init;
-            st.reachable = true;
+            st.reachable = prev_reach;
             Ok(TypedStmt::While { cond: tc, body: tb })
         }
         Stmt::Break => {
@@ -832,7 +854,9 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                     format!("unknown jump target '{}'", target),
                 ));
             }
-            st.record_jump_init(target);
+            if st.reachable {
+                st.record_jump_init(target);
+            }
             st.reachable = false;
             Ok(TypedStmt::Jump(target.clone()))
         }
@@ -1018,6 +1042,16 @@ fn check_fn(
     };
     let tbody = check_stmts(&mut st, &f.body)?;
     let ret_ty = f.ret_ty.or(st.inferred_ret).unwrap_or(ScalarType::Void);
+    if ret_ty != ScalarType::Void && st.reachable {
+        return Err(SemError::new(
+            SemErrorKind::MissingReturn,
+            format!(
+                "function '{}' may reach end without returning {}",
+                f.name,
+                ret_ty.as_str()
+            ),
+        ));
+    }
     Ok(TypedFn {
         is_pub: f.is_pub,
         name: f.name.clone(),
@@ -1116,12 +1150,34 @@ pub fn erase_contracts_and_ghost(m: &TypedModule) -> TypedModule {
     }
 }
 
+fn eval_const_int(e: &TypedExpr) -> Option<i128> {
+    match e {
+        TypedExpr::IntLit(_, v) => Some(*v),
+        TypedExpr::UnOp(UnOp::Neg, inner, _) => eval_const_int(inner)?.checked_neg(),
+        TypedExpr::Cast(inner, dst) if is_int_type(*dst) => {
+            let v = eval_const_int(inner)?;
+            if in_range(*dst, v) {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
-    let mut consts = Vec::new();
-    let mut fn_decls = Vec::new();
+    let mut consts: Vec<TypedConst> = Vec::new();
+    let mut fn_decls: Vec<&FnDecl> = Vec::new();
     for item in &m.items {
         match item {
             Item::Const(c) => {
+                if consts.iter().any(|existing| existing.name == c.name) {
+                    return Err(SemError::new(
+                        SemErrorKind::Duplicate,
+                        format!("duplicate constant '{}'", c.name),
+                    ));
+                }
                 let st0 = CheckState {
                     next_id: 0,
                     scopes: Vec::new(),
@@ -1138,6 +1194,19 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                     consts: &consts,
                 };
                 let tv = check_expr(&st0, c.ty, &c.val)?;
+                if let Some(annot) = c.ty {
+                    if !can_widen(tv.ty(), annot) {
+                        return Err(SemError::new(
+                            SemErrorKind::TypeMismatch,
+                            format!(
+                                "constant '{}' has type {}, expected {}",
+                                c.name,
+                                tv.ty().as_str(),
+                                annot.as_str()
+                            ),
+                        ));
+                    }
+                }
                 let fty = c.ty.unwrap_or_else(|| tv.ty());
                 consts.push(TypedConst {
                     name: c.name.clone(),
@@ -1145,7 +1214,23 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                     val: tv,
                 });
             }
-            Item::Fn(f) => fn_decls.push(f),
+            Item::Fn(f) => {
+                if fn_decls.iter().any(|existing| existing.name == f.name) {
+                    return Err(SemError::new(
+                        SemErrorKind::Duplicate,
+                        format!("duplicate function '{}'", f.name),
+                    ));
+                }
+                fn_decls.push(f);
+            }
+        }
+    }
+    for f in &fn_decls {
+        if f.is_pub && f.ret_ty.is_none() {
+            return Err(SemError::new(
+                SemErrorKind::PubRet,
+                format!("public function '{}' requires explicit return type", f.name),
+            ));
         }
     }
     let mut sigs: Vec<FnSig> = fn_decls
@@ -1156,13 +1241,39 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
             ret_ty: f.ret_ty,
         })
         .collect();
-    let mut tfns = Vec::with_capacity(fn_decls.len());
-    for f in fn_decls {
-        let tf = check_fn(&sigs, &consts, f)?;
-        if let Some(s) = sigs.iter_mut().find(|s| s.name == tf.name) {
-            s.ret_ty = Some(tf.ret_ty);
+    let mut checked: Vec<Option<TypedFn>> = (0..fn_decls.len()).map(|_| None).collect();
+    loop {
+        let mut progress = false;
+        let mut remaining = 0usize;
+        let mut first_unresolved: Option<SemError> = None;
+        for i in 0..fn_decls.len() {
+            if checked[i].is_some() {
+                continue;
+            }
+            remaining += 1;
+            match check_fn(&sigs, &consts, fn_decls[i]) {
+                Ok(tf) => {
+                    sigs[i].ret_ty = Some(tf.ret_ty);
+                    checked[i] = Some(tf);
+                    progress = true;
+                }
+                Err(e) if e.kind == SemErrorKind::UnresolvedReturn => {
+                    if first_unresolved.is_none() {
+                        first_unresolved = Some(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        tfns.push(tf);
+        if remaining == 0 {
+            break;
+        }
+        if !progress {
+            return Err(first_unresolved.unwrap_or_else(|| {
+                SemError::new(SemErrorKind::UnresolvedReturn, "unresolved return type cycle")
+            }));
+        }
     }
+    let tfns: Vec<TypedFn> = checked.into_iter().filter_map(|x| x).collect();
     Ok(TypedModule { consts, fns: tfns })
 }

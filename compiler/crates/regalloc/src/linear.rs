@@ -246,6 +246,16 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
         MirInstr::Sub { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
         MirInstr::Imul { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
         MirInstr::Rem { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::Div { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::BitAnd { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::BitOr { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::BitXor { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::BitNot { dst, src, .. } => vec![*dst, *src],
+        MirInstr::LogNot { dst, src, .. } => vec![*dst, *src],
+        MirInstr::Neg { dst, src, .. } => vec![*dst, *src],
+        MirInstr::Shl { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::Shr { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::Cast { dst, src, .. } => vec![*dst, *src],
         MirInstr::Call { dst, args, .. } => {
             let mut v = args.clone();
             if let Some(d) = dst {

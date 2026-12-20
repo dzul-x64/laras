@@ -60,6 +60,91 @@ pub enum MirInstr {
         must_consume_flags: bool,
         orig: OriginId,
     },
+    Div {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    BitAnd {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        orig: OriginId,
+    },
+    BitOr {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        orig: OriginId,
+    },
+    BitXor {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        orig: OriginId,
+    },
+    BitNot {
+        dst: VReg,
+        src: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        orig: OriginId,
+    },
+    LogNot {
+        dst: VReg,
+        src: VReg,
+        orig: OriginId,
+    },
+    Neg {
+        dst: VReg,
+        src: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Shl {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        rhs_w: RegWidth,
+        rhs_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Shr {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        w: RegWidth,
+        is_signed: bool,
+        rhs_w: RegWidth,
+        rhs_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
+    Cast {
+        dst: VReg,
+        src: VReg,
+        src_w: RegWidth,
+        src_signed: bool,
+        dst_w: RegWidth,
+        dst_signed: bool,
+        must_consume_flags: bool,
+        orig: OriginId,
+    },
     Call {
         dst: Option<VReg>,
         callee: String,
@@ -105,6 +190,15 @@ impl MirInstr {
                 | Self::Sub { .. }
                 | Self::Imul { .. }
                 | Self::Rem { .. }
+                | Self::Div { .. }
+                | Self::BitAnd { .. }
+                | Self::BitOr { .. }
+                | Self::BitXor { .. }
+                | Self::LogNot { .. }
+                | Self::Neg { .. }
+                | Self::Shl { .. }
+                | Self::Shr { .. }
+                | Self::Cast { .. }
                 | Self::Call { .. }
                 | Self::Cmp { .. }
                 | Self::Test { .. }
@@ -127,6 +221,21 @@ impl MirInstr {
                 must_consume_flags, ..
             }
             | Self::Rem {
+                must_consume_flags, ..
+            }
+            | Self::Div {
+                must_consume_flags, ..
+            }
+            | Self::Neg {
+                must_consume_flags, ..
+            }
+            | Self::Shl {
+                must_consume_flags, ..
+            }
+            | Self::Shr {
+                must_consume_flags, ..
+            }
+            | Self::Cast {
                 must_consume_flags, ..
             } => *must_consume_flags,
             Self::Cmp { .. } | Self::Test { .. } => true,
@@ -305,6 +414,53 @@ pub fn format_mir_fn(f: &MirFn) -> String {
                         if *must_consume_flags { " [fl]" } else { "" },
                         orig
                     ));
+                }
+                MirInstr::Div {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    is_signed,
+                    must_consume_flags,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  div.{}.{} v{}, v{}, v{}{} @{}\n",
+                        w.as_str(),
+                        if *is_signed { "s" } else { "u" },
+                        dst,
+                        lhs,
+                        rhs,
+                        if *must_consume_flags { " [fl]" } else { "" },
+                        orig
+                    ));
+                }
+                MirInstr::BitAnd { dst, lhs, rhs, w, is_signed, orig } => {
+                    out.push_str(&format!("  and.{}.{} v{}, v{}, v{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, lhs, rhs, orig));
+                }
+                MirInstr::BitOr { dst, lhs, rhs, w, is_signed, orig } => {
+                    out.push_str(&format!("  or.{}.{} v{}, v{}, v{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, lhs, rhs, orig));
+                }
+                MirInstr::BitXor { dst, lhs, rhs, w, is_signed, orig } => {
+                    out.push_str(&format!("  xor.{}.{} v{}, v{}, v{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, lhs, rhs, orig));
+                }
+                MirInstr::BitNot { dst, src, w, is_signed, orig } => {
+                    out.push_str(&format!("  bnot.{}.{} v{}, v{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, src, orig));
+                }
+                MirInstr::LogNot { dst, src, orig } => {
+                    out.push_str(&format!("  lnot v{}, v{} @{}\n", dst, src, orig));
+                }
+                MirInstr::Neg { dst, src, w, is_signed, must_consume_flags, orig } => {
+                    out.push_str(&format!("  neg.{}.{} v{}, v{}{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, src, if *must_consume_flags { " [fl]" } else { "" }, orig));
+                }
+                MirInstr::Shl { dst, lhs, rhs, w, is_signed, must_consume_flags, orig, .. } => {
+                    out.push_str(&format!("  shl.{}.{} v{}, v{}, v{}{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, lhs, rhs, if *must_consume_flags { " [fl]" } else { "" }, orig));
+                }
+                MirInstr::Shr { dst, lhs, rhs, w, is_signed, must_consume_flags, orig, .. } => {
+                    out.push_str(&format!("  shr.{}.{} v{}, v{}, v{}{} @{}\n", w.as_str(), if *is_signed { "s" } else { "u" }, dst, lhs, rhs, if *must_consume_flags { " [fl]" } else { "" }, orig));
+                }
+                MirInstr::Cast { dst, src, src_w, src_signed, dst_w, dst_signed, must_consume_flags, orig } => {
+                    out.push_str(&format!("  cast.{}.{}_to_{}.{} v{}, v{}{} @{}\n", src_w.as_str(), if *src_signed { "s" } else { "u" }, dst_w.as_str(), if *dst_signed { "s" } else { "u" }, dst, src, if *must_consume_flags { " [fl]" } else { "" }, orig));
                 }
                 MirInstr::Call {
                     dst,

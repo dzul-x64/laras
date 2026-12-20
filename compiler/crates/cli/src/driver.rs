@@ -858,6 +858,36 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::Rem { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
             format!("bin:rem:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
         }
+        MirInstr::Div { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:div:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::BitAnd { dst, lhs, rhs, w, is_signed, .. } => {
+            format!("bin:and:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed)
+        }
+        MirInstr::BitOr { dst, lhs, rhs, w, is_signed, .. } => {
+            format!("bin:or:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed)
+        }
+        MirInstr::BitXor { dst, lhs, rhs, w, is_signed, .. } => {
+            format!("bin:xor:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed)
+        }
+        MirInstr::BitNot { dst, src, w, is_signed, .. } => {
+            format!("other:bnot:{}:{}:{}:{}", dst, src, w.bits(), is_signed)
+        }
+        MirInstr::LogNot { dst, src, .. } => {
+            format!("other:lnot:{}:{}", dst, src)
+        }
+        MirInstr::Neg { dst, src, w, is_signed, must_consume_flags, .. } => {
+            format!("other:neg:{}:{}:{}:{}:{}", dst, src, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Shl { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:shl:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Shr { dst, lhs, rhs, w, is_signed, must_consume_flags, .. } => {
+            format!("bin:shr:{}:{}:{}:{}:{}:{}", dst, lhs, rhs, w.bits(), is_signed, must_consume_flags)
+        }
+        MirInstr::Cast { dst, src, src_w, src_signed, dst_w, dst_signed, must_consume_flags, .. } => {
+            format!("other:cast:{}:{}:{}:{}:{}:{}:{}", dst, src, src_w.bits(), src_signed, dst_w.bits(), dst_signed, must_consume_flags)
+        }
         MirInstr::Call { dst, callee, args, .. } => {
             let arg_s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             let dst_s = dst.map(|d| d.to_string()).unwrap_or_else(|| String::from("_"));
@@ -967,7 +997,13 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                         MirInstr::Add { dst, lhs, rhs, .. }
                         | MirInstr::Sub { dst, lhs, rhs, .. }
                         | MirInstr::Imul { dst, lhs, rhs, .. }
-                        | MirInstr::Rem { dst, lhs, rhs, .. } => {
+                        | MirInstr::Rem { dst, lhs, rhs, .. }
+                        | MirInstr::Div { dst, lhs, rhs, .. }
+                        | MirInstr::BitAnd { dst, lhs, rhs, .. }
+                        | MirInstr::BitOr { dst, lhs, rhs, .. }
+                        | MirInstr::BitXor { dst, lhs, rhs, .. }
+                        | MirInstr::Shl { dst, lhs, rhs, .. }
+                        | MirInstr::Shr { dst, lhs, rhs, .. } => {
                             if let Some(&r) = aliases.get(lhs) {
                                 if r != *lhs {
                                     *lhs = r;
@@ -977,6 +1013,19 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             if let Some(&r) = aliases.get(rhs) {
                                 if r != *rhs {
                                     *rhs = r;
+                                    copied_count += 1;
+                                }
+                            }
+                            aliases.retain(|_, v| *v != *dst);
+                            aliases.remove(dst);
+                        }
+                        MirInstr::BitNot { dst, src, .. }
+                        | MirInstr::LogNot { dst, src, .. }
+                        | MirInstr::Neg { dst, src, .. }
+                        | MirInstr::Cast { dst, src, .. } => {
+                            if let Some(&r) = aliases.get(src) {
+                                if r != *src {
+                                    *src = r;
                                     copied_count += 1;
                                 }
                             }
@@ -1128,7 +1177,18 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
                             }
                             consts.remove(dst);
                         }
-                        MirInstr::Setcc { dst, .. } | MirInstr::Rem { dst, .. } => {
+                        MirInstr::Setcc { dst, .. }
+                        | MirInstr::Rem { dst, .. }
+                        | MirInstr::Div { dst, .. }
+                        | MirInstr::BitAnd { dst, .. }
+                        | MirInstr::BitOr { dst, .. }
+                        | MirInstr::BitXor { dst, .. }
+                        | MirInstr::BitNot { dst, .. }
+                        | MirInstr::LogNot { dst, .. }
+                        | MirInstr::Neg { dst, .. }
+                        | MirInstr::Shl { dst, .. }
+                        | MirInstr::Shr { dst, .. }
+                        | MirInstr::Cast { dst, .. } => {
                             consts.remove(dst);
                         }
                         MirInstr::Call { dst: Some(d), .. } => {
@@ -1231,6 +1291,66 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                     vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
                     tmp_ord += 1;
                     ("rem", w.bits(), t)
+                }
+                MirInstr::Div { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("div", w.bits(), t)
+                }
+                MirInstr::BitAnd { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("and", w.bits(), t)
+                }
+                MirInstr::BitOr { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("or", w.bits(), t)
+                }
+                MirInstr::BitXor { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("xor", w.bits(), t)
+                }
+                MirInstr::BitNot { dst, src, w, .. } => {
+                    let t = get_tag(&vreg_tags, *src);
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("bnot", w.bits(), t)
+                }
+                MirInstr::LogNot { dst, src, .. } => {
+                    let t = get_tag(&vreg_tags, *src);
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("lnot", 8, t)
+                }
+                MirInstr::Neg { dst, src, w, .. } => {
+                    let t = get_tag(&vreg_tags, *src);
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("neg", w.bits(), t)
+                }
+                MirInstr::Shl { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("shl", w.bits(), t)
+                }
+                MirInstr::Shr { dst, lhs, rhs, w, .. } => {
+                    let t = format!("{},{}", get_tag(&vreg_tags, *lhs), get_tag(&vreg_tags, *rhs));
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("shr", w.bits(), t)
+                }
+                MirInstr::Cast { dst, src, dst_w, .. } => {
+                    let t = get_tag(&vreg_tags, *src);
+                    vreg_tags.insert(*dst, format!("tmp_{}", tmp_ord));
+                    tmp_ord += 1;
+                    ("cast", dst_w.bits(), t)
                 }
                 MirInstr::Call { dst, callee, args, .. } => {
                     let t = format!("{}:{}", callee, args.len());

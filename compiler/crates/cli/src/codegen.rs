@@ -501,12 +501,22 @@ fn emit_mir_instr(
             w,
             is_signed,
             ..
+        }
+        | MirInstr::Div {
+            dst,
+            lhs,
+            rhs,
+            w,
+            is_signed,
+            ..
         } => {
+            let is_rem = matches!(ins, MirInstr::Rem { .. });
+            let tag = if is_rem { "rem" } else { "div" };
             let seq = *label_seq;
             *label_seq += 1;
-            let div_lbl = format!("fn_{}_rem_div_{}", fn_name, seq);
-            let trap_lbl = format!("fn_{}_rem_trap_{}", fn_name, seq);
-            let done_lbl = format!("fn_{}_rem_done_{}", fn_name, seq);
+            let div_lbl = format!("fn_{}_{}_div_{}", fn_name, tag, seq);
+            let trap_lbl = format!("fn_{}_{}_trap_{}", fn_name, tag, seq);
+            let done_lbl = format!("fn_{}_{}_done_{}", fn_name, tag, seq);
 
             items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
                 src: 0,
@@ -520,8 +530,12 @@ fn emit_mir_instr(
                 src: 2,
                 disp: save_rdx_disp,
             }));
-            emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
-            emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
+            emit_load_vreg(items, assigns, *lhs, 0)?;
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            emit_load_vreg(items, assigns, *rhs, 0)?;
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_B, src: 0 }));
 
             // Check rhs == 0
             items.push(Item::Instr(X64Instr::Test64RR {
@@ -530,7 +544,7 @@ fn emit_mir_instr(
             }));
             items.push(Item::Jcc(cond_code_num(CondCode::Eq), trap_lbl.clone()));
 
-            // Check signed MIN % -1 overflow
+            // Check signed MIN / -1 (or MIN % -1) overflow
             if *is_signed {
                 emit_load_imm(items, 0, -1);
                 items.push(Item::Instr(X64Instr::Cmp64RR {
@@ -562,7 +576,11 @@ fn emit_mir_instr(
                 items.push(Item::Instr(X64Instr::Xor64RR { dst: 2, src: 2 }));
                 items.push(Item::Instr(X64Instr::Div64Rcx));
             }
-            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 2 }));
+            if is_rem {
+                items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: 2 }));
+            }
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
             items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
                 dst: 2,
                 disp: save_rdx_disp,
@@ -588,6 +606,233 @@ fn emit_mir_instr(
                 dst: 1,
                 disp: save_rcx_disp,
             }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::Stc));
+            items.push(Item::Label(done_lbl));
+        }
+        MirInstr::BitAnd { dst, lhs, rhs, w, is_signed, .. }
+        | MirInstr::BitOr { dst, lhs, rhs, w, is_signed, .. }
+        | MirInstr::BitXor { dst, lhs, rhs, w, is_signed, .. } => {
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
+            emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
+            let op = match ins {
+                MirInstr::BitAnd { .. } => X64Instr::And64RR { dst: SCRATCH_A, src: SCRATCH_B },
+                MirInstr::BitOr { .. } => X64Instr::Or64RR { dst: SCRATCH_A, src: SCRATCH_B },
+                MirInstr::BitXor { .. } => X64Instr::Xor64RR { dst: SCRATCH_A, src: SCRATCH_B },
+                _ => unreachable!(),
+            };
+            items.push(Item::Instr(op));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
+        MirInstr::BitNot { dst, src, w, is_signed, .. } => {
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            emit_load_vreg(items, assigns, *src, SCRATCH_A)?;
+            items.push(Item::Instr(X64Instr::Not64R { dst: SCRATCH_A }));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
+        MirInstr::LogNot { dst, src, .. } => {
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            emit_load_vreg(items, assigns, *src, SCRATCH_A)?;
+            items.push(Item::Instr(X64Instr::Test64RR {
+                a: SCRATCH_A,
+                b: SCRATCH_A,
+            }));
+            items.push(Item::Instr(X64Instr::SetccAl(cond_code_num(CondCode::Eq))));
+            items.push(Item::Instr(X64Instr::Movzx64Al));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
+        MirInstr::Neg { dst, src, w, is_signed, .. } => {
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 1,
+                disp: save_rcx_disp,
+            }));
+            emit_load_vreg(items, assigns, *src, SCRATCH_B)?;
+            items.push(Item::Instr(X64Instr::Xor64RR { dst: 0, src: 0 }));
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
+            let op = match *w {
+                RegWidth::W8 => X64Instr::Sub8RR { dst: 0, src: 1 },
+                RegWidth::W16 => X64Instr::Sub16AxCx,
+                RegWidth::W32 => X64Instr::Sub32EaxEcx,
+                RegWidth::W64 => X64Instr::Sub64RR { dst: 0, src: 1 },
+            };
+            items.push(Item::Instr(op));
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 1,
+                disp: save_rcx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
+        MirInstr::Shl { dst, lhs, rhs, w, is_signed, rhs_w, rhs_signed, .. }
+        | MirInstr::Shr { dst, lhs, rhs, w, is_signed, rhs_w, rhs_signed, .. } => {
+            let is_shl = matches!(ins, MirInstr::Shl { .. });
+            let tag = if is_shl { "shl" } else { "shr" };
+            let seq = *label_seq;
+            *label_seq += 1;
+            let trap_lbl = format!("fn_{}_{}_trap_{}", fn_name, tag, seq);
+            let done_lbl = format!("fn_{}_{}_done_{}", fn_name, tag, seq);
+
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 1,
+                disp: save_rcx_disp,
+            }));
+            emit_load_vreg(items, assigns, *rhs, 0)?;
+            emit_extend_rax(items, *rhs_w, *rhs_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_B, src: 0 }));
+            emit_load_imm(items, 0, w.bits() as i128);
+            items.push(Item::Instr(X64Instr::Cmp64RR {
+                lhs: SCRATCH_B,
+                rhs: 0,
+            }));
+            items.push(Item::Jcc(cond_code_num(CondCode::GeU), trap_lbl.clone()));
+
+            emit_load_vreg(items, assigns, *lhs, 0)?;
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 1, src: SCRATCH_B }));
+            let shift_op = if is_shl {
+                X64Instr::Shl64RaxCl
+            } else if *is_signed {
+                X64Instr::Sar64RaxCl
+            } else {
+                X64Instr::Shr64RaxCl
+            };
+            items.push(Item::Instr(shift_op));
+            emit_extend_rax(items, *w, *is_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 1,
+                disp: save_rcx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+            items.push(Item::Instr(X64Instr::Clc));
+            items.push(Item::Jmp(done_lbl.clone()));
+
+            items.push(Item::Label(trap_lbl));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 1,
+                disp: save_rcx_disp,
+            }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            items.push(Item::Instr(X64Instr::Stc));
+            items.push(Item::Label(done_lbl));
+        }
+        MirInstr::Cast { dst, src, src_w, src_signed, dst_w, dst_signed, .. } => {
+            let seq = *label_seq;
+            *label_seq += 1;
+            let trap_lbl = format!("fn_{}_cast_trap_{}", fn_name, seq);
+            let done_lbl = format!("fn_{}_cast_done_{}", fn_name, seq);
+
+            items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                src: 0,
+                disp: save_rax_disp,
+            }));
+            emit_load_vreg(items, assigns, *src, 0)?;
+            emit_extend_rax(items, *src_w, *src_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+
+            let src_bits = src_w.bits();
+            let dst_bits = dst_w.bits();
+            match (*src_signed, *dst_signed) {
+                (true, true) if dst_bits < src_bits => {
+                    let lo: i128 = -(1i128 << (dst_bits - 1));
+                    let hi: i128 = (1i128 << (dst_bits - 1)) - 1;
+                    emit_load_imm(items, 0, lo);
+                    items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                    items.push(Item::Jcc(cond_code_num(CondCode::LtS), trap_lbl.clone()));
+                    emit_load_imm(items, 0, hi);
+                    items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                    items.push(Item::Jcc(cond_code_num(CondCode::GtS), trap_lbl.clone()));
+                }
+                (false, false) if dst_bits < src_bits => {
+                    let hi: i128 = (1i128 << dst_bits) - 1;
+                    emit_load_imm(items, 0, hi);
+                    items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                    items.push(Item::Jcc(cond_code_num(CondCode::GtU), trap_lbl.clone()));
+                }
+                (true, false) => {
+                    emit_load_imm(items, 0, 0);
+                    items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                    items.push(Item::Jcc(cond_code_num(CondCode::LtS), trap_lbl.clone()));
+                    if dst_bits < src_bits {
+                        let hi: i128 = (1i128 << dst_bits) - 1;
+                        emit_load_imm(items, 0, hi);
+                        items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                        items.push(Item::Jcc(cond_code_num(CondCode::GtU), trap_lbl.clone()));
+                    }
+                }
+                (false, true) if dst_bits <= src_bits => {
+                    let hi: i128 = (1i128 << (dst_bits - 1)) - 1;
+                    emit_load_imm(items, 0, hi);
+                    items.push(Item::Instr(X64Instr::Cmp64RR { lhs: SCRATCH_A, rhs: 0 }));
+                    items.push(Item::Jcc(cond_code_num(CondCode::GtU), trap_lbl.clone()));
+                }
+                _ => {}
+            }
+
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
+            emit_extend_rax(items, *dst_w, *dst_signed);
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
+            items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                dst: 0,
+                disp: save_rax_disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+            items.push(Item::Instr(X64Instr::Clc));
+            items.push(Item::Jmp(done_lbl.clone()));
+
+            items.push(Item::Label(trap_lbl));
             items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
                 dst: 0,
                 disp: save_rax_disp,

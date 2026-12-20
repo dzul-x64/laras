@@ -120,6 +120,133 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                     }
                     _ => return SirOutcome::Fault(format!("undef rem operand")),
                 },
+                MirInstr::Div {
+                    dst,
+                    lhs,
+                    rhs,
+                    w,
+                    is_signed,
+                    ..
+                } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        let min_s = -(1i128 << (w.bits() - 1));
+                        let trap = if *is_signed {
+                            let sa = wrap_s(*w, a);
+                            let sb = wrap_s(*w, b);
+                            sb == 0 || (sa == min_s && sb == -1)
+                        } else {
+                            wrap_u(*w, b) == 0
+                        };
+                        if trap {
+                            flags.cf = true;
+                        } else {
+                            let res = if *is_signed {
+                                wrap_s(*w, a) / wrap_s(*w, b)
+                            } else {
+                                wrap_u(*w, a) / wrap_u(*w, b)
+                            };
+                            set_reg(&mut regs, *dst, wrap_u(*w, res));
+                            flags.cf = false;
+                        }
+                    }
+                    _ => return SirOutcome::Fault(format!("undef div operand")),
+                },
+                MirInstr::BitAnd { dst, lhs, rhs, w, .. } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        set_reg(&mut regs, *dst, wrap_u(*w, wrap_u(*w, a) & wrap_u(*w, b)));
+                        flags.cf = false;
+                        flags.of = false;
+                    }
+                    _ => return SirOutcome::Fault(format!("undef bitand operand")),
+                },
+                MirInstr::BitOr { dst, lhs, rhs, w, .. } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        set_reg(&mut regs, *dst, wrap_u(*w, wrap_u(*w, a) | wrap_u(*w, b)));
+                        flags.cf = false;
+                        flags.of = false;
+                    }
+                    _ => return SirOutcome::Fault(format!("undef bitor operand")),
+                },
+                MirInstr::BitXor { dst, lhs, rhs, w, .. } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        set_reg(&mut regs, *dst, wrap_u(*w, wrap_u(*w, a) ^ wrap_u(*w, b)));
+                        flags.cf = false;
+                        flags.of = false;
+                    }
+                    _ => return SirOutcome::Fault(format!("undef bitxor operand")),
+                },
+                MirInstr::BitNot { dst, src, w, .. } => match get_reg(&regs, *src) {
+                    Some(a) => {
+                        set_reg(&mut regs, *dst, wrap_u(*w, !wrap_u(*w, a)));
+                    }
+                    None => return SirOutcome::Fault(format!("undef bitnot operand")),
+                },
+                MirInstr::LogNot { dst, src, .. } => match get_reg(&regs, *src) {
+                    Some(a) => {
+                        set_reg(&mut regs, *dst, if a == 0 { 1 } else { 0 });
+                    }
+                    None => return SirOutcome::Fault(format!("undef lognot operand")),
+                },
+                MirInstr::Neg { dst, src, w, .. } => match get_reg(&regs, *src) {
+                    Some(a) => {
+                        let (res, fl) = eval_sub_flags(*w, 0, a);
+                        set_reg(&mut regs, *dst, res);
+                        flags = fl;
+                    }
+                    None => return SirOutcome::Fault(format!("undef neg operand")),
+                },
+                MirInstr::Shl { dst, lhs, rhs, w, rhs_w, rhs_signed, .. } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        let cnt = if *rhs_signed { wrap_s(*rhs_w, b) } else { wrap_u(*rhs_w, b) };
+                        let bits = w.bits() as i128;
+                        if cnt < 0 || cnt >= bits {
+                            flags.cf = true;
+                        } else {
+                            set_reg(&mut regs, *dst, wrap_u(*w, wrap_u(*w, a) << (cnt as u32)));
+                            flags.cf = false;
+                        }
+                    }
+                    _ => return SirOutcome::Fault(format!("undef shl operand")),
+                },
+                MirInstr::Shr { dst, lhs, rhs, w, is_signed, rhs_w, rhs_signed, .. } => match (get_reg(&regs, *lhs), get_reg(&regs, *rhs)) {
+                    (Some(a), Some(b)) => {
+                        let cnt = if *rhs_signed { wrap_s(*rhs_w, b) } else { wrap_u(*rhs_w, b) };
+                        let bits = w.bits() as i128;
+                        if cnt < 0 || cnt >= bits {
+                            flags.cf = true;
+                        } else {
+                            let res = if *is_signed {
+                                wrap_s(*w, a) >> (cnt as u32)
+                            } else {
+                                wrap_u(*w, a) >> (cnt as u32)
+                            };
+                            set_reg(&mut regs, *dst, wrap_u(*w, res));
+                            flags.cf = false;
+                        }
+                    }
+                    _ => return SirOutcome::Fault(format!("undef shr operand")),
+                },
+                MirInstr::Cast { dst, src, src_w, src_signed, dst_w, dst_signed, .. } => match get_reg(&regs, *src) {
+                    Some(a) => {
+                        let sv = if *src_signed { wrap_s(*src_w, a) } else { wrap_u(*src_w, a) };
+                        let db = dst_w.bits();
+                        let ok = if *dst_signed {
+                            let lo = -(1i128 << (db - 1));
+                            let hi = (1i128 << (db - 1)) - 1;
+                            sv >= lo && sv <= hi
+                        } else {
+                            let hi = if db == 64 { u64::MAX as i128 } else { (1i128 << db) - 1 };
+                            sv >= 0 && sv <= hi
+                        };
+                        if ok {
+                            set_reg(&mut regs, *dst, wrap_u(*dst_w, sv));
+                            flags.cf = false;
+                        } else {
+                            flags.cf = true;
+                        }
+                    }
+                    None => return SirOutcome::Fault(format!("undef cast operand")),
+                },
                 MirInstr::Call {
                     dst,
                     callee,
