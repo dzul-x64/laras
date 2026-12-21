@@ -79,6 +79,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             ret_width: RegWidth::W64,
             ret_is_bool: false,
             ret_signed: false,
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![MirBlock {
                 id: 0,
@@ -106,6 +107,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             ret_width: RegWidth::W64,
             ret_is_bool: false,
             ret_signed: false,
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![
                 MirBlock {
@@ -137,6 +139,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             ret_width: RegWidth::W8,
             ret_is_bool: false,
             ret_signed: false,
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![
                 MirBlock {

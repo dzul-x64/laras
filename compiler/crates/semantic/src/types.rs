@@ -1,6 +1,159 @@
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use hova_frontend::{BinOp, ScalarType};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedType {
+    Scalar(ScalarType),
+    Addr,
+    Array(Box<ResolvedType>, u64),
+    Struct(String),
+    Ptr {
+        is_mut: bool,
+        inner: Box<ResolvedType>,
+    },
+    Slice {
+        is_mut: bool,
+        inner: Box<ResolvedType>,
+    },
+}
+
+impl ResolvedType {
+    pub fn as_scalar(&self) -> Option<ScalarType> {
+        match self {
+            Self::Scalar(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    pub fn is_ptr(&self) -> bool {
+        matches!(self, Self::Ptr { .. })
+    }
+
+    pub fn is_slice(&self) -> bool {
+        matches!(self, Self::Slice { .. })
+    }
+
+    pub fn is_borrow(&self) -> bool {
+        matches!(self, Self::Ptr { .. } | Self::Slice { .. })
+    }
+
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Self::Array(_, _) | Self::Struct(_))
+    }
+
+    pub fn to_str_repr(&self) -> String {
+        match self {
+            Self::Scalar(s) => String::from(s.as_str()),
+            Self::Addr => String::from("addr"),
+            Self::Array(elem, n) => format!("[{}; {}]", elem.to_str_repr(), n),
+            Self::Struct(name) => name.clone(),
+            Self::Ptr {
+                is_mut: false,
+                inner,
+            } => format!("ptr<{}>", inner.to_str_repr()),
+            Self::Ptr {
+                is_mut: true,
+                inner,
+            } => format!("ptr<mut {}>", inner.to_str_repr()),
+            Self::Slice {
+                is_mut: false,
+                inner,
+            } => format!("slice<{}>", inner.to_str_repr()),
+            Self::Slice {
+                is_mut: true,
+                inner,
+            } => format!("slice<mut {}>", inner.to_str_repr()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldLayout {
+    pub name: String,
+    pub ty: ResolvedType,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayout {
+    pub name: String,
+    pub fields: Vec<FieldLayout>,
+    pub size: u64,
+    pub align: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeLayout {
+    pub size: u64,
+    pub align: u64,
+}
+
+pub fn checked_align_up(val: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(val);
+    }
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+pub fn compute_layout(ty: &ResolvedType, structs: &[StructLayout]) -> Result<TypeLayout, &'static str> {
+    match ty {
+        ResolvedType::Scalar(ScalarType::I8 | ScalarType::U8 | ScalarType::Bool) => {
+            Ok(TypeLayout { size: 1, align: 1 })
+        }
+        ResolvedType::Scalar(ScalarType::I16 | ScalarType::U16) => {
+            Ok(TypeLayout { size: 2, align: 2 })
+        }
+        ResolvedType::Scalar(ScalarType::I32 | ScalarType::U32) => {
+            Ok(TypeLayout { size: 4, align: 4 })
+        }
+        ResolvedType::Scalar(ScalarType::I64 | ScalarType::U64) => {
+            Ok(TypeLayout { size: 8, align: 8 })
+        }
+        ResolvedType::Scalar(ScalarType::Void) => Ok(TypeLayout { size: 0, align: 1 }),
+        ResolvedType::Addr | ResolvedType::Ptr { .. } => Ok(TypeLayout { size: 8, align: 8 }),
+        ResolvedType::Slice { .. } => Ok(TypeLayout { size: 16, align: 8 }),
+        ResolvedType::Array(elem, n) => {
+            if *n == 0 {
+                return Err("LENGTH");
+            }
+            let el = compute_layout(elem, structs)?;
+            let stride = checked_align_up(el.size, el.align).ok_or("SIZE")?;
+            let size = stride.checked_mul(*n).ok_or("SIZE")?;
+            if size > i32::MAX as u64 {
+                return Err("SIZE");
+            }
+            Ok(TypeLayout {
+                size,
+                align: el.align,
+            })
+        }
+        ResolvedType::Struct(name) => {
+            let s = structs
+                .iter()
+                .find(|s| s.name == *name)
+                .ok_or("TYPE")?;
+            Ok(TypeLayout {
+                size: s.size,
+                align: s.align,
+            })
+        }
+    }
+}
+
+pub fn array_stride(elem: &ResolvedType, structs: &[StructLayout]) -> Result<u64, &'static str> {
+    let el = compute_layout(elem, structs)?;
+    checked_align_up(el.size, el.align).ok_or("SIZE")
+}
 
 pub fn is_int_type(ty: ScalarType) -> bool {
     !matches!(ty, ScalarType::Bool | ScalarType::Void)
@@ -85,6 +238,8 @@ pub enum TrapReason {
     DivByZero,
     ShiftOutOfRange,
     ConvOverflow,
+    Bounds,
+    Origin,
     FuelExhausted,
     ContractViolation,
 }
@@ -96,6 +251,8 @@ impl TrapReason {
             Self::DivByZero => "DIV_BY_ZERO",
             Self::ShiftOutOfRange => "SHIFT_OOB",
             Self::ConvOverflow => "CONV_OVERFLOW",
+            Self::Bounds => "BOUNDS",
+            Self::Origin => "ORIGIN",
             Self::FuelExhausted => "FUEL_EXHAUSTED",
             Self::ContractViolation => "CONTRACT_VIOLATION",
         }

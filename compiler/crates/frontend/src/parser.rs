@@ -5,7 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ast::{
-    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, Param, ScalarType, Stmt, UnOp,
+    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, Param, ScalarType, Stmt, StructDecl,
+    Type, UnOp,
 };
 use crate::lexer::{lex, Token, TokenKind};
 use crate::span::{Diagnostic, FailureClass, Span};
@@ -119,6 +120,92 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_type(&mut self) -> Result<Type, Diagnostic> {
+        match self.peek().kind.clone() {
+            TokenKind::Kw(ref s) => {
+                if let Some(ty) = ScalarType::from_str(s) {
+                    self.advance();
+                    Ok(Type::Scalar(ty))
+                } else {
+                    Err(Diagnostic::new(
+                        "E2010",
+                        FailureClass::ParseAmbig,
+                        self.span(),
+                        "type",
+                        format!("keyword '{}'", s),
+                        "specify a valid type",
+                    ))
+                }
+            }
+            TokenKind::Sym("[") => {
+                self.advance();
+                let elem = self.parse_type()?;
+                self.expect_sym(";")?;
+                let len = match self.peek().kind.clone() {
+                    TokenKind::IntLit(n) => {
+                        self.advance();
+                        n
+                    }
+                    other => {
+                        return Err(Diagnostic::new(
+                            "E2014",
+                            FailureClass::ParseSyntax,
+                            self.span(),
+                            "array length integer literal",
+                            format!("{:?}", other),
+                            "specify a constant integer length in '[T; N]'",
+                        ));
+                    }
+                };
+                self.expect_sym("]")?;
+                Ok(Type::Array(Box::new(elem), len))
+            }
+            TokenKind::Ident(ref name) if name == "addr" => {
+                self.advance();
+                Ok(Type::Addr)
+            }
+            TokenKind::Ident(ref name)
+                if (name == "ptr" || name == "slice")
+                    && matches!(self.peek_kind(1), Some(TokenKind::Sym("<"))) =>
+            {
+                let is_ptr = name == "ptr";
+                self.advance(); // ptr / slice
+                self.advance(); // <
+                let is_mut = if matches!(&self.peek().kind, TokenKind::Kw(k) if k == "mut") {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let inner = self.parse_type()?;
+                self.expect_sym(">")?;
+                if is_ptr {
+                    Ok(Type::Ptr {
+                        is_mut,
+                        inner: Box::new(inner),
+                    })
+                } else {
+                    Ok(Type::Slice {
+                        is_mut,
+                        inner: Box::new(inner),
+                    })
+                }
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                Ok(Type::Named(name))
+            }
+            other => Err(Diagnostic::new(
+                "E2010",
+                FailureClass::ParseAmbig,
+                self.span(),
+                "type",
+                format!("{:?}", other),
+                "specify a valid type after ':'",
+            )),
+        }
+    }
+
     fn parse_qual_name(&mut self) -> Result<Vec<String>, Diagnostic> {
         let mut segs = vec![self.expect_ident()?];
         while matches!(self.peek().kind, TokenKind::Sym(".")) {
@@ -190,23 +277,110 @@ impl<'a> Parser<'a> {
                     ))
                 }
             }
-            TokenKind::Ident(_) => {
-                let segs = self.parse_qual_name()?;
-                if matches!(self.peek().kind, TokenKind::Sym("(")) {
+            TokenKind::Sym("[") => {
+                self.advance();
+                let mut elems = Vec::new();
+                if matches!(self.peek().kind, TokenKind::Sym("]")) {
                     self.advance();
-                    let args = self.parse_arg_list()?;
-                    Ok(Expr::Call(segs, args))
-                } else if segs.len() == 1 {
-                    Ok(Expr::Var(segs.into_iter().next().expect("len 1")))
+                    return Ok(Expr::ArrayLit(elems));
+                }
+                loop {
+                    elems.push(self.parse_disj()?);
+                    match &self.peek().kind {
+                        TokenKind::Sym(",") => {
+                            self.advance();
+                            if matches!(self.peek().kind, TokenKind::Sym("]")) {
+                                self.advance();
+                                return Ok(Expr::ArrayLit(elems));
+                            }
+                        }
+                        TokenKind::Sym("]") => {
+                            self.advance();
+                            return Ok(Expr::ArrayLit(elems));
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                "E2008",
+                                FailureClass::ParseSyntax,
+                                self.span(),
+                                "',' or ']'",
+                                format!("{:?}", other),
+                                "close array literal with ']'",
+                            ));
+                        }
+                    }
+                }
+            }
+            TokenKind::Ident(ref name)
+                if (name == "size_of" || name == "align_of")
+                    && matches!(self.peek_kind(1), Some(TokenKind::Sym("("))) =>
+            {
+                let is_size = name == "size_of";
+                self.advance();
+                self.advance();
+                let ty = self.parse_type()?;
+                self.expect_sym(")")?;
+                if is_size {
+                    Ok(Expr::SizeOf(ty))
                 } else {
-                    Err(Diagnostic::new(
-                        "E2006",
-                        FailureClass::ParseSyntax,
-                        self.span(),
-                        "call arguments '('",
-                        "bare qualified name",
-                        "invoke qualified names with '(...)'",
-                    ))
+                    Ok(Expr::AlignOf(ty))
+                }
+            }
+            TokenKind::Ident(ref name)
+                if name == "offset_of"
+                    && matches!(self.peek_kind(1), Some(TokenKind::Sym("("))) =>
+            {
+                self.advance();
+                self.advance();
+                let ty = self.parse_type()?;
+                self.expect_sym(",")?;
+                let field = self.expect_ident()?;
+                self.expect_sym(")")?;
+                Ok(Expr::OffsetOf(ty, field))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                if matches!(self.peek().kind, TokenKind::Sym("(")) {
+                    let is_struct_lit = matches!(self.peek_kind(1), Some(TokenKind::Ident(_)))
+                        && matches!(self.peek_kind(2), Some(TokenKind::Sym("=")));
+                    self.advance(); // '('
+                    if is_struct_lit {
+                        let mut fields = Vec::new();
+                        loop {
+                            let fname = self.expect_ident()?;
+                            self.expect_sym("=")?;
+                            let fval = self.parse_disj()?;
+                            fields.push((fname, fval));
+                            match &self.peek().kind {
+                                TokenKind::Sym(",") => {
+                                    self.advance();
+                                    if matches!(self.peek().kind, TokenKind::Sym(")")) {
+                                        self.advance();
+                                        return Ok(Expr::StructLit { name, fields });
+                                    }
+                                }
+                                TokenKind::Sym(")") => {
+                                    self.advance();
+                                    return Ok(Expr::StructLit { name, fields });
+                                }
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        "E2009",
+                                        FailureClass::ParseSyntax,
+                                        self.span(),
+                                        "',' or ')'",
+                                        format!("{:?}", other),
+                                        "close struct literal with ')'",
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let args = self.parse_arg_list()?;
+                        Ok(Expr::Call(vec![name], args))
+                    }
+                } else {
+                    Ok(Expr::Var(name))
                 }
             }
             other => Err(Diagnostic::new(
@@ -220,6 +394,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let expr = self.parse_primary()?;
+        self.parse_postfix_from(expr)
+    }
+
+    fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, Diagnostic> {
+        loop {
+            match self.peek().kind {
+                TokenKind::Sym("[") => {
+                    self.advance();
+                    let idx = self.parse_disj()?;
+                    self.expect_sym("]")?;
+                    expr = Expr::Index(Box::new(expr), Box::new(idx));
+                }
+                TokenKind::Sym(".") => {
+                    self.advance();
+                    let field = self.expect_ident()?;
+                    if matches!(self.peek().kind, TokenKind::Sym("(")) {
+                        if let Some(mut segs) = expr_to_qual_name(&expr) {
+                            self.advance();
+                            let args = self.parse_arg_list()?;
+                            segs.push(field);
+                            expr = Expr::Call(segs, args);
+                            continue;
+                        }
+                    }
+                    expr = Expr::Field(Box::new(expr), field);
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek().kind {
             TokenKind::Sym("-") => {
@@ -230,7 +438,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::UnOp(UnOp::BitNot, Box::new(self.parse_unary()?)))
             }
-            _ => self.parse_primary(),
+            _ => self.parse_postfix(),
         }
     }
 
@@ -434,7 +642,7 @@ impl<'a> Parser<'a> {
                             "'mut' cannot precede a label",
                         ));
                     }
-                    let ty = self.expect_scalar_type()?;
+                    let ty = self.parse_type()?;
                     self.expect_sym(":=")?;
                     let init = self.parse_disj()?;
                     self.expect_newline()?;
@@ -482,6 +690,11 @@ impl<'a> Parser<'a> {
                 let target = self.expect_ident()?;
                 self.expect_newline()?;
                 Ok(Stmt::Jump(target))
+            }
+            TokenKind::Kw(ref k) if k == "unsafe" => {
+                self.advance();
+                let body = self.parse_block()?;
+                Ok(Stmt::Unsafe(body))
             }
             TokenKind::Kw(ref k) if k == "while" => {
                 self.advance();
@@ -557,7 +770,7 @@ impl<'a> Parser<'a> {
                 let gname = self.expect_ident()?;
                 let ty = if matches!(self.peek().kind, TokenKind::Sym(":")) {
                     self.advance();
-                    Some(self.expect_scalar_type()?)
+                    Some(self.parse_type()?)
                 } else {
                     None
                 };
@@ -579,7 +792,7 @@ impl<'a> Parser<'a> {
                             self.advance();
                             Ok(Stmt::Label(name))
                         } else {
-                            let ty = self.expect_scalar_type()?;
+                            let ty = self.parse_type()?;
                             if matches!(self.peek().kind, TokenKind::Newline) {
                                 self.advance();
                                 Ok(Stmt::Decl {
@@ -629,12 +842,47 @@ impl<'a> Parser<'a> {
                             let val = self.parse_disj()?;
                             self.expect_newline()?;
                             Ok(Stmt::Assign { name, op, val })
-                        } else if op_s == "(" || op_s == "." {
-                            let callee = self.parse_qual_name()?;
-                            self.expect_sym("(")?;
+                        } else if op_s == "(" {
+                            self.advance();
+                            self.advance();
                             let args = self.parse_arg_list()?;
                             self.expect_newline()?;
-                            Ok(Stmt::Call { callee, args })
+                            Ok(Stmt::Call {
+                                callee: vec![name],
+                                args,
+                            })
+                        } else if op_s == "." || op_s == "[" {
+                            self.advance();
+                            let target = self.parse_postfix_from(Expr::Var(name))?;
+                            if let Expr::Call(callee, args) = target {
+                                self.expect_newline()?;
+                                Ok(Stmt::Call { callee, args })
+                            } else if let TokenKind::Sym(assign_s) = self.peek().kind {
+                                if let Some(op) = AssignOp::from_str(assign_s) {
+                                    self.advance();
+                                    let val = self.parse_disj()?;
+                                    self.expect_newline()?;
+                                    Ok(Stmt::AssignPlace { target, op, val })
+                                } else {
+                                    Err(Diagnostic::new(
+                                        "E2032",
+                                        FailureClass::ParseSyntax,
+                                        self.span(),
+                                        "assignment operator",
+                                        format!("'{}'", assign_s),
+                                        "follow place expression with an assignment operator",
+                                    ))
+                                }
+                            } else {
+                                Err(Diagnostic::new(
+                                    "E2032",
+                                    FailureClass::ParseSyntax,
+                                    self.span(),
+                                    "assignment operator",
+                                    format!("{:?}", self.peek().kind),
+                                    "follow place expression with an assignment operator",
+                                ))
+                            }
                         } else {
                             Err(Diagnostic::new(
                                 "E2032",
@@ -676,7 +924,7 @@ impl<'a> Parser<'a> {
         loop {
             let name = self.expect_ident()?;
             self.expect_sym(":")?;
-            let ty = self.expect_scalar_type()?;
+            let ty = self.parse_type()?;
             params.push(Param { name, ty });
             match &self.peek().kind {
                 TokenKind::Sym(",") => {
@@ -700,12 +948,42 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_struct(&mut self) -> Result<Item, Diagnostic> {
+        self.advance(); // struct
+        let name = self.expect_ident()?;
+        self.expect_sym(":")?;
+        self.expect_newline()?;
+        if !matches!(self.peek().kind, TokenKind::Indent) {
+            return Err(Diagnostic::new(
+                "E2022",
+                FailureClass::ParseBlock,
+                self.span(),
+                "indented struct body",
+                format!("{:?}", self.peek().kind),
+                "add at least one indented field inside the struct",
+            ));
+        }
+        self.advance();
+        let mut fields = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
+            let fname = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let fty = self.parse_type()?;
+            self.expect_newline()?;
+            fields.push((fname, fty));
+        }
+        if matches!(self.peek().kind, TokenKind::Dedent) {
+            self.advance();
+        }
+        Ok(Item::Struct(StructDecl { name, fields }))
+    }
+
     fn parse_const(&mut self) -> Result<Item, Diagnostic> {
         self.advance(); // const
         let name = self.expect_ident()?;
         let ty = if matches!(self.peek().kind, TokenKind::Sym(":")) {
             self.advance();
-            Some(self.expect_scalar_type()?)
+            Some(self.parse_type()?)
         } else {
             None
         };
@@ -722,7 +1000,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_params()?;
         let ret_ty = if matches!(self.peek().kind, TokenKind::Sym("->")) {
             self.advance();
-            Some(self.expect_scalar_type()?)
+            Some(self.parse_type()?)
         } else {
             None
         };
@@ -740,6 +1018,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !matches!(self.peek().kind, TokenKind::Eof) {
             match &self.peek().kind {
+                TokenKind::Kw(k) if k == "struct" => items.push(self.parse_struct()?),
                 TokenKind::Kw(k) if k == "const" => items.push(self.parse_const()?),
                 TokenKind::Kw(k) if k == "pub" => {
                     self.advance();
@@ -777,4 +1056,16 @@ pub fn parse_source(src: &str) -> Result<Module, Diagnostic> {
     let lexed = lex(src)?;
     let mut parser = Parser::new(&lexed.tokens);
     parser.parse_module()
+}
+
+fn expr_to_qual_name(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Var(s) => Some(vec![s.clone()]),
+        Expr::Field(base, f) => {
+            let mut segs = expr_to_qual_name(base)?;
+            segs.push(f.clone());
+            Some(segs)
+        }
+        _ => None,
+    }
 }

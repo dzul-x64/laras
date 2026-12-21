@@ -7,7 +7,7 @@ use core::fmt;
 
 use hova_frontend::{AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, UnOp};
 
-use crate::types::{can_widen, common_type, in_range, is_int_type};
+use crate::types::{can_widen, common_type, in_range, is_int_type, StructLayout};
 
 pub type BindingId = usize;
 
@@ -25,6 +25,17 @@ pub enum SemErrorKind {
     Duplicate,
     MissingReturn,
     UnresolvedReturn,
+    Bounds,
+    Length,
+    SizeOverflow,
+    Field,
+    DupField,
+    Cycle,
+    WriteDenied,
+    AliasConflict,
+    LifetimeEscape,
+    NotPlace,
+    UnsafeRequired,
     GhostEscape,
     VacuousPrecondition,
 }
@@ -44,6 +55,17 @@ impl SemErrorKind {
             Self::Duplicate => "SEM_DUPLICATE",
             Self::MissingReturn => "SEM_MISSING_RETURN",
             Self::UnresolvedReturn => "SEM_UNRESOLVED_RETURN",
+            Self::Bounds => "SEM_BOUNDS",
+            Self::Length => "SEM_LENGTH",
+            Self::SizeOverflow => "SEM_SIZE",
+            Self::Field => "SEM_FIELD",
+            Self::DupField => "SEM_DUP",
+            Self::Cycle => "SEM_CYCLE",
+            Self::WriteDenied => "SEM_WRITE",
+            Self::AliasConflict => "SEM_ALIAS",
+            Self::LifetimeEscape => "SEM_LIFETIME",
+            Self::NotPlace => "SEM_PLACE",
+            Self::UnsafeRequired => "SEM_UNSAFE",
             Self::GhostEscape => "E3101",
             Self::VacuousPrecondition => "E3102",
         }
@@ -57,7 +79,7 @@ pub struct SemError {
 }
 
 impl SemError {
-    fn new(kind: SemErrorKind, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: SemErrorKind, msg: impl Into<String>) -> Self {
         Self {
             kind,
             msg: msg.into(),
@@ -163,6 +185,8 @@ pub struct TypedConst {
 pub struct TypedModule {
     pub consts: Vec<TypedConst>,
     pub fns: Vec<TypedFn>,
+    pub structs: Vec<StructLayout>,
+    pub v3_fns: Vec<crate::v3::V3Fn>,
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +566,10 @@ fn check_expr(
                 format!("unsupported callee '{}'", segs.join(".")),
             ))
         }
+        _ => Err(SemError::new(
+            SemErrorKind::TypeMismatch,
+            "v0.3 expression reached scalar checker",
+        )),
     }
 }
 
@@ -574,16 +602,17 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                     format!("binding '{}' shadows active parent binding", name),
                 ));
             }
-            if *ty == Some(ScalarType::Void) {
+            if ty.as_ref().and_then(|t| t.as_scalar()) == Some(ScalarType::Void) {
                 return Err(SemError::new(
                     SemErrorKind::VoidValue,
                     format!("binding '{}' cannot have type void", name),
                 ));
             }
+            let sc_ty = ty.as_ref().and_then(|t| t.as_scalar());
             let id = st.next_id;
             match init {
                 None => {
-                    let fty = ty.ok_or_else(|| {
+                    let fty = sc_ty.ok_or_else(|| {
                         SemError::new(
                             SemErrorKind::TypeMismatch,
                             format!("uninitialized binding '{}' requires type", name),
@@ -605,14 +634,14 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                     })
                 }
                 Some(e) => {
-                    let te = check_expr(st, *ty, e)?;
+                    let te = check_expr(st, sc_ty, e)?;
                     if te.ty() == ScalarType::Void {
                         return Err(SemError::new(
                             SemErrorKind::VoidValue,
                             format!("binding '{}' cannot be initialized with void", name),
                         ));
                     }
-                    let fty = match *ty {
+                    let fty = match sc_ty {
                         Some(t) if can_widen(te.ty(), t) => t,
                         Some(_) => {
                             return Err(SemError::new(
@@ -940,9 +969,10 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
             Ok(TypedStmt::Decreases(te))
         }
         Stmt::GhostDecl { name, ty, init } => {
+            let sc_ty = ty.as_ref().and_then(|t| t.as_scalar());
             let prev = st.in_spec_context;
             st.in_spec_context = true;
-            let res = check_expr(st, *ty, init);
+            let res = check_expr(st, sc_ty, init);
             st.in_spec_context = prev;
             let te = res?;
             if te.ty() == ScalarType::Void {
@@ -951,7 +981,7 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                     format!("ghost binding '{}' cannot have type void", name),
                 ));
             }
-            let fty = match *ty {
+            let fty = match sc_ty {
                 Some(t) if can_widen(te.ty(), t) => t,
                 Some(_) => {
                     return Err(SemError::new(
@@ -978,6 +1008,10 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                 init: te,
             })
         }
+        Stmt::AssignPlace { .. } | Stmt::Unsafe(_) => Err(SemError::new(
+            SemErrorKind::TypeMismatch,
+            "v0.3 statement reached scalar checker",
+        )),
     }
 }
 
@@ -986,7 +1020,8 @@ fn check_fn(
     consts: &[TypedConst],
     f: &FnDecl,
 ) -> Result<TypedFn, SemError> {
-    if f.is_pub && f.ret_ty.is_none() {
+    let f_ret_ty = f.ret_ty.as_ref().and_then(|t| t.as_scalar());
+    if f.is_pub && f_ret_ty.is_none() {
         return Err(SemError::new(
             SemErrorKind::PubRet,
             format!("public function '{}' requires explicit return type", f.name),
@@ -998,7 +1033,8 @@ fn check_fn(
     let mut tparams = Vec::new();
     let mut param_names = Vec::new();
     for p in &f.params {
-        if p.ty == ScalarType::Void {
+        let p_ty = p.ty.as_scalar().expect("scalar param");
+        if p_ty == ScalarType::Void {
             return Err(SemError::new(
                 SemErrorKind::VoidValue,
                 format!("parameter '{}' cannot have type void", p.name),
@@ -1015,10 +1051,10 @@ fn check_fn(
             id: next_id,
             is_mut: false,
             is_ghost: false,
-            ty: p.ty,
+            ty: p_ty,
         });
         init.push(next_id);
-        tparams.push((next_id, p.ty));
+        tparams.push((next_id, p_ty));
         param_names.push((next_id, p.name.clone()));
         next_id += 1;
     }
@@ -1031,8 +1067,8 @@ fn check_fn(
         init,
         reachable: true,
         in_loop: false,
-        ret_ty: f.ret_ty,
-        inferred_ret: f.ret_ty,
+        ret_ty: f_ret_ty,
+        inferred_ret: f_ret_ty,
         labels_in: Vec::new(),
         seen_labels,
         in_spec_context: false,
@@ -1041,7 +1077,7 @@ fn check_fn(
         consts,
     };
     let tbody = check_stmts(&mut st, &f.body)?;
-    let ret_ty = f.ret_ty.or(st.inferred_ret).unwrap_or(ScalarType::Void);
+    let ret_ty = f_ret_ty.or(st.inferred_ret).unwrap_or(ScalarType::Void);
     if ret_ty != ScalarType::Void && st.reachable {
         return Err(SemError::new(
             SemErrorKind::MissingReturn,
@@ -1147,6 +1183,8 @@ pub fn erase_contracts_and_ghost(m: &TypedModule) -> TypedModule {
                 body: erase_stmts(&f.body),
             })
             .collect(),
+        structs: m.structs.clone(),
+        v3_fns: m.v3_fns.clone(),
     }
 }
 
@@ -1167,6 +1205,9 @@ fn eval_const_int(e: &TypedExpr) -> Option<i128> {
 }
 
 pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
+    if crate::v3::uses_v3_features(m) {
+        return crate::v3::check_v3_module(m);
+    }
     let mut consts: Vec<TypedConst> = Vec::new();
     let mut fn_decls: Vec<&FnDecl> = Vec::new();
     for item in &m.items {
@@ -1193,8 +1234,8 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                     fn_sigs: &[],
                     consts: &consts,
                 };
-                let tv = check_expr(&st0, c.ty, &c.val)?;
-                if let Some(annot) = c.ty {
+                let tv = check_expr(&st0, c.ty.as_ref().and_then(|t| t.as_scalar()), &c.val)?;
+                if let Some(annot) = c.ty.as_ref().and_then(|t| t.as_scalar()) {
                     if !can_widen(tv.ty(), annot) {
                         return Err(SemError::new(
                             SemErrorKind::TypeMismatch,
@@ -1207,13 +1248,18 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                         ));
                     }
                 }
-                let fty = c.ty.unwrap_or_else(|| tv.ty());
+                let fty = c
+                    .ty
+                    .as_ref()
+                    .and_then(|t| t.as_scalar())
+                    .unwrap_or_else(|| tv.ty());
                 consts.push(TypedConst {
                     name: c.name.clone(),
                     ty: fty,
                     val: tv,
                 });
             }
+            Item::Struct(_) => {}
             Item::Fn(f) => {
                 if fn_decls.iter().any(|existing| existing.name == f.name) {
                     return Err(SemError::new(
@@ -1237,8 +1283,12 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
         .iter()
         .map(|f| FnSig {
             name: f.name.clone(),
-            params: f.params.iter().map(|p| p.ty).collect(),
-            ret_ty: f.ret_ty,
+            params: f
+                .params
+                .iter()
+                .map(|p| p.ty.as_scalar().expect("scalar param"))
+                .collect(),
+            ret_ty: f.ret_ty.as_ref().and_then(|t| t.as_scalar()),
         })
         .collect();
     let mut checked: Vec<Option<TypedFn>> = (0..fn_decls.len()).map(|_| None).collect();
@@ -1275,5 +1325,10 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
         }
     }
     let tfns: Vec<TypedFn> = checked.into_iter().filter_map(|x| x).collect();
-    Ok(TypedModule { consts, fns: tfns })
+    Ok(TypedModule {
+        consts,
+        fns: tfns,
+        structs: Vec::new(),
+        v3_fns: Vec::new(),
+    })
 }

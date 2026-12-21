@@ -11,7 +11,8 @@ pub mod parser;
 pub mod span;
 
 pub use ast::{
-    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, Param, ScalarType, Stmt, UnOp,
+    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, Param, ScalarType, Stmt, StructDecl,
+    Type, UnOp,
 };
 pub use formatter::format_module;
 pub use lexer::{lex, Comment, Token, TokenKind};
@@ -91,19 +92,19 @@ mod tests {
                 params: vec![
                     Param {
                         name: alloc::string::String::from("a"),
-                        ty: ScalarType::U8,
+                        ty: Type::Scalar(ScalarType::U8),
                     },
                     Param {
                         name: alloc::string::String::from("b"),
-                        ty: ScalarType::U8,
+                        ty: Type::Scalar(ScalarType::U8),
                     },
                 ],
-                ret_ty: Some(ScalarType::U8),
+                ret_ty: Some(Type::Scalar(ScalarType::U8)),
                 body: vec![
                     Stmt::Decl {
                         is_mut: true,
                         name: alloc::string::String::from("x"),
-                        ty: Some(ScalarType::U8),
+                        ty: Some(Type::Scalar(ScalarType::U8)),
                         init: Some(Expr::Call(
                             vec![
                                 alloc::string::String::from("wrapping"),

@@ -57,6 +57,18 @@ pub enum X64Instr {
     AddRspImm32(i64),
     LoadRbpDisp32 { dst: u8, disp: i64 },
     StoreRbpDisp32 { src: u8, disp: i64 },
+    LeaRbpDisp32 { dst: u8, disp: i64 },
+    LoadMem8 { dst: u8, base: u8, disp: i64 },
+    LoadMem8S { dst: u8, base: u8, disp: i64 },
+    LoadMem16 { dst: u8, base: u8, disp: i64 },
+    LoadMem16S { dst: u8, base: u8, disp: i64 },
+    LoadMem32 { dst: u8, base: u8, disp: i64 },
+    LoadMem32S { dst: u8, base: u8, disp: i64 },
+    LoadMem64 { dst: u8, base: u8, disp: i64 },
+    StoreMem8 { base: u8, disp: i64, src: u8 },
+    StoreMem16 { base: u8, disp: i64, src: u8 },
+    StoreMem32 { base: u8, disp: i64, src: u8 },
+    StoreMem64 { base: u8, disp: i64, src: u8 },
     JmpRel8(i64),
     JcRel8(i64),
     JoRel8(i64),
@@ -118,6 +130,38 @@ fn rex_w(reg: u8, rm: u8) -> u8 {
     let r_bit = if reg >= 8 { 4 } else { 0 };
     let b_bit = if rm >= 8 { 1 } else { 0 };
     0x48 + r_bit + b_bit
+}
+
+#[inline]
+fn rex_opt(reg: u8, rm: u8, force: bool) -> Option<u8> {
+    let r_bit = if reg >= 8 { 4 } else { 0 };
+    let b_bit = if rm >= 8 { 1 } else { 0 };
+    let bits = r_bit + b_bit;
+    if bits != 0 || force {
+        Some(0x40 + bits)
+    } else {
+        None
+    }
+}
+
+fn push_mem_disp32(out: &mut Vec<u8>, reg: u8, base: u8, disp: i64) -> Result<(), EncodeError> {
+    if reg >= 16 {
+        return Err(EncodeError::InvalidRegister(reg));
+    }
+    if base >= 16 {
+        return Err(EncodeError::InvalidRegister(base));
+    }
+    if !is_int32(disp) {
+        return Err(EncodeError::Imm32OutOfRange(disp));
+    }
+    let modrm = 0x80 | ((reg & 7) << 3) | (base & 7);
+    out.push(modrm);
+    if (base & 7) == 4 {
+        out.push(0x24);
+    }
+    let le = encode_int32_le(disp);
+    out.extend_from_slice(&le);
+    Ok(())
 }
 
 pub fn encode_one(ins: X64Instr) -> Result<Vec<u8>, EncodeError> {
@@ -293,6 +337,88 @@ pub fn encode_one(ins: X64Instr) -> Result<Vec<u8>, EncodeError> {
             let le = encode_int32_le(disp);
             let modrm = 0x80 + ((src & 7) << 3) + 5;
             Ok(vec![rex_w(src, 5), 0x89, modrm, le[0], le[1], le[2], le[3]])
+        }
+        X64Instr::LeaRbpDisp32 { dst, disp } => {
+            if dst >= 16 {
+                return Err(EncodeError::InvalidRegister(dst));
+            }
+            if !is_int32(disp) {
+                return Err(EncodeError::Imm32OutOfRange(disp));
+            }
+            let le = encode_int32_le(disp);
+            let modrm = 0x80 + ((dst & 7) << 3) + 5;
+            Ok(vec![rex_w(dst, 5), 0x8D, modrm, le[0], le[1], le[2], le[3]])
+        }
+        X64Instr::LoadMem8 { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x0F, 0xB6];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem8S { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x0F, 0xBE];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem16 { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x0F, 0xB7];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem16S { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x0F, 0xBF];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem32 { dst, base, disp } => {
+            let mut out = Vec::new();
+            if let Some(r) = rex_opt(dst, base, false) {
+                out.push(r);
+            }
+            out.push(0x8B);
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem32S { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x63];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::LoadMem64 { dst, base, disp } => {
+            let mut out = vec![rex_w(dst, base), 0x8B];
+            push_mem_disp32(&mut out, dst, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::StoreMem8 { base, disp, src } => {
+            let mut out = Vec::new();
+            if let Some(r) = rex_opt(src, base, src >= 4) {
+                out.push(r);
+            }
+            out.push(0x88);
+            push_mem_disp32(&mut out, src, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::StoreMem16 { base, disp, src } => {
+            let mut out = vec![0x66];
+            if let Some(r) = rex_opt(src, base, false) {
+                out.push(r);
+            }
+            out.push(0x89);
+            push_mem_disp32(&mut out, src, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::StoreMem32 { base, disp, src } => {
+            let mut out = Vec::new();
+            if let Some(r) = rex_opt(src, base, false) {
+                out.push(r);
+            }
+            out.push(0x89);
+            push_mem_disp32(&mut out, src, base, disp)?;
+            Ok(out)
+        }
+        X64Instr::StoreMem64 { base, disp, src } => {
+            let mut out = vec![rex_w(src, base), 0x89];
+            push_mem_disp32(&mut out, src, base, disp)?;
+            Ok(out)
         }
         X64Instr::Mov64Imm32 { dst, imm } => {
             if dst >= 16 {

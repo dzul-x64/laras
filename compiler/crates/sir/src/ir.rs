@@ -10,6 +10,13 @@ pub type BlockId = usize;
 pub type SlotId = usize;
 pub type OriginId = usize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackObjSpec {
+    pub id: usize,
+    pub size: u32,
+    pub align: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SirInstr {
     ConstInt {
@@ -61,6 +68,25 @@ pub enum SirInstr {
         args: Vec<SlotId>,
         orig: OriginId,
     },
+    AddrOfLocal {
+        dst: SlotId,
+        obj_id: usize,
+        orig: OriginId,
+    },
+    LoadMem {
+        dst: SlotId,
+        addr: SlotId,
+        offset: u32,
+        ty: ScalarType,
+        orig: OriginId,
+    },
+    StoreMem {
+        addr: SlotId,
+        offset: u32,
+        src: SlotId,
+        ty: ScalarType,
+        orig: OriginId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +127,30 @@ pub enum SirTerm {
         trap_bb: BlockId,
         orig: OriginId,
     },
+    CheckedBounds {
+        idx: SlotId,
+        len: SlotId,
+        ok_next: BlockId,
+        trap_bb: BlockId,
+        orig: OriginId,
+    },
+    CheckedSlice {
+        avail_len: SlotId,
+        start: SlotId,
+        count: SlotId,
+        ok_next: BlockId,
+        trap_bb: BlockId,
+        orig: OriginId,
+    },
+    CheckedOrigin {
+        addr: SlotId,
+        witness_addr: SlotId,
+        origin: SlotId,
+        witness_origin: SlotId,
+        ok_next: BlockId,
+        trap_bb: BlockId,
+        orig: OriginId,
+    },
     Ret {
         val: Option<SlotId>,
         orig: OriginId,
@@ -126,6 +176,15 @@ impl SirTerm {
             }
             | Self::CheckedCast {
                 ok_next, trap_bb, ..
+            }
+            | Self::CheckedBounds {
+                ok_next, trap_bb, ..
+            }
+            | Self::CheckedSlice {
+                ok_next, trap_bb, ..
+            }
+            | Self::CheckedOrigin {
+                ok_next, trap_bb, ..
             } => vec![*ok_next, *trap_bb],
             Self::Ret { .. } | Self::Trap { .. } => Vec::new(),
         }
@@ -145,6 +204,7 @@ pub struct SirFn {
     pub params: Vec<(SlotId, ScalarType)>,
     pub ret_ty: ScalarType,
     pub slot_types: Vec<(SlotId, ScalarType)>,
+    pub stack_objs: Vec<StackObjSpec>,
     pub entry: BlockId,
     pub blocks: Vec<SirBlock>,
 }
@@ -253,6 +313,41 @@ pub fn format_sir_fn(f: &SirFn) -> String {
                         )),
                     }
                 }
+                SirInstr::AddrOfLocal { dst, obj_id, orig } => {
+                    out.push_str(&format!("  %{} = addr_of.local #{} @{}\n", dst, obj_id, orig));
+                }
+                SirInstr::LoadMem {
+                    dst,
+                    addr,
+                    offset,
+                    ty,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  %{} = load.{} [%{} + {}] @{}\n",
+                        dst,
+                        ty.as_str(),
+                        addr,
+                        offset,
+                        orig
+                    ));
+                }
+                SirInstr::StoreMem {
+                    addr,
+                    offset,
+                    src,
+                    ty,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  store.{} [%{} + {}], %{} @{}\n",
+                        ty.as_str(),
+                        addr,
+                        offset,
+                        src,
+                        orig
+                    ));
+                }
             }
         }
         match &b.term {
@@ -326,6 +421,45 @@ pub fn format_sir_fn(f: &SirFn) -> String {
                     ok_next,
                     trap_bb,
                     orig
+                ));
+            }
+            SirTerm::CheckedBounds {
+                idx,
+                len,
+                ok_next,
+                trap_bb,
+                orig,
+            } => {
+                out.push_str(&format!(
+                    "  checked.bounds %{}, %{} -> ok bb{}, trap bb{} @{}\n",
+                    idx, len, ok_next, trap_bb, orig
+                ));
+            }
+            SirTerm::CheckedSlice {
+                avail_len,
+                start,
+                count,
+                ok_next,
+                trap_bb,
+                orig,
+            } => {
+                out.push_str(&format!(
+                    "  checked.slice avail=%{}, start=%{}, count=%{} -> ok bb{}, trap bb{} @{}\n",
+                    avail_len, start, count, ok_next, trap_bb, orig
+                ));
+            }
+            SirTerm::CheckedOrigin {
+                addr,
+                witness_addr,
+                origin,
+                witness_origin,
+                ok_next,
+                trap_bb,
+                orig,
+            } => {
+                out.push_str(&format!(
+                    "  checked.origin (%{}, #{}) == (%{}, #{}) -> ok bb{}, trap bb{} @{}\n",
+                    addr, origin, witness_addr, witness_origin, ok_next, trap_bb, orig
                 ));
             }
             SirTerm::Ret { val: None, orig } => {

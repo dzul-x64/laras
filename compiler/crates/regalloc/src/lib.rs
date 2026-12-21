@@ -17,6 +17,7 @@ mod tests {
             ret_width: RegWidth::W64,
             ret_signed: false,
             ret_is_bool: false,
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![MirBlock {
                 id: 0,

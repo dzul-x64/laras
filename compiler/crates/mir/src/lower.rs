@@ -1,5 +1,6 @@
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use hova_frontend::{BinOp, ScalarType};
@@ -187,11 +188,58 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             });
             Ok(())
         }
-        other => Err(format!("unsupported SIR instr in M04 baseline: {:?}", other)),
+        SirInstr::AddrOfLocal { dst, obj_id, orig } => {
+            out.push(MirInstr::AddrOfLocal {
+                dst: *dst,
+                obj_id: *obj_id,
+                orig: *orig,
+            });
+            Ok(())
+        }
+        SirInstr::LoadMem {
+            dst,
+            addr,
+            offset,
+            ty,
+            orig,
+        } => {
+            out.push(MirInstr::LoadMem {
+                dst: *dst,
+                addr: *addr,
+                offset: *offset,
+                w: RegWidth::of_scalar(*ty),
+                is_signed: is_signed(*ty),
+                orig: *orig,
+            });
+            Ok(())
+        }
+        SirInstr::StoreMem {
+            addr,
+            offset,
+            src,
+            ty,
+            orig,
+        } => {
+            out.push(MirInstr::StoreMem {
+                addr: *addr,
+                offset: *offset,
+                src: *src,
+                w: RegWidth::of_scalar(*ty),
+                orig: *orig,
+            });
+            Ok(())
+        }
     }
 }
 
-fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<MirTerm, String> {
+fn lower_sir_term(
+    f: &SirFn,
+    t: &SirTerm,
+    out: &mut Vec<MirInstr>,
+    extra_blocks: &mut Vec<MirBlock>,
+    next_bb: &mut usize,
+    next_vreg: &mut usize,
+) -> Result<MirTerm, String> {
     match t {
         SirTerm::Goto { target, orig } => Ok(MirTerm::Jmp {
             target: *target,
@@ -402,16 +450,131 @@ fn lower_sir_term(f: &SirFn, t: &SirTerm, out: &mut Vec<MirInstr>) -> Result<Mir
                 orig: *orig,
             })
         }
-        other => Err(format!("unsupported SIR term in M04 baseline: {:?}", other)),
+        SirTerm::CheckedBounds {
+            idx,
+            len,
+            ok_next,
+            trap_bb,
+            orig,
+        } => {
+            out.push(MirInstr::Cmp {
+                lhs: *idx,
+                rhs: *len,
+                w: RegWidth::W64,
+                orig: *orig,
+            });
+            Ok(MirTerm::Jcc {
+                cc: CondCode::GeU,
+                then_bb: *trap_bb,
+                else_bb: *ok_next,
+                orig: *orig,
+            })
+        }
+        SirTerm::CheckedSlice {
+            avail_len,
+            start,
+            count,
+            ok_next,
+            trap_bb,
+            orig,
+        } => {
+            let mid_bb = *next_bb;
+            *next_bb += 1;
+            let rem = *next_vreg;
+            *next_vreg += 1;
+            out.push(MirInstr::Cmp {
+                lhs: *start,
+                rhs: *avail_len,
+                w: RegWidth::W64,
+                orig: *orig,
+            });
+            extra_blocks.push(MirBlock {
+                id: mid_bb,
+                instrs: vec![
+                    MirInstr::Sub {
+                        dst: rem,
+                        lhs: *avail_len,
+                        rhs: *start,
+                        w: RegWidth::W64,
+                        is_signed: false,
+                        must_consume_flags: false,
+                        orig: *orig,
+                    },
+                    MirInstr::Cmp {
+                        lhs: *count,
+                        rhs: rem,
+                        w: RegWidth::W64,
+                        orig: *orig,
+                    },
+                ],
+                term: MirTerm::Jcc {
+                    cc: CondCode::GtU,
+                    then_bb: *trap_bb,
+                    else_bb: *ok_next,
+                    orig: *orig,
+                },
+            });
+            Ok(MirTerm::Jcc {
+                cc: CondCode::GtU,
+                then_bb: *trap_bb,
+                else_bb: mid_bb,
+                orig: *orig,
+            })
+        }
+        SirTerm::CheckedOrigin {
+            addr,
+            witness_addr,
+            origin,
+            witness_origin,
+            ok_next,
+            trap_bb,
+            orig,
+        } => {
+            let mid_bb = *next_bb;
+            *next_bb += 1;
+            out.push(MirInstr::Cmp {
+                lhs: *origin,
+                rhs: *witness_origin,
+                w: RegWidth::W64,
+                orig: *orig,
+            });
+            extra_blocks.push(MirBlock {
+                id: mid_bb,
+                instrs: vec![MirInstr::Cmp {
+                    lhs: *addr,
+                    rhs: *witness_addr,
+                    w: RegWidth::W64,
+                    orig: *orig,
+                }],
+                term: MirTerm::Jcc {
+                    cc: CondCode::Ne,
+                    then_bb: *trap_bb,
+                    else_bb: *ok_next,
+                    orig: *orig,
+                },
+            });
+            Ok(MirTerm::Jcc {
+                cc: CondCode::Ne,
+                then_bb: *trap_bb,
+                else_bb: mid_bb,
+                orig: *orig,
+            })
+        }
     }
 }
 
-fn lower_sir_block(f: &SirFn, b: &SirBlock) -> Result<MirBlock, String> {
+fn lower_sir_block(
+    f: &SirFn,
+    b: &SirBlock,
+    extra_blocks: &mut Vec<MirBlock>,
+    next_bb: &mut usize,
+    next_vreg: &mut usize,
+) -> Result<MirBlock, String> {
     let mut instrs = Vec::with_capacity(b.instrs.len() + 1);
     for i in &b.instrs {
         lower_sir_instr(f, i, &mut instrs)?;
     }
-    let term = lower_sir_term(f, &b.term, &mut instrs)?;
+    let term = lower_sir_term(f, &b.term, &mut instrs, extra_blocks, next_bb, next_vreg)?;
     Ok(MirBlock {
         id: b.id,
         instrs,
@@ -420,10 +583,14 @@ fn lower_sir_block(f: &SirFn, b: &SirBlock) -> Result<MirBlock, String> {
 }
 
 pub fn lower_sir_fn_to_mir(f: &SirFn) -> Result<MirFn, String> {
+    let mut next_bb = f.blocks.iter().map(|b| b.id + 1).max().unwrap_or(0);
+    let mut next_vreg = f.slot_types.iter().map(|(s, _)| s + 1).max().unwrap_or(0);
     let mut blocks = Vec::with_capacity(f.blocks.len());
+    let mut extra_blocks = Vec::new();
     for b in &f.blocks {
-        blocks.push(lower_sir_block(f, b)?);
+        blocks.push(lower_sir_block(f, b, &mut extra_blocks, &mut next_bb, &mut next_vreg)?);
     }
+    blocks.extend(extra_blocks);
     let params = f
         .params
         .iter()
@@ -435,6 +602,7 @@ pub fn lower_sir_fn_to_mir(f: &SirFn) -> Result<MirFn, String> {
         ret_width: RegWidth::of_scalar(f.ret_ty),
         ret_is_bool: f.ret_ty == ScalarType::Bool,
         ret_signed: is_signed(f.ret_ty),
+        stack_objs: f.stack_objs.clone(),
         entry: f.entry,
         blocks,
     })

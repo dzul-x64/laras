@@ -310,6 +310,11 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                 MirInstr::Avx2Vadd { .. } => {
                     return SirOutcome::Fault(format!("avx2 execution not modeled"));
                 }
+                MirInstr::AddrOfLocal { .. }
+                | MirInstr::LoadMem { .. }
+                | MirInstr::StoreMem { .. } => {
+                    return SirOutcome::Fault(format!("memory op requires native ELF execution"));
+                }
             }
         } else {
             match &blk.term {

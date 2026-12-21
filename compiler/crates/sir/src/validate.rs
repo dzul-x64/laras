@@ -33,10 +33,14 @@ impl fmt::Display for SirValError {
 
 fn instr_uses(i: &SirInstr) -> Vec<SlotId> {
     match i {
-        SirInstr::ConstInt { .. } | SirInstr::ConstBool { .. } => Vec::new(),
+        SirInstr::ConstInt { .. }
+        | SirInstr::ConstBool { .. }
+        | SirInstr::AddrOfLocal { .. } => Vec::new(),
         SirInstr::Copy { src, .. }
         | SirInstr::BitNot { src, .. }
         | SirInstr::LogNot { src, .. } => vec![*src],
+        SirInstr::LoadMem { addr, .. } => vec![*addr],
+        SirInstr::StoreMem { addr, src, .. } => vec![*addr, *src],
         SirInstr::WrapBin { lhs, rhs, .. } | SirInstr::PureBin { lhs, rhs, .. } => {
             vec![*lhs, *rhs]
         }
@@ -52,7 +56,10 @@ fn instr_def(i: &SirInstr) -> Option<SlotId> {
         | SirInstr::BitNot { dst, .. }
         | SirInstr::LogNot { dst, .. }
         | SirInstr::WrapBin { dst, .. }
-        | SirInstr::PureBin { dst, .. } => Some(*dst),
+        | SirInstr::PureBin { dst, .. }
+        | SirInstr::AddrOfLocal { dst, .. }
+        | SirInstr::LoadMem { dst, .. } => Some(*dst),
+        SirInstr::StoreMem { .. } => None,
         SirInstr::Call { dst, .. } => *dst,
     }
 }
@@ -64,6 +71,20 @@ fn term_uses(t: &SirTerm) -> Vec<SlotId> {
         SirTerm::Branch { cond, .. } => vec![*cond],
         SirTerm::CheckedBin { lhs, rhs, .. } => vec![*lhs, *rhs],
         SirTerm::CheckedNeg { src, .. } | SirTerm::CheckedCast { src, .. } => vec![*src],
+        SirTerm::CheckedBounds { idx, len, .. } => vec![*idx, *len],
+        SirTerm::CheckedSlice {
+            avail_len,
+            start,
+            count,
+            ..
+        } => vec![*avail_len, *start, *count],
+        SirTerm::CheckedOrigin {
+            addr,
+            witness_addr,
+            origin,
+            witness_origin,
+            ..
+        } => vec![*addr, *witness_addr, *origin, *witness_origin],
     }
 }
 

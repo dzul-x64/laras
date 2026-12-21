@@ -169,6 +169,11 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                         ret_dst: None,
                     });
                 }
+                SirInstr::AddrOfLocal { .. }
+                | SirInstr::LoadMem { .. }
+                | SirInstr::StoreMem { .. } => {
+                    return SirOutcome::Fault(format!("memory op requires native ELF execution"));
+                }
             }
         } else {
             match &blk.term {
@@ -270,6 +275,11 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                     }
                 }
                 SirTerm::Trap { reason, .. } => return SirOutcome::Trap(*reason),
+                SirTerm::CheckedBounds { .. }
+                | SirTerm::CheckedSlice { .. }
+                | SirTerm::CheckedOrigin { .. } => {
+                    return SirOutcome::Fault(format!("memory check requires native ELF execution"));
+                }
             }
         }
     }

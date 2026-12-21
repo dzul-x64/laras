@@ -164,10 +164,70 @@ impl AssignOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    Scalar(ScalarType),
+    Addr,
+    Array(alloc::boxed::Box<Type>, u128),
+    Named(String),
+    Ptr {
+        is_mut: bool,
+        inner: alloc::boxed::Box<Type>,
+    },
+    Slice {
+        is_mut: bool,
+        inner: alloc::boxed::Box<Type>,
+    },
+}
+
+impl Type {
+    pub fn as_scalar(&self) -> Option<ScalarType> {
+        match self {
+            Self::Scalar(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    pub fn to_str_repr(&self) -> String {
+        match self {
+            Self::Scalar(s) => String::from(s.as_str()),
+            Self::Addr => String::from("addr"),
+            Self::Array(inner, len) => format!("[{}; {}]", inner.to_str_repr(), len),
+            Self::Named(n) => n.clone(),
+            Self::Ptr {
+                is_mut: false,
+                inner,
+            } => format!("ptr<{}>", inner.to_str_repr()),
+            Self::Ptr {
+                is_mut: true,
+                inner,
+            } => format!("ptr<mut {}>", inner.to_str_repr()),
+            Self::Slice {
+                is_mut: false,
+                inner,
+            } => format!("slice<{}>", inner.to_str_repr()),
+            Self::Slice {
+                is_mut: true,
+                inner,
+            } => format!("slice<mut {}>", inner.to_str_repr()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     IntLit(u128),
     BoolLit(bool),
     Var(String),
+    ArrayLit(Vec<Expr>),
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    Field(alloc::boxed::Box<Expr>, String),
+    Index(alloc::boxed::Box<Expr>, alloc::boxed::Box<Expr>),
+    SizeOf(Type),
+    AlignOf(Type),
+    OffsetOf(Type, String),
     UnOp(UnOp, alloc::boxed::Box<Expr>),
     BinOp(BinOp, alloc::boxed::Box<Expr>, alloc::boxed::Box<Expr>),
     Cast(alloc::boxed::Box<Expr>, ScalarType),
@@ -177,7 +237,7 @@ pub enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
-    pub ty: ScalarType,
+    pub ty: Type,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,7 +245,7 @@ pub enum Stmt {
     Decl {
         is_mut: bool,
         name: String,
-        ty: Option<ScalarType>,
+        ty: Option<Type>,
         init: Option<Expr>,
     },
     Assign {
@@ -193,6 +253,12 @@ pub enum Stmt {
         op: AssignOp,
         val: Expr,
     },
+    AssignPlace {
+        target: Expr,
+        op: AssignOp,
+        val: Expr,
+    },
+    Unsafe(Vec<Stmt>),
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Option<Vec<Stmt>>,
@@ -216,9 +282,15 @@ pub enum Stmt {
     Decreases(Expr),
     GhostDecl {
         name: String,
-        ty: Option<ScalarType>,
+        ty: Option<Type>,
         init: Expr,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,19 +298,20 @@ pub struct FnDecl {
     pub is_pub: bool,
     pub name: String,
     pub params: Vec<Param>,
-    pub ret_ty: Option<ScalarType>,
+    pub ret_ty: Option<Type>,
     pub body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConstDecl {
     pub name: String,
-    pub ty: Option<ScalarType>,
+    pub ty: Option<Type>,
     pub val: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
+    Struct(StructDecl),
     Const(ConstDecl),
     Fn(FnDecl),
 }
@@ -278,13 +351,15 @@ pub fn is_keyword(s: &str) -> bool {
             | "u64"
             | "bool"
             | "void"
+            | "struct"
+            | "unsafe"
     )
 }
 
-fn opt_ty_str(ty: Option<ScalarType>) -> &'static str {
+fn opt_ty_str(ty: &Option<Type>) -> String {
     match ty {
-        None => "_",
-        Some(t) => t.as_str(),
+        None => String::from("_"),
+        Some(t) => t.to_str_repr(),
     }
 }
 
@@ -294,6 +369,24 @@ pub fn expr_fingerprint(e: &Expr) -> String {
         Expr::BoolLit(true) => String::from("(bool true)"),
         Expr::BoolLit(false) => String::from("(bool false)"),
         Expr::Var(name) => format!("(var {})", name),
+        Expr::ArrayLit(elems) => {
+            let es: Vec<String> = elems.iter().map(expr_fingerprint).collect();
+            format!("(array [{}])", es.join(" "))
+        }
+        Expr::StructLit { name, fields } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("({} {})", k, expr_fingerprint(v)))
+                .collect();
+            format!("(structlit {} [{}])", name, fs.join(" "))
+        }
+        Expr::Field(base, field) => format!("(field {} {})", expr_fingerprint(base), field),
+        Expr::Index(base, idx) => {
+            format!("(index {} {})", expr_fingerprint(base), expr_fingerprint(idx))
+        }
+        Expr::SizeOf(t) => format!("(size_of {})", t.to_str_repr()),
+        Expr::AlignOf(t) => format!("(align_of {})", t.to_str_repr()),
+        Expr::OffsetOf(t, f) => format!("(offset_of {} {})", t.to_str_repr(), f),
         Expr::UnOp(op, a) => format!("(un {} {})", op.as_str(), expr_fingerprint(a)),
         Expr::BinOp(op, l, r) => format!(
             "(bin {} {} {})",
@@ -332,11 +425,20 @@ fn stmt_fingerprint(s: &Stmt) -> String {
                 None => String::from("_"),
                 Some(e) => expr_fingerprint(e),
             };
-            format!("(decl {} {} {} {})", m, name, opt_ty_str(*ty), iv)
+            format!("(decl {} {} {} {})", m, name, opt_ty_str(ty), iv)
         }
         Stmt::Assign { name, op, val } => {
             format!("(assign {} {} {})", op.as_str(), name, expr_fingerprint(val))
         }
+        Stmt::AssignPlace { target, op, val } => {
+            format!(
+                "(assign_place {} {} {})",
+                op.as_str(),
+                expr_fingerprint(target),
+                expr_fingerprint(val)
+            )
+        }
+        Stmt::Unsafe(body) => format!("(unsafe [{}])", block_fingerprint(body)),
         Stmt::If {
             branches,
             else_body,
@@ -378,17 +480,25 @@ fn stmt_fingerprint(s: &Stmt) -> String {
         Stmt::Invariant(e) => format!("(invariant {})", expr_fingerprint(e)),
         Stmt::Decreases(e) => format!("(decreases {})", expr_fingerprint(e)),
         Stmt::GhostDecl { name, ty, init } => {
-            format!("(ghost {} {} {})", name, opt_ty_str(*ty), expr_fingerprint(init))
+            format!("(ghost {} {} {})", name, opt_ty_str(ty), expr_fingerprint(init))
         }
     }
 }
 
 fn item_fingerprint(item: &Item) -> String {
     match item {
+        Item::Struct(s) => {
+            let fs: Vec<String> = s
+                .fields
+                .iter()
+                .map(|(n, t)| format!("({} {})", n, t.to_str_repr()))
+                .collect();
+            format!("(struct {} [{}])", s.name, fs.join(" "))
+        }
         Item::Const(c) => format!(
             "(const {} {} {})",
             c.name,
-            opt_ty_str(c.ty),
+            opt_ty_str(&c.ty),
             expr_fingerprint(&c.val)
         ),
         Item::Fn(f) => {
@@ -396,14 +506,14 @@ fn item_fingerprint(item: &Item) -> String {
             let ps: Vec<String> = f
                 .params
                 .iter()
-                .map(|pr| format!("{}:{}", pr.name, pr.ty.as_str()))
+                .map(|pr| format!("{}:{}", pr.name, pr.ty.to_str_repr()))
                 .collect();
             format!(
                 "(fn {} {} [{}] {} [{}])",
                 p,
                 f.name,
                 ps.join(" "),
-                opt_ty_str(f.ret_ty),
+                opt_ty_str(&f.ret_ty),
                 block_fingerprint(&f.body)
             )
         }

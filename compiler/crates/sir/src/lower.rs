@@ -668,6 +668,7 @@ pub fn lower_fn(f: &TypedFn) -> SirFn {
         params: f.params.clone(),
         ret_ty: f.ret_ty,
         slot_types: st.slot_types,
+        stack_objs: Vec::new(),
         entry: 0,
         blocks: st.blocks,
     }
@@ -676,7 +677,9 @@ pub fn lower_fn(f: &TypedFn) -> SirFn {
 pub fn lower_module(m: &TypedModule) -> SirModule {
     let erased = hova_semantic::check::erase_contracts_and_ghost(m);
     let m = &erased;
-    SirModule {
-        fns: m.fns.iter().map(lower_fn).collect(),
+    let mut fns: Vec<SirFn> = m.fns.iter().map(lower_fn).collect();
+    for vf in &m.v3_fns {
+        fns.push(crate::v3_lower::lower_v3_fn(vf, &m.structs));
     }
+    SirModule { fns }
 }

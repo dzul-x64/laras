@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod eval;
 pub mod ir;
 pub mod lower;
+pub mod v3_lower;
 pub mod validate;
 
 pub use eval::{eval_sir_fn, SirOutcome};
@@ -71,6 +72,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             params: vec![],
             ret_ty: ScalarType::Void,
             slot_types: vec![],
+            stack_objs: vec![],
             entry: 9,
             blocks: vec![SirBlock {
                 id: 0,
@@ -85,6 +87,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             params: vec![],
             ret_ty: ScalarType::Void,
             slot_types: vec![],
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![SirBlock {
                 id: 0,
@@ -102,6 +105,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             params: vec![(0, ScalarType::Bool)],
             ret_ty: ScalarType::U8,
             slot_types: vec![(0, ScalarType::Bool), (1, ScalarType::U8)],
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![
                 SirBlock {
@@ -144,6 +148,7 @@ pub fn wrap_add_u8(a: u8, b: u8) -> u8:
             params: vec![(0, ScalarType::U8)],
             ret_ty: ScalarType::Void,
             slot_types: vec![(0, ScalarType::U8)],
+            stack_objs: vec![],
             entry: 0,
             blocks: vec![
                 SirBlock {

@@ -897,6 +897,13 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::Test { src, w, .. } => format!("other:test_{}:{}", w.bits(), src),
         MirInstr::Setcc { dst, cc, .. } => format!("other:setcc_{}:{}", cc.as_str(), dst),
         MirInstr::Avx2Vadd { dst, lhs, rhs, .. } => format!("other:avx2:{}:{}:{}", dst, lhs, rhs),
+        MirInstr::AddrOfLocal { dst, obj_id, .. } => format!("mem:lea:{}:{}", dst, obj_id),
+        MirInstr::LoadMem { dst, addr, offset, w, is_signed, .. } => {
+            format!("mem:ld:{}:{}:{}:{}:{}", dst, addr, offset, w.bits(), is_signed)
+        }
+        MirInstr::StoreMem { addr, offset, src, w, .. } => {
+            format!("mem:st:{}:{}:{}:{}", addr, offset, src, w.bits())
+        }
     }
 }
 
@@ -1380,6 +1387,17 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                     ("setcc", 8, String::from("none"))
                 }
                 MirInstr::Avx2Vadd { .. } => ("avx2", 256, String::from("none")),
+                MirInstr::AddrOfLocal { dst, obj_id, .. } => {
+                    vreg_tags.insert(*dst, format!("t_{}", dst));
+                    ("lea", 64, format!("obj_{}", obj_id))
+                }
+                MirInstr::LoadMem { dst, addr, offset, w, .. } => {
+                    vreg_tags.insert(*dst, format!("t_{}", dst));
+                    ("ld", w.bits(), format!("a_{}_o_{}", addr, offset))
+                }
+                MirInstr::StoreMem { addr, offset, w, .. } => {
+                    ("st", w.bits(), format!("a_{}_o_{}", addr, offset))
+                }
             };
             parts.push(format!("{}:{}:{}:none:{}", b.id, kind, w, otag));
         }
@@ -1467,6 +1485,7 @@ fn ast_expr_op_kinds(
         Expr::IntLit(n) => format!("lit_{}", n),
         Expr::BoolLit(b) => format!("bool_{}", b),
         Expr::Var(name) => pmap.get(name).cloned().unwrap_or_else(|| format!("l_{}", name)),
+        _ => String::from("v3_expr"),
     }
 }
 
@@ -1550,9 +1569,18 @@ fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
     let pwidths: Vec<String> = f
         .params
         .iter()
-        .map(|p| scalar_width_bits(p.ty).to_string())
+        .map(|p| {
+            p.ty.as_scalar()
+                .map(scalar_width_bits)
+                .unwrap_or(64)
+                .to_string()
+        })
         .collect();
-    let ret_ty = f.ret_ty.unwrap_or(hova_frontend::ScalarType::Void);
+    let ret_ty = f
+        .ret_ty
+        .as_ref()
+        .and_then(|t| t.as_scalar())
+        .unwrap_or(hova_frontend::ScalarType::Void);
     let ret_w = scalar_width_bits(ret_ty);
     let ret_s = if scalar_is_signed(ret_ty) { "true" } else { "false" };
     let mut kinds: Vec<(&'static str, String)> = Vec::new();
@@ -1649,6 +1677,17 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                     }
                     ("call", ret_w, String::from("none"))
                 }
+                SirInstr::AddrOfLocal { dst, obj_id, .. } => {
+                    slot_tags.insert(*dst, format!("t_{}", dst));
+                    ("lea", 64, format!("obj_{}", obj_id))
+                }
+                SirInstr::LoadMem { dst, addr, offset, ty, .. } => {
+                    slot_tags.insert(*dst, format!("t_{}", dst));
+                    ("ld", scalar_width_bits(*ty), format!("a_{}_o_{}", addr, offset))
+                }
+                SirInstr::StoreMem { addr, offset, ty, .. } => {
+                    ("st", scalar_width_bits(*ty), format!("a_{}_o_{}", addr, offset))
+                }
             };
             parts.push(format!("{}:{}:{}:none:{}", b.id, kind, w, otag));
         }
@@ -1701,6 +1740,15 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
             }
             SirTerm::Ret { .. } => parts.push(format!("{}:ret:{}:none:none", b.id, ret_w)),
             SirTerm::Trap { .. } => parts.push(format!("{}:trap:{}:overflow:none", b.id, ret_w)),
+            SirTerm::CheckedBounds { .. } => {
+                parts.push(format!("{}:bounds:64:geu:none", b.id))
+            }
+            SirTerm::CheckedSlice { .. } => {
+                parts.push(format!("{}:slice:64:gtu:none", b.id))
+            }
+            SirTerm::CheckedOrigin { .. } => {
+                parts.push(format!("{}:origin:64:ne:none", b.id))
+            }
         }
     }
     format!(

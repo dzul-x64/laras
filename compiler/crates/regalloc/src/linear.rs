@@ -267,6 +267,9 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
         MirInstr::Test { src, .. } => vec![*src],
         MirInstr::Setcc { dst, .. } => vec![*dst],
         MirInstr::Avx2Vadd { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
+        MirInstr::AddrOfLocal { dst, .. } => vec![*dst],
+        MirInstr::LoadMem { dst, addr, .. } => vec![*dst, *addr],
+        MirInstr::StoreMem { addr, src, .. } => vec![*addr, *src],
     }
 }
 

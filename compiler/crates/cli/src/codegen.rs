@@ -209,9 +209,29 @@ fn emit_mir_fn(
         .iter()
         .any(|b| b.instrs.iter().any(|i| matches!(i, MirInstr::Call { .. })));
     let call_arg_base_slot = alloc.spill_slots + 3;
-    let total_slots = call_arg_base_slot + if has_call { 6 } else { 0 };
+    let base_bytes = (call_arg_base_slot + if has_call { 6 } else { 0 }) * 8;
+    let mut cur_off = base_bytes;
+    let mut obj_disps: Vec<(usize, i64)> = Vec::with_capacity(f.stack_objs.len());
+    for obj in &f.stack_objs {
+        let align = (obj.align as usize).max(1);
+        cur_off = cur_off.checked_add(obj.size as usize).ok_or(CodegenError::DispOutOfRange(
+            format!("stack_obj#{}", obj.id),
+            i64::MAX,
+        ))?;
+        let rem = cur_off % align;
+        if rem != 0 {
+            cur_off = cur_off
+                .checked_add(align - rem)
+                .ok_or(CodegenError::DispOutOfRange(format!("stack_obj#{}", obj.id), i64::MAX))?;
+        }
+        let disp = -(cur_off as i64);
+        if disp < i32::MIN as i64 {
+            return Err(CodegenError::DispOutOfRange(format!("stack_obj#{}", obj.id), disp));
+        }
+        obj_disps.push((obj.id, disp));
+    }
     let frame_bytes = {
-        let raw = total_slots * 8;
+        let raw = cur_off;
         let rem = raw % 16;
         if rem == 0 {
             raw
@@ -285,6 +305,7 @@ fn emit_mir_fn(
                 save_rcx_disp,
                 save_rdx_disp,
                 call_arg_base_slot,
+                &obj_disps,
                 &mut label_seq,
             )?;
         }
@@ -328,6 +349,7 @@ fn emit_mir_instr(
     save_rcx_disp: i64,
     save_rdx_disp: i64,
     call_arg_base_slot: usize,
+    obj_disps: &[(usize, i64)],
     label_seq: &mut usize,
 ) -> Result<(), CodegenError> {
     match ins {
@@ -905,6 +927,102 @@ fn emit_mir_instr(
             return Err(CodegenError::UnsupportedInstr(
                 "avx2_vadd rejected on baseline64",
             ));
+        }
+        MirInstr::AddrOfLocal { dst, obj_id, .. } => {
+            let disp = obj_disps
+                .iter()
+                .find(|(id, _)| *id == *obj_id)
+                .map(|(_, d)| *d)
+                .ok_or_else(|| CodegenError::UnresolvedLabel(format!("stack_obj#{}", obj_id)))?;
+            items.push(Item::Instr(X64Instr::LeaRbpDisp32 {
+                dst: SCRATCH_A,
+                disp,
+            }));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
+        MirInstr::LoadMem {
+            dst,
+            addr,
+            offset,
+            w,
+            is_signed,
+            ..
+        } => {
+            emit_load_vreg(items, assigns, *addr, SCRATCH_A)?;
+            let disp = *offset as i64;
+            let ins = match (w, is_signed) {
+                (RegWidth::W8, false) => X64Instr::LoadMem8 {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W8, true) => X64Instr::LoadMem8S {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W16, false) => X64Instr::LoadMem16 {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W16, true) => X64Instr::LoadMem16S {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W32, false) => X64Instr::LoadMem32 {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W32, true) => X64Instr::LoadMem32S {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+                (RegWidth::W64, _) => X64Instr::LoadMem64 {
+                    dst: SCRATCH_B,
+                    base: SCRATCH_A,
+                    disp,
+                },
+            };
+            items.push(Item::Instr(ins));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_B)?;
+        }
+        MirInstr::StoreMem {
+            addr,
+            offset,
+            src,
+            w,
+            ..
+        } => {
+            emit_load_vreg(items, assigns, *addr, SCRATCH_A)?;
+            emit_load_vreg(items, assigns, *src, SCRATCH_B)?;
+            let disp = *offset as i64;
+            let ins = match w {
+                RegWidth::W8 => X64Instr::StoreMem8 {
+                    base: SCRATCH_A,
+                    disp,
+                    src: SCRATCH_B,
+                },
+                RegWidth::W16 => X64Instr::StoreMem16 {
+                    base: SCRATCH_A,
+                    disp,
+                    src: SCRATCH_B,
+                },
+                RegWidth::W32 => X64Instr::StoreMem32 {
+                    base: SCRATCH_A,
+                    disp,
+                    src: SCRATCH_B,
+                },
+                RegWidth::W64 => X64Instr::StoreMem64 {
+                    base: SCRATCH_A,
+                    disp,
+                    src: SCRATCH_B,
+                },
+            };
+            items.push(Item::Instr(ins));
         }
     }
     Ok(())

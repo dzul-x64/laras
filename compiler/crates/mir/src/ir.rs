@@ -173,6 +173,26 @@ pub enum MirInstr {
         rhs: VReg,
         orig: OriginId,
     },
+    AddrOfLocal {
+        dst: VReg,
+        obj_id: usize,
+        orig: OriginId,
+    },
+    LoadMem {
+        dst: VReg,
+        addr: VReg,
+        offset: u32,
+        w: RegWidth,
+        is_signed: bool,
+        orig: OriginId,
+    },
+    StoreMem {
+        addr: VReg,
+        offset: u32,
+        src: VReg,
+        w: RegWidth,
+        orig: OriginId,
+    },
 }
 
 impl MirInstr {
@@ -297,6 +317,7 @@ pub struct MirFn {
     pub ret_width: RegWidth,
     pub ret_is_bool: bool,
     pub ret_signed: bool,
+    pub stack_objs: Vec<hova_sir::ir::StackObjSpec>,
     pub entry: BlockId,
     pub blocks: Vec<MirBlock>,
 }
@@ -496,6 +517,44 @@ pub fn format_mir_fn(f: &MirFn) -> String {
                 }
                 MirInstr::Avx2Vadd { dst, lhs, rhs, orig } => {
                     out.push_str(&format!("  vpaddd v{}, v{}, v{} [avx2] @{}\n", dst, lhs, rhs, orig));
+                }
+                MirInstr::AddrOfLocal { dst, obj_id, orig } => {
+                    out.push_str(&format!("  lea.obj v{}, #{} @{}\n", dst, obj_id, orig));
+                }
+                MirInstr::LoadMem {
+                    dst,
+                    addr,
+                    offset,
+                    w,
+                    is_signed,
+                    orig,
+                } => {
+                    let s = if *is_signed { "s" } else { "u" };
+                    out.push_str(&format!(
+                        "  ld.{}{} v{}, [v{} + {}] @{}\n",
+                        s,
+                        w.as_str(),
+                        dst,
+                        addr,
+                        offset,
+                        orig
+                    ));
+                }
+                MirInstr::StoreMem {
+                    addr,
+                    offset,
+                    src,
+                    w,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  st.{} [v{} + {}], v{} @{}\n",
+                        w.as_str(),
+                        addr,
+                        offset,
+                        src,
+                        orig
+                    ));
                 }
             }
         }
