@@ -1636,8 +1636,10 @@ fn check_v5_fn(mods: &BTreeMap<String, V5Mod>, mod_id: &str, fd: &FnDecl) -> Res
 enum V5Val {
     Scalar(SlotId, ScalarType),
     ArrayObj(usize, u64),          // stack obj_id, len
-    Pair(SlotId, SlotId, V5Type),  // (ptr/a, len/b) for Slice or HeapOwner
-    Handle(SlotId, V5Type),        // single fd slot
+    Pair(SlotId, SlotId, V5Type),  // (ptr/a, len/b) rvalue for Slice or HeapOwner
+    PairObj(usize, V5Type),        // dedicated 16-byte stack obj for Slice or HeapOwner binding
+    Handle(SlotId, V5Type),        // single fd slot, or Result sret pointer rvalue
+    ResultObj(usize, V5Type),      // dedicated 24-byte stack obj for Result binding
 }
 
 struct V5Lower<'a> {
@@ -1804,6 +1806,320 @@ impl<'a> V5Lower<'a> {
                 .get(fname)
                 .ok_or_else(|| ProjErr::err("NAME", format!("unknown fn '{}'", fname)))?;
             Ok((mangle_fn(&m.canon_id, fname), fd))
+        }
+    }
+
+    fn emit_store_pair(&mut self, obj_id: usize, ptr: SlotId, len: SlotId) {
+        let addr = self.slot(ScalarType::U64);
+        self.emit(SirInstr::AddrOfLocal {
+            dst: addr,
+            obj_id,
+            orig: 0,
+        });
+        self.emit(SirInstr::StoreMem {
+            addr,
+            offset: 0,
+            src: ptr,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+        self.emit(SirInstr::StoreMem {
+            addr,
+            offset: 8,
+            src: len,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+    }
+
+    fn emit_load_pair(&mut self, obj_id: usize, ty: V5Type) -> V5Val {
+        let addr = self.slot(ScalarType::U64);
+        self.emit(SirInstr::AddrOfLocal {
+            dst: addr,
+            obj_id,
+            orig: 0,
+        });
+        let p = self.slot(ScalarType::U64);
+        let l = self.slot(ScalarType::U64);
+        self.emit(SirInstr::LoadMem {
+            dst: p,
+            addr,
+            offset: 0,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+        self.emit(SirInstr::LoadMem {
+            dst: l,
+            addr,
+            offset: 8,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+        V5Val::Pair(p, l, ty)
+    }
+
+    fn emit_copy_payload_words(&mut self, dst_addr: SlotId, src_addr: SlotId, ty: &V5Type) {
+        match ty {
+            V5Type::Scalar(ScalarType::Void) => {}
+            V5Type::Slice { .. } | V5Type::HeapOwner => {
+                let w0 = self.slot(ScalarType::U64);
+                let w1 = self.slot(ScalarType::U64);
+                self.emit(SirInstr::LoadMem {
+                    dst: w0,
+                    addr: src_addr,
+                    offset: 8,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+                self.emit(SirInstr::LoadMem {
+                    dst: w1,
+                    addr: src_addr,
+                    offset: 16,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+                self.emit(SirInstr::StoreMem {
+                    addr: dst_addr,
+                    offset: 8,
+                    src: w0,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+                self.emit(SirInstr::StoreMem {
+                    addr: dst_addr,
+                    offset: 16,
+                    src: w1,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+            }
+            _ => {
+                let w0 = self.slot(ScalarType::U64);
+                self.emit(SirInstr::LoadMem {
+                    dst: w0,
+                    addr: src_addr,
+                    offset: 8,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+                self.emit(SirInstr::StoreMem {
+                    addr: dst_addr,
+                    offset: 8,
+                    src: w0,
+                    ty: ScalarType::U64,
+                    orig: 0,
+                });
+            }
+        }
+    }
+
+    fn emit_copy_result(
+        &mut self,
+        dst_addr: SlotId,
+        src_addr: SlotId,
+        ok_ty: &V5Type,
+        err_ty: &V5Type,
+    ) {
+        let tag = self.slot(ScalarType::U64);
+        self.emit(SirInstr::LoadMem {
+            dst: tag,
+            addr: src_addr,
+            offset: 0,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+        self.emit(SirInstr::StoreMem {
+            addr: dst_addr,
+            offset: 0,
+            src: tag,
+            ty: ScalarType::U64,
+            orig: 0,
+        });
+        let zero = self.const_u64(0);
+        let is_ok = self.slot(ScalarType::Bool);
+        self.emit(SirInstr::PureBin {
+            dst: is_ok,
+            op: BinOp::Eq,
+            lhs: tag,
+            rhs: zero,
+            op_ty: ScalarType::U64,
+            orig: 0,
+        });
+        let ok_bb = self.new_bb();
+        let err_bb = self.new_bb();
+        let done_bb = self.new_bb();
+        self.finish_bb(SirTerm::Branch {
+            cond: is_ok,
+            then_bb: ok_bb,
+            else_bb: err_bb,
+            orig: 0,
+        });
+        self.start_bb(ok_bb);
+        self.emit_copy_payload_words(dst_addr, src_addr, ok_ty);
+        self.finish_bb(SirTerm::Goto {
+            target: done_bb,
+            orig: 0,
+        });
+        self.start_bb(err_bb);
+        self.emit_copy_payload_words(dst_addr, src_addr, err_ty);
+        self.finish_bb(SirTerm::Goto {
+            target: done_bb,
+            orig: 0,
+        });
+        self.start_bb(done_bb);
+    }
+
+    fn materialize_binding(&mut self, val: V5Val, vty: &V5Type) -> Result<V5Val, ProjErr> {
+        match val {
+            V5Val::ArrayObj(obj, len) => Ok(V5Val::ArrayObj(obj, len)),
+            V5Val::Pair(p, l, _) => {
+                let obj = self.stack_obj(16, 8);
+                self.emit_store_pair(obj, p, l);
+                Ok(V5Val::PairObj(obj, vty.clone()))
+            }
+            V5Val::PairObj(src_obj, _) => {
+                let V5Val::Pair(p, l, _) = self.emit_load_pair(src_obj, vty.clone()) else {
+                    unreachable!()
+                };
+                let dst_obj = self.stack_obj(16, 8);
+                self.emit_store_pair(dst_obj, p, l);
+                Ok(V5Val::PairObj(dst_obj, vty.clone()))
+            }
+            V5Val::Handle(src_p, V5Type::Result { ok, err }) => {
+                let obj = self.stack_obj(24, 8);
+                let dst_p = self.slot(ScalarType::U64);
+                self.emit(SirInstr::AddrOfLocal {
+                    dst: dst_p,
+                    obj_id: obj,
+                    orig: 0,
+                });
+                self.emit_copy_result(dst_p, src_p, &ok, &err);
+                Ok(V5Val::ResultObj(obj, vty.clone()))
+            }
+            V5Val::ResultObj(src_obj, V5Type::Result { ok, err }) => {
+                let src_p = self.slot(ScalarType::U64);
+                self.emit(SirInstr::AddrOfLocal {
+                    dst: src_p,
+                    obj_id: src_obj,
+                    orig: 0,
+                });
+                let obj = self.stack_obj(24, 8);
+                let dst_p = self.slot(ScalarType::U64);
+                self.emit(SirInstr::AddrOfLocal {
+                    dst: dst_p,
+                    obj_id: obj,
+                    orig: 0,
+                });
+                self.emit_copy_result(dst_p, src_p, &ok, &err);
+                Ok(V5Val::ResultObj(obj, vty.clone()))
+            }
+            V5Val::ResultObj(_, _) => Err(ProjErr::err(
+                "LOWER",
+                "ResultObj must have Result type",
+            )),
+            V5Val::Handle(h, _) => {
+                let dst = self.slot(ScalarType::U64);
+                self.emit(SirInstr::Copy {
+                    dst,
+                    src: h,
+                    orig: 0,
+                });
+                Ok(V5Val::Handle(dst, vty.clone()))
+            }
+            V5Val::Scalar(s, st) => {
+                if st == ScalarType::Void {
+                    Ok(V5Val::Scalar(s, st))
+                } else {
+                    let dst = self.slot(st);
+                    self.emit(SirInstr::Copy {
+                        dst,
+                        src: s,
+                        orig: 0,
+                    });
+                    Ok(V5Val::Scalar(dst, st))
+                }
+            }
+        }
+    }
+
+    fn assign_binding(&mut self, target: &V5Val, rhs: V5Val) -> Result<(), ProjErr> {
+        match (target, rhs) {
+            (V5Val::PairObj(obj, _), V5Val::Pair(p, l, _)) => {
+                self.emit_store_pair(*obj, p, l);
+                Ok(())
+            }
+            (
+                V5Val::ResultObj(obj, V5Type::Result { ok, err }),
+                V5Val::Handle(src_p, V5Type::Result { .. }),
+            ) => {
+                let dst_p = self.slot(ScalarType::U64);
+                self.emit(SirInstr::AddrOfLocal {
+                    dst: dst_p,
+                    obj_id: *obj,
+                    orig: 0,
+                });
+                self.emit_copy_result(dst_p, src_p, ok, err);
+                Ok(())
+            }
+            (V5Val::Scalar(dst, ScalarType::U64), rhs) => {
+                let src = self.as_u64(rhs)?;
+                self.emit(SirInstr::Copy {
+                    dst: *dst,
+                    src,
+                    orig: 0,
+                });
+                Ok(())
+            }
+            (V5Val::Scalar(dst, ScalarType::Bool), rhs) => {
+                let src = self.as_bool(rhs)?;
+                self.emit(SirInstr::Copy {
+                    dst: *dst,
+                    src,
+                    orig: 0,
+                });
+                Ok(())
+            }
+            (V5Val::Scalar(dst, ScalarType::U8), rhs) => {
+                let src = match rhs {
+                    V5Val::Scalar(s, ScalarType::U8) => s,
+                    V5Val::Scalar(s, _) => {
+                        let d = self.slot(ScalarType::U8);
+                        let ok = self.new_bb();
+                        let trap = self.trap_bb(TrapReason::ConvOverflow);
+                        self.finish_bb(SirTerm::CheckedCast {
+                            dst: d,
+                            src: s,
+                            dst_ty: ScalarType::U8,
+                            ok_next: ok,
+                            trap_bb: trap,
+                            orig: 0,
+                        });
+                        self.start_bb(ok);
+                        d
+                    }
+                    _ => {
+                        return Err(ProjErr::err(
+                            "LOWER",
+                            "assignment representation mismatch for u8",
+                        ));
+                    }
+                };
+                self.emit(SirInstr::Copy {
+                    dst: *dst,
+                    src,
+                    orig: 0,
+                });
+                Ok(())
+            }
+            (V5Val::Handle(dst, _), V5Val::Handle(src, _)) => {
+                self.emit(SirInstr::Copy {
+                    dst: *dst,
+                    src,
+                    orig: 0,
+                });
+                Ok(())
+            }
+            _ => Err(ProjErr::err("LOWER", "assignment representation mismatch")),
         }
     }
 
@@ -2091,7 +2407,19 @@ impl<'a> V5Lower<'a> {
             }
             Expr::Var(name) => {
                 if let Some((v, _)) = self.vars.get(name).cloned() {
-                    return Ok(v);
+                    return match v {
+                        V5Val::PairObj(obj, ty) => Ok(self.emit_load_pair(obj, ty)),
+                        V5Val::ResultObj(obj, ty) => {
+                            let p = self.slot(ScalarType::U64);
+                            self.emit(SirInstr::AddrOfLocal {
+                                dst: p,
+                                obj_id: obj,
+                                orig: 0,
+                            });
+                            Ok(V5Val::Handle(p, ty))
+                        }
+                        other => Ok(other),
+                    };
                 }
                 if let Some((_, cv)) = self.mods[self.cur_mod].consts.get(name) {
                     let s = self.const_u64(*cv);
@@ -2491,25 +2819,22 @@ impl<'a> V5Lower<'a> {
                             V5Val::ArrayObj(_, n) => {
                                 V5Type::Array(Box::new(V5Type::Scalar(ScalarType::U8)), *n as usize)
                             }
-                            V5Val::Pair(_, _, t) => t.clone(),
-                            V5Val::Handle(_, t) => t.clone(),
+                            V5Val::Pair(_, _, t) | V5Val::PairObj(_, t) => t.clone(),
+                            V5Val::Handle(_, t) | V5Val::ResultObj(_, t) => t.clone(),
                             V5Val::Scalar(_, s) => V5Type::Scalar(*s),
                         },
                     };
-                    self.vars.insert(name.clone(), (v, vty));
+                    let stored = self.materialize_binding(v, &vty)?;
+                    self.vars.insert(name.clone(), (stored, vty));
                 }
                 Stmt::Assign { name, val, .. } => {
                     let v = self.lower_expr(val)?;
-                    if let Some((slot_val, vty)) = self.vars.get(name).cloned() {
-                        if let (V5Val::Scalar(dst, ScalarType::U64), _) = (slot_val, vty) {
-                            let src = self.as_u64(v)?;
-                            self.emit(SirInstr::Copy {
-                                dst,
-                                src,
-                                orig: 0,
-                            });
-                        }
-                    }
+                    let (slot_val, _vty) = self
+                        .vars
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| ProjErr::err("LOWER", format!("unknown variable '{}'", name)))?;
+                    self.assign_binding(&slot_val, v)?;
                 }
                 Stmt::AssignPlace { target, val, .. } => {
                     if let Expr::Index(base_e, idx_e) = target {
@@ -2605,21 +2930,32 @@ impl<'a> V5Lower<'a> {
                                 }
                                 _ => {
                                     let v = self.lower_expr(e)?;
-                                    if let V5Val::Pair(p, l, _) = v {
-                                        self.emit(SirInstr::StoreMem {
-                                            addr: sret,
-                                            offset: 0,
-                                            src: p,
-                                            ty: ScalarType::U64,
-                                            orig: 0,
-                                        });
-                                        self.emit(SirInstr::StoreMem {
-                                            addr: sret,
-                                            offset: 8,
-                                            src: l,
-                                            ty: ScalarType::U64,
-                                            orig: 0,
-                                        });
+                                    match v {
+                                        V5Val::Pair(p, l, _) => {
+                                            self.emit(SirInstr::StoreMem {
+                                                addr: sret,
+                                                offset: 0,
+                                                src: p,
+                                                ty: ScalarType::U64,
+                                                orig: 0,
+                                            });
+                                            self.emit(SirInstr::StoreMem {
+                                                addr: sret,
+                                                offset: 8,
+                                                src: l,
+                                                ty: ScalarType::U64,
+                                                orig: 0,
+                                            });
+                                        }
+                                        V5Val::Handle(src_p, V5Type::Result { ok, err }) => {
+                                            self.emit_copy_result(sret, src_p, &ok, &err);
+                                        }
+                                        other => {
+                                            return Err(ProjErr::err(
+                                                "LOWER",
+                                                format!("unsupported sret return value {:?}", other),
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3500,5 +3836,152 @@ pub fn main() -> u64:
 "#;
         let err = check_app_main(src).unwrap_err();
         assert!(err.msg.contains("PROJECT_ERR BORROW"), "got: {}", err.msg);
+    }
+
+    fn check_and_lower_app_main(src: &str) -> Result<SirModule, ProjErr> {
+        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.hova").to_vec();
+        let linux_mod = parse_v5_mod(
+            "linux",
+            true,
+            vec![(String::from("@linux/linux.hova"), sysroot_src)],
+        )?;
+        let app_mod = parse_v5_mod(
+            "app",
+            false,
+            vec![(String::from("src/app/main.hova"), src.as_bytes().to_vec())],
+        )?;
+        let mut mods = BTreeMap::new();
+        mods.insert(String::from("linux"), linux_mod);
+        mods.insert(String::from("app"), app_mod);
+        let fd = mods["app"].fns.get("main").expect("main fn required");
+        check_v5_fn(&mods, "app", fd)?;
+        let (sir, _metas) = lower_v5_mod(&mods, "app")?;
+        validate_sir_module(&sir).map_err(|e| ProjErr::err("SIR", format!("{:?}", e)))?;
+        Ok(sir)
+    }
+
+    #[test]
+    fn a05_result_reassign_lowers_with_dedicated_storage() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    mut r := linux.arg(0)
+    match r:
+        ok(x):
+            r = linux.arg(1)
+        err(e):
+            return 92
+    match r:
+        ok(y):
+            return y[0] as u64
+        err(code):
+            return 42
+"#;
+        let sir = check_and_lower_app_main(src).expect("should check and lower cleanly");
+        let main_fn = &sir.fns[0];
+        let obj24 = main_fn.stack_objs.iter().filter(|o| o.size == 24).count();
+        assert!(obj24 >= 3, "expected dedicated 24B Result storage + sret temps, got {}", obj24);
+    }
+
+    #[test]
+    fn a05_slice_reassign_lowers_with_dedicated_pair_storage() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 42, 0, 99]
+    mut s := slice(b, 0, 1)
+    s = slice(b, 1, 2)
+    match linux.write_all(linux.stdout(), s):
+        ok(n):
+            return n
+        err(e):
+            return 94
+"#;
+        let sir = check_and_lower_app_main(src).expect("should check and lower cleanly");
+        let main_fn = &sir.fns[0];
+        let obj16 = main_fn.stack_objs.iter().filter(|o| o.size == 16).count();
+        assert!(obj16 >= 1, "expected dedicated 16B PairObj storage, got {}", obj16);
+    }
+
+    #[test]
+    fn a05_slice_branch_loop_alias_and_overlap_lower() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 42, 0, 99]
+    mut s := slice(b, 0, 4)
+    mut t := s
+    if b[1] == 42:
+        t = slice(b, 1, 2)
+    mut i: u64 := 0
+    while i < 1:
+        s = slice(s, 1, 2)
+        i = i + 1
+    match linux.write_all(linux.stdout(), s):
+        ok(n):
+            return n + t[0] as u64
+        err(e):
+            return 94
+"#;
+        let sir = check_and_lower_app_main(src).expect("should check and lower cleanly");
+        let main_fn = &sir.fns[0];
+        let obj16 = main_fn.stack_objs.iter().filter(|o| o.size == 16).count();
+        assert!(obj16 >= 2, "expected separate 16B slots for s and t, got {}", obj16);
+    }
+
+    #[test]
+    fn a05_overwrite_unhandled_result_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    mut r := linux.arg(0)
+    r = linux.arg(1)
+    match r:
+        ok(x):
+            return 42
+        err(e):
+            return 98
+"#;
+        let err = check_and_lower_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn a05_reassigned_heap_slice_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    mut b: [u8; 2] := [42, 0]
+    match linux.alloc(4097):
+        ok(h):
+            mut s := slice(b, 0, 2)
+            s = linux.bytes(h)
+            match linux.free(h):
+                ok(status):
+                    return s[0] as u64
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_and_lower_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn a05_reassigned_local_slice_before_free_allowed() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    mut b: [u8; 2] := [42, 0]
+    match linux.alloc(4097):
+        ok(h):
+            mut s := linux.bytes(h)
+            s[0] = 7
+            s = slice(b, 0, 2)
+            n := s[0] as u64
+            match linux.free(h):
+                ok(status):
+                    return n
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        check_and_lower_app_main(src).expect("a_heap transfer before free should pass");
     }
 }
