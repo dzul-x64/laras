@@ -17,39 +17,36 @@ committed; generate it for the chosen seed binary and sysroot before building.
 
 ## Implemented subset
 
-- top-level `fn`/`pub fn`, scalar params (`u64`, `bool`), `-> u64` returns
-- locals (`x :=`, `x: T :=`, `mut x :=`), assignment, shadow-free lookup
+- top-level `import`, `fn`/`pub fn`, scalar and slice params, `-> u64`/`bool`
+- locals (`x :=`, `x: T :=`, `mut x :=`), assignment with mutability check,
+  local lookup by full name identity
 - `if` / `else if` / `else`, `while`, `break`, `continue`, early `return`
-- `+ - * / %`, comparisons, `and`/`or` short circuit, `& | ^ << >>`,
-  unary `-`, `not`, `as`, calls with up to 6 words of arguments
+- `+ - * / %` with unsigned carry/borrow traps, comparisons, `and`/`or`
+  short circuit, `& | ^ << >>`, unary `-`, `not`, `as`, calls (up to 6 words)
+- 64-bit integer literals (decimal, hex, binary, octal) with a range cutoff
+  and a two-word token payload; no wrap or saturation
 - checked arithmetic with `UD2` traps, static ELF64 writer with one RX
   segment, entry at `main`, exit through `syscall 60`
+- semantic diagnostics on stderr: `PROJECT_ERR NAME|WRITE|TYPE|RESULT: ...`
 
-S is built by the seed as C1 and compiles straight-line programs and simple
-branches correctly (verified: `return 42`, `return 1 + 2`, `if/else`).
+## Corpus status (boot/cases.tsv, C1 built by the seed)
+
+- 7 scalar positives pass, including `short` (short circuit, exit 19) and
+  `trap` (SIGILL at the intended `ud2` after unsigned carry).
+- 4 negatives are rejected with the expected category.
+- `echo` is not supported yet (arrays, slices, Result/match, Linux calls).
 
 ## Not implemented (blocks self-hosting)
 
-- `Result` construction/matching, `slice`, arrays and indexing on slices,
-  `match`, `import linux` beyond S's own entry prelude, casts to `u8`
-  tables, string/identifier tables beyond the fixed state array.
+- Arrays, slices and re-slicing, `Result` construction/matching, `match`,
+  array/slice codegen, multi-word call arguments, compiling the trusted
+  `linux.hova` library and the `machine` bridge.
 - S's own source therefore uses constructs S cannot compile; C1 cannot
-  produce C2/C3.
-- u64 literals above the signed-overflow threshold (e.g.
-  `18446744073709551615`) trap in the checked-multiply accumulator of the
-  lexer under the current seed.
-
-## Known seed observations (outside F07-01 scope)
-
-- A `bool`-returning call is lowered as a U64 value in the v0.5 pipeline
-  (`compiler/crates/cli/src/v05.rs`), so boolean helpers are written to
-  return `0/1` here.
-- The seed rejects some patterns combining `%`, an early `if` return and a
-  slice parameter; reduced probes are recorded with the F07-01 evidence.
+  produce C2/C3. No convergence is claimed.
 
 ## Blocked gates
 
 B2-B5 need two independent roots, an independently trusted T for DDC, a
-reviewer and observed ELF execution; none are available in this
-environment. B1 (full 962-stage replay of the Rust driver) is likewise an
-independent-reviewer obligation. No convergence or DDC claim is made.
+reviewer and observed ELF execution; none are available in this environment.
+B1 (full 962-stage replay of the Rust driver) is likewise an
+independent-reviewer obligation.
