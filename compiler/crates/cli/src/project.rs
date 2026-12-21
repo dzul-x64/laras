@@ -19,7 +19,10 @@ use std::process::{Command, ExitCode};
 use hova_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
 use hova_encode::target::resolve_target;
 use hova_ext::{require_authorized, ExtRow};
-use hova_frontend::ast::{AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, StaticDecl, StructDecl, Type, UnOp};
+use hova_frontend::ast::{
+    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, ScalarType, Stmt, StaticDecl,
+    StructDecl, Type, UnOp,
+};
 use hova_frontend::parse_source;
 use hova_link::validate_elf64_exec_multi;
 use hova_mir::lower_sir_module_to_mir;
@@ -123,6 +126,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 // Error helper (carries exit code: 3 for POLICY, 1 for all other failures).
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct ProjErr {
     rc: u8,
     msg: String,
@@ -467,9 +471,11 @@ struct FileAst {
 
 #[derive(Clone, Debug)]
 struct ModUnit {
-    id: String,            // e.g. "app", "math", "math.core"
+    id: String,               // e.g. "app", "math", "math.core"
+    canon_id: CanonicalModId, // typed canonical identity for symbols/objects/types
     files: Vec<FileAst>,
     structs: BTreeMap<String, (StructDecl, usize)>, // name -> (decl, file_idx)
+    consts: BTreeMap<String, (ConstDecl, usize)>,   // name -> (decl, file_idx)
     fns: BTreeMap<String, (FnDecl, usize)>,         // name -> (decl, file_idx)
     statics: BTreeMap<String, (StaticDecl, usize)>, // name -> (decl, file_idx)
     externs: BTreeMap<String, (hova_frontend::ast::ExternFnDecl, usize)>,
@@ -519,6 +525,7 @@ fn load_module(
 
     let mut files = Vec::new();
     let mut structs: BTreeMap<String, (StructDecl, usize)> = BTreeMap::new();
+    let mut consts: BTreeMap<String, (ConstDecl, usize)> = BTreeMap::new();
     let mut fns: BTreeMap<String, (FnDecl, usize)> = BTreeMap::new();
     let mut statics: BTreeMap<String, (StaticDecl, usize)> = BTreeMap::new();
     let mut externs: BTreeMap<String, (hova_frontend::ast::ExternFnDecl, usize)> = BTreeMap::new();
@@ -572,7 +579,15 @@ fn load_module(
                     }
                     externs.insert(ex.name.clone(), (ex.clone(), fidx));
                 }
-                Item::Const(_) => {}
+                Item::Const(c) => {
+                    if !seen_names.insert(c.name.clone()) {
+                        return Err(ProjErr::err(
+                            "DUP",
+                            format!("duplicate declaration '{}' in module '{}'", c.name, mod_id),
+                        ));
+                    }
+                    consts.insert(c.name.clone(), (c.clone(), fidx));
+                }
             }
         }
         files.push(FileAst {
@@ -584,8 +599,10 @@ fn load_module(
 
     Ok(ModUnit {
         id: mod_id.to_string(),
+        canon_id: canonical_mod_id(manifest, mod_id),
         files,
         structs,
+        consts,
         fns,
         statics,
         externs,
@@ -644,16 +661,64 @@ fn load_module_graph(
 // Mangled ELF naming
 // ---------------------------------------------------------------------------
 
-fn mangle_mod(mod_id: &str) -> String {
-    mod_id.replace('.', "_")
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalModId {
+    pkg: String,
+    segments: Vec<String>,
 }
 
-fn mangle_fn(mod_id: &str, fn_name: &str) -> String {
-    format!("__hova_m_{}__f_{}", mangle_mod(mod_id), fn_name)
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
 }
 
-fn mangle_static(mod_id: &str, name: &str) -> String {
-    format!("__hova_m_{}__s_{}", mangle_mod(mod_id), name)
+fn encode_len_hex(s: &str) -> String {
+    format!("{}x{}", s.len(), hex_lower(s.as_bytes()))
+}
+
+impl CanonicalModId {
+    fn encode(&self) -> String {
+        let mut out = format!("c{}_p{}", self.segments.len(), encode_len_hex(&self.pkg));
+        for seg in &self.segments {
+            out.push('_');
+            out.push_str(&encode_len_hex(seg));
+        }
+        out
+    }
+}
+
+fn canonical_mod_id(manifest: &Manifest, mod_id: &str) -> CanonicalModId {
+    for (dname, _) in &manifest.deps {
+        if mod_id == dname {
+            return CanonicalModId {
+                pkg: format!("dep:{}", dname),
+                segments: Vec::new(),
+            };
+        }
+        if let Some(sub) = mod_id.strip_prefix(&format!("{}.", dname)) {
+            return CanonicalModId {
+                pkg: format!("dep:{}", dname),
+                segments: sub.split('.').map(String::from).collect(),
+            };
+        }
+    }
+    CanonicalModId {
+        pkg: String::from("root"),
+        segments: mod_id.split('.').map(String::from).collect(),
+    }
+}
+
+fn mangle_fn(cid: &CanonicalModId, fn_name: &str) -> String {
+    format!("__hova_fn__{}__{}", cid.encode(), encode_len_hex(fn_name))
+}
+
+fn mangle_static(cid: &CanonicalModId, name: &str) -> String {
+    format!("__hova_st__{}__{}", cid.encode(), encode_len_hex(name))
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +729,14 @@ fn mangle_static(mod_id: &str, name: &str) -> String {
 enum PType {
     Scalar(ScalarType),
     Ptr { is_mut: bool, inner: Box<PType> },
-    Struct { mod_id: String, name: String },
+    Struct { mod_id: CanonicalModId, name: String },
+}
+
+fn find_mod_by_canon<'a>(
+    mods: &'a BTreeMap<String, ModUnit>,
+    cid: &CanonicalModId,
+) -> Option<&'a ModUnit> {
+    mods.values().find(|m| &m.canon_id == cid)
 }
 
 impl PType {
@@ -690,26 +762,27 @@ impl PType {
             PType::Scalar(ScalarType::Void) => 0,
             PType::Ptr { .. } => 8,
             PType::Struct { mod_id, name } => {
-                if let Some((sd, fidx)) = mods.get(mod_id).and_then(|m| m.structs.get(name)) {
-                    let mut off = 0usize;
-                    for (_, fty) in &sd.fields {
-                        if let Ok(pt) = resolve_type(mods, mod_id, *fidx, fty) {
-                            let sz = pt.byte_size(mods);
-                            let align = pt.byte_align(mods);
-                            if align > 1 {
-                                off = (off + align - 1) & !(align - 1);
+                if let Some(m) = find_mod_by_canon(mods, mod_id) {
+                    if let Some((sd, fidx)) = m.structs.get(name) {
+                        let mut off = 0usize;
+                        for (_, fty) in &sd.fields {
+                            if let Ok(pt) = resolve_type(mods, &m.id, *fidx, fty) {
+                                let sz = pt.byte_size(mods);
+                                let align = pt.byte_align(mods);
+                                if align > 1 {
+                                    off = (off + align - 1) & !(align - 1);
+                                }
+                                off += sz;
                             }
-                            off += sz;
                         }
+                        let align = self.byte_align(mods);
+                        if align > 1 {
+                            off = (off + align - 1) & !(align - 1);
+                        }
+                        return off;
                     }
-                    let align = self.byte_align(mods);
-                    if align > 1 {
-                        off = (off + align - 1) & !(align - 1);
-                    }
-                    off
-                } else {
-                    0
                 }
+                0
             }
         }
     }
@@ -722,16 +795,18 @@ impl PType {
             PType::Scalar(ScalarType::Void) => 1,
             PType::Ptr { .. } => 8,
             PType::Struct { mod_id, name } => {
-                if let Some((sd, fidx)) = mods.get(mod_id).and_then(|m| m.structs.get(name)) {
-                    sd.fields
-                        .iter()
-                        .filter_map(|(_, fty)| resolve_type(mods, mod_id, *fidx, fty).ok())
-                        .map(|pt| pt.byte_align(mods))
-                        .max()
-                        .unwrap_or(1)
-                } else {
-                    1
+                if let Some(m) = find_mod_by_canon(mods, mod_id) {
+                    if let Some((sd, fidx)) = m.structs.get(name) {
+                        return sd
+                            .fields
+                            .iter()
+                            .filter_map(|(_, fty)| resolve_type(mods, &m.id, *fidx, fty).ok())
+                            .map(|pt| pt.byte_align(mods))
+                            .max()
+                            .unwrap_or(1);
+                    }
                 }
+                1
             }
         }
     }
@@ -739,14 +814,15 @@ impl PType {
 
 fn struct_field_offset(
     mods: &BTreeMap<String, ModUnit>,
-    mod_id: &str,
+    mod_id: &CanonicalModId,
     name: &str,
     field: &str,
 ) -> Option<(u32, PType)> {
-    let (sd, fidx) = mods.get(mod_id)?.structs.get(name)?;
+    let m = find_mod_by_canon(mods, mod_id)?;
+    let (sd, fidx) = m.structs.get(name)?;
     let mut off = 0usize;
     for (fname, fty) in &sd.fields {
-        let pt = resolve_type(mods, mod_id, *fidx, fty).ok()?;
+        let pt = resolve_type(mods, &m.id, *fidx, fty).ok()?;
         let align = pt.byte_align(mods);
         if align > 1 {
             off = (off + align - 1) & !(align - 1);
@@ -793,14 +869,14 @@ fn resolve_type(
                     ));
                 }
                 Ok(PType::Struct {
-                    mod_id: tmod.to_string(),
+                    mod_id: target.canon_id.clone(),
                     name: tname.to_string(),
                 })
             } else {
                 let target = &mods[cur_mod];
                 if target.structs.contains_key(full) {
                     Ok(PType::Struct {
-                        mod_id: cur_mod.to_string(),
+                        mod_id: target.canon_id.clone(),
                         name: full.clone(),
                     })
                 } else {
@@ -819,49 +895,564 @@ fn resolve_type(
 // Static Initializer Evaluator (pure checked scalar subset, no calls)
 // ---------------------------------------------------------------------------
 
-fn eval_static_expr(e: &Expr, ty: ScalarType) -> Result<i128, ProjErr> {
-    match e {
-        Expr::IntLit(n) => Ok(*n as i128),
-        Expr::BoolLit(b) => Ok(if *b { 1 } else { 0 }),
-        Expr::UnOp(UnOp::Neg, inner) => {
-            let v = eval_static_expr(inner, ty)?;
-            Ok(-v)
+use hova_semantic::types::{can_widen, common_type, in_range, is_int_type};
+
+const MAX_CONST_DEPTH: usize = 64;
+const MAX_CONST_STEPS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstVal {
+    Int(ScalarType, i128),
+    Bool(bool),
+}
+
+impl ConstVal {
+    fn scalar_ty(self) -> ScalarType {
+        match self {
+            ConstVal::Int(ty, _) => ty,
+            ConstVal::Bool(_) => ScalarType::Bool,
         }
-        Expr::BinOp(op, l, r) => {
-            let a = eval_static_expr(l, ty)?;
-            let b = eval_static_expr(r, ty)?;
-            match op {
-                BinOp::Add => a.checked_add(b).ok_or_else(|| ProjErr::err("CONST", "add overflow")),
-                BinOp::Sub => a.checked_sub(b).ok_or_else(|| ProjErr::err("CONST", "sub overflow")),
-                BinOp::Mul => a.checked_mul(b).ok_or_else(|| ProjErr::err("CONST", "mul overflow")),
-                BinOp::Div => {
-                    if b == 0 {
-                        Err(ProjErr::err("CONST", "div by zero"))
-                    } else {
-                        Ok(a / b)
-                    }
+    }
+
+    fn to_le_bytes(self, target_ty: ScalarType) -> Result<Vec<u8>, ProjErr> {
+        match (self, target_ty) {
+            (ConstVal::Bool(b), ScalarType::Bool) => Ok(vec![u8::from(b)]),
+            (ConstVal::Int(_, v), ty) if is_int_type(ty) => {
+                if !in_range(ty, v) {
+                    return Err(ProjErr::err(
+                        "CONST",
+                        format!("constant value {} out of range for {:?}", v, ty),
+                    ));
                 }
-                BinOp::Rem => {
-                    if b == 0 {
-                        Err(ProjErr::err("CONST", "rem by zero"))
-                    } else {
-                        Ok(a % b)
+                let bytes = match ty {
+                    ScalarType::U8 => (v as u8).to_le_bytes().to_vec(),
+                    ScalarType::I8 => (v as i8).to_le_bytes().to_vec(),
+                    ScalarType::U16 => (v as u16).to_le_bytes().to_vec(),
+                    ScalarType::I16 => (v as i16).to_le_bytes().to_vec(),
+                    ScalarType::U32 => (v as u32).to_le_bytes().to_vec(),
+                    ScalarType::I32 => (v as i32).to_le_bytes().to_vec(),
+                    ScalarType::U64 => (v as u64).to_le_bytes().to_vec(),
+                    ScalarType::I64 => (v as i64).to_le_bytes().to_vec(),
+                    _ => {
+                        return Err(ProjErr::err("CONST", "unsupported scalar static layout"));
                     }
+                };
+                Ok(bytes)
+            }
+            _ => Err(ProjErr::err("TYPE", "constant value type does not match static type")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvalState {
+    Active,
+    Done(ConstVal),
+}
+
+fn scalar_bits(ty: ScalarType) -> Option<u32> {
+    match ty {
+        ScalarType::U8 | ScalarType::I8 => Some(8),
+        ScalarType::U16 | ScalarType::I16 => Some(16),
+        ScalarType::U32 | ScalarType::I32 => Some(32),
+        ScalarType::U64 | ScalarType::I64 => Some(64),
+        _ => None,
+    }
+}
+
+fn is_unsigned(ty: ScalarType) -> bool {
+    matches!(
+        ty,
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64
+    )
+}
+
+fn mask_for_unsigned(ty: ScalarType) -> u128 {
+    match ty {
+        ScalarType::U8 => 0xff,
+        ScalarType::U16 => 0xffff,
+        ScalarType::U32 => 0xffff_ffff,
+        ScalarType::U64 => 0xffff_ffff_ffff_ffff,
+        _ => 0,
+    }
+}
+
+struct ConstEval<'a> {
+    mods: &'a BTreeMap<String, ModUnit>,
+    states: BTreeMap<(CanonicalModId, String), EvalState>,
+    steps: usize,
+}
+
+impl<'a> ConstEval<'a> {
+    fn new(mods: &'a BTreeMap<String, ModUnit>) -> Self {
+        Self {
+            mods,
+            states: BTreeMap::new(),
+            steps: 0,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), ProjErr> {
+        self.steps += 1;
+        if self.steps > MAX_CONST_STEPS {
+            return Err(ProjErr::err(
+                "CONST",
+                "constant evaluation step limit exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_compat(&self, val: ConstVal, expected: Option<ScalarType>) -> Result<ConstVal, ProjErr> {
+        let Some(exp) = expected else {
+            return Ok(val);
+        };
+        match (val, exp) {
+            (ConstVal::Bool(b), ScalarType::Bool) => Ok(ConstVal::Bool(b)),
+            (ConstVal::Bool(_), _) => Err(ProjErr::err(
+                "TYPE",
+                format!("bool constant cannot initialize {:?}", exp),
+            )),
+            (ConstVal::Int(_, _), ScalarType::Bool) => Err(ProjErr::err(
+                "TYPE",
+                "integer constant cannot initialize bool",
+            )),
+            (ConstVal::Int(src, v), dst) if is_int_type(dst) => {
+                if src == dst {
+                    if in_range(dst, v) {
+                        Ok(ConstVal::Int(dst, v))
+                    } else {
+                        Err(ProjErr::err(
+                            "CONST",
+                            format!("value {} out of range for {:?}", v, dst),
+                        ))
+                    }
+                } else if can_widen(src, dst) && in_range(dst, v) {
+                    Ok(ConstVal::Int(dst, v))
+                } else {
+                    Err(ProjErr::err(
+                        "TYPE",
+                        format!("incompatible constant type {:?} for expected {:?}", src, dst),
+                    ))
                 }
-                BinOp::BitAnd => Ok(a & b),
-                BinOp::BitOr => Ok(a | b),
-                BinOp::BitXor => Ok(a ^ b),
-                _ => Err(ProjErr::err("CONST", "unsupported operator in static initializer")),
+            }
+            _ => Err(ProjErr::err(
+                "TYPE",
+                format!("unsupported constant target type {:?}", exp),
+            )),
+        }
+    }
+
+    fn eval_const_decl(
+        &mut self,
+        mod_id: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<ConstVal, ProjErr> {
+        if depth > MAX_CONST_DEPTH {
+            return Err(ProjErr::err(
+                "CONST",
+                "constant evaluation depth limit exceeded",
+            ));
+        }
+        let m = self
+            .mods
+            .get(mod_id)
+            .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", mod_id)))?;
+        let (decl, fidx) = m
+            .consts
+            .get(name)
+            .ok_or_else(|| ProjErr::err("CONST", format!("undefined constant '{}'", name)))?;
+        let key = (m.canon_id.clone(), name.to_string());
+        match self.states.get(&key).copied() {
+            Some(EvalState::Done(v)) => return Ok(v),
+            Some(EvalState::Active) => {
+                return Err(ProjErr::err(
+                    "CONST",
+                    format!("cyclic constant '{}.{}'", mod_id, name),
+                ));
+            }
+            None => {}
+        }
+        let expected = match &decl.ty {
+            Some(t) => Some(t.as_scalar().ok_or_else(|| {
+                ProjErr::err("TYPE", format!("non-scalar constant '{}' unsupported", name))
+            })?),
+            None => None,
+        };
+        if expected == Some(ScalarType::Void) {
+            return Err(ProjErr::err(
+                "TYPE",
+                format!("constant '{}' cannot have type void", name),
+            ));
+        }
+        self.states.insert(key.clone(), EvalState::Active);
+        let res = self.eval_const_expr(mod_id, *fidx, &decl.val, expected, depth + 1);
+        match res {
+            Ok(v) => {
+                let checked = match self.check_compat(v, expected) {
+                    Ok(cv) => cv,
+                    Err(e) => {
+                        self.states.remove(&key);
+                        return Err(e);
+                    }
+                };
+                self.states.insert(key, EvalState::Done(checked));
+                Ok(checked)
+            }
+            Err(e) => {
+                self.states.remove(&key);
+                Err(e)
             }
         }
-        Expr::Call(_, _) => Err(ProjErr::err(
-            "CONST",
-            "function calls are forbidden in static initializers",
-        )),
-        _ => Err(ProjErr::err(
-            "CONST",
-            "unsupported expression in static initializer",
-        )),
+    }
+
+    fn eval_const_expr(
+        &mut self,
+        mod_id: &str,
+        file_idx: usize,
+        e: &Expr,
+        expected: Option<ScalarType>,
+        depth: usize,
+    ) -> Result<ConstVal, ProjErr> {
+        self.tick()?;
+        if depth > MAX_CONST_DEPTH {
+            return Err(ProjErr::err(
+                "CONST",
+                "constant evaluation depth limit exceeded",
+            ));
+        }
+        match e {
+            Expr::IntLit(n) => {
+                if expected == Some(ScalarType::Bool) {
+                    return Err(ProjErr::err(
+                        "TYPE",
+                        "integer literal cannot initialize bool constant",
+                    ));
+                }
+                if *n > i128::MAX as u128 {
+                    return Err(ProjErr::err("CONST", "integer literal exceeds i128 range"));
+                }
+                let ty = expected.unwrap_or(ScalarType::U64);
+                let v = *n as i128;
+                if !in_range(ty, v) {
+                    return Err(ProjErr::err(
+                        "CONST",
+                        format!("integer literal {} out of range for {:?}", v, ty),
+                    ));
+                }
+                Ok(ConstVal::Int(ty, v))
+            }
+            Expr::BoolLit(b) => {
+                if let Some(exp) = expected {
+                    if exp != ScalarType::Bool {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            format!("bool literal cannot initialize {:?}", exp),
+                        ));
+                    }
+                }
+                Ok(ConstVal::Bool(*b))
+            }
+            Expr::Var(name) => {
+                let m = self
+                    .mods
+                    .get(mod_id)
+                    .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", mod_id)))?;
+                if m.consts.contains_key(name) {
+                    let val = self.eval_const_decl(mod_id, name, depth + 1)?;
+                    return self.check_compat(val, expected);
+                }
+                if m.statics.contains_key(name) {
+                    return Err(ProjErr::err(
+                        "CONST",
+                        format!("cannot reference static '{}' in constant initializer", name),
+                    ));
+                }
+                Err(ProjErr::err(
+                    "CONST",
+                    format!("undefined constant '{}'", name),
+                ))
+            }
+            Expr::UnOp(UnOp::Neg, inner) => {
+                if expected == Some(ScalarType::Bool) {
+                    return Err(ProjErr::err("TYPE", "cannot negate bool constant"));
+                }
+                let val = if let Expr::IntLit(n) = inner.as_ref() {
+                    if *n > i128::MAX as u128 {
+                        return Err(ProjErr::err("CONST", "integer literal exceeds i128 range"));
+                    }
+                    let ty = expected.unwrap_or(ScalarType::I64);
+                    let neg = -(*n as i128);
+                    if !in_range(ty, neg) {
+                        return Err(ProjErr::err(
+                            "CONST",
+                            format!("negated literal {} out of range for {:?}", neg, ty),
+                        ));
+                    }
+                    ConstVal::Int(ty, neg)
+                } else {
+                    let iv = self.eval_const_expr(mod_id, file_idx, inner, expected, depth + 1)?;
+                    let ConstVal::Int(ty, v) = iv else {
+                        return Err(ProjErr::err("TYPE", "cannot negate bool constant"));
+                    };
+                    let neg = v
+                        .checked_neg()
+                        .ok_or_else(|| ProjErr::err("CONST", "unary negation overflow"))?;
+                    if !in_range(ty, neg) {
+                        return Err(ProjErr::err(
+                            "CONST",
+                            format!("checked negation overflow for {:?}", ty),
+                        ));
+                    }
+                    ConstVal::Int(ty, neg)
+                };
+                self.check_compat(val, expected)
+            }
+            Expr::UnOp(UnOp::LogNot, inner) => {
+                if let Some(exp) = expected {
+                    if exp != ScalarType::Bool {
+                        return Err(ProjErr::err("TYPE", "logical not produces bool"));
+                    }
+                }
+                let iv = self.eval_const_expr(
+                    mod_id,
+                    file_idx,
+                    inner,
+                    Some(ScalarType::Bool),
+                    depth + 1,
+                )?;
+                let ConstVal::Bool(b) = iv else {
+                    return Err(ProjErr::err("TYPE", "logical not expects bool operand"));
+                };
+                Ok(ConstVal::Bool(!b))
+            }
+            Expr::UnOp(UnOp::BitNot, inner) => {
+                if expected == Some(ScalarType::Bool) {
+                    return Err(ProjErr::err("TYPE", "bitwise not expects integer"));
+                }
+                let iv = self.eval_const_expr(mod_id, file_idx, inner, expected, depth + 1)?;
+                let ConstVal::Int(ty, v) = iv else {
+                    return Err(ProjErr::err("TYPE", "bitwise not expects integer operand"));
+                };
+                let res = if is_unsigned(ty) {
+                    ((!(v as u128)) & mask_for_unsigned(ty)) as i128
+                } else {
+                    !v
+                };
+                if !in_range(ty, res) {
+                    return Err(ProjErr::err("CONST", "bitwise not out of range"));
+                }
+                Ok(ConstVal::Int(ty, res))
+            }
+            Expr::BinOp(op, l, r) => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    if expected == Some(ScalarType::Bool) {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            "arithmetic expression cannot initialize bool",
+                        ));
+                    }
+                    let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
+                    let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
+                    let (ConstVal::Int(lt, a), ConstVal::Int(rt, b)) = (lv, rv) else {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            "arithmetic constant expects integer operands",
+                        ));
+                    };
+                    let ty = expected
+                        .or_else(|| common_type(lt, rt))
+                        .ok_or_else(|| ProjErr::err("TYPE", "incompatible arithmetic operand types"))?;
+                    let res = match op {
+                        BinOp::Add => a.checked_add(b),
+                        BinOp::Sub => a.checked_sub(b),
+                        BinOp::Mul => a.checked_mul(b),
+                        BinOp::Div => {
+                            if b == 0 {
+                                return Err(ProjErr::err("CONST", "div by zero"));
+                            }
+                            a.checked_div(b)
+                        }
+                        BinOp::Rem => {
+                            if b == 0 {
+                                return Err(ProjErr::err("CONST", "rem by zero"));
+                            }
+                            a.checked_rem(b)
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| ProjErr::err("CONST", "checked arithmetic overflow"))?;
+                    if !in_range(ty, res) {
+                        return Err(ProjErr::err(
+                            "CONST",
+                            format!("checked overflow in constant expression for {:?}", ty),
+                        ));
+                    }
+                    Ok(ConstVal::Int(ty, res))
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    if expected == Some(ScalarType::Bool) {
+                        return Err(ProjErr::err("TYPE", "bitwise expression expects integer"));
+                    }
+                    let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
+                    let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
+                    let (ConstVal::Int(lt, a), ConstVal::Int(rt, b)) = (lv, rv) else {
+                        return Err(ProjErr::err("TYPE", "bitwise constant expects integer operands"));
+                    };
+                    let ty = expected
+                        .or_else(|| common_type(lt, rt))
+                        .ok_or_else(|| ProjErr::err("TYPE", "incompatible bitwise operand types"))?;
+                    let res = match op {
+                        BinOp::BitAnd => a & b,
+                        BinOp::BitOr => a | b,
+                        BinOp::BitXor => a ^ b,
+                        _ => unreachable!(),
+                    };
+                    if !in_range(ty, res) {
+                        return Err(ProjErr::err("CONST", "bitwise result out of range"));
+                    }
+                    Ok(ConstVal::Int(ty, res))
+                }
+                BinOp::Shl | BinOp::Shr => {
+                    if expected == Some(ScalarType::Bool) {
+                        return Err(ProjErr::err("TYPE", "shift expression expects integer"));
+                    }
+                    let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
+                    let rv = self.eval_const_expr(mod_id, file_idx, r, None, depth + 1)?;
+                    let (ConstVal::Int(ty, a), ConstVal::Int(_, b)) = (lv, rv) else {
+                        return Err(ProjErr::err("TYPE", "shift constant expects integer operands"));
+                    };
+                    let bits = scalar_bits(ty)
+                        .ok_or_else(|| ProjErr::err("TYPE", "invalid shift target type"))?;
+                    if b < 0 || b >= bits as i128 {
+                        return Err(ProjErr::err("CONST", "shift amount out of range"));
+                    }
+                    let shift = b as u32;
+                    let res = match op {
+                        BinOp::Shl => {
+                            let shifted = if is_unsigned(ty) {
+                                ((a as u128) << shift) as i128
+                            } else {
+                                a.checked_shl(shift).ok_or_else(|| {
+                                    ProjErr::err("CONST", "shift overflow")
+                                })?
+                            };
+                            shifted
+                        }
+                        BinOp::Shr => {
+                            if is_unsigned(ty) {
+                                ((a as u128) >> shift) as i128
+                            } else {
+                                a >> shift
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !in_range(ty, res) {
+                        return Err(ProjErr::err(
+                            "CONST",
+                            format!("checked shift overflow for {:?}", ty),
+                        ));
+                    }
+                    Ok(ConstVal::Int(ty, res))
+                }
+                BinOp::And | BinOp::Or => {
+                    if let Some(exp) = expected {
+                        if exp != ScalarType::Bool {
+                            return Err(ProjErr::err("TYPE", "logical op produces bool"));
+                        }
+                    }
+                    let lv = self.eval_const_expr(
+                        mod_id,
+                        file_idx,
+                        l,
+                        Some(ScalarType::Bool),
+                        depth + 1,
+                    )?;
+                    let rv = self.eval_const_expr(
+                        mod_id,
+                        file_idx,
+                        r,
+                        Some(ScalarType::Bool),
+                        depth + 1,
+                    )?;
+                    let (ConstVal::Bool(a), ConstVal::Bool(b)) = (lv, rv) else {
+                        return Err(ProjErr::err("TYPE", "logical op expects bool operands"));
+                    };
+                    Ok(ConstVal::Bool(if matches!(op, BinOp::And) {
+                        a && b
+                    } else {
+                        a || b
+                    }))
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if let Some(exp) = expected {
+                        if exp != ScalarType::Bool {
+                            return Err(ProjErr::err("TYPE", "comparison produces bool"));
+                        }
+                    }
+                    let lv = self.eval_const_expr(mod_id, file_idx, l, None, depth + 1)?;
+                    let rv = self.eval_const_expr(mod_id, file_idx, r, None, depth + 1)?;
+                    let b = match (lv, rv) {
+                        (ConstVal::Bool(a), ConstVal::Bool(b))
+                            if matches!(op, BinOp::Eq | BinOp::Ne) =>
+                        {
+                            if matches!(op, BinOp::Eq) { a == b } else { a != b }
+                        }
+                        (ConstVal::Int(lt, a), ConstVal::Int(rt, b)) => {
+                            if common_type(lt, rt).is_none() {
+                                return Err(ProjErr::err(
+                                    "TYPE",
+                                    "incompatible comparison operand types",
+                                ));
+                            }
+                            match op {
+                                BinOp::Eq => a == b,
+                                BinOp::Ne => a != b,
+                                BinOp::Lt => a < b,
+                                BinOp::Le => a <= b,
+                                BinOp::Gt => a > b,
+                                BinOp::Ge => a >= b,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ProjErr::err(
+                                "TYPE",
+                                "incompatible comparison operand types",
+                            ));
+                        }
+                    };
+                    Ok(ConstVal::Bool(b))
+                }
+            },
+            Expr::Cast(inner, dst) => {
+                let iv = self.eval_const_expr(mod_id, file_idx, inner, None, depth + 1)?;
+                let out = match (iv, *dst) {
+                    (ConstVal::Int(_, v), ty) if is_int_type(ty) => {
+                        if !in_range(ty, v) {
+                            return Err(ProjErr::err(
+                                "CONST",
+                                format!("cast value {} out of range for {:?}", v, ty),
+                            ));
+                        }
+                        ConstVal::Int(ty, v)
+                    }
+                    (ConstVal::Bool(b), ScalarType::Bool) => ConstVal::Bool(b),
+                    _ => return Err(ProjErr::err("TYPE", "invalid cast in constant initializer")),
+                };
+                self.check_compat(out, expected)
+            }
+            Expr::Call(_, _) => Err(ProjErr::err(
+                "CONST",
+                "function calls are forbidden in static initializers",
+            )),
+            _ => Err(ProjErr::err(
+                "CONST",
+                "unsupported expression in static initializer",
+            )),
+        }
     }
 }
 
@@ -877,18 +1468,103 @@ struct FnSigInfo {
     elf_sym: String,
 }
 
+#[derive(Clone, Debug)]
+struct LocalInfo {
+    ty: PType,
+    is_mut: bool,
+    init: bool,
+    /// `Some((root_local_name, is_mut_loan))` when this local holds a pointer
+    /// borrowed from a local variable of the current function.
+    loan_origin: Option<(String, bool)>,
+}
+
+struct ExprCheck {
+    ty: PType,
+    loan_origin: Option<(String, bool)>,
+}
+
+impl ExprCheck {
+    fn plain(ty: PType) -> Self {
+        Self {
+            ty,
+            loan_origin: None,
+        }
+    }
+    fn loan(ty: PType, root: String, is_mut: bool) -> Self {
+        Self {
+            ty,
+            loan_origin: Some((root, is_mut)),
+        }
+    }
+}
+
+fn int_lit_value(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::IntLit(n) if *n <= i128::MAX as u128 => Some(*n as i128),
+        Expr::UnOp(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::IntLit(n) if *n <= i128::MAX as u128 => Some(-(*n as i128)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn types_compatible(got: &PType, expected: &PType, expr: Option<&Expr>) -> bool {
+    if got == expected {
+        return true;
+    }
+    match (got, expected) {
+        (PType::Scalar(ScalarType::Bool), PType::Scalar(dst)) if *dst != ScalarType::Bool => false,
+        (PType::Scalar(src), PType::Scalar(ScalarType::Bool)) if *src != ScalarType::Bool => false,
+        (PType::Scalar(src), PType::Scalar(dst)) => {
+            if can_widen(*src, *dst) {
+                return true;
+            }
+            if is_int_type(*dst) {
+                if let Some(e) = expr {
+                    if let Some(v) = int_lit_value(e) {
+                        return in_range(*dst, v);
+                    }
+                }
+            }
+            false
+        }
+        (
+            PType::Ptr {
+                is_mut: true,
+                inner: a,
+            },
+            PType::Ptr {
+                is_mut: false,
+                inner: b,
+            },
+        ) => a == b,
+        _ => false,
+    }
+}
+
+struct ProjectChecked {
+    const_vals: BTreeMap<(CanonicalModId, String), ConstVal>,
+    static_vals: BTreeMap<(CanonicalModId, String), ConstVal>,
+    entry_sym: String,
+    is_raw_entry: bool,
+}
+
 fn check_project_semantics(
     manifest: &Manifest,
     mods: &BTreeMap<String, ModUnit>,
     order: &[String],
-) -> Result<(BTreeMap<String, i128>, String, bool), ProjErr> {
+) -> Result<ProjectChecked, ProjErr> {
     let mut export_syms: BTreeMap<String, String> = BTreeMap::new();
-    let mut static_vals: BTreeMap<String, i128> = BTreeMap::new();
+    let mut const_vals: BTreeMap<(CanonicalModId, String), ConstVal> = BTreeMap::new();
+    let mut static_vals: BTreeMap<(CanonicalModId, String), ConstVal> = BTreeMap::new();
+    let mut const_eval = ConstEval::new(mods);
 
-    // 1. Validate exports, extern ABIs, and static initializers across all reachable modules.
+    // 1. Validate exports, extern ABIs, ALL const declarations (including unused),
+    //    and all static initializers across all reachable modules.
     for mod_id in order {
         let m = &mods[mod_id];
-        for (ex_name, (ex, _)) in &m.externs {
+        for (ex_name, (ex, fidx)) in &m.externs {
             if ex.abi != "sysv64" {
                 return Err(ProjErr::err(
                     "ABI",
@@ -901,7 +1577,7 @@ fn check_project_semantics(
                     format!("extern fn '{}' has {} params (max 6)", ex_name, ex.params.len()),
                 ));
             }
-            let rty = resolve_type(mods, mod_id, 0, &ex.ret_ty)?;
+            let rty = resolve_type(mods, mod_id, *fidx, &ex.ret_ty)?;
             if !matches!(rty, PType::Scalar(ScalarType::Void)) && !rty.is_one_word_abi() {
                 return Err(ProjErr::err(
                     "ABI",
@@ -909,7 +1585,7 @@ fn check_project_semantics(
                 ));
             }
             for p in &ex.params {
-                let pty = resolve_type(mods, mod_id, 0, &p.ty)?;
+                let pty = resolve_type(mods, mod_id, *fidx, &p.ty)?;
                 if !pty.is_one_word_abi() {
                     return Err(ProjErr::err(
                         "ABI",
@@ -934,12 +1610,18 @@ fn check_project_semantics(
                 }
             }
         }
-        for (st_name, (st, _)) in &m.statics {
+        for cname in m.consts.keys() {
+            let val = const_eval.eval_const_decl(mod_id, cname, 0)?;
+            const_vals.insert((m.canon_id.clone(), cname.clone()), val);
+        }
+        for (st_name, (st, fidx)) in &m.statics {
             let st_ty = st.ty.as_scalar().ok_or_else(|| {
                 ProjErr::err("CONST", format!("non-scalar static '{}' unsupported", st_name))
             })?;
-            let val = eval_static_expr(&st.init, st_ty)?;
-            static_vals.insert(format!("{}.{}", mod_id, st_name), val);
+            let val = const_eval.eval_const_expr(mod_id, *fidx, &st.init, Some(st_ty), 0)?;
+            // Verify materialization fits exact target scalar layout before lowering.
+            let _ = val.to_le_bytes(st_ty)?;
+            static_vals.insert((m.canon_id.clone(), st_name.clone()), val);
         }
     }
 
@@ -994,7 +1676,7 @@ fn check_project_semantics(
                 ),
             ));
         }
-        (mangle_fn(emod, efn), false)
+        (mangle_fn(&m.canon_id, efn), false)
     };
 
     // 3. Build function signature index and check every body in every reachable module.
@@ -1015,7 +1697,7 @@ fn check_project_semantics(
             } else if let Some(ref ex_sym) = fd.export_sym {
                 ex_sym.clone()
             } else {
-                mangle_fn(mod_id, fname)
+                mangle_fn(&m.canon_id, fname)
             };
             sigs.insert(
                 (mod_id.clone(), fname.clone()),
@@ -1050,50 +1732,95 @@ fn check_project_semantics(
     for mod_id in order {
         let m = &mods[mod_id];
         for (fname, (fd, fidx)) in &m.fns {
-            let mut locals: BTreeMap<String, (PType, bool)> = BTreeMap::new();
+            let mut locals: BTreeMap<String, LocalInfo> = BTreeMap::new();
             for p in &fd.params {
                 let pty = resolve_type(mods, mod_id, *fidx, &p.ty)?;
-                locals.insert(p.name.clone(), (pty, false));
+                locals.insert(
+                    p.name.clone(),
+                    LocalInfo {
+                        ty: pty,
+                        is_mut: false,
+                        init: true,
+                        loan_origin: None,
+                    },
+                );
             }
             let ret_ty = sigs[&(mod_id.clone(), fname.clone())].ret.clone();
-            check_block(mods, &sigs, mod_id, *fidx, &fd.body, &mut locals, &ret_ty, false, fd.is_raw)?;
+            let definitely_returns = check_block(
+                mods,
+                &sigs,
+                &const_vals,
+                mod_id,
+                *fidx,
+                &fd.body,
+                &mut locals,
+                &ret_ty,
+                false,
+                fd.is_raw,
+                false,
+            )?;
+            if ret_ty != PType::Scalar(ScalarType::Void) && !fd.is_raw && !definitely_returns {
+                return Err(ProjErr::err(
+                    "RETURN",
+                    format!("missing return in function '{}.{}'", mod_id, fname),
+                ));
+            }
         }
     }
 
-    Ok((static_vals, entry_sym, is_raw_entry))
+    Ok(ProjectChecked {
+        const_vals,
+        static_vals,
+        entry_sym,
+        is_raw_entry,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_expr_ty(
     mods: &BTreeMap<String, ModUnit>,
     sigs: &BTreeMap<(String, String), FnSigInfo>,
+    const_vals: &BTreeMap<(CanonicalModId, String), ConstVal>,
     cur_mod: &str,
     file_idx: usize,
     e: &Expr,
-    locals: &BTreeMap<String, (PType, bool)>,
+    locals: &BTreeMap<String, LocalInfo>,
     in_unsafe: bool,
     is_raw: bool,
-) -> Result<PType, ProjErr> {
+) -> Result<ExprCheck, ProjErr> {
     match e {
-        Expr::IntLit(_) => Ok(PType::Scalar(ScalarType::U64)),
-        Expr::BoolLit(_) => Ok(PType::Scalar(ScalarType::Bool)),
+        Expr::IntLit(_) => Ok(ExprCheck::plain(PType::Scalar(ScalarType::U64))),
+        Expr::BoolLit(_) => Ok(ExprCheck::plain(PType::Scalar(ScalarType::Bool))),
         Expr::Var(name) => {
-            if let Some((ty, _)) = locals.get(name) {
-                return Ok(ty.clone());
+            if let Some(info) = locals.get(name) {
+                if !info.init {
+                    return Err(ProjErr::err(
+                        "UNINIT",
+                        format!("use of uninitialized local '{}'", name),
+                    ));
+                }
+                return Ok(ExprCheck {
+                    ty: info.ty.clone(),
+                    loan_origin: info.loan_origin.clone(),
+                });
             }
-            if let Some((st, _)) = mods[cur_mod].statics.get(name) {
+            let m = &mods[cur_mod];
+            if let Some(cv) = const_vals.get(&(m.canon_id.clone(), name.clone())) {
+                return Ok(ExprCheck::plain(PType::Scalar(cv.scalar_ty())));
+            }
+            if let Some((st, _)) = m.statics.get(name) {
                 if st.is_mut && !in_unsafe {
                     return Err(ProjErr::err(
                         "UNSAFE",
                         format!("reading static mut '{}' requires unsafe", name),
                     ));
                 }
-                return resolve_type(mods, cur_mod, file_idx, &st.ty);
+                return Ok(ExprCheck::plain(resolve_type(mods, cur_mod, file_idx, &st.ty)?));
             }
             Err(ProjErr::err("NAME", format!("unknown identifier '{}'", name)))
         }
         Expr::StructLit { name, fields } => {
-            let (tmod, tname) = if let Some((tm, tn)) = name.rsplit_once('.') {
+            let (target_mod, tname) = if let Some((tm, tn)) = name.rsplit_once('.') {
                 if !mods[cur_mod].files[file_idx].imports.contains(tm) {
                     return Err(ProjErr::err("IMPORT", format!("module '{}' not imported", tm)));
                 }
@@ -1107,50 +1834,154 @@ fn check_expr_ty(
                 if !sd.is_pub {
                     return Err(ProjErr::err("VISIBILITY", format!("struct '{}' is private", name)));
                 }
-                (tm, tn)
+                (target, tn)
             } else {
                 if !mods[cur_mod].structs.contains_key(name) {
                     return Err(ProjErr::err("NAME", format!("unknown struct '{}'", name)));
                 }
-                (cur_mod, name.as_str())
+                (&mods[cur_mod], name.as_str())
             };
-            for (_, fval) in fields {
-                check_expr_ty(mods, sigs, cur_mod, file_idx, fval, locals, in_unsafe, is_raw)?;
+            let (sd, sfidx) = &target_mod.structs[tname];
+            let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+            for (fname, fval) in fields {
+                if !seen_fields.insert(fname.clone()) {
+                    return Err(ProjErr::err(
+                        "TYPE",
+                        format!("duplicate field '{}' in struct literal '{}'", fname, name),
+                    ));
+                }
+                let (_, fty_ast) = sd
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .ok_or_else(|| ProjErr::err("NAME", format!("unknown field '{}'", fname)))?;
+                let expected_fty = resolve_type(mods, &target_mod.id, *sfidx, fty_ast)?;
+                let fc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, fval, locals, in_unsafe, is_raw)?;
+                if !types_compatible(&fc.ty, &expected_fty, Some(fval)) {
+                    return Err(ProjErr::err(
+                        "TYPE",
+                        format!(
+                            "struct field '{}.{}' type mismatch: got {:?}, expected {:?}",
+                            name, fname, fc.ty, expected_fty
+                        ),
+                    ));
+                }
             }
-            Ok(PType::Struct {
-                mod_id: tmod.to_string(),
+            if seen_fields.len() != sd.fields.len() {
+                return Err(ProjErr::err(
+                    "TYPE",
+                    format!("missing field(s) in struct literal '{}'", name),
+                ));
+            }
+            Ok(ExprCheck::plain(PType::Struct {
+                mod_id: target_mod.canon_id.clone(),
                 name: tname.to_string(),
-            })
+            }))
         }
         Expr::Field(base, fname) => {
-            let bty = check_expr_ty(mods, sigs, cur_mod, file_idx, base, locals, in_unsafe, is_raw)?;
-            match bty {
+            let bc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, base, locals, in_unsafe, is_raw)?;
+            match bc.ty {
                 PType::Struct { mod_id, name } => struct_field_offset(mods, &mod_id, &name, fname)
-                    .map(|(_, fty)| fty)
+                    .map(|(_, fty)| ExprCheck::plain(fty))
                     .ok_or_else(|| ProjErr::err("NAME", format!("unknown field '{}'", fname))),
                 _ => Err(ProjErr::err("TYPE", "field access on non-struct")),
             }
         }
         Expr::UnOp(UnOp::Neg, inner) => {
-            check_expr_ty(mods, sigs, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)
+            if let Expr::IntLit(n) = inner.as_ref() {
+                if *n > i128::MAX as u128 {
+                    return Err(ProjErr::err("CONST", "integer literal exceeds i128 range"));
+                }
+                return Ok(ExprCheck::plain(PType::Scalar(ScalarType::I64)));
+            }
+            let ic = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)?;
+            match ic.ty {
+                PType::Scalar(s) if is_int_type(s) => Ok(ExprCheck::plain(ic.ty)),
+                _ => Err(ProjErr::err("TYPE", "unary negation requires integer operand")),
+            }
         }
         Expr::UnOp(UnOp::BitNot, inner) => {
-            check_expr_ty(mods, sigs, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)
+            let ic = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)?;
+            match ic.ty {
+                PType::Scalar(s) if is_int_type(s) => Ok(ExprCheck::plain(ic.ty)),
+                _ => Err(ProjErr::err("TYPE", "bitwise not requires integer operand")),
+            }
         }
-        Expr::UnOp(UnOp::LogNot, _) => Ok(PType::Scalar(ScalarType::Bool)),
+        Expr::UnOp(UnOp::LogNot, inner) => {
+            let ic = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)?;
+            if ic.ty != PType::Scalar(ScalarType::Bool) {
+                return Err(ProjErr::err("TYPE", "logical not requires bool operand"));
+            }
+            Ok(ExprCheck::plain(PType::Scalar(ScalarType::Bool)))
+        }
         Expr::BinOp(op, l, r) => {
-            let lt = check_expr_ty(mods, sigs, cur_mod, file_idx, l, locals, in_unsafe, is_raw)?;
-            let _rt = check_expr_ty(mods, sigs, cur_mod, file_idx, r, locals, in_unsafe, is_raw)?;
+            let lc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, l, locals, in_unsafe, is_raw)?;
+            let rc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, r, locals, in_unsafe, is_raw)?;
             match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
-                    Ok(PType::Scalar(ScalarType::Bool))
+                BinOp::And | BinOp::Or => {
+                    if lc.ty != PType::Scalar(ScalarType::Bool)
+                        || rc.ty != PType::Scalar(ScalarType::Bool)
+                    {
+                        return Err(ProjErr::err("TYPE", "logical operator requires bool operands"));
+                    }
+                    Ok(ExprCheck::plain(PType::Scalar(ScalarType::Bool)))
                 }
-                _ => Ok(lt),
+                BinOp::Eq | BinOp::Ne => {
+                    let ok = (lc.ty == PType::Scalar(ScalarType::Bool)
+                        && rc.ty == PType::Scalar(ScalarType::Bool))
+                        || types_compatible(&rc.ty, &lc.ty, Some(r))
+                        || types_compatible(&lc.ty, &rc.ty, Some(l));
+                    if !ok {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            format!("incompatible comparison operands: {:?} and {:?}", lc.ty, rc.ty),
+                        ));
+                    }
+                    Ok(ExprCheck::plain(PType::Scalar(ScalarType::Bool)))
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let (PType::Scalar(ls), PType::Scalar(rs)) = (&lc.ty, &rc.ty) else {
+                        return Err(ProjErr::err("TYPE", "ordering comparison requires integers"));
+                    };
+                    if !is_int_type(*ls) || !is_int_type(*rs) {
+                        return Err(ProjErr::err("TYPE", "ordering comparison requires integers"));
+                    }
+                    if !types_compatible(&rc.ty, &lc.ty, Some(r))
+                        && !types_compatible(&lc.ty, &rc.ty, Some(l))
+                        && common_type(*ls, *rs).is_none()
+                    {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            format!("incompatible ordering operands: {:?} and {:?}", ls, rs),
+                        ));
+                    }
+                    Ok(ExprCheck::plain(PType::Scalar(ScalarType::Bool)))
+                }
+                _ => {
+                    let (PType::Scalar(ls), PType::Scalar(rs)) = (&lc.ty, &rc.ty) else {
+                        return Err(ProjErr::err("TYPE", "arithmetic/bitwise operator requires integers"));
+                    };
+                    if !is_int_type(*ls) || !is_int_type(*rs) {
+                        return Err(ProjErr::err("TYPE", "arithmetic/bitwise operator requires integers"));
+                    }
+                    if types_compatible(&rc.ty, &lc.ty, Some(r)) {
+                        Ok(ExprCheck::plain(lc.ty))
+                    } else if types_compatible(&lc.ty, &rc.ty, Some(l)) {
+                        Ok(ExprCheck::plain(rc.ty))
+                    } else if let Some(ct) = common_type(*ls, *rs) {
+                        Ok(ExprCheck::plain(PType::Scalar(ct)))
+                    } else {
+                        Err(ProjErr::err(
+                            "TYPE",
+                            format!("incompatible binary operand types: {:?} and {:?}", ls, rs),
+                        ))
+                    }
+                }
             }
         }
         Expr::Cast(inner, dst) => {
-            let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)?;
-            Ok(PType::Scalar(*dst))
+            let _ = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, inner, locals, in_unsafe, is_raw)?;
+            Ok(ExprCheck::plain(PType::Scalar(*dst)))
         }
         Expr::Call(segs, args) => {
             if segs.len() == 1 {
@@ -1160,13 +1991,23 @@ fn check_expr_ty(
                         return Err(ProjErr::err("TYPE", "address_of expects 1 argument"));
                     }
                     if let Expr::Var(v) = &args[0] {
-                        let (ty, is_mut) = locals
+                        let info = locals
                             .get(v)
                             .ok_or_else(|| ProjErr::err("NAME", format!("unknown var '{}'", v)))?;
-                        return Ok(PType::Ptr {
-                            is_mut: *is_mut,
-                            inner: Box::new(ty.clone()),
-                        });
+                        if !info.init {
+                            return Err(ProjErr::err(
+                                "UNINIT",
+                                format!("cannot take address of uninitialized local '{}'", v),
+                            ));
+                        }
+                        return Ok(ExprCheck::loan(
+                            PType::Ptr {
+                                is_mut: info.is_mut,
+                                inner: Box::new(info.ty.clone()),
+                            },
+                            v.clone(),
+                            info.is_mut,
+                        ));
                     }
                     return Err(ProjErr::err("TYPE", "address_of expects a local place"));
                 }
@@ -1174,9 +2015,9 @@ fn check_expr_ty(
                     if args.len() != 1 {
                         return Err(ProjErr::err("TYPE", "load expects 1 argument"));
                     }
-                    let pt = check_expr_ty(mods, sigs, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
-                    return match pt {
-                        PType::Ptr { inner, .. } => Ok(*inner),
+                    let pc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
+                    return match pc.ty {
+                        PType::Ptr { inner, .. } => Ok(ExprCheck::plain(*inner)),
                         _ => Err(ProjErr::err("TYPE", "load expects a pointer")),
                     };
                 }
@@ -1184,11 +2025,34 @@ fn check_expr_ty(
                     if args.len() != 2 {
                         return Err(ProjErr::err("TYPE", "store expects 2 arguments"));
                     }
-                    let pt = check_expr_ty(mods, sigs, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
-                    let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, &args[1], locals, in_unsafe, is_raw)?;
-                    return match pt {
-                        PType::Ptr { is_mut: true, .. } => Ok(PType::Scalar(ScalarType::Void)),
-                        _ => Err(ProjErr::err("WRITE", "store expects a mutable pointer")),
+                    let pc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
+                    let vc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, &args[1], locals, in_unsafe, is_raw)?;
+                    return match pc.ty {
+                        PType::Ptr {
+                            is_mut: true,
+                            inner,
+                        } => {
+                            if !types_compatible(&vc.ty, &inner, Some(&args[1])) {
+                                return Err(ProjErr::err(
+                                    "TYPE",
+                                    format!(
+                                        "store value type mismatch: got {:?}, expected {:?}",
+                                        vc.ty, inner
+                                    ),
+                                ));
+                            }
+                            if vc.loan_origin.is_some() && pc.loan_origin.is_none() {
+                                return Err(ProjErr::err(
+                                    "BORROW",
+                                    "escaping local loan via store through non-local pointer",
+                                ));
+                            }
+                            Ok(ExprCheck::plain(PType::Scalar(ScalarType::Void)))
+                        }
+                        PType::Ptr { is_mut: false, .. } => {
+                            Err(ProjErr::err("WRITE", "store expects a mutable pointer"))
+                        }
+                        _ => Err(ProjErr::err("TYPE", "store expects a pointer")),
                     };
                 }
                 if name == "raw_exit" {
@@ -1198,14 +2062,18 @@ fn check_expr_ty(
                     if args.len() != 1 {
                         return Err(ProjErr::err("TYPE", "raw_exit expects 1 argument"));
                     }
-                    let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
-                    return Ok(PType::Scalar(ScalarType::Void));
+                    let cc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, &args[0], locals, in_unsafe, is_raw)?;
+                    match cc.ty {
+                        PType::Scalar(s) if is_int_type(s) => {}
+                        _ => return Err(ProjErr::err("TYPE", "raw_exit expects an integer code")),
+                    }
+                    return Ok(ExprCheck::plain(PType::Scalar(ScalarType::Void)));
                 }
                 let sig = sigs
                     .get(&(cur_mod.to_string(), name.clone()))
                     .ok_or_else(|| ProjErr::err("NAME", format!("unknown function '{}'", name)))?;
-                check_call_args(mods, sigs, cur_mod, file_idx, name, sig, args, locals, in_unsafe, is_raw)?;
-                Ok(sig.ret.clone())
+                check_call_args(mods, sigs, const_vals, cur_mod, file_idx, name, sig, args, locals, in_unsafe, is_raw)?;
+                Ok(ExprCheck::plain(sig.ret.clone()))
             } else {
                 let target_mod = segs[..segs.len() - 1].join(".");
                 let fn_name = &segs[segs.len() - 1];
@@ -1224,8 +2092,8 @@ fn check_expr_ty(
                         format!("function '{}.{}' is private", target_mod, fn_name),
                     ));
                 }
-                check_call_args(mods, sigs, cur_mod, file_idx, fn_name, sig, args, locals, in_unsafe, is_raw)?;
-                Ok(sig.ret.clone())
+                check_call_args(mods, sigs, const_vals, cur_mod, file_idx, fn_name, sig, args, locals, in_unsafe, is_raw)?;
+                Ok(ExprCheck::plain(sig.ret.clone()))
             }
         }
         _ => Err(ProjErr::err("TYPE", "unsupported expression in v0.4 project mode")),
@@ -1236,12 +2104,13 @@ fn check_expr_ty(
 fn check_call_args(
     mods: &BTreeMap<String, ModUnit>,
     sigs: &BTreeMap<(String, String), FnSigInfo>,
+    const_vals: &BTreeMap<(CanonicalModId, String), ConstVal>,
     cur_mod: &str,
     file_idx: usize,
     name: &str,
     sig: &FnSigInfo,
     args: &[Expr],
-    locals: &BTreeMap<String, (PType, bool)>,
+    locals: &BTreeMap<String, LocalInfo>,
     in_unsafe: bool,
     is_raw: bool,
 ) -> Result<(), ProjErr> {
@@ -1251,22 +2120,37 @@ fn check_call_args(
             format!("call '{}' expected {} args, got {}", name, sig.params.len(), args.len()),
         ));
     }
+    let mut active_loans: Vec<(String, bool)> = Vec::new();
     for (i, (arg, param_ty)) in args.iter().zip(sig.params.iter()).enumerate() {
-        let arg_ty = check_expr_ty(mods, sigs, cur_mod, file_idx, arg, locals, in_unsafe, is_raw)?;
-        let ok = match (&arg_ty, param_ty) {
-            (PType::Scalar(ScalarType::U64), PType::Scalar(ScalarType::I64))
-                if matches!(arg, Expr::IntLit(_) | Expr::UnOp(UnOp::Neg, _)) =>
-            {
-                true
-            }
-            (PType::Scalar(ScalarType::Bool), PType::Scalar(ScalarType::U64 | ScalarType::I64)) => false,
-            (a, b) => a == b,
-        };
-        if !ok {
+        let ac = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, arg, locals, in_unsafe, is_raw)?;
+        if !types_compatible(&ac.ty, param_ty, Some(arg)) {
             return Err(ProjErr::err(
                 "TYPE",
-                format!("call '{}' arg {} type mismatch: got {:?}, expected {:?}", name, i, arg_ty, param_ty),
+                format!(
+                    "call '{}' arg {} type mismatch: got {:?}, expected {:?}",
+                    name, i, ac.ty, param_ty
+                ),
             ));
+        }
+        if let Some((root, is_mut_origin)) = ac.loan_origin {
+            let eff_mut = is_mut_origin && matches!(param_ty, PType::Ptr { is_mut: true, .. });
+            active_loans.push((root, eff_mut));
+        }
+    }
+    // Check simultaneous call-argument loans remain conflict-free for the duration of the call.
+    for i in 0..active_loans.len() {
+        for j in (i + 1)..active_loans.len() {
+            let (ref r1, m1) = active_loans[i];
+            let (ref r2, m2) = active_loans[j];
+            if r1 == r2 && (m1 || m2) {
+                return Err(ProjErr::err(
+                    "BORROW",
+                    format!(
+                        "simultaneous conflicting loans of '{}' in call '{}'",
+                        r1, name
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -1276,37 +2160,75 @@ fn check_call_args(
 fn check_block(
     mods: &BTreeMap<String, ModUnit>,
     sigs: &BTreeMap<(String, String), FnSigInfo>,
+    const_vals: &BTreeMap<(CanonicalModId, String), ConstVal>,
     cur_mod: &str,
     file_idx: usize,
     stmts: &[Stmt],
-    locals: &mut BTreeMap<String, (PType, bool)>,
+    locals: &mut BTreeMap<String, LocalInfo>,
     ret_ty: &PType,
     in_unsafe: bool,
     is_raw: bool,
-) -> Result<(), ProjErr> {
+    in_loop: bool,
+) -> Result<bool, ProjErr> {
+    let mut definitely_returns = false;
     for st in stmts {
         match st {
             Stmt::Decl { is_mut, name, ty, init } => {
-                let final_ty = match (ty, init) {
+                let (final_ty, loan_origin) = match (ty, init) {
                     (Some(t), Some(e)) => {
                         let pt = resolve_type(mods, cur_mod, file_idx, t)?;
-                        let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?;
-                        pt
+                        let ec = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?;
+                        if !types_compatible(&ec.ty, &pt, Some(e)) {
+                            return Err(ProjErr::err(
+                                "TYPE",
+                                format!(
+                                    "initializer type mismatch for '{}': got {:?}, expected {:?}",
+                                    name, ec.ty, pt
+                                ),
+                            ));
+                        }
+                        (pt, ec.loan_origin)
                     }
                     (None, Some(e)) => {
-                        check_expr_ty(mods, sigs, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?
+                        let ec = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?;
+                        (ec.ty, ec.loan_origin)
                     }
-                    (Some(t), None) => resolve_type(mods, cur_mod, file_idx, t)?,
+                    (Some(t), None) => (resolve_type(mods, cur_mod, file_idx, t)?, None),
                     (None, None) => return Err(ProjErr::err("TYPE", "declaration needs type or init")),
                 };
-                locals.insert(name.clone(), (final_ty, *is_mut));
+                locals.insert(
+                    name.clone(),
+                    LocalInfo {
+                        ty: final_ty,
+                        is_mut: *is_mut,
+                        init: init.is_some(),
+                        loan_origin,
+                    },
+                );
             }
-            Stmt::Assign { name, val, .. } => {
-                let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, val, locals, in_unsafe, is_raw)?;
-                if let Some((_, is_mut)) = locals.get(name) {
-                    if !*is_mut {
+            Stmt::Assign { name, op, val } => {
+                let vc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, val, locals, in_unsafe, is_raw)?;
+                if let Some(info) = locals.get_mut(name) {
+                    if !info.is_mut {
                         return Err(ProjErr::err("WRITE", format!("cannot assign immutable local '{}'", name)));
                     }
+                    if *op != AssignOp::Assign && !info.init {
+                        return Err(ProjErr::err(
+                            "UNINIT",
+                            format!("compound assignment to uninitialized local '{}'", name),
+                        ));
+                    }
+                    if !types_compatible(&vc.ty, &info.ty, Some(val)) {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            format!(
+                                "assignment type mismatch for '{}': got {:?}, expected {:?}",
+                                name, vc.ty, info.ty
+                            ),
+                        ));
+                    }
+                    info.init = true;
+                    info.loan_origin = vc.loan_origin;
                 } else if let Some((st_decl, _)) = mods[cur_mod].statics.get(name) {
                     if !st_decl.is_mut {
                         return Err(ProjErr::err("WRITE", format!("cannot assign immutable static '{}'", name)));
@@ -1314,28 +2236,105 @@ fn check_block(
                     if !in_unsafe {
                         return Err(ProjErr::err("UNSAFE", format!("writing static mut '{}' requires unsafe", name)));
                     }
+                    let st_ty = resolve_type(mods, cur_mod, file_idx, &st_decl.ty)?;
+                    if !types_compatible(&vc.ty, &st_ty, Some(val)) {
+                        return Err(ProjErr::err(
+                            "TYPE",
+                            format!(
+                                "static assignment type mismatch for '{}': got {:?}, expected {:?}",
+                                name, vc.ty, st_ty
+                            ),
+                        ));
+                    }
+                    if vc.loan_origin.is_some() {
+                        return Err(ProjErr::err(
+                            "BORROW",
+                            format!("escaping local loan into static '{}'", name),
+                        ));
+                    }
                 } else {
                     return Err(ProjErr::err("NAME", format!("unknown variable '{}'", name)));
                 }
             }
             Stmt::Unsafe(body) => {
-                check_block(mods, sigs, cur_mod, file_idx, body, locals, ret_ty, true, is_raw)?;
+                let r = check_block(mods, sigs, const_vals, cur_mod, file_idx, body, locals, ret_ty, true, is_raw, in_loop)?;
+                if r {
+                    definitely_returns = true;
+                }
             }
             Stmt::If { branches, else_body } => {
+                let mut all_return = else_body.is_some();
+                let mut init_intersect: Option<BTreeSet<String>> = None;
                 for (cond, body) in branches {
-                    let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, cond, locals, in_unsafe, is_raw)?;
+                    let cc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, cond, locals, in_unsafe, is_raw)?;
+                    if cc.ty != PType::Scalar(ScalarType::Bool) {
+                        return Err(ProjErr::err("TYPE", "if condition must be bool"));
+                    }
                     let mut sub = locals.clone();
-                    check_block(mods, sigs, cur_mod, file_idx, body, &mut sub, ret_ty, in_unsafe, is_raw)?;
+                    let br_ret = check_block(mods, sigs, const_vals, cur_mod, file_idx, body, &mut sub, ret_ty, in_unsafe, is_raw, in_loop)?;
+                    all_return &= br_ret;
+                    if !br_ret {
+                        let inited: BTreeSet<String> = sub
+                            .iter()
+                            .filter(|(k, v)| v.init && locals.contains_key(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        init_intersect = Some(match init_intersect {
+                            None => inited,
+                            Some(prev) => prev.intersection(&inited).cloned().collect(),
+                        });
+                    }
                 }
                 if let Some(eb) = else_body {
                     let mut sub = locals.clone();
-                    check_block(mods, sigs, cur_mod, file_idx, eb, &mut sub, ret_ty, in_unsafe, is_raw)?;
+                    let eb_ret = check_block(mods, sigs, const_vals, cur_mod, file_idx, eb, &mut sub, ret_ty, in_unsafe, is_raw, in_loop)?;
+                    all_return &= eb_ret;
+                    if !eb_ret {
+                        let inited: BTreeSet<String> = sub
+                            .iter()
+                            .filter(|(k, v)| v.init && locals.contains_key(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        init_intersect = Some(match init_intersect {
+                            None => inited,
+                            Some(prev) => prev.intersection(&inited).cloned().collect(),
+                        });
+                    }
+                    if let Some(common_init) = init_intersect {
+                        for k in common_init {
+                            if let Some(info) = locals.get_mut(&k) {
+                                info.init = true;
+                            }
+                        }
+                    }
+                }
+                if all_return {
+                    definitely_returns = true;
+                }
+            }
+            Stmt::While { cond, body } => {
+                let cc = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, cond, locals, in_unsafe, is_raw)?;
+                if cc.ty != PType::Scalar(ScalarType::Bool) {
+                    return Err(ProjErr::err("TYPE", "while condition must be bool"));
+                }
+                let mut sub = locals.clone();
+                let _ = check_block(mods, sigs, const_vals, cur_mod, file_idx, body, &mut sub, ret_ty, in_unsafe, is_raw, true)?;
+            }
+            Stmt::Break => {
+                if !in_loop {
+                    return Err(ProjErr::err("TYPE", "break outside loop"));
+                }
+            }
+            Stmt::Continue => {
+                if !in_loop {
+                    return Err(ProjErr::err("TYPE", "continue outside loop"));
                 }
             }
             Stmt::Call { callee, args } => {
                 let _ = check_expr_ty(
                     mods,
                     sigs,
+                    const_vals,
                     cur_mod,
                     file_idx,
                     &Expr::Call(callee.clone(), args.clone()),
@@ -1343,15 +2342,44 @@ fn check_block(
                     in_unsafe,
                     is_raw,
                 )?;
+                if callee.len() == 1 && callee[0] == "raw_exit" {
+                    definitely_returns = true;
+                }
             }
             Stmt::Return(Some(e)) => {
-                let _ = check_expr_ty(mods, sigs, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?;
+                if *ret_ty == PType::Scalar(ScalarType::Void) {
+                    return Err(ProjErr::err("TYPE", "void function cannot return a value"));
+                }
+                let ec = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, e, locals, in_unsafe, is_raw)?;
+                if !types_compatible(&ec.ty, ret_ty, Some(e)) {
+                    return Err(ProjErr::err(
+                        "TYPE",
+                        format!("return type mismatch: got {:?}, expected {:?}", ec.ty, ret_ty),
+                    ));
+                }
+                if ec.loan_origin.is_some() {
+                    return Err(ProjErr::err(
+                        "BORROW",
+                        "cannot return pointer to local variable",
+                    ));
+                }
+                definitely_returns = true;
             }
-            Stmt::Return(None) => {}
-            _ => {}
+            Stmt::Return(None) => {
+                if *ret_ty != PType::Scalar(ScalarType::Void) {
+                    return Err(ProjErr::err("TYPE", "non-void function must return a value"));
+                }
+                definitely_returns = true;
+            }
+            _ => {
+                return Err(ProjErr::err(
+                    "TYPE",
+                    "unsupported statement in v0.4 project mode",
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(definitely_returns)
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,13 +2393,74 @@ enum VarLoc {
     PtrParam(usize, PType),
 }
 
+fn collect_addr_taken_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Call(segs, args) => {
+            if segs.len() == 1 && segs[0] == "address_of" {
+                if let Some(Expr::Var(v)) = args.first() {
+                    out.insert(v.clone());
+                }
+            }
+            for a in args {
+                collect_addr_taken_expr(a, out);
+            }
+        }
+        Expr::UnOp(_, inner) | Expr::Cast(inner, _) | Expr::Field(inner, _) => {
+            collect_addr_taken_expr(inner, out);
+        }
+        Expr::BinOp(_, l, r) => {
+            collect_addr_taken_expr(l, out);
+            collect_addr_taken_expr(r, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_addr_taken_expr(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_addr_taken_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Decl { init: Some(e), .. } => collect_addr_taken_expr(e, out),
+            Stmt::Assign { val, .. } => collect_addr_taken_expr(val, out),
+            Stmt::Unsafe(b) => collect_addr_taken_stmts(b, out),
+            Stmt::If { branches, else_body } => {
+                for (c, b) in branches {
+                    collect_addr_taken_expr(c, out);
+                    collect_addr_taken_stmts(b, out);
+                }
+                if let Some(eb) = else_body {
+                    collect_addr_taken_stmts(eb, out);
+                }
+            }
+            Stmt::While { cond, body } => {
+                collect_addr_taken_expr(cond, out);
+                collect_addr_taken_stmts(body, out);
+            }
+            Stmt::Call { args, .. } => {
+                for a in args {
+                    collect_addr_taken_expr(a, out);
+                }
+            }
+            Stmt::Return(Some(e)) => collect_addr_taken_expr(e, out),
+            _ => {}
+        }
+    }
+}
+
 struct ModLower<'a> {
     mods: &'a BTreeMap<String, ModUnit>,
+    const_vals: &'a BTreeMap<(CanonicalModId, String), ConstVal>,
     cur_mod: &'a str,
     file_idx: usize,
     is_raw_entry: bool,
     raw_entry_mod: &'a str,
     raw_entry_fn: &'a str,
+    addr_taken: BTreeSet<String>,
+    loop_stack: Vec<(usize, usize)>, // (head_bb, exit_bb)
     next_slot: usize,
     slot_types: Vec<(usize, ScalarType)>,
     next_bb: usize,
@@ -1385,21 +2474,27 @@ struct ModLower<'a> {
 }
 
 impl<'a> ModLower<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mods: &'a BTreeMap<String, ModUnit>,
+        const_vals: &'a BTreeMap<(CanonicalModId, String), ConstVal>,
         cur_mod: &'a str,
         file_idx: usize,
         is_raw_entry: bool,
         raw_entry_mod: &'a str,
         raw_entry_fn: &'a str,
+        addr_taken: BTreeSet<String>,
     ) -> Self {
         Self {
             mods,
+            const_vals,
             cur_mod,
             file_idx,
             is_raw_entry,
             raw_entry_mod,
             raw_entry_fn,
+            addr_taken,
+            loop_stack: Vec::new(),
             next_slot: 0,
             slot_types: Vec::new(),
             next_bb: 1,
@@ -1454,33 +2549,37 @@ impl<'a> ModLower<'a> {
         self.sealed = false;
     }
 
-    fn resolve_callee_sym(&self, segs: &[String]) -> String {
+    fn resolve_callee_sym(&self, segs: &[String]) -> Result<String, ProjErr> {
         if segs.len() == 1 {
             let name = &segs[0];
             if self.mods[self.cur_mod].externs.contains_key(name) {
-                return name.clone();
+                return Ok(name.clone());
             }
             if let Some((fd, _)) = self.mods[self.cur_mod].fns.get(name) {
                 if self.is_raw_entry && self.cur_mod == self.raw_entry_mod && name == self.raw_entry_fn {
-                    return String::from("_start");
+                    return Ok(String::from("_start"));
                 }
                 if let Some(ref sym) = fd.export_sym {
-                    return sym.clone();
+                    return Ok(sym.clone());
                 }
-                return mangle_fn(self.cur_mod, name);
+                return Ok(mangle_fn(&self.mods[self.cur_mod].canon_id, name));
             }
-            name.clone()
+            Err(ProjErr::err("NAME", format!("unknown callee '{}'", name)))
         } else {
             let tmod = segs[..segs.len() - 1].join(".");
             let fname = &segs[segs.len() - 1];
-            if let Some(tm) = self.mods.get(&tmod) {
-                if let Some((fd, _)) = tm.fns.get(fname) {
-                    if let Some(ref sym) = fd.export_sym {
-                        return sym.clone();
-                    }
-                }
+            let tm = self
+                .mods
+                .get(&tmod)
+                .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", tmod)))?;
+            let (fd, _) = tm
+                .fns
+                .get(fname)
+                .ok_or_else(|| ProjErr::err("NAME", format!("unknown function '{}.{}'", tmod, fname)))?;
+            if let Some(ref sym) = fd.export_sym {
+                return Ok(sym.clone());
             }
-            mangle_fn(&tmod, fname)
+            Ok(mangle_fn(&tm.canon_id, fname))
         }
     }
 
@@ -1531,15 +2630,46 @@ impl<'a> ModLower<'a> {
                     }
                     Some(VarLoc::PtrParam(s, ty)) => Ok((Some(s), ty)),
                     None => {
-                        let st = &self.mods[self.cur_mod].statics[name].0;
+                        let m = self
+                            .mods
+                            .get(self.cur_mod)
+                            .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", self.cur_mod)))?;
+                        if let Some(cv) = self.const_vals.get(&(m.canon_id.clone(), name.clone())) {
+                            match *cv {
+                                ConstVal::Int(ty, v) => {
+                                    let d = self.fresh_slot_ty(ty);
+                                    self.emit(SirInstr::ConstInt {
+                                        dst: d,
+                                        ty,
+                                        val: v,
+                                        orig: 0,
+                                    });
+                                    return Ok((Some(d), PType::Scalar(ty)));
+                                }
+                                ConstVal::Bool(b) => {
+                                    let d = self.fresh_slot_ty(ScalarType::Bool);
+                                    self.emit(SirInstr::ConstBool {
+                                        dst: d,
+                                        val: b,
+                                        orig: 0,
+                                    });
+                                    return Ok((Some(d), PType::Scalar(ScalarType::Bool)));
+                                }
+                            }
+                        }
+                        let st = &m
+                            .statics
+                            .get(name)
+                            .ok_or_else(|| ProjErr::err("NAME", format!("unknown identifier '{}'", name)))?
+                            .0;
                         let sc = st.ty.as_scalar().unwrap_or(ScalarType::U64);
                         let addr = self.fresh_slot();
                         self.emit(SirInstr::AddrOfGlobal {
                             dst: addr,
-                            sym: mangle_static(self.cur_mod, name),
+                            sym: mangle_static(&m.canon_id, name),
                             orig: 0,
                         });
-                        let d = self.fresh_slot();
+                        let d = self.fresh_slot_ty(sc);
                         self.emit(SirInstr::LoadMem {
                             dst: d,
                             addr,
@@ -1552,13 +2682,22 @@ impl<'a> ModLower<'a> {
                 }
             }
             Expr::StructLit { name, fields } => {
-                let (tmod, tname) = if let Some((tm, tn)) = name.rsplit_once('.') {
-                    (tm.to_string(), tn.to_string())
+                let target_mod = if let Some((tm, _)) = name.rsplit_once('.') {
+                    self.mods
+                        .get(tm)
+                        .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", tm)))?
                 } else {
-                    (self.cur_mod.to_string(), name.clone())
+                    self.mods
+                        .get(self.cur_mod)
+                        .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", self.cur_mod)))?
+                };
+                let tname = if let Some((_, tn)) = name.rsplit_once('.') {
+                    tn.to_string()
+                } else {
+                    name.clone()
                 };
                 let sty = PType::Struct {
-                    mod_id: tmod.clone(),
+                    mod_id: target_mod.canon_id.clone(),
                     name: tname.clone(),
                 };
                 let sz = sty.byte_size(self.mods).max(1) as u32;
@@ -1572,7 +2711,7 @@ impl<'a> ModLower<'a> {
                 });
                 for (fname, fexpr) in fields {
                     let (fslot, _) = self.lower_expr(fexpr)?;
-                    let (off, fty) = struct_field_offset(self.mods, &tmod, &tname, fname)
+                    let (off, fty) = struct_field_offset(self.mods, &target_mod.canon_id, &tname, fname)
                         .ok_or_else(|| ProjErr::err("NAME", format!("unknown field '{}'", fname)))?;
                     if let (Some(v), Some(sc)) = (fslot, fty.as_scalar()) {
                         self.emit(SirInstr::StoreMem {
@@ -1608,7 +2747,7 @@ impl<'a> ModLower<'a> {
             }
             Expr::UnOp(UnOp::Neg, inner) => {
                 if let Expr::IntLit(n) = inner.as_ref() {
-                    let d = self.fresh_slot();
+                    let d = self.fresh_slot_ty(ScalarType::I64);
                     self.emit(SirInstr::ConstInt {
                         dst: d,
                         ty: ScalarType::I64,
@@ -1618,7 +2757,7 @@ impl<'a> ModLower<'a> {
                     return Ok((Some(d), PType::Scalar(ScalarType::I64)));
                 }
                 let (v, ty) = self.lower_expr(inner)?;
-                let s = v.unwrap();
+                let s = v.ok_or_else(|| ProjErr::err("TYPE", "neg operand produced void"))?;
                 let sc = ty.as_scalar().unwrap_or(ScalarType::I64);
                 let z = self.fresh_slot_ty(sc);
                 self.emit(SirInstr::ConstInt {
@@ -1646,6 +2785,30 @@ impl<'a> ModLower<'a> {
                     orig: 0,
                 });
                 self.switch_bb(ok_bb);
+                Ok((Some(d), ty))
+            }
+            Expr::UnOp(UnOp::LogNot, inner) => {
+                let (v, _) = self.lower_expr(inner)?;
+                let s = v.ok_or_else(|| ProjErr::err("TYPE", "logical not operand produced void"))?;
+                let d = self.fresh_slot_ty(ScalarType::Bool);
+                self.emit(SirInstr::LogNot {
+                    dst: d,
+                    src: s,
+                    orig: 0,
+                });
+                Ok((Some(d), PType::Scalar(ScalarType::Bool)))
+            }
+            Expr::UnOp(UnOp::BitNot, inner) => {
+                let (v, ty) = self.lower_expr(inner)?;
+                let s = v.ok_or_else(|| ProjErr::err("TYPE", "bitwise not operand produced void"))?;
+                let sc = ty.as_scalar().unwrap_or(ScalarType::U64);
+                let d = self.fresh_slot_ty(sc);
+                self.emit(SirInstr::BitNot {
+                    dst: d,
+                    src: s,
+                    ty: sc,
+                    orig: 0,
+                });
                 Ok((Some(d), ty))
             }
             Expr::BinOp(op, l, r) => {
@@ -1737,10 +2900,10 @@ impl<'a> ModLower<'a> {
                         _ => PType::Scalar(ScalarType::U64),
                     };
                     let sc = inner_ty.as_scalar().unwrap_or(ScalarType::U64);
-                    let d = self.fresh_slot();
+                    let d = self.fresh_slot_ty(sc);
                     self.emit(SirInstr::LoadMem {
                         dst: d,
-                        addr: p.unwrap(),
+                        addr: p.ok_or_else(|| ProjErr::err("TYPE", "load address produced void"))?,
                         offset: 0,
                         ty: sc,
                         orig: 0,
@@ -1755,9 +2918,9 @@ impl<'a> ModLower<'a> {
                         _ => ScalarType::U64,
                     };
                     self.emit(SirInstr::StoreMem {
-                        addr: p.unwrap(),
+                        addr: p.ok_or_else(|| ProjErr::err("TYPE", "store address produced void"))?,
                         offset: 0,
-                        src: v.unwrap(),
+                        src: v.ok_or_else(|| ProjErr::err("TYPE", "store value produced void"))?,
                         ty: sc,
                         orig: 0,
                     });
@@ -1766,23 +2929,23 @@ impl<'a> ModLower<'a> {
                 if segs.len() == 1 && segs[0] == "raw_exit" {
                     let (c, _) = self.lower_expr(&args[0])?;
                     self.seal(SirTerm::RawExit {
-                        code: c.unwrap(),
+                        code: c.ok_or_else(|| ProjErr::err("TYPE", "raw_exit code produced void"))?,
                         orig: 0,
                     });
                     return Ok((None, PType::Scalar(ScalarType::Void)));
                 }
 
-                let callee_sym = self.resolve_callee_sym(segs);
+                let callee_sym = self.resolve_callee_sym(segs)?;
                 let ret_ty = self.lookup_call_ret(segs);
                 let mut arg_slots = Vec::new();
                 for a in args {
                     let (av, _) = self.lower_expr(a)?;
-                    arg_slots.push(av.unwrap());
+                    arg_slots.push(av.ok_or_else(|| ProjErr::err("TYPE", "call arg produced void"))?);
                 }
                 let dst = if matches!(ret_ty, PType::Scalar(ScalarType::Void)) {
                     None
                 } else {
-                    Some(self.fresh_slot())
+                    Some(self.fresh_slot_ty(ret_ty.as_scalar().unwrap_or(ScalarType::U64)))
                 };
                 self.emit(SirInstr::Call {
                     dst,
@@ -1838,7 +3001,7 @@ impl<'a> ModLower<'a> {
                         if let Some(s) = val_opt {
                             self.locals.insert(name.clone(), VarLoc::PtrParam(s, final_ty));
                         }
-                    } else if *is_mut {
+                    } else if *is_mut || self.addr_taken.contains(name) {
                         let sc = final_ty.as_scalar().unwrap_or(ScalarType::U64);
                         let sz = final_ty.byte_size(self.mods).max(8) as u32;
                         let oid = self.fresh_obj(sz, 8);
@@ -1890,12 +3053,20 @@ impl<'a> ModLower<'a> {
                             VarLoc::PtrParam(_, _) => {}
                         }
                     } else {
-                        let st = &self.mods[self.cur_mod].statics[name].0;
+                        let m = self
+                            .mods
+                            .get(self.cur_mod)
+                            .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", self.cur_mod)))?;
+                        let st = &m
+                            .statics
+                            .get(name)
+                            .ok_or_else(|| ProjErr::err("NAME", format!("unknown variable '{}'", name)))?
+                            .0;
                         let sc = st.ty.as_scalar().unwrap_or(ScalarType::U64);
                         let addr = self.fresh_slot();
                         self.emit(SirInstr::AddrOfGlobal {
                             dst: addr,
-                            sym: mangle_static(self.cur_mod, name),
+                            sym: mangle_static(&m.canon_id, name),
                             orig: 0,
                         });
                         let new_val = apply_assign_op(self, *op, addr, sc, rslot);
@@ -1944,6 +3115,57 @@ impl<'a> ModLower<'a> {
                     }
                     self.switch_bb(join_bb);
                 }
+                Stmt::While { cond, body } => {
+                    let head_bb = self.fresh_bb();
+                    let body_bb = self.fresh_bb();
+                    let exit_bb = self.fresh_bb();
+                    if !self.sealed {
+                        self.seal(SirTerm::Goto {
+                            target: head_bb,
+                            orig: 0,
+                        });
+                    }
+                    self.switch_bb(head_bb);
+                    let (cv, _) = self.lower_expr(cond)?;
+                    let cslot = cv.ok_or_else(|| ProjErr::err("TYPE", "while condition produced void"))?;
+                    self.seal(SirTerm::Branch {
+                        cond: cslot,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                        orig: 0,
+                    });
+                    self.switch_bb(body_bb);
+                    self.loop_stack.push((head_bb, exit_bb));
+                    self.lower_stmts(body)?;
+                    self.loop_stack.pop();
+                    if !self.sealed {
+                        self.seal(SirTerm::Goto {
+                            target: head_bb,
+                            orig: 0,
+                        });
+                    }
+                    self.switch_bb(exit_bb);
+                }
+                Stmt::Break => {
+                    let &(_, exit_bb) = self
+                        .loop_stack
+                        .last()
+                        .ok_or_else(|| ProjErr::err("TYPE", "break outside loop"))?;
+                    self.seal(SirTerm::Goto {
+                        target: exit_bb,
+                        orig: 0,
+                    });
+                }
+                Stmt::Continue => {
+                    let &(head_bb, _) = self
+                        .loop_stack
+                        .last()
+                        .ok_or_else(|| ProjErr::err("TYPE", "continue outside loop"))?;
+                    self.seal(SirTerm::Goto {
+                        target: head_bb,
+                        orig: 0,
+                    });
+                }
                 Stmt::Call { callee, args } => {
                     let _ = self.lower_expr(&Expr::Call(callee.clone(), args.clone()))?;
                 }
@@ -1954,7 +3176,12 @@ impl<'a> ModLower<'a> {
                 Stmt::Return(None) => {
                     self.seal(SirTerm::Ret { val: None, orig: 0 });
                 }
-                _ => {}
+                _ => {
+                    return Err(ProjErr::err(
+                        "TYPE",
+                        "unsupported statement in project lowering",
+                    ));
+                }
             }
         }
         Ok(())
@@ -2025,7 +3252,8 @@ fn apply_assign_op(
 fn lower_module_to_sir(
     mods: &BTreeMap<String, ModUnit>,
     mod_id: &str,
-    static_vals: &BTreeMap<String, i128>,
+    const_vals: &BTreeMap<(CanonicalModId, String), ConstVal>,
+    static_vals: &BTreeMap<(CanonicalModId, String), ConstVal>,
     is_raw_entry: bool,
     raw_entry_mod: &str,
     raw_entry_fn: &str,
@@ -2035,7 +3263,18 @@ fn lower_module_to_sir(
     let mut fn_metas = Vec::new();
 
     for (fname, (fd, fidx)) in &m.fns {
-        let mut ctx = ModLower::new(mods, mod_id, *fidx, is_raw_entry, raw_entry_mod, raw_entry_fn);
+        let mut addr_taken = BTreeSet::new();
+        collect_addr_taken_stmts(&fd.body, &mut addr_taken);
+        let mut ctx = ModLower::new(
+            mods,
+            const_vals,
+            mod_id,
+            *fidx,
+            is_raw_entry,
+            raw_entry_mod,
+            raw_entry_fn,
+            addr_taken,
+        );
         let mut params = Vec::new();
         for p in &fd.params {
             let pty = resolve_type(mods, mod_id, *fidx, &p.ty)?;
@@ -2067,7 +3306,7 @@ fn lower_module_to_sir(
         } else if let Some(ref sym) = fd.export_sym {
             sym.clone()
         } else {
-            mangle_fn(mod_id, fname)
+            mangle_fn(&m.canon_id, fname)
         };
         // In kind=lib, only `export "sym"` functions are exported globally;
         // ordinary `pub fn` remain STB_LOCAL unless called cross-module.
@@ -2090,11 +3329,21 @@ fn lower_module_to_sir(
 
     let mut statics = Vec::new();
     for (st_name, (st, _)) in &m.statics {
-        let key = format!("{}.{}", mod_id, st_name);
-        let val = static_vals.get(&key).copied().unwrap_or(0);
-        let bytes = (val as u64).to_le_bytes().to_vec();
+        let st_ty = st.ty.as_scalar().ok_or_else(|| {
+            ProjErr::err("CONST", format!("non-scalar static '{}' unsupported", st_name))
+        })?;
+        let val = static_vals
+            .get(&(m.canon_id.clone(), st_name.clone()))
+            .copied()
+            .ok_or_else(|| {
+                ProjErr::err(
+                    "CONST",
+                    format!("missing evaluated initializer for static '{}.{}'", mod_id, st_name),
+                )
+            })?;
+        let bytes = val.to_le_bytes(st_ty)?;
         statics.push(StaticDataSpec {
-            elf_sym: mangle_static(mod_id, st_name),
+            elf_sym: mangle_static(&m.canon_id, st_name),
             is_mut: st.is_mut,
             global: st.is_pub,
             bytes,
@@ -2224,8 +3473,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     let (mods, order) = load_module_graph(&snapshot, &manifest, &entry_mod)?;
 
     // 4. Cross-module semantic check.
-    let (static_vals, entry_sym, is_raw_entry) =
-        check_project_semantics(&manifest, &mods, &order)?;
+    let checked = check_project_semantics(&manifest, &mods, &order)?;
 
     if !do_build {
         return Ok(());
@@ -2240,14 +3488,17 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         .map_err(|e| ProjErr::err("IO", format!("cannot create stage dir: {}", e)))?;
 
     let mut ld_inputs: Vec<PathBuf> = Vec::new();
+    let mut seen_obj_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_global_syms: BTreeSet<String> = BTreeSet::new();
     let cfg = AllocConfig::default();
 
     for mod_id in &order {
         let (sir, mut fn_metas, statics) = lower_module_to_sir(
             &mods,
             mod_id,
-            &static_vals,
-            is_raw_entry,
+            &checked.const_vals,
+            &checked.static_vals,
+            checked.is_raw_entry,
             &raw_entry_mod,
             &raw_entry_fn,
         )?;
@@ -2286,7 +3537,32 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         validate_elf64_rel_full(&obj_bytes)
             .map_err(|e| ProjErr::err("ELF_REL", format!("{:?}", e)))?;
 
-        let obj_path = stage.join(format!("{}.o", mangle_mod(mod_id)));
+        for meta in &fn_metas {
+            if meta.global && !seen_global_syms.insert(meta.elf_sym.clone()) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(ProjErr::err(
+                    "SYMBOL",
+                    format!("duplicate global symbol '{}' across modules", meta.elf_sym),
+                ));
+            }
+        }
+        for st in &statics {
+            if st.global && !seen_global_syms.insert(st.elf_sym.clone()) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(ProjErr::err(
+                    "SYMBOL",
+                    format!("duplicate global static symbol '{}' across modules", st.elf_sym),
+                ));
+            }
+        }
+        let obj_path = stage.join(format!("mod__{}.o", mods[mod_id].canon_id.encode()));
+        if !seen_obj_paths.insert(obj_path.clone()) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(ProjErr::err(
+                "IO",
+                format!("object path collision for '{}'", obj_path.display()),
+            ));
+        }
         fs::write(&obj_path, &obj_bytes)
             .map_err(|e| ProjErr::err("IO", format!("write {}: {}", obj_path.display(), e)))?;
         ld_inputs.push(obj_path);
@@ -2326,25 +3602,32 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     }
 
     // Executable: emit `_start.o` for normal entry, write declared native `.o` from snapshot.
-    if !is_raw_entry {
-        let stub_spec = emit_project_start_stub_obj(&entry_sym);
+    if !checked.is_raw_entry {
+        let stub_spec = emit_project_start_stub_obj(&checked.entry_sym);
         let stub_bytes = emit_elf64_rel_full(&stub_spec);
         validate_elf64_rel_full(&stub_bytes)
             .map_err(|e| ProjErr::err("ELF_REL", format!("start stub: {:?}", e)))?;
-        let stub_path = stage.join("_start.o");
+        let stub_path = stage.join("stub___start.o");
+        if !seen_obj_paths.insert(stub_path.clone()) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(ProjErr::err("IO", "start stub object path collision"));
+        }
         fs::write(&stub_path, &stub_bytes)
-            .map_err(|e| ProjErr::err("IO", format!("write _start.o: {}", e)))?;
+            .map_err(|e| ProjErr::err("IO", format!("write stub___start.o: {}", e)))?;
         ld_inputs.insert(0, stub_path);
     }
     for nat in &manifest.native {
         let bytes = snapshot
             .get(nat)
             .ok_or_else(|| ProjErr::err("LOCK", format!("native object '{}' missing from snapshot", nat)))?;
-        let nat_path = stage.join(
-            Path::new(nat)
-                .file_name()
-                .ok_or_else(|| ProjErr::err("ROOT", "bad native filename"))?,
-        );
+        let nat_path = stage.join(format!("native__{}.o", encode_len_hex(nat)));
+        if !seen_obj_paths.insert(nat_path.clone()) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(ProjErr::err(
+                "IO",
+                format!("native object path collision for '{}'", nat),
+            ));
+        }
         fs::write(&nat_path, bytes)
             .map_err(|e| ProjErr::err("IO", format!("write native obj: {}", e)))?;
         ld_inputs.push(nat_path);
@@ -2416,5 +3699,80 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn f01_canonical_mod_id_is_injective() {
+        let m = Manifest {
+            target: "baseline64".to_string(),
+            root: "src".to_string(),
+            kind: "exe".to_string(),
+            entry: "app.main".to_string(),
+            deps: vec![("math".to_string(), "vendor/math".to_string())],
+            native: Vec::new(),
+        };
+        let a = canonical_mod_id(&m, "math.core");
+        let b = canonical_mod_id(&m, "math_core");
+        assert_ne!(a, b);
+        assert_ne!(a.encode(), b.encode());
+        assert_ne!(mangle_fn(&a, "value"), mangle_fn(&b, "value"));
+        assert_ne!(mangle_static(&a, "data"), mangle_static(&b, "data"));
+    }
+
+    #[test]
+    fn f02_const_eval_overflow_and_materialization() {
+        let mods = BTreeMap::new();
+        let mut ev = ConstEval::new(&mods);
+        let ok = ev
+            .eval_const_expr(
+                "app",
+                0,
+                &Expr::BinOp(
+                    BinOp::Mul,
+                    Box::new(Expr::IntLit(6)),
+                    Box::new(Expr::IntLit(7)),
+                ),
+                Some(ScalarType::U64),
+                0,
+            )
+            .expect("6 * 7");
+        assert_eq!(
+            ok.to_le_bytes(ScalarType::U64).expect("bytes"),
+            vec![42, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let ov = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Add,
+                Box::new(Expr::IntLit(u64::MAX as u128)),
+                Box::new(Expr::IntLit(1)),
+            ),
+            Some(ScalarType::U64),
+            0,
+        );
+        assert!(ov.is_err());
+        let ty_err = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BoolLit(true),
+            Some(ScalarType::U64),
+            0,
+        );
+        assert!(ty_err.is_err());
+    }
+
+    #[test]
+    fn f03_types_compatible_rejects_bool_to_int() {
+        assert!(!types_compatible(
+            &PType::Scalar(ScalarType::Bool),
+            &PType::Scalar(ScalarType::U64),
+            Some(&Expr::BoolLit(true))
+        ));
+        assert!(types_compatible(
+            &PType::Scalar(ScalarType::U64),
+            &PType::Scalar(ScalarType::I64),
+            Some(&Expr::IntLit(42))
+        ));
     }
 }
