@@ -880,6 +880,32 @@ fn e_jnz(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
     ep(out, mem, 0, 4)
     return add_fix(mem, site, lbl)
 
+fn e_jcc(out: slice<mut u8>, mem: slice<mut u8>, cc: u64, lbl: u64) -> u64:
+    ep(out, mem, 0x0F, 1)
+    ep(out, mem, 0x80 + cc, 1)
+    site := mg(mem, M_OPOS)
+    ep(out, mem, 0, 4)
+    return add_fix(mem, site, lbl)
+
+fn e_mov_rax_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xD08948, 3)
+
+fn e_mov_rcx_imm(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
+    mut p := ep(out, mem, 0xC1C748, 3)
+    return ep(out, mem, v, 4)
+
+fn e_cmp_rax_rcx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC83948, 3)
+
+fn e_mov_rsi_rax(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC68948, 3)
+
+fn e_xor_eax(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC031, 2)
+
+fn e_syscall(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0x050F, 2)
+
 fn e_call(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
     odd := mg(mem, M_SPILL) % 2
     if odd == 1:
@@ -986,6 +1012,21 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if mg(mem, M_TOK) == T_LB:
             ms(mem, M_TMP, key)
             return p_index(src, out, mem)
+        if mg(mem, M_TOK) == T_DOT:
+            if kw_eq(src, key >> 8, key % 256, 517366245740, 5) == 0:
+                ms(mem, M_CODE, 1)
+                return 1
+            adv(src, mem)
+            if mg(mem, M_TOK) != T_ID:
+                ms(mem, M_ERR, 18)
+                return 1
+            fkey := cur_key(mem)
+            adv(src, mem)
+            if mg(mem, M_TOK) != T_LP:
+                ms(mem, M_ERR, 19)
+                return 1
+            ms(mem, M_TMP, fkey)
+            return p_linux(src, out, mem)
         if mg(mem, M_TOK) == T_LP:
             if kw_eq(src, key >> 8, key % 256, 435459550323, 5) == 1:
                 return p_slice(src, out, mem)
@@ -1114,6 +1155,115 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     p = ep(out, mem, 0xCA8948, 3)
     ms(mem, M_ETYPE, 2)
     return 0
+
+fn e_result_from_raw(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    okl := new_label(mem)
+    finl := new_label(mem)
+    mut p := ep(out, mem, 0xB948, 2)
+    p = ep(out, mem, 18446744073709547521, 8)
+    p = ep(out, mem, 0xC83948, 3)
+    e_jcc(out, mem, 2, okl)
+    p = ep(out, mem, 0xD8F748, 3)
+    p = ep(out, mem, 0xC28948, 3)
+    e_mov_rax(out, mem, 1)
+    e_jmp(out, mem, finl)
+    ms(mem, A_LBLB + okl, mg(mem, M_OPOS))
+    p = ep(out, mem, 0xC28948, 3)
+    p = ep(out, mem, 0xC031, 2)
+    ms(mem, A_LBLB + finl, mg(mem, M_OPOS))
+    ms(mem, M_ETYPE, 3)
+    return 0
+
+fn e_write_all_loop(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    stl := new_label(mem)
+    wrl := new_label(mem)
+    w2l := new_label(mem)
+    okl := new_label(mem)
+    finl := new_label(mem)
+    mut p := ep(out, mem, 0xC0314D, 3)
+    ms(mem, A_LBLB + stl, mg(mem, M_OPOS))
+    p = ep(out, mem, 0x8348, 2)
+    p = ep(out, mem, 0xFA, 1)
+    p = ep(out, mem, 0, 1)
+    e_jcc(out, mem, 4, okl)
+    e_mov_rax(out, mem, 1)
+    e_syscall(out, mem)
+    p = ep(out, mem, 0xB948, 2)
+    p = ep(out, mem, 18446744073709547521, 8)
+    p = ep(out, mem, 0xC83948, 3)
+    e_jcc(out, mem, 2, wrl)
+    p = ep(out, mem, 0xB948, 2)
+    p = ep(out, mem, 18446744073709551612, 8)
+    p = ep(out, mem, 0xC83948, 3)
+    e_jcc(out, mem, 4, stl)
+    p = ep(out, mem, 0xD23148, 3)
+    p = ep(out, mem, 0xC22948, 3)
+    e_mov_rax(out, mem, 1)
+    e_jmp(out, mem, finl)
+    ms(mem, A_LBLB + wrl, mg(mem, M_OPOS))
+    p = ep(out, mem, 0xC08548, 3)
+    e_jcc(out, mem, 5, w2l)
+    p = ep(out, mem, 0xC7C748, 3)
+    p = ep(out, mem, 5, 4)
+    e_mov_rax(out, mem, 1)
+    e_jmp(out, mem, finl)
+    ms(mem, A_LBLB + w2l, mg(mem, M_OPOS))
+    p = ep(out, mem, 0xC00149, 3)
+    p = ep(out, mem, 0xC60148, 3)
+    p = ep(out, mem, 0xC22948, 3)
+    e_jmp(out, mem, stl)
+    ms(mem, A_LBLB + okl, mg(mem, M_OPOS))
+    p = ep(out, mem, 0xC2894C, 3)
+    p = ep(out, mem, 0xC031, 2)
+    ms(mem, A_LBLB + finl, mg(mem, M_OPOS))
+    ms(mem, M_ETYPE, 3)
+    return 0
+
+fn p_linux(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    fkey := mg(mem, M_TMP)
+    adv(src, mem)
+    s := fkey >> 8
+    l := fkey % 256
+    if kw_eq(src, s, l, 474214593651, 5) == 1:
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        e_mov_rax(out, mem, 0)
+        ms(mem, M_ETYPE, 6)
+        return 0
+    if kw_eq(src, s, l, 128047728850035, 6) == 1:
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        e_mov_rax(out, mem, 1)
+        ms(mem, M_ETYPE, 6)
+        return 0
+    if kw_eq(src, s, l, 125835652920435, 6) == 1:
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        e_mov_rax(out, mem, 2)
+        ms(mem, M_ETYPE, 6)
+        return 0
+    if kw_eq(src, s, l, 1684104562, 4) == 1 or is_write_all(src, s, l) == 1:
+        mut isw := 0
+        if is_write_all(src, s, l) == 1:
+            isw = 1
+        if p_expr(src, out, mem) != 0:
+            return 1
+        e_push(out, mem)
+        if expect(src, mem, T_COMMA) != 0:
+            return 1
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        e_mov_rsi_rax(out, mem)
+        e_pop_reg(out, mem, 0)
+        if isw == 1:
+            return e_write_all_loop(out, mem)
+        e_xor_eax(out, mem)
+        e_syscall(out, mem)
+        return e_result_from_raw(out, mem)
+    ms(mem, M_ERR, 29)
+    return 1
 
 fn p_unary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if mg(mem, M_TOK) == T_MINUS:
@@ -1490,6 +1640,77 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         ms(mem, M_TMP, key)
         ms(mem, M_DMUT, 1)
         return parse_decl_after_name(src, out, mem)
+    if is_kw(src, mem, 448345170285, 5) == 1:
+        adv(src, mem)
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_COLON) != 0:
+            return 1
+        if expect(src, mem, T_NL) != 0:
+            return 1
+        if expect(src, mem, T_INDENT) != 0:
+            return 1
+        htag := add_local(mem, 4294967294, 0, 0, 8)
+        hpay := add_local(mem, 4294967293, 0, 0, 8)
+        if mg(mem, M_ERR) != 0:
+            return 1
+        e_store_local(out, mem, mg(mem, A_OFFB + htag))
+        e_mov_rax_rdx(out, mem)
+        e_store_local(out, mem, mg(mem, A_OFFB + hpay))
+        endlbl := new_label(mem)
+        mut nok := 0
+        mut nerr := 0
+        while mg(mem, M_TOK) != T_DEDENT:
+            if mg(mem, M_TOK) == T_NL:
+                adv(src, mem)
+                continue
+            if mg(mem, M_TOK) != T_ID:
+                ms(mem, M_ERR, 36)
+                return 1
+            mut armk := 2
+            if kw_eq(src, mg(mem, M_TS), mg(mem, M_TL), 27503, 2) == 1:
+                armk = 0
+            if kw_eq(src, mg(mem, M_TS), mg(mem, M_TL), 7500389, 3) == 1:
+                armk = 1
+            if armk == 2:
+                ms(mem, M_ERR, 36)
+                return 1
+            if armk == 0:
+                nok = nok + 1
+            else:
+                nerr = nerr + 1
+            adv(src, mem)
+            if expect(src, mem, T_LP) != 0:
+                return 1
+            if mg(mem, M_TOK) != T_ID:
+                ms(mem, M_ERR, 37)
+                return 1
+            bkey := cur_key(mem)
+            adv(src, mem)
+            if expect(src, mem, T_RP) != 0:
+                return 1
+            if expect(src, mem, T_COLON) != 0:
+                return 1
+            sklbl := new_label(mem)
+            e_load_local(out, mem, mg(mem, A_OFFB + htag))
+            e_mov_rcx_imm(out, mem, armk)
+            e_cmp_rax_rcx(out, mem)
+            e_jnz(out, mem, sklbl)
+            bslot := add_local(mem, bkey, 0, 0, 8)
+            if mg(mem, M_ERR) != 0:
+                return 1
+            e_load_local(out, mem, mg(mem, A_OFFB + hpay))
+            e_store_local(out, mem, mg(mem, A_OFFB + bslot))
+            if parse_block(src, out, mem) != 0:
+                return 1
+            e_jmp(out, mem, endlbl)
+            ms(mem, A_LBLB + sklbl, mg(mem, M_OPOS))
+        adv(src, mem)
+        ms(mem, A_LBLB + endlbl, mg(mem, M_OPOS))
+        if nok != 1 or nerr != 1:
+            ms(mem, M_ERR, 38)
+            return 1
+        return 0
     if mg(mem, M_TOK) == T_ID:
         key := cur_key(mem)
         adv(src, mem)
@@ -1536,6 +1757,9 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             ms(mem, M_TMP, key)
             return p_call(src, out, mem)
         if mg(mem, M_TOK) == T_DOT:
+            if kw_eq(src, key >> 8, key % 256, 517366245740, 5) == 0:
+                ms(mem, M_CODE, 1)
+                return 1
             adv(src, mem)
             if mg(mem, M_TOK) != T_ID:
                 ms(mem, M_ERR, 18)
@@ -1545,18 +1769,10 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if mg(mem, M_TOK) != T_LP:
                 ms(mem, M_ERR, 19)
                 return 1
-            adv(src, mem)
-            if mg(mem, M_TOK) != T_RP:
-                while true:
-                    if p_expr(src, out, mem) != 0:
-                        return 1
-                    if mg(mem, M_TOK) == T_COMMA:
-                        adv(src, mem)
-                        continue
-                    break
-            if expect(src, mem, T_RP) != 0:
+            ms(mem, M_TMP, fkey)
+            if p_linux(src, out, mem) != 0:
                 return 1
-            if linux_returns_result(src, fkey) == 1:
+            if mg(mem, M_ETYPE) == 3:
                 ms(mem, M_CODE, 4)
                 return 1
             return 0

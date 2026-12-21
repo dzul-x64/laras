@@ -31,17 +31,18 @@ hova build-project bootstrap/E1/hova.mod --sysroot compiler/sysroot/linux -o <ou
 
 ## Evidence (C1 built by the seed)
 
-- `authority/boot/cases.tsv`: 11/12 (echo needs Result/match and Linux calls).
+- `authority/boot/cases.tsv`: 11/12 - all positives including `echo` (002aff,
+  exit 3), `short` (19) and `trap` (SIGILL); bad_name/bad_write/bad_type pass.
+  bad_result currently fails with an internal E1 code instead of RESULT.
 - `local/` ladder from the continuation package: index, load, store, subslice,
-  three_pairs and late_bool pass. legal_arg, drop, echo2, eof and heap still
-  need H3 (Result/match, library services, heap).
+  three_pairs, late_bool, echo2 and eof pass. legal_arg, drop and heap still
+  need `linux.arg`, qualified calls in expressions and `alloc/bytes/free`.
 
 ## Not self-hosting yet
 
-`C1(S)` still stops inside S's own source (first unsupported construct around
-`match` on a Linux Result). Result construction/matching, the trusted
-linux.hova library and machine bridge, heap services and sret/multi-word
-aggregates remain open (H3/H4).
+`C1(S)` still stops inside S's own source. `match` on Result and Linux
+read/write are implemented; heap services, argv, full receiver/signature
+resolution and the trusted linux.hova/machine bridge remain open (H3/H4).
 
 ## Blocked gates
 
