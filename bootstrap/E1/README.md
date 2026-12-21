@@ -1,7 +1,7 @@
 # E1 bootstrap compiler (subset)
 
-Status: **PARTIAL / BLOCKED**, not self-hosting. S is a compiler written in
-HOVA (profile 0.5) that reads HOVA source on stdin and writes a static Linux
+Status: **PARTIAL**, not self-hosting. S is a compiler written in HOVA
+(profile 0.5) that reads HOVA source on stdin and writes a static Linux
 x86-64 ELF to stdout.
 
 ## Build (seed Rust driver)
@@ -15,31 +15,33 @@ hova build-project bootstrap/E1/hova.mod --sysroot compiler/sysroot/linux -o <ou
 
 ## Implemented
 
-- `import`, `const NAME: T = VALUE` (u64, 64-bit payload, resolved in
-  expressions), `fn`/`pub fn`, scalar/slice params, `u64`/`bool` returns
-- locals, assignment with mutability check, if/else if/else, while,
-  break/continue, early return
-- `+ - * / %` with unsigned carry/borrow and `mul` traps, comparisons,
-  short-circuit and/or, bitwise/shift, unary `-`, `not`, `as`, calls
-- decimal/hex/binary/octal literals with a range cutoff and a two-word token
-  payload; no wrap or saturation
+- `import`, typed `const` (64-bit payload, resolved after locals), `fn`/`pub fn`,
+  scalar, slice and array params, `u64`/`bool` returns
+- locals with real per-binding frame storage, mutability and type tags
+- `if`/`else if`/`else`, `while`, `break`/`continue`, early `return`
+- checked `+ - * / %` (unsigned carry/borrow, `mul` high-half trap), comparisons,
+  short-circuit and/or, bitwise/shift, unary `-`, `not`, `as` (u64 no-op,
+  u8 narrowing check, bool normalization), calls with up to six ABI words
+- fixed `u8` arrays `[u8; N]` with literal initializers, bounds-checked read and
+  write, zero-extension; slices (pointer/length pair), re-slicing with
+  `start <= len` and `count <= len - start`, slice indexing and mutation
+- decimal/hex/binary/octal literals with a range cutoff and two-word payload
 - one RX-segment ELF writer, entry at `main`, exit via syscall 60
-- semantic stderr lines `PROJECT_ERR NAME|WRITE|TYPE|RESULT: ...` for the
-  four official negatives; other failures print `PROJECT_ERR E1 err line tok`
-  as a bootstrap diagnostic
+- semantic stderr `PROJECT_ERR NAME|WRITE|TYPE|RESULT: ...`
 
-## Local corpus (boot/cases.tsv, C1 built by the seed)
+## Evidence (C1 built by the seed)
 
-11/12: all seven scalar positives (including `short` exit 19 and `trap`
-SIGILL at the intended `ud2` after unsigned carry) and all four negatives.
-`echo` needs arrays, slices, Result/match and Linux call codegen.
+- `authority/boot/cases.tsv`: 11/12 (echo needs Result/match and Linux calls).
+- `local/` ladder from the continuation package: index, load, store, subslice,
+  three_pairs and late_bool pass. legal_arg, drop, echo2, eof and heap still
+  need H3 (Result/match, library services, heap).
 
 ## Not self-hosting yet
 
-`C1(S)` stops at the first function using array/slice indexing (`mg`):
-array/slice storage and indexing, Result tag/payload with match, multi-word
-call arguments, and linux.hova/machine bridge compilation are still missing.
-C2 and C3 do not exist, so no convergence is claimed.
+`C1(S)` still stops inside S's own source (first unsupported construct around
+`match` on a Linux Result). Result construction/matching, the trusted
+linux.hova library and machine bridge, heap services and sret/multi-word
+aggregates remain open (H3/H4).
 
 ## Blocked gates
 
