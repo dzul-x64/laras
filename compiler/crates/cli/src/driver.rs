@@ -898,6 +898,7 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::Setcc { dst, cc, .. } => format!("other:setcc_{}:{}", cc.as_str(), dst),
         MirInstr::Avx2Vadd { dst, lhs, rhs, .. } => format!("other:avx2:{}:{}:{}", dst, lhs, rhs),
         MirInstr::AddrOfLocal { dst, obj_id, .. } => format!("mem:lea:{}:{}", dst, obj_id),
+        MirInstr::AddrOfGlobal { dst, sym, .. } => format!("mem:leag:{}:{}", dst, sym),
         MirInstr::LoadMem { dst, addr, offset, w, is_signed, .. } => {
             format!("mem:ld:{}:{}:{}:{}:{}", dst, addr, offset, w.bits(), is_signed)
         }
@@ -1391,6 +1392,10 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                     vreg_tags.insert(*dst, format!("t_{}", dst));
                     ("lea", 64, format!("obj_{}", obj_id))
                 }
+                MirInstr::AddrOfGlobal { dst, sym, .. } => {
+                    vreg_tags.insert(*dst, format!("t_{}", dst));
+                    ("leag", 64, sym.clone())
+                }
                 MirInstr::LoadMem { dst, addr, offset, w, .. } => {
                     vreg_tags.insert(*dst, format!("t_{}", dst));
                     ("ld", w.bits(), format!("a_{}_o_{}", addr, offset))
@@ -1415,6 +1420,7 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
             ),
             MirTerm::Ret { .. } => ("ret", "none"),
             MirTerm::Trap { .. } => ("trap", "overflow"),
+            MirTerm::RawExit { .. } => ("rawexit", "none"),
         };
         parts.push(format!("{}:{}:{}:{}:none", b.id, tkind, f.ret_width.bits(), tfc));
     }
@@ -1681,6 +1687,10 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                     slot_tags.insert(*dst, format!("t_{}", dst));
                     ("lea", 64, format!("obj_{}", obj_id))
                 }
+                SirInstr::AddrOfGlobal { dst, sym, .. } => {
+                    slot_tags.insert(*dst, format!("t_{}", dst));
+                    ("leag", 64, sym.clone())
+                }
                 SirInstr::LoadMem { dst, addr, offset, ty, .. } => {
                     slot_tags.insert(*dst, format!("t_{}", dst));
                     ("ld", scalar_width_bits(*ty), format!("a_{}_o_{}", addr, offset))
@@ -1748,6 +1758,9 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
             }
             SirTerm::CheckedOrigin { .. } => {
                 parts.push(format!("{}:origin:64:ne:none", b.id))
+            }
+            SirTerm::RawExit { .. } => {
+                parts.push(format!("{}:rawexit:64:none:none", b.id))
             }
         }
     }

@@ -35,7 +35,8 @@ fn instr_uses(i: &SirInstr) -> Vec<SlotId> {
     match i {
         SirInstr::ConstInt { .. }
         | SirInstr::ConstBool { .. }
-        | SirInstr::AddrOfLocal { .. } => Vec::new(),
+        | SirInstr::AddrOfLocal { .. }
+        | SirInstr::AddrOfGlobal { .. } => Vec::new(),
         SirInstr::Copy { src, .. }
         | SirInstr::BitNot { src, .. }
         | SirInstr::LogNot { src, .. } => vec![*src],
@@ -58,6 +59,7 @@ fn instr_def(i: &SirInstr) -> Option<SlotId> {
         | SirInstr::WrapBin { dst, .. }
         | SirInstr::PureBin { dst, .. }
         | SirInstr::AddrOfLocal { dst, .. }
+        | SirInstr::AddrOfGlobal { dst, .. }
         | SirInstr::LoadMem { dst, .. } => Some(*dst),
         SirInstr::StoreMem { .. } => None,
         SirInstr::Call { dst, .. } => *dst,
@@ -67,7 +69,7 @@ fn instr_def(i: &SirInstr) -> Option<SlotId> {
 fn term_uses(t: &SirTerm) -> Vec<SlotId> {
     match t {
         SirTerm::Goto { .. } | SirTerm::Trap { .. } | SirTerm::Ret { val: None, .. } => Vec::new(),
-        SirTerm::Ret { val: Some(v), .. } => vec![*v],
+        SirTerm::Ret { val: Some(v), .. } | SirTerm::RawExit { code: v, .. } => vec![*v],
         SirTerm::Branch { cond, .. } => vec![*cond],
         SirTerm::CheckedBin { lhs, rhs, .. } => vec![*lhs, *rhs],
         SirTerm::CheckedNeg { src, .. } | SirTerm::CheckedCast { src, .. } => vec![*src],

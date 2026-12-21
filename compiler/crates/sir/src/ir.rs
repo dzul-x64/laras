@@ -73,6 +73,11 @@ pub enum SirInstr {
         obj_id: usize,
         orig: OriginId,
     },
+    AddrOfGlobal {
+        dst: SlotId,
+        sym: String,
+        orig: OriginId,
+    },
     LoadMem {
         dst: SlotId,
         addr: SlotId,
@@ -159,6 +164,10 @@ pub enum SirTerm {
         reason: TrapReason,
         orig: OriginId,
     },
+    RawExit {
+        code: SlotId,
+        orig: OriginId,
+    },
 }
 
 impl SirTerm {
@@ -186,7 +195,7 @@ impl SirTerm {
             | Self::CheckedOrigin {
                 ok_next, trap_bb, ..
             } => vec![*ok_next, *trap_bb],
-            Self::Ret { .. } | Self::Trap { .. } => Vec::new(),
+            Self::Ret { .. } | Self::Trap { .. } | Self::RawExit { .. } => Vec::new(),
         }
     }
 }
@@ -315,6 +324,9 @@ pub fn format_sir_fn(f: &SirFn) -> String {
                 }
                 SirInstr::AddrOfLocal { dst, obj_id, orig } => {
                     out.push_str(&format!("  %{} = addr_of.local #{} @{}\n", dst, obj_id, orig));
+                }
+                SirInstr::AddrOfGlobal { dst, sym, orig } => {
+                    out.push_str(&format!("  %{} = addr_of.global @{} @{}\n", dst, sym, orig));
                 }
                 SirInstr::LoadMem {
                     dst,
@@ -470,6 +482,9 @@ pub fn format_sir_fn(f: &SirFn) -> String {
             }
             SirTerm::Trap { reason, orig } => {
                 out.push_str(&format!("  trap {} @{}\n", reason.as_str(), orig));
+            }
+            SirTerm::RawExit { code, orig } => {
+                out.push_str(&format!("  raw_exit %{} @{}\n", code, orig));
             }
         }
     }

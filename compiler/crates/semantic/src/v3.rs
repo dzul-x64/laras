@@ -86,7 +86,7 @@ fn stmt_is_v3(s: &Stmt) -> bool {
 pub fn uses_v3_features(m: &Module) -> bool {
     for item in &m.items {
         match item {
-            Item::Struct(_) => return true,
+            Item::Struct(_) | Item::Import(_) | Item::Static(_) | Item::ExternFn(_) => return true,
             Item::Const(c) => {
                 if c.ty.as_ref().map_or(false, ty_is_v3) || expr_is_v3(&c.val) {
                     return true;
@@ -2445,6 +2445,7 @@ pub fn check_v3_module(m: &Module) -> Result<TypedModule, SemError> {
     for item in &m.items {
         match item {
             Item::Struct(s) => struct_decls.push(s),
+            Item::Import(_) | Item::Static(_) | Item::ExternFn(_) => {}
             Item::Fn(f) => {
                 if fn_decls.iter().any(|e: &&FnDecl| e.name == f.name) {
                     return Err(SemError::new(

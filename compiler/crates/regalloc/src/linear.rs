@@ -267,7 +267,7 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
         MirInstr::Test { src, .. } => vec![*src],
         MirInstr::Setcc { dst, .. } => vec![*dst],
         MirInstr::Avx2Vadd { dst, lhs, rhs, .. } => vec![*dst, *lhs, *rhs],
-        MirInstr::AddrOfLocal { dst, .. } => vec![*dst],
+        MirInstr::AddrOfLocal { dst, .. } | MirInstr::AddrOfGlobal { dst, .. } => vec![*dst],
         MirInstr::LoadMem { dst, addr, .. } => vec![*dst, *addr],
         MirInstr::StoreMem { addr, src, .. } => vec![*addr, *src],
     }
@@ -275,7 +275,7 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
 
 fn term_vregs(term: &MirTerm) -> Vec<VReg> {
     match term {
-        MirTerm::Ret { src: Some(s), .. } => vec![*s],
+        MirTerm::Ret { src: Some(s), .. } | MirTerm::RawExit { code: s, .. } => vec![*s],
         _ => vec![],
     }
 }
@@ -421,9 +421,7 @@ pub fn alloc_fn(cfg: &AllocConfig, f: &MirFn) -> Result<AllocResult, RegallocErr
 
     for r in &ranges {
         active.retain(|(ar, _)| ar.finish >= r.start);
-        let is_param = f.params.iter().any(|(pv, _, _)| *pv == r.vreg);
-        let crosses_call =
-            !is_param && call_positions.iter().any(|&cp| r.start < cp && r.finish > cp);
+        let crosses_call = call_positions.iter().any(|&cp| r.start < cp && r.finish > cp);
         let chosen = if crosses_call {
             let callee_pool: Vec<PhysReg> = cfg
                 .pool
@@ -498,8 +496,7 @@ pub fn validate_alloc(
     if !call_positions.is_empty() {
         let mut live_across = Vec::new();
         for r in &res.live_ranges {
-            let is_param = f.params.iter().any(|(pv, _, _)| *pv == r.vreg);
-            if !is_param && call_positions.iter().any(|&cp| r.start < cp && r.finish > cp) {
+            if call_positions.iter().any(|&cp| r.start < cp && r.finish > cp) {
                 live_across.push(r.vreg);
             }
         }
@@ -524,13 +521,25 @@ pub fn check_fixed_abi(
     if !cfg.require_fixed_abi {
         return Ok(());
     }
+    let call_positions = compute_call_positions(f);
+    let ranges = if call_positions.is_empty() {
+        Vec::new()
+    } else {
+        compute_live_ranges(f)
+    };
     for (idx, (v, _, _)) in f.params.iter().enumerate() {
         let abi_reg = *SYSV_PARAM_REGS
             .get(idx)
             .ok_or(RegallocError::UnsupportedExtraParam(idx, *v))?;
+        let crosses_call = ranges
+            .iter()
+            .find(|r| r.vreg == *v)
+            .map_or(false, |r| call_positions.iter().any(|&cp| r.start < cp && r.finish > cp));
         match lookup_loc(assigns, *v) {
             None => return Err(RegallocError::MissingAssignment(*v)),
             Some(Loc::Phys(r)) if r == abi_reg => {}
+            Some(Loc::Spill(_)) if crosses_call => {}
+            Some(Loc::Phys(r)) if crosses_call && !CALLER_SAVED_REGS.contains(&r) => {}
             Some(loc) => return Err(RegallocError::BadAbiParam(*v, abi_reg, loc)),
         }
     }

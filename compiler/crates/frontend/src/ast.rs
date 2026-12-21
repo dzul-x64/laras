@@ -289,6 +289,7 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: String,
     pub fields: Vec<(String, Type)>,
 }
@@ -296,10 +297,29 @@ pub struct StructDecl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnDecl {
     pub is_pub: bool,
+    pub is_raw: bool,
+    pub export_sym: Option<String>,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Option<Type>,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticDecl {
+    pub is_pub: bool,
+    pub is_mut: bool,
+    pub name: String,
+    pub ty: Type,
+    pub init: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternFnDecl {
+    pub abi: String,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Type,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,8 +331,11 @@ pub struct ConstDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
+    Import(Vec<String>),
     Struct(StructDecl),
     Const(ConstDecl),
+    Static(StaticDecl),
+    ExternFn(ExternFnDecl),
     Fn(FnDecl),
 }
 
@@ -487,6 +510,29 @@ fn stmt_fingerprint(s: &Stmt) -> String {
 
 fn item_fingerprint(item: &Item) -> String {
     match item {
+        Item::Import(path) => format!("(import {})", path.join(".")),
+        Item::Static(s) => format!(
+            "(static {}{} {} {} {})",
+            if s.is_pub { "pub " } else { "" },
+            if s.is_mut { "mut" } else { "imm" },
+            s.name,
+            s.ty.to_str_repr(),
+            expr_fingerprint(&s.init)
+        ),
+        Item::ExternFn(e) => {
+            let ps: Vec<String> = e
+                .params
+                .iter()
+                .map(|p| format!("({} {})", p.name, p.ty.to_str_repr()))
+                .collect();
+            format!(
+                "(extern \"{}\" {} ({}) {})",
+                e.abi,
+                e.name,
+                ps.join(" "),
+                e.ret_ty.to_str_repr()
+            )
+        }
         Item::Struct(s) => {
             let fs: Vec<String> = s
                 .fields

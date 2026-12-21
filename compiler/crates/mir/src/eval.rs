@@ -311,6 +311,7 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                     return SirOutcome::Fault(format!("avx2 execution not modeled"));
                 }
                 MirInstr::AddrOfLocal { .. }
+                | MirInstr::AddrOfGlobal { .. }
                 | MirInstr::LoadMem { .. }
                 | MirInstr::StoreMem { .. } => {
                     return SirOutcome::Fault(format!("memory op requires native ELF execution"));
@@ -354,6 +355,9 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                     }
                 }
                 MirTerm::Trap { reason, .. } => return SirOutcome::Trap(*reason),
+                MirTerm::RawExit { .. } => {
+                    return SirOutcome::Fault(format!("raw_exit requires native ELF execution"));
+                }
             }
         }
     }

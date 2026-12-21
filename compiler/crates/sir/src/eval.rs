@@ -170,6 +170,7 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                     });
                 }
                 SirInstr::AddrOfLocal { .. }
+                | SirInstr::AddrOfGlobal { .. }
                 | SirInstr::LoadMem { .. }
                 | SirInstr::StoreMem { .. } => {
                     return SirOutcome::Fault(format!("memory op requires native ELF execution"));
@@ -277,7 +278,8 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                 SirTerm::Trap { reason, .. } => return SirOutcome::Trap(*reason),
                 SirTerm::CheckedBounds { .. }
                 | SirTerm::CheckedSlice { .. }
-                | SirTerm::CheckedOrigin { .. } => {
+                | SirTerm::CheckedOrigin { .. }
+                | SirTerm::RawExit { .. } => {
                     return SirOutcome::Fault(format!("memory check requires native ELF execution"));
                 }
             }

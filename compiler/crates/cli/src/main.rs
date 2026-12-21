@@ -1,5 +1,6 @@
 mod codegen;
 mod driver;
+mod project;
 
 use std::env;
 use std::fs;
@@ -49,6 +50,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 && args[1] == "build" {
         return driver::run_build(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "check-project" {
+        return project::run_check_project(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "build-project" {
+        return project::run_build_project(&args[2..]);
     }
     if args.len() >= 2 && args[1] == "export-correspondence" {
         return driver::run_export_correspondence(&args[2..]);

@@ -1259,7 +1259,7 @@ pub fn check_module(m: &Module) -> Result<TypedModule, SemError> {
                     val: tv,
                 });
             }
-            Item::Struct(_) => {}
+            Item::Struct(_) | Item::Import(_) | Item::Static(_) | Item::ExternFn(_) => {}
             Item::Fn(f) => {
                 if fn_decls.iter().any(|existing| existing.name == f.name) {
                     return Err(SemError::new(

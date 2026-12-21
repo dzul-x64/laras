@@ -14,6 +14,7 @@ pub enum TokenKind {
     Ident(String),
     IntLit(u128),
     Kw(String),
+    StrLit(String),
     Sym(&'static str),
 }
 
@@ -198,6 +199,41 @@ fn lex_line_body(
                 text: String::from(&raw[i..]),
             });
             break;
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    val.push(bytes[i] as char);
+                } else {
+                    val.push(bytes[i] as char);
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(Diagnostic::new(
+                    "E1011",
+                    FailureClass::LexLiteral,
+                    Span::new(line_start + start, line_start + i, line_no, start + 1),
+                    "closing '\"'",
+                    "end of line",
+                    "close the string literal with '\"'",
+                ));
+            }
+            tokens.push(Token {
+                kind: TokenKind::StrLit(val),
+                span: Span::new(line_start + start, line_start + i, line_no, start + 1),
+            });
+            continue;
         }
 
         let col = i + 1;

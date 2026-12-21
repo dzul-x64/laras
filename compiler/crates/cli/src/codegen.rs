@@ -7,6 +7,9 @@
 
 use std::collections::BTreeMap;
 
+use hova_encode::elf::{
+    ObjectSpec, RelocSpec, SymDef, SymSection, R_X86_64_PC32, R_X86_64_PLT32,
+};
 use hova_encode::target::{TargetError, TargetProfile};
 use hova_encode::x64::{encode_one, EncodeError, X64Instr};
 use hova_mir::ir::{MirBlock, MirFn, MirInstr, MirTerm, VReg};
@@ -95,6 +98,8 @@ enum Item {
     Jmp(String),
     Jcc(u8, String),
     Call(String),
+    CallExt(String),
+    LeaGlobal(u8, String),
     RawBytes(Vec<u8>),
 }
 
@@ -103,8 +108,9 @@ impl Item {
         match self {
             Item::Instr(ins) => Ok(encode_one(*ins).map_err(CodegenError::Encode)?.len()),
             Item::Label(_) => Ok(0),
-            Item::Jmp(_) | Item::Call(_) => Ok(5),
+            Item::Jmp(_) | Item::Call(_) | Item::CallExt(_) => Ok(5),
             Item::Jcc(_, _) => Ok(6),
+            Item::LeaGlobal(_, _) => Ok(7),
             Item::RawBytes(b) => Ok(b.len()),
         }
     }
@@ -940,6 +946,10 @@ fn emit_mir_instr(
             }));
             emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
         }
+        MirInstr::AddrOfGlobal { dst, sym, .. } => {
+            items.push(Item::LeaGlobal(SCRATCH_A, sym.clone()));
+            emit_store_vreg(items, assigns, *dst, SCRATCH_A)?;
+        }
         MirInstr::LoadMem {
             dst,
             addr,
@@ -1062,6 +1072,11 @@ fn emit_mir_term(
         }
         MirTerm::Trap { .. } => {
             items.push(Item::Jmp(String::from(trap_label)));
+        }
+        MirTerm::RawExit { code, .. } => {
+            emit_load_vreg(items, assigns, *code, 7)?; // rdi = code
+            items.push(Item::Instr(X64Instr::Mov64Imm32 { dst: 0, imm: 60 })); // rax = 60 (SYS_exit)
+            items.push(Item::Instr(X64Instr::Syscall));
         }
     }
     Ok(())
@@ -1249,6 +1264,11 @@ fn resolve_and_encode(items: &[Item]) -> Result<(Vec<u8>, usize, usize), Codegen
                 pos += bytes.len();
                 out.extend_from_slice(&bytes);
             }
+            Item::CallExt(_) | Item::LeaGlobal(_, _) => {
+                return Err(CodegenError::UnsupportedInstr(
+                    "external relocation requires compile_module_object",
+                ));
+            }
         }
     }
     let start_off = *offsets.get("_start").unwrap_or(&0);
@@ -1302,4 +1322,276 @@ pub fn compile_to_text(
         trap_off,
         fn_count: fns.len(),
     })
+}
+
+/// Metadata linking a MIR function to its ELF symbol name and visibility.
+#[derive(Clone, Debug)]
+pub struct ModuleFnMeta {
+    pub mir_fn_name: String,
+    pub elf_sym: String,
+    pub global: bool,
+}
+
+/// Initialized static storage entry emitted into `.rodata` (immutable) or `.data` (mut).
+#[derive(Clone, Debug)]
+pub struct StaticDataSpec {
+    pub elf_sym: String,
+    pub is_mut: bool,
+    pub global: bool,
+    pub bytes: Vec<u8>,
+}
+
+fn resolve_and_encode_with_relocs(
+    items: &[Item],
+) -> Result<(Vec<u8>, BTreeMap<String, usize>, Vec<RelocSpec>), CodegenError> {
+    let mut offsets: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cur = 0usize;
+    for it in items {
+        if let Item::Label(name) = it {
+            offsets.insert(name.clone(), cur);
+        }
+        cur += it.byte_len()?;
+    }
+
+    let mut out = Vec::with_capacity(cur);
+    let mut relocs = Vec::new();
+    let mut pos = 0usize;
+    for it in items {
+        match it {
+            Item::Label(_) => {}
+            Item::Instr(ins) => {
+                let bytes = encode_one(*ins).map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+            Item::RawBytes(b) => {
+                pos += b.len();
+                out.extend_from_slice(b);
+            }
+            Item::Jmp(target) => {
+                let t = *offsets
+                    .get(target)
+                    .ok_or_else(|| CodegenError::UnresolvedLabel(target.clone()))?;
+                let disp = (t as i64) - ((pos + 5) as i64);
+                if !(-2147483648..=2147483647).contains(&disp) {
+                    return Err(CodegenError::DispOutOfRange(target.clone(), disp));
+                }
+                let bytes = encode_one(X64Instr::JmpRel32(disp)).map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+            Item::Jcc(cc, target) => {
+                let t = *offsets
+                    .get(target)
+                    .ok_or_else(|| CodegenError::UnresolvedLabel(target.clone()))?;
+                let disp = (t as i64) - ((pos + 6) as i64);
+                if !(-2147483648..=2147483647).contains(&disp) {
+                    return Err(CodegenError::DispOutOfRange(target.clone(), disp));
+                }
+                let bytes =
+                    encode_one(X64Instr::JccRel32 { cc: *cc, disp }).map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+            Item::Call(target) => {
+                let t = *offsets
+                    .get(target)
+                    .ok_or_else(|| CodegenError::UnresolvedLabel(target.clone()))?;
+                let disp = (t as i64) - ((pos + 5) as i64);
+                if !(-2147483648..=2147483647).contains(&disp) {
+                    return Err(CodegenError::DispOutOfRange(target.clone(), disp));
+                }
+                let bytes = encode_one(X64Instr::CallRel32(disp)).map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+            Item::CallExt(sym) => {
+                relocs.push(RelocSpec {
+                    offset: (pos + 1) as u64,
+                    sym_name: sym.clone(),
+                    r_type: R_X86_64_PLT32,
+                    addend: -4,
+                });
+                let bytes = encode_one(X64Instr::CallRel32(0)).map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+            Item::LeaGlobal(dst, sym) => {
+                relocs.push(RelocSpec {
+                    offset: (pos + 3) as u64,
+                    sym_name: sym.clone(),
+                    r_type: R_X86_64_PC32,
+                    addend: -4,
+                });
+                let bytes = encode_one(X64Instr::LeaRipRel32 { dst: *dst, disp: 0 })
+                    .map_err(CodegenError::Encode)?;
+                pos += bytes.len();
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+    Ok((out, offsets, relocs))
+}
+
+/// Compile one HOVA module into a standalone relocatable `ObjectSpec` with real
+/// ELF relocations for cross-module calls, extern SysV64 calls, and static data.
+pub fn compile_module_object(
+    target: &TargetProfile,
+    fns: &[(&MirFn, &ValidatedAlloc, &ModuleFnMeta)],
+    statics: &[StaticDataSpec],
+    undef_syms: &[String],
+) -> Result<ObjectSpec, CodegenError> {
+    if !target.authorized {
+        return Err(CodegenError::Target(TargetError::DeferredTarget(
+            target.name,
+        )));
+    }
+    let local_fn_names: BTreeMap<String, String> = fns
+        .iter()
+        .map(|(_, _, m)| (m.mir_fn_name.clone(), m.elf_sym.clone()))
+        .collect();
+
+    let mut items: Vec<Item> = Vec::new();
+    let trap_label = "trap_stub";
+    let mut fn_markers: Vec<(String, String, bool)> = Vec::new();
+
+    for (f, alloc, meta) in fns {
+        let start_lbl = format!("fn_{}", f.name);
+        let end_lbl = format!("fn_{}_end", f.name);
+        emit_mir_fn(&mut items, f, alloc.inner(), trap_label)?;
+        items.push(Item::Label(end_lbl.clone()));
+        fn_markers.push((start_lbl, end_lbl, meta.global));
+    }
+
+    // Rewrite `Item::Call("fn_<callee>")` into `Item::CallExt("<sym>")` for external targets.
+    for it in items.iter_mut() {
+        if let Item::Call(target_lbl) = it {
+            if let Some(callee) = target_lbl.strip_prefix("fn_") {
+                if !local_fn_names.contains_key(callee) {
+                    *it = Item::CallExt(String::from(callee));
+                }
+            }
+        }
+    }
+
+    items.push(Item::Label(String::from(trap_label)));
+    items.push(Item::Instr(X64Instr::Ud2));
+
+    let (text, offsets, relocs) = resolve_and_encode_with_relocs(&items)?;
+
+    let mut symbols: Vec<SymDef> = Vec::new();
+    for ((_, _, meta), (start_lbl, end_lbl, global)) in fns.iter().zip(fn_markers.iter()) {
+        let start = *offsets.get(start_lbl).unwrap_or(&0) as u64;
+        let end = *offsets.get(end_lbl).unwrap_or(&0) as u64;
+        symbols.push(SymDef {
+            name: meta.elf_sym.clone(),
+            section: SymSection::Text,
+            offset: start,
+            size: end.saturating_sub(start),
+            global: *global,
+            is_func: true,
+        });
+    }
+
+    let mut rodata: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for st in statics {
+        let (sec, buf) = if st.is_mut {
+            (SymSection::Data, &mut data)
+        } else {
+            (SymSection::Rodata, &mut rodata)
+        };
+        while buf.len() % 8 != 0 {
+            buf.push(0);
+        }
+        let off = buf.len() as u64;
+        buf.extend_from_slice(&st.bytes);
+        symbols.push(SymDef {
+            name: st.elf_sym.clone(),
+            section: sec,
+            offset: off,
+            size: st.bytes.len() as u64,
+            global: st.global,
+            is_func: false,
+        });
+    }
+
+    let mut seen_undef: BTreeMap<String, ()> = BTreeMap::new();
+    for sym in undef_syms {
+        if !symbols.iter().any(|s| s.name == *sym) && seen_undef.insert(sym.clone(), ()).is_none() {
+            symbols.push(SymDef {
+                name: sym.clone(),
+                section: SymSection::Undef,
+                offset: 0,
+                size: 0,
+                global: true,
+                is_func: false,
+            });
+        }
+    }
+    for r in &relocs {
+        if !symbols.iter().any(|s| s.name == r.sym_name)
+            && seen_undef.insert(r.sym_name.clone(), ()).is_none()
+        {
+            symbols.push(SymDef {
+                name: r.sym_name.clone(),
+                section: SymSection::Undef,
+                offset: 0,
+                size: 0,
+                global: true,
+                is_func: false,
+            });
+        }
+    }
+
+    Ok(ObjectSpec {
+        text,
+        rodata,
+        data,
+        symbols,
+        relocs,
+    })
+}
+
+/// Emit the separate `_start` entry stub object for `kind=exe` normal entries.
+/// Calls `entry_sym` via a real `R_X86_64_PLT32` relocation, then exits with the
+/// low 8 bits of `rax` via Linux x86-64 `SYS_exit` (60).
+pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
+    // call entry_sym (E8 00 00 00 00) -> R_X86_64_PLT32 at offset 1, addend -4
+    // mov rdi, rax   (48 89 C7)
+    // mov eax, 60    (B8 3C 00 00 00)
+    // syscall        (0F 05)
+    let text = vec![
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05,
+    ];
+    let text_len = text.len() as u64;
+    ObjectSpec {
+        text,
+        rodata: Vec::new(),
+        data: Vec::new(),
+        symbols: vec![
+            SymDef {
+                name: String::from("_start"),
+                section: SymSection::Text,
+                offset: 0,
+                size: text_len,
+                global: true,
+                is_func: true,
+            },
+            SymDef {
+                name: String::from(entry_sym),
+                section: SymSection::Undef,
+                offset: 0,
+                size: 0,
+                global: true,
+                is_func: true,
+            },
+        ],
+        relocs: vec![RelocSpec {
+            offset: 1,
+            sym_name: String::from(entry_sym),
+            r_type: R_X86_64_PLT32,
+            addend: -4,
+        }],
+    }
 }

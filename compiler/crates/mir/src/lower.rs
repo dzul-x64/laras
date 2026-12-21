@@ -196,6 +196,14 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             });
             Ok(())
         }
+        SirInstr::AddrOfGlobal { dst, sym, orig } => {
+            out.push(MirInstr::AddrOfGlobal {
+                dst: *dst,
+                sym: sym.clone(),
+                orig: *orig,
+            });
+            Ok(())
+        }
         SirInstr::LoadMem {
             dst,
             addr,
@@ -400,6 +408,10 @@ fn lower_sir_term(
         }),
         SirTerm::Trap { reason, orig } => Ok(MirTerm::Trap {
             reason: *reason,
+            orig: *orig,
+        }),
+        SirTerm::RawExit { code, orig } => Ok(MirTerm::RawExit {
+            code: *code,
             orig: *orig,
         }),
         SirTerm::CheckedCast {

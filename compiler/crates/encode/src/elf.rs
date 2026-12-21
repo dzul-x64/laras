@@ -281,3 +281,483 @@ pub fn validate_elf64_rel(bytes: &[u8]) -> Result<(), ElfError> {
     }
     Ok(())
 }
+
+pub const SHT_RELA: u32 = 4;
+pub const SHF_WRITE: u64 = 0x1;
+pub const STB_LOCAL: u8 = 0;
+pub const STT_NOTYPE: u8 = 0;
+pub const STT_OBJECT: u8 = 1;
+pub const STT_SECTION: u8 = 3;
+pub const SHN_UNDEF: u16 = 0;
+pub const R_X86_64_PC32: u32 = 2;
+pub const R_X86_64_PLT32: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymSection {
+    Undef,
+    Text,
+    Rodata,
+    Data,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymDef {
+    pub name: alloc::string::String,
+    pub section: SymSection,
+    pub offset: u64,
+    pub size: u64,
+    pub global: bool,
+    pub is_func: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocSpec {
+    pub offset: u64,
+    pub sym_name: alloc::string::String,
+    pub r_type: u32,
+    pub addend: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectSpec {
+    pub text: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub symbols: Vec<SymDef>,
+    pub relocs: Vec<RelocSpec>,
+}
+
+fn push_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_sym(
+    buf: &mut Vec<u8>,
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+) {
+    push_u32(buf, st_name);
+    buf.push(st_info);
+    buf.push(st_other);
+    push_u16(buf, st_shndx);
+    push_u64(buf, st_value);
+    push_u64(buf, st_size);
+}
+
+/// Emit a full multi-section deterministic ELF64 `ET_REL` object with
+/// `.text`, optional `.rodata`, optional `.data`, optional `.rela.text`,
+/// `.note.GNU-stack`, `.symtab`, `.strtab`, and `.shstrtab`.
+pub fn emit_elf64_rel_full(spec: &ObjectSpec) -> Vec<u8> {
+    let mut shstrtab: Vec<u8> = vec![0];
+    let mut add_shname = |s: &str| -> u32 {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(s.as_bytes());
+        shstrtab.push(0);
+        off
+    };
+    let mut strtab: Vec<u8> = vec![0];
+    let mut add_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+
+    let mut next_idx: u16 = 2;
+    let rodata_idx = if !spec.rodata.is_empty() {
+        let i = next_idx;
+        next_idx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    let data_idx = if !spec.data.is_empty() {
+        let i = next_idx;
+        next_idx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    let rela_idx = if !spec.relocs.is_empty() {
+        let i = next_idx;
+        next_idx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    let _gnu_stack_idx = next_idx;
+    next_idx += 1;
+    let symtab_idx = next_idx;
+    next_idx += 1;
+    let strtab_idx = next_idx;
+    next_idx += 1;
+    let shstrtab_idx = next_idx;
+    next_idx += 1;
+    let shnum = next_idx;
+
+    let shn_text: u16 = 1;
+    let map_sec = |s: SymSection| -> u16 {
+        match s {
+            SymSection::Undef => SHN_UNDEF,
+            SymSection::Text => shn_text,
+            SymSection::Rodata => rodata_idx.unwrap_or(SHN_UNDEF),
+            SymSection::Data => data_idx.unwrap_or(SHN_UNDEF),
+        }
+    };
+
+    let mut locals: Vec<&SymDef> = Vec::new();
+    let mut globals: Vec<&SymDef> = Vec::new();
+    for s in &spec.symbols {
+        if s.global {
+            globals.push(s);
+        } else {
+            locals.push(s);
+        }
+    }
+
+    let mut sym_index_by_name: Vec<(alloc::string::String, u32)> = Vec::new();
+    let mut symtab: Vec<u8> = Vec::new();
+    push_sym(&mut symtab, 0, 0, 0, SHN_UNDEF, 0, 0);
+    let mut cur_sym_idx: u32 = 1;
+
+    push_sym(&mut symtab, 0, (STB_LOCAL << 4) | STT_SECTION, 0, shn_text, 0, 0);
+    cur_sym_idx += 1;
+    if let Some(ri) = rodata_idx {
+        push_sym(&mut symtab, 0, (STB_LOCAL << 4) | STT_SECTION, 0, ri, 0, 0);
+        cur_sym_idx += 1;
+    }
+    if let Some(di) = data_idx {
+        push_sym(&mut symtab, 0, (STB_LOCAL << 4) | STT_SECTION, 0, di, 0, 0);
+        cur_sym_idx += 1;
+    }
+
+    for s in &locals {
+        let name_off = add_str(&s.name);
+        let st_type = if s.is_func {
+            STT_FUNC
+        } else if s.section == SymSection::Undef {
+            STT_NOTYPE
+        } else {
+            STT_OBJECT
+        };
+        push_sym(
+            &mut symtab,
+            name_off,
+            (STB_LOCAL << 4) | st_type,
+            0,
+            map_sec(s.section),
+            s.offset,
+            s.size,
+        );
+        sym_index_by_name.push((s.name.clone(), cur_sym_idx));
+        cur_sym_idx += 1;
+    }
+
+    let first_global = cur_sym_idx;
+    for s in &globals {
+        let name_off = add_str(&s.name);
+        let st_type = if s.is_func {
+            STT_FUNC
+        } else if s.section == SymSection::Undef {
+            STT_NOTYPE
+        } else {
+            STT_OBJECT
+        };
+        push_sym(
+            &mut symtab,
+            name_off,
+            (STB_GLOBAL << 4) | st_type,
+            0,
+            map_sec(s.section),
+            s.offset,
+            s.size,
+        );
+        sym_index_by_name.push((s.name.clone(), cur_sym_idx));
+        cur_sym_idx += 1;
+    }
+
+    let mut rela_text: Vec<u8> = Vec::new();
+    for r in &spec.relocs {
+        let sym_idx = sym_index_by_name
+            .iter()
+            .find(|(n, _)| n == &r.sym_name)
+            .map(|(_, i)| *i)
+            .unwrap_or(0);
+        let r_info = ((sym_idx as u64) << 32) | (r.r_type as u64);
+        push_u64(&mut rela_text, r.offset);
+        push_u64(&mut rela_text, r_info);
+        push_i64(&mut rela_text, r.addend);
+    }
+
+    let name_text = add_shname(".text");
+    let name_rodata = if rodata_idx.is_some() {
+        add_shname(".rodata")
+    } else {
+        0
+    };
+    let name_data = if data_idx.is_some() {
+        add_shname(".data")
+    } else {
+        0
+    };
+    let name_rela = if rela_idx.is_some() {
+        add_shname(".rela.text")
+    } else {
+        0
+    };
+    let name_gnu_stack = add_shname(".note.GNU-stack");
+    let name_symtab = add_shname(".symtab");
+    let name_strtab = add_shname(".strtab");
+    let name_shstrtab = add_shname(".shstrtab");
+
+    let mut buf = vec![0u8; 64];
+    let text_off = buf.len() as u64;
+    buf.extend_from_slice(&spec.text);
+
+    let rodata_off = if !spec.rodata.is_empty() {
+        align8(&mut buf);
+        let o = buf.len() as u64;
+        buf.extend_from_slice(&spec.rodata);
+        o
+    } else {
+        0
+    };
+
+    let data_off = if !spec.data.is_empty() {
+        align8(&mut buf);
+        let o = buf.len() as u64;
+        buf.extend_from_slice(&spec.data);
+        o
+    } else {
+        0
+    };
+
+    let rela_off = if !rela_text.is_empty() {
+        align8(&mut buf);
+        let o = buf.len() as u64;
+        buf.extend_from_slice(&rela_text);
+        o
+    } else {
+        0
+    };
+
+    align8(&mut buf);
+    let symtab_off = buf.len() as u64;
+    buf.extend_from_slice(&symtab);
+
+    let strtab_off = buf.len() as u64;
+    buf.extend_from_slice(&strtab);
+
+    let shstrtab_off = buf.len() as u64;
+    buf.extend_from_slice(&shstrtab);
+
+    align8(&mut buf);
+    let shoff = buf.len() as u64;
+
+    push_shdr(&mut buf, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(
+        &mut buf,
+        name_text,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        0,
+        text_off,
+        spec.text.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    if rodata_idx.is_some() {
+        push_shdr(
+            &mut buf,
+            name_rodata,
+            SHT_PROGBITS,
+            SHF_ALLOC,
+            0,
+            rodata_off,
+            spec.rodata.len() as u64,
+            0,
+            0,
+            8,
+            0,
+        );
+    }
+    if data_idx.is_some() {
+        push_shdr(
+            &mut buf,
+            name_data,
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_WRITE,
+            0,
+            data_off,
+            spec.data.len() as u64,
+            0,
+            0,
+            8,
+            0,
+        );
+    }
+    if rela_idx.is_some() {
+        push_shdr(
+            &mut buf,
+            name_rela,
+            SHT_RELA,
+            0,
+            0,
+            rela_off,
+            rela_text.len() as u64,
+            symtab_idx as u32,
+            shn_text as u32,
+            8,
+            24,
+        );
+    }
+    push_shdr(
+        &mut buf,
+        name_gnu_stack,
+        SHT_PROGBITS,
+        0,
+        0,
+        shoff,
+        0,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(
+        &mut buf,
+        name_symtab,
+        SHT_SYMTAB,
+        0,
+        0,
+        symtab_off,
+        symtab.len() as u64,
+        strtab_idx as u32,
+        first_global,
+        8,
+        24,
+    );
+    push_shdr(
+        &mut buf,
+        name_strtab,
+        SHT_STRTAB,
+        0,
+        0,
+        strtab_off,
+        strtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(
+        &mut buf,
+        name_shstrtab,
+        SHT_STRTAB,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = EV_CURRENT;
+    buf[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    buf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+    buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    buf[60..62].copy_from_slice(&shnum.to_le_bytes());
+    buf[62..64].copy_from_slice(&shstrtab_idx.to_le_bytes());
+
+    buf
+}
+
+/// Independently validate a full ELF64 `ET_REL` object including W^X section
+/// flags, `.symtab` local/global ordering, and `.rela.text` offset/symbol/type bounds.
+pub fn validate_elf64_rel_full(bytes: &[u8]) -> Result<(), ElfError> {
+    validate_elf64_rel(bytes)?;
+    let e_shoff = read_u64(bytes, 40) as usize;
+    let e_shnum = read_u16(bytes, 60) as usize;
+
+    let mut symtab_count: Option<usize> = None;
+    let mut symtab_info: usize = 0;
+    let mut symtab_off: usize = 0;
+    for i in 0..e_shnum {
+        let base = e_shoff + i * 64;
+        let sh_type = read_u32(bytes, base + 4);
+        let sh_flags = read_u64(bytes, base + 8);
+        let sh_offset = read_u64(bytes, base + 24) as usize;
+        let sh_size = read_u64(bytes, base + 32) as usize;
+        let sh_info = read_u32(bytes, base + 44) as usize;
+        if (sh_flags & SHF_WRITE) != 0 && (sh_flags & SHF_EXECINSTR) != 0 {
+            return Err(ElfError::SectionOutOfBounds(i));
+        }
+        if sh_type == SHT_SYMTAB {
+            if sh_size % 24 != 0 {
+                return Err(ElfError::SectionOutOfBounds(i));
+            }
+            symtab_off = sh_offset;
+            symtab_count = Some(sh_size / 24);
+            symtab_info = sh_info;
+        }
+    }
+    if let Some(count) = symtab_count {
+        if symtab_info > count {
+            return Err(ElfError::BadHeaderSizes);
+        }
+        for si in 0..count {
+            let st_info = bytes[symtab_off + si * 24 + 4];
+            let bind = st_info >> 4;
+            if si < symtab_info && bind != STB_LOCAL {
+                return Err(ElfError::BadHeaderSizes);
+            }
+            if si >= symtab_info && bind == STB_LOCAL {
+                return Err(ElfError::BadHeaderSizes);
+            }
+        }
+    }
+    for i in 0..e_shnum {
+        let base = e_shoff + i * 64;
+        let sh_type = read_u32(bytes, base + 4);
+        if sh_type != SHT_RELA {
+            continue;
+        }
+        let sh_offset = read_u64(bytes, base + 24) as usize;
+        let sh_size = read_u64(bytes, base + 32) as usize;
+        let target_idx = read_u32(bytes, base + 44) as usize;
+        if sh_size % 24 != 0 || target_idx >= e_shnum {
+            return Err(ElfError::SectionOutOfBounds(i));
+        }
+        let target_base = e_shoff + target_idx * 64;
+        let target_size = read_u64(bytes, target_base + 32);
+        let n_rel = sh_size / 24;
+        let sym_max = symtab_count.unwrap_or(0) as u64;
+        for ri in 0..n_rel {
+            let r_off = read_u64(bytes, sh_offset + ri * 24);
+            let r_info = read_u64(bytes, sh_offset + ri * 24 + 8);
+            let r_sym = r_info >> 32;
+            let r_type = (r_info & 0xFFFF_FFFF) as u32;
+            if r_off.checked_add(4).map_or(true, |e| e > target_size) {
+                return Err(ElfError::SectionOutOfBounds(i));
+            }
+            if r_sym >= sym_max || (r_type != R_X86_64_PC32 && r_type != R_X86_64_PLT32) {
+                return Err(ElfError::BadHeaderSizes);
+            }
+        }
+    }
+    Ok(())
+}

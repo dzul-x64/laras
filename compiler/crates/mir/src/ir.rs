@@ -178,6 +178,11 @@ pub enum MirInstr {
         obj_id: usize,
         orig: OriginId,
     },
+    AddrOfGlobal {
+        dst: VReg,
+        sym: String,
+        orig: OriginId,
+    },
     LoadMem {
         dst: VReg,
         addr: VReg,
@@ -285,6 +290,10 @@ pub enum MirTerm {
         reason: TrapReason,
         orig: OriginId,
     },
+    RawExit {
+        code: VReg,
+        orig: OriginId,
+    },
 }
 
 impl MirTerm {
@@ -294,7 +303,7 @@ impl MirTerm {
             Self::Jcc {
                 then_bb, else_bb, ..
             } => vec![*then_bb, *else_bb],
-            Self::Ret { .. } | Self::Trap { .. } => Vec::new(),
+            Self::Ret { .. } | Self::Trap { .. } | Self::RawExit { .. } => Vec::new(),
         }
     }
 
@@ -521,6 +530,9 @@ pub fn format_mir_fn(f: &MirFn) -> String {
                 MirInstr::AddrOfLocal { dst, obj_id, orig } => {
                     out.push_str(&format!("  lea.obj v{}, #{} @{}\n", dst, obj_id, orig));
                 }
+                MirInstr::AddrOfGlobal { dst, sym, orig } => {
+                    out.push_str(&format!("  lea.glb v{}, @{} @{}\n", dst, sym, orig));
+                }
                 MirInstr::LoadMem {
                     dst,
                     addr,
@@ -588,6 +600,9 @@ pub fn format_mir_fn(f: &MirFn) -> String {
             }
             MirTerm::Trap { reason, orig } => {
                 out.push_str(&format!("  trap {} @{}\n", reason.as_str(), orig));
+            }
+            MirTerm::RawExit { code, orig } => {
+                out.push_str(&format!("  raw_exit v{} @{}\n", code, orig));
             }
         }
     }

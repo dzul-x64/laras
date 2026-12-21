@@ -5,8 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ast::{
-    AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, Param, ScalarType, Stmt, StructDecl,
-    Type, UnOp,
+    AssignOp, BinOp, ConstDecl, Expr, ExternFnDecl, FnDecl, Item, Module, Param, ScalarType,
+    StaticDecl, Stmt, StructDecl, Type, UnOp,
 };
 use crate::lexer::{lex, Token, TokenKind};
 use crate::span::{Diagnostic, FailureClass, Span};
@@ -193,7 +193,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                Ok(Type::Named(name))
+                let mut full_name = name;
+                while matches!(self.peek().kind, TokenKind::Sym(".")) {
+                    self.advance();
+                    full_name.push('.');
+                    full_name.push_str(&self.expect_ident()?);
+                }
+                Ok(Type::Named(full_name))
             }
             other => Err(Diagnostic::new(
                 "E2010",
@@ -413,9 +419,48 @@ impl<'a> Parser<'a> {
                     let field = self.expect_ident()?;
                     if matches!(self.peek().kind, TokenKind::Sym("(")) {
                         if let Some(mut segs) = expr_to_qual_name(&expr) {
+                            let is_struct_lit =
+                                matches!(self.peek_kind(1), Some(TokenKind::Ident(_)))
+                                    && matches!(self.peek_kind(2), Some(TokenKind::Sym("=")));
                             self.advance();
-                            let args = self.parse_arg_list()?;
                             segs.push(field);
+                            if is_struct_lit {
+                                let name = segs.join(".");
+                                let mut fields = Vec::new();
+                                loop {
+                                    let fname = self.expect_ident()?;
+                                    self.expect_sym("=")?;
+                                    let fval = self.parse_disj()?;
+                                    fields.push((fname, fval));
+                                    match &self.peek().kind {
+                                        TokenKind::Sym(",") => {
+                                            self.advance();
+                                            if matches!(self.peek().kind, TokenKind::Sym(")")) {
+                                                self.advance();
+                                                expr = Expr::StructLit { name, fields };
+                                                break;
+                                            }
+                                        }
+                                        TokenKind::Sym(")") => {
+                                            self.advance();
+                                            expr = Expr::StructLit { name, fields };
+                                            break;
+                                        }
+                                        other => {
+                                            return Err(Diagnostic::new(
+                                                "E2009",
+                                                FailureClass::ParseSyntax,
+                                                self.span(),
+                                                "',' or ')'",
+                                                format!("{:?}", other),
+                                                "close struct literal with ')'",
+                                            ));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let args = self.parse_arg_list()?;
                             expr = Expr::Call(segs, args);
                             continue;
                         }
@@ -948,7 +993,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_struct(&mut self) -> Result<Item, Diagnostic> {
+    fn parse_struct(&mut self, is_pub: bool) -> Result<Item, Diagnostic> {
         self.advance(); // struct
         let name = self.expect_ident()?;
         self.expect_sym(":")?;
@@ -975,7 +1020,112 @@ impl<'a> Parser<'a> {
         if matches!(self.peek().kind, TokenKind::Dedent) {
             self.advance();
         }
-        Ok(Item::Struct(StructDecl { name, fields }))
+        Ok(Item::Struct(StructDecl {
+            is_pub,
+            name,
+            fields,
+        }))
+    }
+
+    fn parse_import(&mut self) -> Result<Item, Diagnostic> {
+        self.advance(); // import
+        let mut path = vec![self.expect_ident()?];
+        while matches!(self.peek().kind, TokenKind::Sym(".")) {
+            self.advance();
+            if matches!(self.peek().kind, TokenKind::Sym("*")) {
+                return Err(Diagnostic::new(
+                    "E2060",
+                    FailureClass::ParseSyntax,
+                    self.span(),
+                    "module segment",
+                    "wildcard '*'",
+                    "SYNTAX: wildcard import is forbidden",
+                ));
+            }
+            path.push(self.expect_ident()?);
+        }
+        if matches!(&self.peek().kind, TokenKind::Kw(k) if k == "as") {
+            return Err(Diagnostic::new(
+                "E2061",
+                FailureClass::ParseSyntax,
+                self.span(),
+                "newline",
+                "'as' alias",
+                "SYNTAX: import alias is forbidden",
+            ));
+        }
+        self.expect_newline()?;
+        Ok(Item::Import(path))
+    }
+
+    fn parse_static(&mut self, is_pub: bool) -> Result<Item, Diagnostic> {
+        self.advance(); // static
+        let is_mut = if matches!(&self.peek().kind, TokenKind::Kw(k) if k == "mut") {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let name = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let ty = self.parse_type()?;
+        self.expect_sym("=")?;
+        let init = self.parse_disj()?;
+        self.expect_newline()?;
+        Ok(Item::Static(StaticDecl {
+            is_pub,
+            is_mut,
+            name,
+            ty,
+            init,
+        }))
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<Item, Diagnostic> {
+        self.advance(); // extern
+        let abi = match self.peek().kind.clone() {
+            TokenKind::StrLit(s) => {
+                self.advance();
+                s
+            }
+            other => {
+                return Err(Diagnostic::new(
+                    "E2062",
+                    FailureClass::ParseSyntax,
+                    self.span(),
+                    "ABI string literal",
+                    format!("{:?}", other),
+                    "write extern \"sysv64\" fn ...",
+                ));
+            }
+        };
+        if !matches!(&self.peek().kind, TokenKind::Kw(k) if k == "fn") {
+            return Err(Diagnostic::new(
+                "E2063",
+                FailureClass::ParseSyntax,
+                self.span(),
+                "'fn'",
+                format!("{:?}", self.peek().kind),
+                "expected 'fn' after extern ABI string",
+            ));
+        }
+        self.advance(); // fn
+        let name = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let params = self.parse_params()?;
+        let ret_ty = if matches!(self.peek().kind, TokenKind::Sym("->")) {
+            self.advance();
+            self.parse_type()?
+        } else {
+            Type::Scalar(ScalarType::Void)
+        };
+        self.expect_newline()?;
+        Ok(Item::ExternFn(ExternFnDecl {
+            abi,
+            name,
+            params,
+            ret_ty,
+        }))
     }
 
     fn parse_const(&mut self) -> Result<Item, Diagnostic> {
@@ -993,7 +1143,12 @@ impl<'a> Parser<'a> {
         Ok(Item::Const(ConstDecl { name, ty, val }))
     }
 
-    fn parse_fn(&mut self, is_pub: bool) -> Result<Item, Diagnostic> {
+    fn parse_fn(
+        &mut self,
+        is_pub: bool,
+        is_raw: bool,
+        export_sym: Option<String>,
+    ) -> Result<Item, Diagnostic> {
         self.advance(); // fn
         let name = self.expect_ident()?;
         self.expect_sym("(")?;
@@ -1007,6 +1162,8 @@ impl<'a> Parser<'a> {
         let body = self.parse_block()?;
         Ok(Item::Fn(FnDecl {
             is_pub,
+            is_raw,
+            export_sym,
             name,
             params,
             ret_ty,
@@ -1018,23 +1175,80 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !matches!(self.peek().kind, TokenKind::Eof) {
             match &self.peek().kind {
-                TokenKind::Kw(k) if k == "struct" => items.push(self.parse_struct()?),
-                TokenKind::Kw(k) if k == "const" => items.push(self.parse_const()?),
-                TokenKind::Kw(k) if k == "pub" => {
+                TokenKind::Ident(k) if k == "import" => items.push(self.parse_import()?),
+                TokenKind::Ident(k) if k == "static" => items.push(self.parse_static(false)?),
+                TokenKind::Ident(k) if k == "extern" => items.push(self.parse_extern_fn()?),
+                TokenKind::Ident(k) if k == "export" => {
+                    self.advance();
+                    let sym = match self.peek().kind.clone() {
+                        TokenKind::StrLit(s) => {
+                            self.advance();
+                            s
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                "E2064",
+                                FailureClass::ParseSyntax,
+                                self.span(),
+                                "export symbol string literal",
+                                format!("{:?}", other),
+                                "write export \"sym\" fn ...",
+                            ));
+                        }
+                    };
+                    if !matches!(&self.peek().kind, TokenKind::Kw(k2) if k2 == "fn") {
+                        return Err(Diagnostic::new(
+                            "E2065",
+                            FailureClass::ParseSyntax,
+                            self.span(),
+                            "'fn' after export symbol",
+                            format!("{:?}", self.peek().kind),
+                            "write export \"sym\" fn ...",
+                        ));
+                    }
+                    items.push(self.parse_fn(false, false, Some(sym))?);
+                }
+                TokenKind::Ident(k) if k == "raw" => {
                     self.advance();
                     if !matches!(&self.peek().kind, TokenKind::Kw(k2) if k2 == "fn") {
                         return Err(Diagnostic::new(
-                            "E2050",
+                            "E2066",
                             FailureClass::ParseSyntax,
                             self.span(),
-                            "'fn' after 'pub'",
+                            "'fn' after 'raw'",
                             format!("{:?}", self.peek().kind),
-                            "only 'pub fn' is supported in M01",
+                            "write raw fn ...",
                         ));
                     }
-                    items.push(self.parse_fn(true)?);
+                    items.push(self.parse_fn(false, true, None)?);
                 }
-                TokenKind::Kw(k) if k == "fn" => items.push(self.parse_fn(false)?),
+                TokenKind::Kw(k) if k == "struct" => items.push(self.parse_struct(false)?),
+                TokenKind::Kw(k) if k == "const" => items.push(self.parse_const()?),
+                TokenKind::Kw(k) if k == "pub" => {
+                    self.advance();
+                    match &self.peek().kind {
+                        TokenKind::Kw(k2) if k2 == "fn" => {
+                            items.push(self.parse_fn(true, false, None)?)
+                        }
+                        TokenKind::Kw(k2) if k2 == "struct" => {
+                            items.push(self.parse_struct(true)?)
+                        }
+                        TokenKind::Ident(k2) if k2 == "static" => {
+                            items.push(self.parse_static(true)?)
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                "E2050",
+                                FailureClass::ParseSyntax,
+                                self.span(),
+                                "'fn', 'struct', or 'static' after 'pub'",
+                                format!("{:?}", other),
+                                "use 'pub fn', 'pub struct', or 'pub static'",
+                            ));
+                        }
+                    }
+                }
+                TokenKind::Kw(k) if k == "fn" => items.push(self.parse_fn(false, false, None)?),
                 other => {
                     return Err(Diagnostic::new(
                         "E2051",

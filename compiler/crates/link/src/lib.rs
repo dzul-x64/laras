@@ -241,6 +241,76 @@ pub fn validate_elf64_exec(bytes: &[u8], expected_text: &[u8]) -> Result<u64, Li
     Ok(e_entry)
 }
 
+/// Validate a multi-object static ELF64 `ET_EXEC` binary against all structural,
+/// W^X, non-overlap, page-congruence, and executable-entry invariants.
+pub fn validate_elf64_exec_multi(bytes: &[u8]) -> Result<u64, LinkError> {
+    let (e_entry, phdrs) = parse_phdrs(bytes)?;
+    let mut loads: Vec<(usize, u64, u64, u32)> = Vec::new();
+    let mut entry_match = false;
+
+    for (idx, p) in phdrs.iter().enumerate() {
+        match p.p_type {
+            PT_DYNAMIC | PT_INTERP | PT_TLS => {
+                return Err(LinkError::DynamicSegmentForbidden(idx));
+            }
+            PT_LOAD => {}
+            _ => continue,
+        }
+        if p.p_filesz > p.p_memsz {
+            return Err(LinkError::InvalidFileMemSize(idx));
+        }
+        if p.p_align < PAGE_SIZE || (p.p_align & (p.p_align - 1)) != 0 {
+            return Err(LinkError::BadAlignment(idx));
+        }
+        if (p.p_vaddr % p.p_align) != (p.p_offset % p.p_align) {
+            return Err(LinkError::PageCongruenceMismatch(idx));
+        }
+        let seg_file_end = p
+            .p_offset
+            .checked_add(p.p_filesz)
+            .ok_or(LinkError::AddressOverflow(idx))?;
+        if seg_file_end > bytes.len() as u64 {
+            return Err(LinkError::SegmentOutOfBounds(idx));
+        }
+        let seg_vaddr_file_end = p
+            .p_vaddr
+            .checked_add(p.p_filesz)
+            .ok_or(LinkError::AddressOverflow(idx))?;
+        let seg_vaddr_mem_end = p
+            .p_vaddr
+            .checked_add(p.p_memsz)
+            .ok_or(LinkError::AddressOverflow(idx))?;
+        let is_w = (p.p_flags & PF_W) != 0;
+        let is_x = (p.p_flags & PF_X) != 0;
+        if is_w && is_x {
+            return Err(LinkError::WritableExecutable(idx));
+        }
+        let pg_lo = page_floor(p.p_vaddr);
+        let pg_hi = page_ceil(seg_vaddr_mem_end).ok_or(LinkError::AddressOverflow(idx))?;
+        for &(_pidx, plo, phi, pflags) in &loads {
+            if pg_lo < phi && plo < pg_hi {
+                let prev_w = (pflags & PF_W) != 0;
+                let prev_x = (pflags & PF_X) != 0;
+                if (is_w && prev_x) || (is_x && prev_w) {
+                    return Err(LinkError::WritableExecutableAlias(idx));
+                }
+                if is_x && prev_x {
+                    return Err(LinkError::AmbiguousExecMapping(idx));
+                }
+                return Err(LinkError::OverlappingLoadSegment(idx));
+            }
+        }
+        loads.push((idx, pg_lo, pg_hi, p.p_flags));
+        if is_x && p.p_vaddr <= e_entry && e_entry < seg_vaddr_file_end {
+            entry_match = true;
+        }
+    }
+    if !entry_match {
+        return Err(LinkError::EntryNotExecutable);
+    }
+    Ok(e_entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

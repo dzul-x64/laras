@@ -225,6 +225,42 @@ pub fn format_module(m: &Module) -> String {
             out.push('\n');
         }
         match item {
+            Item::Import(path) => {
+                out.push_str("import ");
+                out.push_str(&path.join("."));
+                out.push('\n');
+            }
+            Item::Static(s) => {
+                if s.is_pub {
+                    out.push_str("pub ");
+                }
+                out.push_str("static ");
+                if s.is_mut {
+                    out.push_str("mut ");
+                }
+                out.push_str(&s.name);
+                out.push_str(": ");
+                out.push_str(&s.ty.to_str_repr());
+                out.push_str(" = ");
+                out.push_str(&format_expr(&s.init));
+                out.push('\n');
+            }
+            Item::ExternFn(e) => {
+                out.push_str("extern \"");
+                out.push_str(&e.abi);
+                out.push_str("\" fn ");
+                out.push_str(&e.name);
+                out.push('(');
+                let ps: Vec<String> = e
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty.to_str_repr()))
+                    .collect();
+                out.push_str(&ps.join(", "));
+                out.push_str(") -> ");
+                out.push_str(&e.ret_ty.to_str_repr());
+                out.push('\n');
+            }
             Item::Struct(s) => {
                 out.push_str("struct ");
                 out.push_str(&s.name);

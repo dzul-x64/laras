@@ -58,6 +58,7 @@ pub enum X64Instr {
     LoadRbpDisp32 { dst: u8, disp: i64 },
     StoreRbpDisp32 { src: u8, disp: i64 },
     LeaRbpDisp32 { dst: u8, disp: i64 },
+    LeaRipRel32 { dst: u8, disp: i32 },
     LoadMem8 { dst: u8, base: u8, disp: i64 },
     LoadMem8S { dst: u8, base: u8, disp: i64 },
     LoadMem16 { dst: u8, base: u8, disp: i64 },
@@ -468,6 +469,15 @@ pub fn encode_one(ins: X64Instr) -> Result<Vec<u8>, EncodeError> {
             }
             let le = encode_int32_le(disp);
             Ok(vec![0x0F, 0x80 + (cc & 0x0F), le[0], le[1], le[2], le[3]])
+        }
+        X64Instr::LeaRipRel32 { dst, disp } => {
+            if dst > 15 {
+                return Err(EncodeError::InvalidRegister(dst));
+            }
+            let rex = 0x48 | if dst >= 8 { 0x04 } else { 0x00 };
+            let modrm = ((dst & 7) << 3) | 0x05;
+            let le = disp.to_le_bytes();
+            Ok(vec![rex, 0x8D, modrm, le[0], le[1], le[2], le[3]])
         }
         X64Instr::CallRel32(d) => {
             if !is_int32(d) {

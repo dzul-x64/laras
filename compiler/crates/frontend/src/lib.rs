@@ -88,6 +88,8 @@ mod tests {
             m.items,
             vec![Item::Fn(FnDecl {
                 is_pub: false,
+                is_raw: false,
+                export_sym: None,
                 name: alloc::string::String::from("f"),
                 params: vec![
                     Param {
