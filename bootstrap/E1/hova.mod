@@ -1,0 +1,13 @@
+profile=0.5
+target=baseline64
+os=linux
+abi=sysv64
+features=
+opt=none
+root=src
+kind=exe
+entry=app.main
+policy=experimental
+dep=
+native=
+caps=stdin,stdout,stderr,heap

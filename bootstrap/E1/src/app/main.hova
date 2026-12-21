@@ -1,0 +1,1234 @@
+import linux
+
+# ---------------------------------------------------------------------------
+# E1 bootstrap compiler (subset). Reads HOVA source on stdin, writes a static
+# Linux x86-64 ELF on stdout. No linking, no external tools.
+#
+# Closed subset: u64/bool scalars, functions, locals, if/else, while,
+# break/continue, checked arithmetic, comparisons, bitwise ops, shifts,
+# unary minus/not, calls and returns. Traps use UD2.
+# ---------------------------------------------------------------------------
+
+const T_EOF: u64 = 0
+const T_ID: u64 = 1
+const T_INT: u64 = 2
+const T_LP: u64 = 10
+const T_RP: u64 = 11
+const T_COLON: u64 = 12
+const T_ARROW: u64 = 13
+const T_COMMA: u64 = 14
+const T_EQ: u64 = 15
+const T_WALRUS: u64 = 16
+const T_PLUS: u64 = 17
+const T_MINUS: u64 = 18
+const T_STAR: u64 = 19
+const T_SLASH: u64 = 20
+const T_PCT: u64 = 21
+const T_EQEQ: u64 = 22
+const T_NEQ: u64 = 23
+const T_LT: u64 = 24
+const T_LE: u64 = 25
+const T_GT: u64 = 26
+const T_GE: u64 = 27
+const T_AND: u64 = 28
+const T_OR: u64 = 29
+const T_AMP: u64 = 30
+const T_PIPE: u64 = 31
+const T_CARET: u64 = 32
+const T_SHL: u64 = 33
+const T_SHR: u64 = 34
+const T_BANG: u64 = 35
+const T_LB: u64 = 36
+const T_RB: u64 = 37
+const T_DOT: u64 = 38
+const T_NL: u64 = 39
+const T_INDENT: u64 = 40
+const T_DEDENT: u64 = 41
+
+# compiler state in the word array
+const M_SRCLEN: u64 = 0
+const M_POS: u64 = 1
+const M_LINE: u64 = 2
+const M_PEND: u64 = 3
+const M_TOK: u64 = 4
+const M_TS: u64 = 5
+const M_TL: u64 = 6
+const M_TVAL: u64 = 7
+const M_INDN: u64 = 8
+const M_INDB: u64 = 9
+const M_LBL: u64 = 25
+const M_SPILL: u64 = 26
+const M_OPOS: u64 = 27
+const M_NLOC: u64 = 28
+const M_FIXN: u64 = 29
+const M_FNN: u64 = 30
+const M_RETTY: u64 = 31
+const M_ISMAIN: u64 = 32
+const M_LOOPD: u64 = 33
+const M_LOOPB: u64 = 40
+const M_ERR: u64 = 56
+const M_FRAME: u64 = 57
+const M_PROLPATCH: u64 = 58
+const M_MAINLBL: u64 = 59
+const M_TMP: u64 = 60
+
+# regions of the word array
+const A_FIXB: u64 = 64
+const A_LBLB: u64 = 320
+const A_SYMB: u64 = 512
+const A_LOCB: u64 = 768
+
+const SENTINEL: u64 = 4294967295
+const VADDR: u64 = 4194304
+const CODE_BASE: u64 = 120
+const MAXLBL: u64 = 128
+const MAXFIX: u64 = 128
+const MAXSYM: u64 = 64
+const MAXLOC: u64 = 64
+const MEMW: u64 = 1024
+
+# ---------------------------------------------------------------------------
+# Character classes
+# ---------------------------------------------------------------------------
+
+fn is_alpha(c: u64) -> u64:
+    if c >= 97:
+        if c <= 122:
+            return 1
+    if c >= 65:
+        if c <= 90:
+            return 1
+    if c == 95:
+        return 1
+    return 0
+
+fn is_digit(c: u64) -> u64:
+    if c >= 48:
+        if c <= 57:
+            return 1
+    return 0
+
+fn is_ident(c: u64) -> u64:
+    if is_alpha(c) == 1:
+        return 1
+    if is_digit(c) == 1:
+        return 1
+    return 0
+
+fn is_space(c: u64) -> u64:
+    if c == 32:
+        return 1
+    if c == 9:
+        return 1
+    if c == 13:
+        return 1
+    return 0
+
+# ---------------------------------------------------------------------------
+# Word-addressed view over the state byte array (4 bytes per slot)
+# ---------------------------------------------------------------------------
+
+fn mg(m: slice<u8>, i: u64) -> u64:
+    b := i * 4
+    return (m[b] as u64) + ((m[b + 1] as u64) << 8) + ((m[b + 2] as u64) << 16) + ((m[b + 3] as u64) << 24)
+
+fn ms(m: slice<mut u8>, i: u64, v: u64) -> u64:
+    b := i * 4
+    m[b] = (v % 256) as u8
+    m[b + 1] = ((v >> 8) % 256) as u8
+    m[b + 2] = ((v >> 16) % 256) as u8
+    m[b + 3] = ((v >> 24) % 256) as u8
+    return 0
+
+# ---------------------------------------------------------------------------
+# Lexer: one token per call, state kept in mem
+# ---------------------------------------------------------------------------
+
+fn lex_next(src: slice<u8>, n: u64, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_PEND) > 0:
+        ms(mem, M_PEND, mg(mem, M_PEND) - 1)
+        return T_DEDENT
+    mut p := mg(mem, M_POS)
+    if mg(mem, M_LINE) == 1:
+        mut sp := 0
+        while p < n and src[p] == 32:
+            p = p + 1
+            sp = sp + 1
+        if p >= n:
+            ms(mem, M_POS, p)
+            ms(mem, M_LINE, 0)
+            if mg(mem, M_INDN) > 0:
+                ms(mem, M_INDN, mg(mem, M_INDN) - 1)
+                return T_DEDENT
+            return T_EOF
+        if src[p] == 10:
+            ms(mem, M_POS, p + 1)
+            return T_NL
+        ms(mem, M_LINE, 0)
+        mut depth := mg(mem, M_INDN)
+        if sp > mg(mem, M_INDB + depth):
+            depth = depth + 1
+            ms(mem, M_INDN, depth)
+            ms(mem, M_INDB + depth, sp)
+            ms(mem, M_POS, p)
+            return T_INDENT
+        if sp < mg(mem, M_INDB + depth):
+            mut cnt := 0
+            while depth > 0 and mg(mem, M_INDB + depth) > sp:
+                depth = depth - 1
+                cnt = cnt + 1
+            ms(mem, M_INDN, depth)
+            if mg(mem, M_INDB + depth) != sp:
+                ms(mem, M_ERR, 1)
+                return T_EOF
+            ms(mem, M_PEND, cnt - 1)
+            ms(mem, M_POS, p)
+            return T_DEDENT
+    while p < n and is_space(src[p] as u64) == 1:
+        p = p + 1
+    if p >= n:
+        ms(mem, M_POS, p)
+        if mg(mem, M_INDN) > 0:
+            ms(mem, M_INDN, mg(mem, M_INDN) - 1)
+            return T_DEDENT
+        return T_EOF
+    c := src[p] as u64
+    if c == 10:
+        ms(mem, M_POS, p + 1)
+        ms(mem, M_LINE, 1)
+        return T_NL
+    if c == 35:
+        while p < n and src[p] != 10:
+            p = p + 1
+        ms(mem, M_POS, p)
+        return lex_next(src, n, mem)
+    if is_alpha(c) == 1:
+        s := p
+        while p < n and is_ident(src[p] as u64) == 1:
+            p = p + 1
+        ms(mem, M_POS, p)
+        ms(mem, M_TS, s)
+        ms(mem, M_TL, p - s)
+        return T_ID
+    if is_digit(c) == 1:
+        s := p
+        mut v := 0
+        while p < n and is_digit(src[p] as u64) == 1:
+            v = v * 10 + (src[p] as u64) - 48
+            p = p + 1
+        ms(mem, M_POS, p)
+        ms(mem, M_TS, s)
+        ms(mem, M_TL, p - s)
+        ms(mem, M_TVAL, v)
+        return T_INT
+    p = p + 1
+    ms(mem, M_POS, p)
+    if c == 40:
+        return T_LP
+    if c == 41:
+        return T_RP
+    if c == 44:
+        return T_COMMA
+    if c == 91:
+        return T_LB
+    if c == 93:
+        return T_RB
+    if c == 46:
+        return T_DOT
+    if c == 43:
+        return T_PLUS
+    if c == 42:
+        return T_STAR
+    if c == 47:
+        return T_SLASH
+    if c == 37:
+        return T_PCT
+    if c == 94:
+        return T_CARET
+    if c == 33:
+        if p < n and src[p] == 61:
+            ms(mem, M_POS, p + 1)
+            return T_NEQ
+        return T_BANG
+    if c == 58:
+        if p < n and src[p] == 61:
+            ms(mem, M_POS, p + 1)
+            return T_WALRUS
+        return T_COLON
+    if c == 45:
+        if p < n and src[p] == 62:
+            ms(mem, M_POS, p + 1)
+            return T_ARROW
+        return T_MINUS
+    if c == 61:
+        if p < n and src[p] == 61:
+            ms(mem, M_POS, p + 1)
+            return T_EQEQ
+        return T_EQ
+    if c == 60:
+        if p < n and src[p] == 60:
+            ms(mem, M_POS, p + 1)
+            return T_SHL
+        if p < n and src[p] == 61:
+            ms(mem, M_POS, p + 1)
+            return T_LE
+        return T_LT
+    if c == 62:
+        if p < n and src[p] == 62:
+            ms(mem, M_POS, p + 1)
+            return T_SHR
+        if p < n and src[p] == 61:
+            ms(mem, M_POS, p + 1)
+            return T_GE
+        return T_GT
+    if c == 38:
+        if p < n and src[p] == 38:
+            ms(mem, M_POS, p + 1)
+            return T_AND
+        return T_AMP
+    if c == 124:
+        if p < n and src[p] == 124:
+            ms(mem, M_POS, p + 1)
+            return T_OR
+        return T_PIPE
+    ms(mem, M_ERR, 2)
+    return T_EOF
+
+fn adv(src: slice<u8>, mem: slice<mut u8>) -> u64:
+    ms(mem, M_TOK, lex_next(src, mg(mem, M_SRCLEN), mem))
+    return mg(mem, M_TOK)
+
+fn expect(src: slice<u8>, mem: slice<mut u8>, code: u64) -> u64:
+    if mg(mem, M_TOK) != code:
+        ms(mem, M_ERR, 3)
+        return 1
+    adv(src, mem)
+    return 0
+
+# ---------------------------------------------------------------------------
+# Names and symbols
+# ---------------------------------------------------------------------------
+
+fn name_eq(src: slice<u8>, a: u64, b: u64) -> u64:
+    la := a % 256
+    lb := b % 256
+    if la != lb:
+        return 0
+    sa := a >> 8
+    sb := b >> 8
+    mut i := 0
+    while i < la:
+        if src[sa + i] != src[sb + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn kw_eq(src: slice<u8>, s: u64, l: u64, packed: u64, klen: u64) -> u64:
+    if l != klen:
+        return 0
+    mut i := 0
+    while i < l:
+        if (src[s + i] as u64) != ((packed >> (i * 8)) % 256):
+            return 0
+        i = i + 1
+    return 1
+
+fn is_kw(src: slice<u8>, mem: slice<mut u8>, packed: u64, klen: u64) -> u64:
+    if mg(mem, M_TOK) != T_ID:
+        return 0
+    return kw_eq(src, mg(mem, M_TS), mg(mem, M_TL), packed, klen)
+
+fn cur_key(mem: slice<mut u8>) -> u64:
+    return mg(mem, M_TS) * 256 + mg(mem, M_TL)
+
+fn find_local(src: slice<u8>, mem: slice<mut u8>, key: u64) -> u64:
+    mut i := 0
+    while i < mg(mem, M_NLOC):
+        if name_eq(src, mg(mem, A_LOCB + i), key) == 1:
+            return i
+        i = i + 1
+    return 255
+
+fn add_local(mem: slice<mut u8>, key: u64) -> u64:
+    i := mg(mem, M_NLOC)
+    if i >= MAXLOC:
+        ms(mem, M_ERR, 4)
+        return 0
+    ms(mem, A_LOCB + i, key)
+    ms(mem, M_NLOC, i + 1)
+    return i
+
+fn sym_get(src: slice<u8>, mem: slice<mut u8>, key: u64) -> u64:
+    mut i := 0
+    while i < mg(mem, M_FNN):
+        if name_eq(src, mg(mem, A_SYMB + 2 * i), key) == 1:
+            return mg(mem, A_SYMB + 2 * i + 1)
+        i = i + 1
+    lbl := mg(mem, M_LBL)
+    ms(mem, M_LBL, lbl + 1)
+    if i >= MAXSYM:
+        ms(mem, M_ERR, 5)
+        return 0
+    ms(mem, A_SYMB + 2 * i, key)
+    ms(mem, A_SYMB + 2 * i + 1, lbl)
+    ms(mem, M_FNN, i + 1)
+    return lbl
+
+fn new_label(mem: slice<mut u8>) -> u64:
+    l := mg(mem, M_LBL)
+    ms(mem, M_LBL, l + 1)
+    return l
+
+fn add_fix(mem: slice<mut u8>, site: u64, lbl: u64) -> u64:
+    n := mg(mem, M_FIXN)
+    if n >= MAXFIX:
+        ms(mem, M_ERR, 6)
+        return 1
+    ms(mem, A_FIXB + 2 * n, site)
+    ms(mem, A_FIXB + 2 * n + 1, lbl)
+    ms(mem, M_FIXN, n + 1)
+    return 0
+
+# ---------------------------------------------------------------------------
+# Byte emission
+# ---------------------------------------------------------------------------
+
+fn put(out: slice<mut u8>, p: u64, v: u64, n: u64) -> u64:
+    mut q := p
+    mut x := v
+    mut i := 0
+    while i < n:
+        out[q] = (x % 256) as u8
+        x = x >> 8
+        q = q + 1
+        i = i + 1
+    return q
+
+fn ep(out: slice<mut u8>, mem: slice<mut u8>, v: u64, n: u64) -> u64:
+    np := put(out, mg(mem, M_OPOS), v, n)
+    ms(mem, M_OPOS, np)
+    return np
+
+# ---------------------------------------------------------------------------
+# Instruction emission. Every encoding is an exact byte sequence.
+
+fn e_trap_jo(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0x71, 1)
+    p = ep(out, mem, 2, 1)
+    return ep(out, mem, 0x0B0F, 2)
+
+fn e_push(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    ms(mem, M_SPILL, mg(mem, M_SPILL) + 1)
+    return ep(out, mem, 0x50, 1)
+
+fn e_pop_rcx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
+    return ep(out, mem, 0x59, 1)
+
+fn e_pop_reg(out: slice<mut u8>, mem: slice<mut u8>, reg: u64) -> u64:
+    ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
+    if reg == 0:
+        return ep(out, mem, 0x5F, 1)
+    if reg == 1:
+        return ep(out, mem, 0x5E, 1)
+    if reg == 2:
+        return ep(out, mem, 0x5A, 1)
+    if reg == 3:
+        return ep(out, mem, 0x59, 1)
+    if reg == 4:
+        mut p := ep(out, mem, 0x41, 1)
+        return ep(out, mem, 0x58, 1)
+    mut p := ep(out, mem, 0x41, 1)
+    return ep(out, mem, 0x59, 1)
+
+fn e_mov_rax(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
+    mut p := ep(out, mem, 0x48, 1)
+    p = ep(out, mem, 0xB8, 1)
+    return ep(out, mem, v, 8)
+
+fn e_add(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC80148, 3)
+    return e_trap_jo(out, mem)
+
+fn e_sub(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC12948, 3)
+    p = e_trap_jo(out, mem)
+    return ep(out, mem, 0xC88948, 3)
+
+fn e_mul(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC1AF0F48, 4)
+    return e_trap_jo(out, mem)
+
+fn e_div(out: slice<mut u8>, mem: slice<mut u8>, modulo: u64) -> u64:
+    mut p := ep(out, mem, 0xC98548, 3)
+    p = ep(out, mem, 0x74, 1)
+    p = ep(out, mem, 2, 1)
+    p = ep(out, mem, 0x0B0F, 2)
+    p = ep(out, mem, 0xD23148, 3)
+    p = ep(out, mem, 0xF1F748, 3)
+    if modulo == 1:
+        p = ep(out, mem, 0xD08948, 3)
+    return p
+
+fn e_cmp(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC13948, 3)
+
+fn e_setcc(out: slice<mut u8>, mem: slice<mut u8>, cc: u64) -> u64:
+    mut p := ep(out, mem, 0x0F, 1)
+    p = ep(out, mem, 0x90 + cc, 1)
+    p = ep(out, mem, 0xC0, 1)
+    return ep(out, mem, 0xC0B60F48, 4)
+
+fn e_and(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC82148, 3)
+
+fn e_or(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC80948, 3)
+
+fn e_xor(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC83148, 3)
+
+fn e_shl(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC28948, 3)
+    p = ep(out, mem, 0xC88948, 3)
+    p = ep(out, mem, 0xD18948, 3)
+    return ep(out, mem, 0xE0D348, 3)
+
+fn e_shr(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC28948, 3)
+    p = ep(out, mem, 0xC88948, 3)
+    p = ep(out, mem, 0xD18948, 3)
+    return ep(out, mem, 0xE8D348, 3)
+
+fn e_neg(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xD8F748, 3)
+
+fn e_not(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0x48, 1)
+    p = ep(out, mem, 0x83, 1)
+    p = ep(out, mem, 0xF8, 1)
+    p = ep(out, mem, 0, 1)
+    p = ep(out, mem, 0x0F, 1)
+    p = ep(out, mem, 0x94, 1)
+    p = ep(out, mem, 0xC0, 1)
+    return ep(out, mem, 0xC0B60F48, 4)
+
+fn e_test_rax(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0xC08548, 3)
+
+fn e_load_local(out: slice<mut u8>, mem: slice<mut u8>, off: u64) -> u64:
+    mut p := ep(out, mem, 0x858B48, 3)
+    return ep(out, mem, off, 4)
+
+fn e_store_local(out: slice<mut u8>, mem: slice<mut u8>, off: u64) -> u64:
+    mut p := ep(out, mem, 0x858948, 3)
+    return ep(out, mem, off, 4)
+
+fn e_param_store(out: slice<mut u8>, mem: slice<mut u8>, off: u64, reg: u64) -> u64:
+    mut op := 0xBD8948
+    if reg == 1:
+        op = 0xB58948
+    if reg == 2:
+        op = 0x958948
+    if reg == 3:
+        op = 0x8D8948
+    if reg == 4:
+        op = 0x85894C
+    if reg == 5:
+        op = 0x8D894C
+    mut p := ep(out, mem, op, 3)
+    return ep(out, mem, off, 4)
+
+fn e_jmp(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
+    ep(out, mem, 0xE9, 1)
+    site := mg(mem, M_OPOS)
+    ep(out, mem, 0, 4)
+    return add_fix(mem, site, lbl)
+
+fn e_jz(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
+    ep(out, mem, 0x840F, 2)
+    site := mg(mem, M_OPOS)
+    ep(out, mem, 0, 4)
+    return add_fix(mem, site, lbl)
+
+fn e_jnz(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
+    ep(out, mem, 0x850F, 2)
+    site := mg(mem, M_OPOS)
+    ep(out, mem, 0, 4)
+    return add_fix(mem, site, lbl)
+
+fn e_call(out: slice<mut u8>, mem: slice<mut u8>, lbl: u64) -> u64:
+    odd := mg(mem, M_SPILL) % 2
+    if odd == 1:
+        ep(out, mem, 0x48, 1)
+        ep(out, mem, 0x83, 1)
+        ep(out, mem, 0xEC, 1)
+        ep(out, mem, 8, 1)
+    ep(out, mem, 0xE8, 1)
+    site := mg(mem, M_OPOS)
+    ep(out, mem, 0, 4)
+    add_fix(mem, site, lbl)
+    if odd == 1:
+        ep(out, mem, 0x48, 1)
+        ep(out, mem, 0x83, 1)
+        ep(out, mem, 0xC4, 1)
+        ep(out, mem, 8, 1)
+    return 0
+
+fn e_prologue(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0x55, 1)
+    p = ep(out, mem, 0xE58948, 3)
+    p = ep(out, mem, 0xEC8148, 3)
+    ms(mem, M_PROLPATCH, mg(mem, M_OPOS))
+    return ep(out, mem, 0, 4)
+
+fn e_leave_ret(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC9, 1)
+    return ep(out, mem, 0xC3, 1)
+
+fn e_exit(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0xC78948, 3)
+    p = ep(out, mem, 0xC0C748, 3)
+    p = ep(out, mem, 60, 4)
+    p = ep(out, mem, 0x050F, 2)
+    return ep(out, mem, 0x0B0F, 2)
+
+fn e_fn_end(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_ISMAIN) == 1:
+        e_exit(out, mem)
+    else:
+        e_leave_ret(out, mem)
+    mut fr := ((mg(mem, M_NLOC) * 8 + 15) >> 4) << 4
+    if mg(mem, M_ISMAIN) == 1:
+        fr = fr + 8
+    put(out, mg(mem, M_PROLPATCH), fr, 4)
+    return 0
+
+# ELF header
+# ---------------------------------------------------------------------------
+
+fn emit_elf_header(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut p := ep(out, mem, 0x00010102464C457F, 8)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 2, 2)
+    p = ep(out, mem, 62, 2)
+    p = ep(out, mem, 1, 4)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 64, 8)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 0, 4)
+    p = ep(out, mem, 64, 2)
+    p = ep(out, mem, 56, 2)
+    p = ep(out, mem, 1, 2)
+    p = ep(out, mem, 0, 2)
+    p = ep(out, mem, 0, 2)
+    p = ep(out, mem, 0, 2)
+    p = ep(out, mem, 1, 4)
+    p = ep(out, mem, 5, 4)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, VADDR, 8)
+    p = ep(out, mem, VADDR, 8)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 0, 8)
+    return ep(out, mem, 4096, 8)
+
+# ---------------------------------------------------------------------------
+# Parser + code generator
+# ---------------------------------------------------------------------------
+
+fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_TOK) == T_INT:
+        e_mov_rax(out, mem, mg(mem, M_TVAL))
+        adv(src, mem)
+        return 0
+    if is_kw(src, mem, 1702195828, 4) == 1:
+        e_mov_rax(out, mem, 1)
+        adv(src, mem)
+        return 0
+    if is_kw(src, mem, 435728179558, 5) == 1:
+        e_mov_rax(out, mem, 0)
+        adv(src, mem)
+        return 0
+    if mg(mem, M_TOK) == T_LP:
+        adv(src, mem)
+        if p_expr(src, out, mem) != 0:
+            return 1
+        return expect(src, mem, T_RP)
+    if mg(mem, M_TOK) == T_ID:
+        key := cur_key(mem)
+        adv(src, mem)
+        if mg(mem, M_TOK) == T_LP:
+            ms(mem, M_TMP, key)
+            return p_call(src, out, mem)
+        slot := find_local(src, mem, key)
+        if slot == 255:
+            if mg(mem, M_ERR) == 0:
+                ms(mem, M_ERR, 7)
+            return 1
+        e_load_local(out, mem, 8 * (slot + 1))
+        return 0
+    ms(mem, M_ERR, 8)
+    return 1
+
+fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    key := mg(mem, M_TMP)
+    adv(src, mem)
+    mut na := 0
+    if mg(mem, M_TOK) != T_RP:
+        while true:
+            if p_expr(src, out, mem) != 0:
+                return 1
+            e_push(out, mem)
+            na = na + 1
+            if mg(mem, M_TOK) == T_COMMA:
+                adv(src, mem)
+                continue
+            break
+    if expect(src, mem, T_RP) != 0:
+        return 1
+    if na > 6:
+        ms(mem, M_ERR, 9)
+        return 1
+    mut i := na
+    while i > 0:
+        i = i - 1
+        e_pop_reg(out, mem, i)
+    lbl := sym_get(src, mem, key)
+    e_call(out, mem, lbl)
+    return 0
+
+fn p_unary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_TOK) == T_MINUS:
+        adv(src, mem)
+        if p_unary(src, out, mem) != 0:
+            return 1
+        e_neg(out, mem)
+        return 0
+    if mg(mem, M_TOK) == T_BANG or is_kw(src, mem, 7630702, 3) == 1:
+        adv(src, mem)
+        if p_unary(src, out, mem) != 0:
+            return 1
+        e_not(out, mem)
+        return 0
+    return p_primary(src, out, mem)
+
+fn p_mul(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_unary(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_STAR or mg(mem, M_TOK) == T_SLASH or mg(mem, M_TOK) == T_PCT:
+        op := mg(mem, M_TOK)
+        e_push(out, mem)
+        adv(src, mem)
+        if p_unary(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        if op == T_STAR:
+            e_mul(out, mem)
+        else:
+            if op == T_PCT:
+                e_div(out, mem, 1)
+            else:
+                e_div(out, mem, 0)
+    return 0
+
+fn p_add(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_mul(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_PLUS or mg(mem, M_TOK) == T_MINUS:
+        op := mg(mem, M_TOK)
+        e_push(out, mem)
+        adv(src, mem)
+        if p_mul(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        if op == T_PLUS:
+            e_add(out, mem)
+        else:
+            e_sub(out, mem)
+    return 0
+
+fn p_shift(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_add(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_SHL or mg(mem, M_TOK) == T_SHR:
+        op := mg(mem, M_TOK)
+        e_push(out, mem)
+        adv(src, mem)
+        if p_add(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        if op == T_SHL:
+            e_shl(out, mem)
+        else:
+            e_shr(out, mem)
+    return 0
+
+fn p_cmp(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_shift(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_LT or mg(mem, M_TOK) == T_LE or mg(mem, M_TOK) == T_GT or mg(mem, M_TOK) == T_GE:
+        op := mg(mem, M_TOK)
+        e_push(out, mem)
+        adv(src, mem)
+        if p_shift(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        e_cmp(out, mem)
+        if op == T_LT:
+            e_setcc(out, mem, 2)
+        if op == T_LE:
+            e_setcc(out, mem, 6)
+        if op == T_GT:
+            e_setcc(out, mem, 7)
+        if op == T_GE:
+            e_setcc(out, mem, 3)
+    return 0
+
+fn p_eq(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_cmp(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_EQEQ or mg(mem, M_TOK) == T_NEQ:
+        op := mg(mem, M_TOK)
+        e_push(out, mem)
+        adv(src, mem)
+        if p_cmp(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        e_cmp(out, mem)
+        if op == T_EQEQ:
+            e_setcc(out, mem, 4)
+        else:
+            e_setcc(out, mem, 5)
+    return 0
+
+fn p_bitand(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_eq(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_AMP:
+        e_push(out, mem)
+        adv(src, mem)
+        if p_eq(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        e_and(out, mem)
+    return 0
+
+fn p_bitxor(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_bitand(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_CARET:
+        e_push(out, mem)
+        adv(src, mem)
+        if p_bitand(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        e_xor(out, mem)
+    return 0
+
+fn p_bitor(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_bitxor(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_PIPE:
+        e_push(out, mem)
+        adv(src, mem)
+        if p_bitxor(src, out, mem) != 0:
+            return 1
+        e_pop_rcx(out, mem)
+        e_or(out, mem)
+    return 0
+
+fn p_and(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_bitor(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_AND or is_kw(src, mem, 6581857, 3) == 1:
+        adv(src, mem)
+        lbl := new_label(mem)
+        e_test_rax(out, mem)
+        e_jz(out, mem, lbl)
+        if p_bitor(src, out, mem) != 0:
+            return 1
+        ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
+    return 0
+
+fn p_or(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if p_and(src, out, mem) != 0:
+        return 1
+    while mg(mem, M_TOK) == T_OR or is_kw(src, mem, 29295, 2) == 1:
+        adv(src, mem)
+        lbl := new_label(mem)
+        e_test_rax(out, mem)
+        e_jnz(out, mem, lbl)
+        if p_and(src, out, mem) != 0:
+            return 1
+        ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
+    return 0
+
+fn p_expr(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return p_or(src, out, mem)
+
+# ---------------------------------------------------------------------------
+# Statements
+# ---------------------------------------------------------------------------
+
+fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if expect(src, mem, T_NL) != 0:
+        return 1
+    if expect(src, mem, T_INDENT) != 0:
+        return 1
+    while mg(mem, M_TOK) != T_DEDENT:
+        if mg(mem, M_TOK) == T_EOF:
+            ms(mem, M_ERR, 10)
+            return 1
+        if mg(mem, M_TOK) == T_NL:
+            adv(src, mem)
+            continue
+        if parse_stmt(src, out, mem) != 0:
+            return 1
+    adv(src, mem)
+    return 0
+
+fn parse_if(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    adv(src, mem)
+    if p_expr(src, out, mem) != 0:
+        return 1
+    if expect(src, mem, T_COLON) != 0:
+        return 1
+    el := new_label(mem)
+    en := new_label(mem)
+    e_test_rax(out, mem)
+    e_jz(out, mem, el)
+    if parse_block(src, out, mem) != 0:
+        return 1
+    e_jmp(out, mem, en)
+    ms(mem, A_LBLB + el, mg(mem, M_OPOS))
+    while is_kw(src, mem, 1702063205, 4) == 1:
+        adv(src, mem)
+        if is_kw(src, mem, 26217, 2) == 1:
+            adv(src, mem)
+            if p_expr(src, out, mem) != 0:
+                return 1
+            if expect(src, mem, T_COLON) != 0:
+                return 1
+            el2 := new_label(mem)
+            e_test_rax(out, mem)
+            e_jz(out, mem, el2)
+            if parse_block(src, out, mem) != 0:
+                return 1
+            e_jmp(out, mem, en)
+            ms(mem, A_LBLB + el2, mg(mem, M_OPOS))
+        else:
+            if expect(src, mem, T_COLON) != 0:
+                return 1
+            if parse_block(src, out, mem) != 0:
+                return 1
+            break
+    ms(mem, A_LBLB + en, mg(mem, M_OPOS))
+    return 0
+
+fn parse_while(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    adv(src, mem)
+    st := new_label(mem)
+    en := new_label(mem)
+    ms(mem, A_LBLB + st, mg(mem, M_OPOS))
+    if p_expr(src, out, mem) != 0:
+        return 1
+    if expect(src, mem, T_COLON) != 0:
+        return 1
+    e_test_rax(out, mem)
+    e_jz(out, mem, en)
+    d := mg(mem, M_LOOPD)
+    ms(mem, M_LOOPB + 2 * d, st)
+    ms(mem, M_LOOPB + 2 * d + 1, en)
+    ms(mem, M_LOOPD, d + 1)
+    if parse_block(src, out, mem) != 0:
+        return 1
+    ms(mem, M_LOOPD, d)
+    e_jmp(out, mem, st)
+    ms(mem, A_LBLB + en, mg(mem, M_OPOS))
+    return 0
+
+fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    key := mg(mem, M_TMP)
+    if mg(mem, M_TOK) == T_COLON:
+        adv(src, mem)
+        while mg(mem, M_TOK) != T_WALRUS:
+            if mg(mem, M_TOK) == T_EOF or mg(mem, M_TOK) == T_NL:
+                ms(mem, M_ERR, 11)
+                return 1
+            adv(src, mem)
+    if expect(src, mem, T_WALRUS) != 0:
+        return 1
+    if p_expr(src, out, mem) != 0:
+        return 1
+    slot := add_local(mem, key)
+    if mg(mem, M_ERR) != 0:
+        return 1
+    e_store_local(out, mem, 8 * (slot + 1))
+    return 0
+
+fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if is_kw(src, mem, 121437875889522, 6) == 1:
+        adv(src, mem)
+        if mg(mem, M_TOK) != T_NL and mg(mem, M_TOK) != T_DEDENT:
+            if p_expr(src, out, mem) != 0:
+                return 1
+        if mg(mem, M_ISMAIN) == 1:
+            e_exit(out, mem)
+        else:
+            e_leave_ret(out, mem)
+        return 0
+    if is_kw(src, mem, 26217, 2) == 1:
+        return parse_if(src, out, mem)
+    if is_kw(src, mem, 435610544247, 5) == 1:
+        return parse_while(src, out, mem)
+    if is_kw(src, mem, 461195539042, 5) == 1:
+        adv(src, mem)
+        d := mg(mem, M_LOOPD)
+        if d == 0:
+            ms(mem, M_ERR, 12)
+            return 1
+        return e_jmp(out, mem, mg(mem, M_LOOPB + 2 * (d - 1) + 1))
+    if is_kw(src, mem, 7310870969309884259, 8) == 1:
+        adv(src, mem)
+        d := mg(mem, M_LOOPD)
+        if d == 0:
+            ms(mem, M_ERR, 13)
+            return 1
+        return e_jmp(out, mem, mg(mem, M_LOOPB + 2 * (d - 1)))
+    if is_kw(src, mem, 7632237, 3) == 1:
+        adv(src, mem)
+        if mg(mem, M_TOK) != T_ID:
+            ms(mem, M_ERR, 14)
+            return 1
+        key := cur_key(mem)
+        adv(src, mem)
+        ms(mem, M_TMP, key)
+        return parse_decl_after_name(src, out, mem)
+    if mg(mem, M_TOK) == T_ID:
+        key := cur_key(mem)
+        adv(src, mem)
+        if mg(mem, M_TOK) == T_WALRUS or mg(mem, M_TOK) == T_COLON:
+            ms(mem, M_TMP, key)
+            return parse_decl_after_name(src, out, mem)
+        if mg(mem, M_TOK) == T_EQ:
+            adv(src, mem)
+            if p_expr(src, out, mem) != 0:
+                return 1
+            slot := find_local(src, mem, key)
+            if slot == 255:
+                ms(mem, M_ERR, 15)
+                return 1
+            e_store_local(out, mem, 8 * (slot + 1))
+            return 0
+        if mg(mem, M_TOK) == T_LP:
+            ms(mem, M_TMP, key)
+            return p_call(src, out, mem)
+        ms(mem, M_ERR, 16)
+        return 1
+    ms(mem, M_ERR, 17)
+    return 1
+
+# ---------------------------------------------------------------------------
+# Functions and program
+# ---------------------------------------------------------------------------
+
+fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_TOK) != T_ID:
+        ms(mem, M_ERR, 20)
+        return 1
+    key := cur_key(mem)
+    lbl := sym_get(src, mem, key)
+    if mg(mem, M_ERR) != 0:
+        return 1
+    if mg(mem, A_LBLB + lbl) != SENTINEL:
+        ms(mem, M_ERR, 21)
+        return 1
+    ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
+    ms(mem, M_ISMAIN, 0)
+    if is_kw(src, mem, 1852399981, 4) == 1:
+        ms(mem, M_ISMAIN, 1)
+        ms(mem, M_MAINLBL, lbl)
+    ms(mem, M_NLOC, 0)
+    adv(src, mem)
+    if expect(src, mem, T_LP) != 0:
+        return 1
+    mut np := 0
+    if mg(mem, M_TOK) != T_RP:
+        while true:
+            if mg(mem, M_TOK) != T_ID:
+                ms(mem, M_ERR, 22)
+                return 1
+            pkey := cur_key(mem)
+            adv(src, mem)
+            if expect(src, mem, T_COLON) != 0:
+                return 1
+            mut pw := 1
+            if is_kw(src, mem, 435459550323, 5) == 1:
+                pw = 2
+            while mg(mem, M_TOK) != T_COMMA and mg(mem, M_TOK) != T_RP:
+                if mg(mem, M_TOK) == T_EOF or mg(mem, M_TOK) == T_NL:
+                    ms(mem, M_ERR, 23)
+                    return 1
+                adv(src, mem)
+            if add_local(mem, pkey) == 0 and mg(mem, M_ERR) != 0:
+                return 1
+            if pw == 2:
+                add_local(mem, 4294967295)
+            np = np + pw
+            if mg(mem, M_TOK) == T_COMMA:
+                adv(src, mem)
+                continue
+            break
+    if expect(src, mem, T_RP) != 0:
+        return 1
+    ms(mem, M_RETTY, 0)
+    if mg(mem, M_TOK) == T_ARROW:
+        adv(src, mem)
+        if mg(mem, M_TOK) != T_ID:
+            ms(mem, M_ERR, 24)
+            return 1
+        if kw_eq(src, mg(mem, M_TS), mg(mem, M_TL), 1819242338, 4) == 1:
+            ms(mem, M_RETTY, 1)
+        adv(src, mem)
+    if expect(src, mem, T_COLON) != 0:
+        return 1
+    e_prologue(out, mem)
+    mut i := 0
+    while i < np:
+        e_param_store(out, mem, 8 * (i + 1), i)
+        i = i + 1
+    if parse_block(src, out, mem) != 0:
+        return 1
+    return e_fn_end(out, mem)
+
+fn parse_program(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    adv(src, mem)
+    while mg(mem, M_TOK) != T_EOF:
+        if mg(mem, M_TOK) == T_NL:
+            adv(src, mem)
+            continue
+        if is_kw(src, mem, 6452592, 3) == 1:
+            adv(src, mem)
+        if is_kw(src, mem, 28262, 2) == 0:
+            ms(mem, M_ERR, 30)
+            return 1
+        adv(src, mem)
+        if parse_fn(src, out, mem) != 0:
+            return 1
+    return 0
+
+fn patch_all(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut i := 0
+    while i < mg(mem, M_FIXN):
+        site := mg(mem, A_FIXB + 2 * i)
+        lbl := mg(mem, A_FIXB + 2 * i + 1)
+        tgt := mg(mem, A_LBLB + lbl)
+        if tgt == SENTINEL:
+            ms(mem, M_ERR, 40)
+            
+            return 1
+        mut rel := 0
+        if tgt >= site + 4:
+            rel = tgt - (site + 4)
+        else:
+            d := (site + 4) - tgt
+            rel = (SENTINEL - d) + 1
+        put(out, site, rel, 4)
+        i = i + 1
+    return 0
+
+fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    n := mg(mem, M_SRCLEN)
+    ms(mem, M_POS, 0)
+    ms(mem, M_LINE, 1)
+    ms(mem, M_PEND, 0)
+    ms(mem, M_INDN, 0)
+    ms(mem, M_INDB, 0)
+    ms(mem, M_LBL, 0)
+    ms(mem, M_SPILL, 0)
+    ms(mem, M_OPOS, 0)
+    ms(mem, M_NLOC, 0)
+    ms(mem, M_FIXN, 0)
+    ms(mem, M_FNN, 0)
+    ms(mem, M_ERR, 0)
+    ms(mem, M_LOOPD, 0)
+    
+    ms(mem, M_MAINLBL, MAXLBL)
+    mut i := 0
+    while i < MAXLBL:
+        ms(mem, A_LBLB + i, SENTINEL)
+        i = i + 1
+    emit_elf_header(out, mem)
+    if parse_program(src, out, mem) != 0:
+        return 1
+    if mg(mem, M_ERR) != 0:
+        return 1
+    if patch_all(out, mem) != 0:
+        return 1
+    if mg(mem, M_MAINLBL) >= MAXLBL:
+        return 1
+    mi := mg(mem, M_MAINLBL)
+    put(out, 24, VADDR + mg(mem, A_LBLB + mi), 8)
+    put(out, 96, mg(mem, M_OPOS), 8)
+    put(out, 104, mg(mem, M_OPOS), 8)
+    return 0
+
+# ---------------------------------------------------------------------------
+# Entry
+# ---------------------------------------------------------------------------
+
+fn err_out(mem: slice<mut u8>) -> u64:
+    mut b: [u8; 24] := [80, 82, 79, 74, 69, 67, 84, 95, 69, 82, 82, 32, 69, 49, 32, 48, 48, 10, 0, 0, 0, 0, 0, 0]
+    code := mg(mem, M_ERR)
+    b[15] = (48 + code / 10) as u8
+    b[16] = (48 + code % 10) as u8
+    match linux.write_all(linux.stderr(), slice(b, 0, 18)):
+        ok(n):
+            return 0
+        err(e):
+            return 0
+
+pub fn main() -> u64:
+    mut mem: [u8; 4096] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rc: u64 := 0
+    match linux.alloc(65536):
+        ok(hs):
+            src := linux.bytes(hs)
+            mut done: u64 := 0
+            while true:
+                match linux.read(linux.stdin(), slice(src, done, 65536 - done)):
+                    ok(k):
+                        if k == 0:
+                            break
+                        done = done + k
+                    err(e):
+                        break
+            match linux.alloc(131072):
+                ok(ho):
+                    out := linux.bytes(ho)
+                    ms(slice(mem, 0, 4096), M_SRCLEN, done)
+                    rc = compile(slice(src, 0, done), out, slice(mem, 0, 4096))
+                    if rc == 0:
+                        wl := mg(slice(mem, 0, 4096), M_OPOS)
+                        match linux.write_all(linux.stdout(), slice(out, 0, wl)):
+                            ok(w):
+                                rc = 0
+                            err(e):
+                                rc = 95
+                    match linux.free(ho):
+                        ok(z):
+                            rc = rc
+                        err(e):
+                            rc = 91
+                err(e):
+                    rc = 93
+            match linux.free(hs):
+                ok(z):
+                    rc = rc
+                err(e):
+                    rc = 92
+        err(e):
+            rc = 94
+    if rc != 0:
+        err_out(slice(mem, 0, 4096))
+    return rc
