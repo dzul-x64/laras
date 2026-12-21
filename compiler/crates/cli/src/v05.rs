@@ -29,8 +29,7 @@ use crate::project::{
     atomic_publish, find_ld_path, mangle_fn, sha256_hex, write_evidence_copy, CanonicalModId,
     ProjErr, REQUIRED_KEYS,
 };
-
-include!(concat!(env!("OUT_DIR"), "/trusted_sysroot.rs"));
+use crate::sysroot::verify_and_collect_sysroot;
 
 pub const CAP_ARGS: u8 = 1 << 0;
 pub const CAP_STDIN: u8 = 1 << 1;
@@ -190,73 +189,6 @@ pub fn parse_v05_manifest(text: &str) -> Result<V05Manifest, ProjErr> {
         entry: map["entry"].clone(),
         caps,
     })
-}
-
-fn collect_sysroot_dir(
-    base: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<(), ProjErr> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| ProjErr::policy(format!("PRIVILEGE: cannot read sysroot '{}': {}", dir.display(), e)))?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for ent in entries {
-        let ent = ent.map_err(|e| ProjErr::policy(format!("PRIVILEGE: sysroot entry: {}", e)))?;
-        paths.push(ent.path());
-    }
-    paths.sort();
-    for p in paths {
-        let meta = fs::symlink_metadata(&p)
-            .map_err(|e| ProjErr::policy(format!("PRIVILEGE: sysroot stat: {}", e)))?;
-        if meta.file_type().is_symlink() {
-            return Err(ProjErr::policy("PRIVILEGE: symlink forbidden in sysroot"));
-        }
-        if meta.is_dir() {
-            collect_sysroot_dir(base, &p, out)?;
-        } else if meta.is_file() {
-            if p.extension().and_then(|s| s.to_str()) != Some("hova") {
-                return Err(ProjErr::policy("PRIVILEGE: non-.hova file in sysroot"));
-            }
-            let rel = p
-                .strip_prefix(base)
-                .map_err(|_| ProjErr::policy("PRIVILEGE: sysroot path escape"))?
-                .to_str()
-                .ok_or_else(|| ProjErr::policy("PRIVILEGE: non-utf8 sysroot path"))?
-                .replace('\\', "/");
-            let bytes = fs::read(&p)
-                .map_err(|e| ProjErr::policy(format!("PRIVILEGE: read sysroot file: {}", e)))?;
-            out.insert(format!("@linux/{}", rel), bytes);
-        }
-    }
-    Ok(())
-}
-
-fn verify_and_collect_sysroot(sysroot: &Path) -> Result<BTreeMap<String, Vec<u8>>, ProjErr> {
-    let abs = fs::canonicalize(sysroot)
-        .map_err(|e| ProjErr::policy(format!("PRIVILEGE: invalid --sysroot: {}", e)))?;
-    if !abs.is_dir() {
-        return Err(ProjErr::policy("PRIVILEGE: --sysroot must be a directory"));
-    }
-    let mut files = BTreeMap::new();
-    collect_sysroot_dir(&abs, &abs, &mut files)?;
-    if files.len() != TRUSTED_LINUX_SYSROOT.len() {
-        return Err(ProjErr::policy("PRIVILEGE: untrusted sysroot file set"));
-    }
-    for &(expected_k, expected_h) in TRUSTED_LINUX_SYSROOT {
-        let Some(bytes) = files.get(expected_k) else {
-            return Err(ProjErr::policy(format!(
-                "PRIVILEGE: missing trusted sysroot file '{}'",
-                expected_k
-            )));
-        };
-        if sha256_hex(bytes) != expected_h {
-            return Err(ProjErr::policy(format!(
-                "PRIVILEGE: untrusted sysroot digest mismatch for '{}'",
-                expected_k
-            )));
-        }
-    }
-    Ok(files)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

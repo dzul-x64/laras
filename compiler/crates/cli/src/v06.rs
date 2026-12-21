@@ -26,6 +26,7 @@ use crate::project::{
     atomic_publish, collect_snapshot, mangle_fn, verify_lock, write_evidence_copy, CanonicalModId,
     ProjErr,
 };
+use crate::sysroot::verify_and_collect_sysroot;
 
 pub const MAX_MONO_CHAIN: usize = 64;
 pub const MAX_MONO_KEYS: usize = 4096;
@@ -1638,6 +1639,7 @@ struct V6Checker<'a, 'b> {
     next_bid: usize,
     nodes: Vec<BorrowCfgNode>,
     loop_stack: Vec<(usize, Vec<usize>)>,
+    param_ids: Vec<usize>,
 }
 
 impl<'a, 'b> V6Checker<'a, 'b> {
@@ -1648,9 +1650,16 @@ impl<'a, 'b> V6Checker<'a, 'b> {
     ) -> Self {
         let mut vars = BTreeMap::new();
         let mut next_bid = 1usize;
+        let mut entry = BorrowCfgNode::default();
+        let mut param_ids = Vec::new();
         for (pn, pty) in &inst.params {
-            vars.insert(pn.clone(), (next_bid, pty.clone(), false));
+            let id = next_bid;
             next_bid += 1;
+            if pty.is_result() {
+                entry.creates_result.push(id);
+            }
+            vars.insert(pn.clone(), (id, pty.clone(), false));
+            param_ids.push(id);
         }
         Self {
             engine,
@@ -1660,8 +1669,9 @@ impl<'a, 'b> V6Checker<'a, 'b> {
             stack,
             vars,
             next_bid,
-            nodes: vec![BorrowCfgNode::default()],
+            nodes: vec![entry],
             loop_stack: Vec::new(),
+            param_ids,
         }
     }
 
@@ -1677,6 +1687,20 @@ impl<'a, 'b> V6Checker<'a, 'b> {
         idx
     }
 
+    /// Records that `bid` is matched/moved exactly once at `node`. A second
+    /// transfer of the same binding inside one expression node is a double
+    /// consumption that set-based dataflow would otherwise hide.
+    fn handle_result(&self, node: &mut BorrowCfgNode, bid: usize) -> Result<(), ProjErr> {
+        if node.handles_result.contains(&bid) {
+            return Err(ProjErr::err(
+                "RESULT",
+                "RESULT: Result value already matched or moved",
+            ));
+        }
+        node.handles_result.push(bid);
+        Ok(())
+    }
+
     fn check_fn(&mut self, body: &[V6Stmt]) -> Result<(), ProjErr> {
         let (end_preds, terminated) = self.check_stmts(body, vec![0])?;
         if !terminated && !end_preds.is_empty() {
@@ -1690,7 +1714,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
         let cfg = BorrowCfg {
             entry: Some(0),
             nodes: self.nodes.clone(),
-            param_ids: Vec::new(),
+            param_ids: self.param_ids.clone(),
         };
         if let Err(e) = check_borrow_cfg(&cfg) {
             let msg = e.msg;
@@ -1752,7 +1776,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                         if let V6Expr::Var(src) = init {
                             if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                 if sty.is_result() {
-                                    node.handles_result.push(*src_bid);
+                                    self.handle_result(&mut node, *src_bid)?;
                                 }
                             }
                         }
@@ -1792,7 +1816,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                         if let V6Expr::Var(src) = val {
                             if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                 if sty.is_result() && *src_bid != bid {
-                                    node.handles_result.push(*src_bid);
+                                    self.handle_result(&mut node, *src_bid)?;
                                     node.creates_result.push(bid);
                                 }
                             } else {
@@ -1826,7 +1850,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                             if let V6Expr::Var(src) = e {
                                 if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                     if sty.is_result() {
-                                        node.handles_result.push(*src_bid);
+                                        self.handle_result(&mut node, *src_bid)?;
                                     }
                                 }
                             }
@@ -1932,7 +1956,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     if sty.is_result() {
                         if let V6Expr::Var(vn) = scrutinee {
                             if let Some((bid, _, _)) = self.vars.get(vn) {
-                                snode.handles_result.push(*bid);
+                                self.handle_result(&mut snode, *bid)?;
                             }
                         }
                     }
@@ -1957,9 +1981,14 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                             ));
                         };
                         let saved = self.vars.clone();
+                        let mut anode = BorrowCfgNode::default();
                         match (&vl.payload, &arm.bind) {
                             (Some(pty), Some(bname)) => {
                                 let bid = self.alloc_bid();
+                                anode.defs.push(bid);
+                                if pty.is_result() {
+                                    anode.creates_result.push(bid);
+                                }
                                 self.vars.insert(bname.clone(), (bid, pty.clone(), false));
                             }
                             (None, None) => {}
@@ -1976,7 +2005,9 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                                 ));
                             }
                         }
-                        let (ap, at) = self.check_stmts(&arm.body, vec![sidx])?;
+                        let aidx = self.push_node(anode);
+                        self.nodes[sidx].succs.push(aidx);
+                        let (ap, at) = self.check_stmts(&arm.body, vec![aidx])?;
                         self.vars = saved;
                         if !at {
                             join_preds.extend(ap);
@@ -2179,6 +2210,15 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                                 aty.display_name()
                             ),
                         ));
+                    }
+                    if pty.is_result() {
+                        if let V6Expr::Var(vname) = arg {
+                            if let Some((vbid, vty, _)) = self.vars.get(vname) {
+                                if vty.is_result() {
+                                    self.handle_result(node, *vbid)?;
+                                }
+                            }
+                        }
                     }
                 }
                 self.engine.check_recursive(&key, self.stack)?;
@@ -3611,42 +3651,6 @@ fn load_v6_graph(
     Ok((mods, order))
 }
 
-fn load_sysroot_for_lock(sysroot_opt: Option<&Path>) -> Result<BTreeMap<String, Vec<u8>>, ProjErr> {
-    let mut out = BTreeMap::new();
-    let Some(dir) = sysroot_opt else {
-        return Ok(out);
-    };
-    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), ProjErr> {
-        let rd = fs::read_dir(cur)
-            .map_err(|e| ProjErr::err("SYSROOT", format!("cannot read sysroot: {}", e)))?;
-        for ent in rd {
-            let ent = ent.map_err(|e| ProjErr::err("SYSROOT", format!("{}", e)))?;
-            let p = ent.path();
-            let ft = ent
-                .file_type()
-                .map_err(|e| ProjErr::err("SYSROOT", format!("{}", e)))?;
-            if ft.is_symlink() {
-                return Err(ProjErr::err("SYSROOT", "symlink in sysroot forbidden"));
-            }
-            if ft.is_dir() {
-                walk(base, &p, out)?;
-            } else if ft.is_file() {
-                let rel = p
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let bytes = fs::read(&p)
-                    .map_err(|e| ProjErr::err("SYSROOT", format!("read {}: {}", rel, e)))?;
-                out.insert(format!("@linux/{}", rel), bytes);
-            }
-        }
-        Ok(())
-    }
-    walk(dir, dir, &mut out)?;
-    Ok(out)
-}
-
 pub fn run_v06_project(
     manifest_dir: &Path,
     manifest_text: &str,
@@ -3655,11 +3659,18 @@ pub fn run_v06_project(
     do_build: bool,
 ) -> Result<(), ProjErr> {
     let manifest = parse_v06_manifest(manifest_text)?;
+    let sysroot = sysroot_opt
+        .ok_or_else(|| ProjErr::err("CLI", "profile 0.6 requires --sysroot DIR"))?;
+    let sysroot_files = verify_and_collect_sysroot(sysroot)?;
     let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_snapshot(manifest_dir, manifest_dir, &mut snapshot)?;
-    let sysroot_files = load_sysroot_for_lock(sysroot_opt)?;
     for (k, v) in sysroot_files {
-        snapshot.insert(k, v);
+        if snapshot.insert(k.clone(), v).is_some() {
+            return Err(ProjErr::err(
+                "SYSROOT",
+                format!("logical sysroot name '{}' collides with project file", k),
+            ));
+        }
     }
     let ld_path = verify_lock(manifest_dir, &snapshot)?;
 
@@ -3910,5 +3921,154 @@ pub fn main() -> u64:
         let mut eng = MonoEngine::new(&mods);
         let err = eng.run_check(mk_key("app", "main", vec![])).unwrap_err();
         assert!(err.msg.contains("PROJECT_ERR SCOPE"), "got: {}", err.msg);
+    }
+
+    fn check_src(src: &str) -> Result<(), ProjErr> {
+        let m = parse_v6_source(
+            "app",
+            CanonicalModId {
+                pkg: String::from("root"),
+                segments: vec![String::from("app")],
+            },
+            src,
+        )?;
+        let mut mods = BTreeMap::new();
+        mods.insert("app".to_string(), m);
+        let mut eng = MonoEngine::new(&mods);
+        eng.run_check(mk_key("app", "main", vec![]))
+    }
+
+    #[test]
+    fn f01_result_param_must_be_handled() {
+        let src = r#"fn take(r: Result<u64, u8>) -> u64:
+    return 42
+pub fn main() -> u64:
+    return take(err(7))
+"#;
+        let err = check_src(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_result_payload_only_binds_active_arm() {
+        let dropped = r#"pub fn main() -> u64:
+    box: Option<Result<u64, u8>> := some(err(42))
+    match box:
+        some(r):
+            return 42
+        none:
+            return 91
+"#;
+        let err = check_src(dropped).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+        let handled = r#"pub fn main() -> u64:
+    box: Option<Result<u64, u8>> := some(ok(42))
+    match box:
+        some(r):
+            match r:
+                ok(n):
+                    return n
+                err(e):
+                    return e as u64
+        none:
+            return 91
+"#;
+        assert!(check_src(handled).is_ok());
+    }
+
+    #[test]
+    fn f01_double_transfer_rejected_at_second_use() {
+        let src = r#"fn take(r: Result<u64, u8>) -> u64:
+    match r:
+        ok(n):
+            return n
+        err(e):
+            return e as u64
+pub fn main() -> u64:
+    x: Result<u64, u8> := ok(42)
+    y := take(x)
+    return take(x)
+"#;
+        let err = check_src(src).unwrap_err();
+        assert!(
+            err.msg.contains("PROJECT_ERR RESULT") && err.msg.contains("already matched or moved"),
+            "got: {}",
+            err.msg
+        );
+    }
+
+    #[test]
+    fn f01_double_transfer_same_call_rejected() {
+        let src = r#"fn pair(a: Result<u64, u8>, b: Result<u64, u8>) -> u64:
+    match a:
+        ok(n):
+            match b:
+                ok(m):
+                    return n
+                err(e):
+                    return e as u64
+        err(e):
+            match b:
+                ok(m):
+                    return m
+                err(f):
+                    return f as u64
+pub fn main() -> u64:
+    x: Result<u64, u8> := ok(1)
+    return pair(x, x)
+"#;
+        let err = check_src(src).unwrap_err();
+        assert!(
+            err.msg.contains("PROJECT_ERR RESULT") && err.msg.contains("already matched or moved"),
+            "got: {}",
+            err.msg
+        );
+    }
+
+    #[test]
+    fn f01_transfer_in_exclusive_branches_ok() {
+        let src = r#"fn take(r: Result<u64, u8>) -> u64:
+    match r:
+        ok(n):
+            return n
+        err(e):
+            return e as u64
+pub fn main() -> u64:
+    x: Result<u64, u8> := ok(42)
+    if true:
+        y := take(x)
+        return y
+    else:
+        z := take(x)
+        return z
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn f01_generic_result_transfer_ok() {
+        let src = r#"fn ident<T>(v: T) -> T:
+    return v
+pub fn main() -> u64:
+    x: Result<u64, u8> := ok(42)
+    r := ident<Result<u64, u8>>(x)
+    match r:
+        ok(n):
+            return n
+        err(e):
+            return e as u64
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn f01_generic_result_param_drop_rejected() {
+        let src = r#"fn discard<T>(v: T) -> u64:
+    return 42
+pub fn main() -> u64:
+    return discard<Result<u64, u8>>(ok(1))
+"#;
+        let err = check_src(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
     }
 }
