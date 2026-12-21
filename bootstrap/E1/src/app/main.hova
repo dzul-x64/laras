@@ -73,7 +73,6 @@ const M_DTY: u64 = 38
 const M_DSIZE: u64 = 39
 const M_LNO: u64 = 36
 const M_LOOPB: u64 = 20544
-const M_HEAPLEN: u64 = 44
 const M_ARGC: u64 = 45
 const M_ARGV: u64 = 46
 const M_MAXOFF: u64 = 47
@@ -99,11 +98,19 @@ const A_OFFB: u64 = 20032
 const A_SIZB: u64 = 20160
 const A_PWORDB: u64 = 20288
 const A_RPB: u64 = 20416
+# Function signature tables are indexed by the stable symbol index (function
+# ID), never by a machine label. Branches and functions use separate counters.
+const A_FPARB: u64 = 20608
+const A_FKB: u64 = 20864
 const MAXCONS: u64 = 128
 
 const SENTINEL: u64 = 4294967295
 const VADDR: u64 = 4194304
 const CODE_BASE: u64 = 120
+# Writable page (second PT_LOAD) holding heap-owner pairs: ptr, len.
+const DATA_VADDR: u64 = 8388608
+const OWN_BASE: u64 = 8388608
+const OWN_LIMIT: u64 = 8390656
 const MAXLBL: u64 = 2048
 const MAXFIX: u64 = 8192
 const MAXSYM: u64 = 256
@@ -574,6 +581,15 @@ fn sym_get(src: slice<u8>, mem: slice<mut u8>, key: u64) -> u64:
     ms(mem, M_FNN, i + 1)
     return lbl
 
+# Stable function ID: the symbol slot, independent of branch labels.
+fn sym_idx(src: slice<u8>, mem: slice<mut u8>, key: u64) -> u64:
+    mut i := 0
+    while i < mg(mem, M_FNN):
+        if name_key_eq(src, mg(mem, A_SYMB + 2 * i), key) == 1:
+            return i
+        i = i + 1
+    return MAXSYM
+
 fn new_label(mem: slice<mut u8>) -> u64:
     l := mg(mem, M_LBL)
     if l >= MAXLBL:
@@ -963,6 +979,81 @@ fn e_fn_end(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     put(out, mg(mem, M_PROLPATCH), fr, 4)
     return 0
 
+# ---------------------------------------------------------------------------
+# Heap-owner registry. Each owner keeps its own length; lookup is by handle
+# (the mapping address), never by "last allocation".
+
+fn e_owner_base(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    ep(out, mem, 0x49, 1)
+    ep(out, mem, 0xB8, 1)
+    ep(out, mem, OWN_BASE, 4)
+    return ep(out, mem, 0, 4)
+
+# rax = handle -> r8 = registry entry. Traps when the owner is unknown.
+fn e_owner_find(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    scan := new_label(mem)
+    hit := new_label(mem)
+    e_owner_base(out, mem)
+    ms(mem, A_LBLB + scan, mg(mem, M_OPOS))
+    ep(out, mem, 0x3949, 2)
+    ep(out, mem, 0x00, 1)
+    e_jcc(out, mem, 4, hit)
+    ep(out, mem, 0x8349, 2)
+    ep(out, mem, 0xC0, 1)
+    ep(out, mem, 16, 1)
+    ep(out, mem, 0x8149, 2)
+    ep(out, mem, 0xF8, 1)
+    ep(out, mem, OWN_LIMIT, 4)
+    e_jcc(out, mem, 2, scan)
+    ep(out, mem, 0x0B0F, 2)
+    ms(mem, A_LBLB + hit, mg(mem, M_OPOS))
+    return 0
+
+# rax = tag, rdx = owner handle, [rbp-hlk] = length. Registers on success.
+fn e_owner_set(out: slice<mut u8>, mem: slice<mut u8>, hlk: u64) -> u64:
+    skip := new_label(mem)
+    scan := new_label(mem)
+    hit := new_label(mem)
+    e_test_rax(out, mem)
+    e_jnz(out, mem, skip)
+    e_owner_base(out, mem)
+    ms(mem, A_LBLB + scan, mg(mem, M_OPOS))
+    ep(out, mem, 0x8B4D, 2)
+    ep(out, mem, 0x08, 1)
+    ep(out, mem, 0x854D, 2)
+    ep(out, mem, 0xC9, 1)
+    e_jcc(out, mem, 4, hit)
+    ep(out, mem, 0x8349, 2)
+    ep(out, mem, 0xC0, 1)
+    ep(out, mem, 16, 1)
+    ep(out, mem, 0x8149, 2)
+    ep(out, mem, 0xF8, 1)
+    ep(out, mem, OWN_LIMIT, 4)
+    e_jcc(out, mem, 2, scan)
+    ep(out, mem, 0x0B0F, 2)
+    ms(mem, A_LBLB + hit, mg(mem, M_OPOS))
+    ep(out, mem, 0x8949, 2)
+    ep(out, mem, 0x10, 1)
+    ep(out, mem, 0x8B48, 2)
+    ep(out, mem, 0x8D, 1)
+    ep(out, mem, 4294967296 - mg(mem, A_OFFB + hlk), 4)
+    ep(out, mem, 0x8949, 2)
+    ep(out, mem, 0x48, 1)
+    ep(out, mem, 0x08, 1)
+    ms(mem, A_LBLB + skip, mg(mem, M_OPOS))
+    return 0
+
+# rax = tag, r8 = registry entry from e_owner_find: clear it after munmap.
+fn e_owner_clear(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    skipl := new_label(mem)
+    e_test_rax(out, mem)
+    e_jnz(out, mem, skipl)
+    ep(out, mem, 0xC749, 2)
+    ep(out, mem, 0x00, 1)
+    ep(out, mem, 0, 4)
+    ms(mem, A_LBLB + skipl, mg(mem, M_OPOS))
+    return 0
+
 # ELF header
 # ---------------------------------------------------------------------------
 
@@ -978,7 +1069,7 @@ fn emit_elf_header(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     p = ep(out, mem, 0, 4)
     p = ep(out, mem, 64, 2)
     p = ep(out, mem, 56, 2)
-    p = ep(out, mem, 1, 2)
+    p = ep(out, mem, 2, 2)
     p = ep(out, mem, 0, 2)
     p = ep(out, mem, 0, 2)
     p = ep(out, mem, 0, 2)
@@ -989,6 +1080,16 @@ fn emit_elf_header(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     p = ep(out, mem, VADDR, 8)
     p = ep(out, mem, 0, 8)
     p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 4096, 8)
+    # Second PT_LOAD: one zero-filled writable page for the heap-owner
+    # registry. No file bytes, so the RX payload above is unchanged.
+    p = ep(out, mem, 1, 4)
+    p = ep(out, mem, 6, 4)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, DATA_VADDR, 8)
+    p = ep(out, mem, DATA_VADDR, 8)
+    p = ep(out, mem, 0, 8)
+    p = ep(out, mem, 4096, 8)
     return ep(out, mem, 4096, 8)
 
 # ---------------------------------------------------------------------------
@@ -1095,15 +1196,23 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if na > 6:
         ms(mem, M_ERR, 9)
         return 1
+    fid := sym_idx(src, mem, key)
+    if fid == MAXSYM:
+        ms(mem, M_CODE, 1)
+        return 1
+    if mg(mem, A_FKB + fid) != 1:
+        ms(mem, M_CODE, 1)
+        return 1
+    if na != mg(mem, A_FPARB + fid):
+        ms(mem, M_ERR, 9)
+        return 1
     mut i := na
     while i > 0:
         i = i - 1
         e_pop_reg(out, mem, i)
-    lbl := sym_get(src, mem, key)
+    lbl := mg(mem, A_SYMB + 2 * fid + 1)
     e_call(out, mem, lbl)
-    ms(mem, M_ETYPE, 0)
-    if lbl < 256:
-        ms(mem, M_ETYPE, mg(mem, A_FNTB + lbl))
+    ms(mem, M_ETYPE, mg(mem, A_FNTB + fid))
     return 0
 
 fn p_index(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
@@ -1289,7 +1398,8 @@ fn p_linux(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         hlk := add_local(mem, 0, 0, 0, 8)
         if mg(mem, M_ERR) != 0:
             return 1
-        ms(mem, M_HEAPLEN, hlk)
+        # The owner keeps its own length in the registry entry, keyed by the
+        # mapping address, so nested owners never overwrite each other.
         e_store_local(out, mem, mg(mem, A_OFFB + hlk))
         e_push(out, mem)
         e_mov_rax(out, mem, 9)
@@ -1306,17 +1416,19 @@ fn p_linux(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         p = ep(out, mem, 0x8348, 2)
         p = ep(out, mem, 0xC4, 1)
         p = ep(out, mem, 8, 1)
-        return e_result_from_raw(out, mem)
+        e_result_from_raw(out, mem)
+        e_owner_set(out, mem, hlk)
+        return 0
     if kw_eq(src, s, l, 495623371106, 5) == 1:
         if p_expr(src, out, mem) != 0:
             return 1
         if expect(src, mem, T_RP) != 0:
             return 1
-        hlk := mg(mem, M_HEAPLEN)
-        mut p := ep(out, mem, 0xC18948, 3)
-        e_load_local(out, mem, mg(mem, A_OFFB + hlk))
-        p = ep(out, mem, 0xC28948, 3)
-        p = ep(out, mem, 0xC88948, 3)
+        # rax is the owner; its registry entry carries the original length.
+        e_owner_find(out, mem)
+        ep(out, mem, 0x8B49, 2)
+        ep(out, mem, 0x50, 1)
+        ep(out, mem, 0x08, 1)
         ms(mem, M_ETYPE, 2)
         return 0
     if kw_eq(src, s, l, 1701147238, 4) == 1:
@@ -1324,13 +1436,17 @@ fn p_linux(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 1
         if expect(src, mem, T_RP) != 0:
             return 1
-        hlk := mg(mem, M_HEAPLEN)
-        mut p := ep(out, mem, 0xC78948, 3)
-        e_load_local(out, mem, mg(mem, A_OFFB + hlk))
-        p = ep(out, mem, 0xC68948, 3)
+        # Unmap with the address and the original length of this owner only.
+        e_owner_find(out, mem)
+        ep(out, mem, 0x8948, 2)
+        ep(out, mem, 0xC7, 1)
+        ep(out, mem, 0x8B49, 2)
+        ep(out, mem, 0x70, 1)
+        ep(out, mem, 0x08, 1)
         e_mov_rax(out, mem, 11)
         e_syscall(out, mem)
-        return e_result_from_raw(out, mem)
+        e_result_from_raw(out, mem)
+        return e_owner_clear(out, mem)
     if kw_eq(src, s, l, 6779489, 3) == 1:
         if mg(mem, M_TOK) == T_RP:
             ms(mem, M_ERR, 39)
@@ -1544,11 +1660,15 @@ fn p_and(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if p_bitor(src, out, mem) != 0:
         return 1
     while mg(mem, M_TOK) == T_AND or is_kw(src, mem, 6581857, 3) == 1:
+        if require_bool(mem) != 0:
+            return 1
         adv(src, mem)
         lbl := new_label(mem)
         e_test_rax(out, mem)
         e_jz(out, mem, lbl)
         if p_bitor(src, out, mem) != 0:
+            return 1
+        if require_bool(mem) != 0:
             return 1
         ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
         ms(mem, M_ETYPE, 1)
@@ -1558,11 +1678,15 @@ fn p_or(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if p_and(src, out, mem) != 0:
         return 1
     while mg(mem, M_TOK) == T_OR or is_kw(src, mem, 29295, 2) == 1:
+        if require_bool(mem) != 0:
+            return 1
         adv(src, mem)
         lbl := new_label(mem)
         e_test_rax(out, mem)
         e_jnz(out, mem, lbl)
         if p_and(src, out, mem) != 0:
+            return 1
+        if require_bool(mem) != 0:
             return 1
         ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
         ms(mem, M_ETYPE, 1)
@@ -1602,9 +1726,17 @@ fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     adv(src, mem)
     return 0
 
+fn require_bool(mem: slice<mut u8>) -> u64:
+    if mg(mem, M_ETYPE) != 1:
+        ms(mem, M_CODE, 3)
+        return 1
+    return 0
+
 fn parse_if(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     adv(src, mem)
     if p_expr(src, out, mem) != 0:
+        return 1
+    if require_bool(mem) != 0:
         return 1
     if expect(src, mem, T_COLON) != 0:
         return 1
@@ -1623,6 +1755,8 @@ fn parse_if(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if p_expr(src, out, mem) != 0:
                 return 1
             if expect(src, mem, T_COLON) != 0:
+                return 1
+            if require_bool(mem) != 0:
                 return 1
             el2 := new_label(mem)
             e_test_rax(out, mem)
@@ -1646,6 +1780,8 @@ fn parse_while(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     en := new_label(mem)
     ms(mem, A_LBLB + st, mg(mem, M_OPOS))
     if p_expr(src, out, mem) != 0:
+        return 1
+    if require_bool(mem) != 0:
         return 1
     if expect(src, mem, T_COLON) != 0:
         return 1
@@ -1981,8 +2117,14 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         adv(src, mem)
     if expect(src, mem, T_COLON) != 0:
         return 1
-    if lbl < 256:
-        ms(mem, A_FNTB + lbl, mg(mem, M_RETTY))
+    fid := sym_idx(src, mem, key)
+    if fid == MAXSYM:
+        ms(mem, M_ERR, 5)
+        return 1
+    if np != mg(mem, A_FPARB + fid):
+        ms(mem, M_ERR, 9)
+        return 1
+    ms(mem, A_FNTB + fid, mg(mem, M_RETTY))
     e_prologue(out, mem)
     if mg(mem, M_ISMAIN) == 1:
         ac := add_local(mem, 0, 0, 0, 8)
@@ -2016,6 +2158,87 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 1
         j = j + 1
     return e_fn_end(out, mem)
+
+# Signature pre-pass: every function is registered before any body is
+# lowered, so forward calls see the declared type instead of a zero fallback.
+fn scan_fn(src: slice<u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_TOK) != T_ID:
+        ms(mem, M_ERR, 20)
+        return 1
+    key := cur_key(mem)
+    sym_get(src, mem, key)
+    if mg(mem, M_ERR) != 0:
+        return 1
+    idx := sym_idx(src, mem, key)
+    if idx == MAXSYM:
+        ms(mem, M_ERR, 5)
+        return 1
+    if mg(mem, A_FKB + idx) == 1:
+        ms(mem, M_ERR, 21)
+        return 1
+    adv(src, mem)
+    if expect(src, mem, T_LP) != 0:
+        return 1
+    mut words := 0
+    if mg(mem, M_TOK) != T_RP:
+        while true:
+            if mg(mem, M_TOK) != T_ID:
+                ms(mem, M_ERR, 22)
+                return 1
+            adv(src, mem)
+            if expect(src, mem, T_COLON) != 0:
+                return 1
+            if parse_type(src, mem) != 0:
+                return 1
+            if mg(mem, M_DTY) == 2:
+                words = words + 2
+            else:
+                words = words + 1
+            if mg(mem, M_TOK) == T_COMMA:
+                adv(src, mem)
+                continue
+            break
+    if expect(src, mem, T_RP) != 0:
+        return 1
+    mut retty := 0
+    if mg(mem, M_TOK) == T_ARROW:
+        adv(src, mem)
+        if mg(mem, M_TOK) != T_ID:
+            ms(mem, M_ERR, 24)
+            return 1
+        if kw_eq(src, mg(mem, M_TS), mg(mem, M_TL), 1819242338, 4) == 1:
+            retty = 1
+        adv(src, mem)
+    if expect(src, mem, T_COLON) != 0:
+        return 1
+    ms(mem, A_FNTB + idx, retty)
+    ms(mem, A_FPARB + idx, words)
+    ms(mem, A_FKB + idx, 1)
+    return 0
+
+fn scan_program(src: slice<u8>, mem: slice<mut u8>) -> u64:
+    adv(src, mem)
+    mut depth := 0
+    while mg(mem, M_TOK) != T_EOF:
+        if mg(mem, M_TOK) == T_INDENT:
+            depth = depth + 1
+            adv(src, mem)
+            continue
+        if mg(mem, M_TOK) == T_DEDENT:
+            if depth > 0:
+                depth = depth - 1
+            adv(src, mem)
+            continue
+        if depth == 0:
+            if is_kw(src, mem, 6452592, 3) == 1:
+                adv(src, mem)
+            if is_kw(src, mem, 28262, 2) == 1:
+                adv(src, mem)
+                if scan_fn(src, mem) != 0:
+                    return 1
+                continue
+        adv(src, mem)
+    return 0
 
 fn parse_program(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     adv(src, mem)
@@ -2120,6 +2343,14 @@ fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     while i < MAXLBL:
         ms(mem, A_LBLB + i, SENTINEL)
         i = i + 1
+    if scan_program(src, mem) != 0:
+        return 1
+    ms(mem, M_POS, 0)
+    ms(mem, M_LINE, 1)
+    ms(mem, M_PEND, 0)
+    ms(mem, M_INDN, 0)
+    ms(mem, M_INDB, 0)
+    ms(mem, M_LNO, 0)
     emit_elf_header(out, mem)
     if parse_program(src, out, mem) != 0:
         return 1
