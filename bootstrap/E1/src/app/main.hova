@@ -76,6 +76,7 @@ const M_LOOPB: u64 = 20544
 const M_HEAPLEN: u64 = 44
 const M_ARGC: u64 = 45
 const M_ARGV: u64 = 46
+const M_MAXOFF: u64 = 47
 const M_ERR: u64 = 56
 const M_PARAMN: u64 = 57
 const M_PROLPATCH: u64 = 58
@@ -543,6 +544,8 @@ fn add_local(mem: slice<mut u8>, key: u64, is_mut: u64, ty: u64, size: u64) -> u
         ms(mem, M_ERR, 4)
         return 0
     ms(mem, M_FRAMEOFF, off)
+    if off > mg(mem, M_MAXOFF):
+        ms(mem, M_MAXOFF, off)
     ms(mem, A_LOCB + i, key)
     ms(mem, A_MUTB + i, is_mut)
     ms(mem, A_TYPB + i, ty)
@@ -954,7 +957,7 @@ fn e_fn_end(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         e_exit(out, mem)
     else:
         e_leave_ret(out, mem)
-    mut fr := ((mg(mem, M_FRAMEOFF) + 15) >> 4) << 4
+    mut fr := ((mg(mem, M_MAXOFF) + 15) >> 4) << 4
     if mg(mem, M_ISMAIN) == 1:
         fr = fr + 8
     put(out, mg(mem, M_PROLPATCH), fr, 4)
@@ -1577,6 +1580,8 @@ fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     if expect(src, mem, T_INDENT) != 0:
         return 1
+    sn := mg(mem, M_NLOC)
+    sf := mg(mem, M_FRAMEOFF)
     while mg(mem, M_TOK) != T_DEDENT:
         if mg(mem, M_TOK) == T_EOF:
             ms(mem, M_ERR, 10)
@@ -1586,6 +1591,14 @@ fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             continue
         if parse_stmt(src, out, mem) != 0:
             return 1
+    mut j := sn
+    while j < mg(mem, M_NLOC):
+        if mg(mem, A_RPB + j) == 1:
+            ms(mem, M_CODE, 4)
+            return 1
+        j = j + 1
+    ms(mem, M_NLOC, sn)
+    ms(mem, M_FRAMEOFF, sf)
     adv(src, mem)
     return 0
 
@@ -1664,6 +1677,7 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
         while true:
             if i >= cnt:
                 ms(mem, M_ERR, 26)
+                ms(mem, M_POS, cnt)
                 return 1
             if p_expr(src, out, mem) != 0:
                 return 1
@@ -1677,6 +1691,7 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
         return 1
     if i != cnt:
         ms(mem, M_ERR, 26)
+        ms(mem, M_POS, cnt)
         return 1
     return 0
 
@@ -1921,6 +1936,7 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         ms(mem, M_ISMAIN, 1)
         ms(mem, M_MAINLBL, lbl)
     ms(mem, M_NLOC, 0)
+    ms(mem, M_MAXOFF, 0)
     ms(mem, M_FRAMEOFF, 0)
     adv(src, mem)
     if expect(src, mem, T_LP) != 0:
@@ -2091,6 +2107,7 @@ fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, 0)
     ms(mem, M_OPOS, 0)
     ms(mem, M_NLOC, 0)
+    ms(mem, M_MAXOFF, 0)
     ms(mem, M_FIXN, 0)
     ms(mem, M_FNN, 0)
     ms(mem, M_ERR, 0)
