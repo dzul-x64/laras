@@ -31,18 +31,20 @@ hova build-project bootstrap/E1/hova.mod --sysroot compiler/sysroot/linux -o <ou
 
 ## Evidence (C1 built by the seed)
 
-- `authority/boot/cases.tsv`: 11/12 - all positives including `echo` (002aff,
-  exit 3), `short` (19) and `trap` (SIGILL); bad_name/bad_write/bad_type pass.
-  bad_result currently fails with an internal E1 code instead of RESULT.
-- `local/` ladder from the continuation package: index, load, store, subslice,
-  three_pairs, late_bool, echo2 and eof pass. legal_arg, drop and heap still
-  need `linux.arg`, qualified calls in expressions and `alloc/bytes/free`.
+- `authority/boot/cases.tsv`: 12/12 - every positive (echo 002aff/exit 3,
+  short 19, trap SIGILL) and all four negatives with NAME/WRITE/TYPE/RESULT.
+- `local/` ladder: 13/13 by the probe rules - index, load, store, subslice,
+  three_pairs, late_bool, legal_arg, echo2, eof and heap pass; drop is
+  rejected as RESULT. invalid_receiver is rejected as NAME (the intended
+  module cause is not yet spelled out) and invalid_arity is rejected with an
+  internal bootstrap code instead of a signature diagnosis.
 
 ## Not self-hosting yet
 
-`C1(S)` still stops inside S's own source. `match` on Result and Linux
-read/write are implemented; heap services, argv, full receiver/signature
-resolution and the trusted linux.hova/machine bridge remain open (H3/H4).
+`C1(S)` still stops inside S's own source (trap around `sym_get` while
+compiling `p_primary`). Remaining closure: precise receiver/signature
+resolution, sret/multi-word aggregate returns, full library compilation and
+final S capacities (H3/H4).
 
 ## Blocked gates
 

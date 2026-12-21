@@ -72,7 +72,10 @@ const M_FRAMEOFF: u64 = 37
 const M_DTY: u64 = 38
 const M_DSIZE: u64 = 39
 const M_LNO: u64 = 36
-const M_LOOPB: u64 = 40
+const M_LOOPB: u64 = 8000
+const M_HEAPLEN: u64 = 44
+const M_ARGC: u64 = 45
+const M_ARGV: u64 = 46
 const M_ERR: u64 = 56
 const M_PARAMN: u64 = 57
 const M_PROLPATCH: u64 = 58
@@ -94,6 +97,7 @@ const A_CONB: u64 = 6880
 const A_OFFB: u64 = 7264
 const A_SIZB: u64 = 7360
 const A_PWORDB: u64 = 7456
+const A_RPB: u64 = 7552
 const MAXCONS: u64 = 128
 
 const SENTINEL: u64 = 4294967295
@@ -373,6 +377,8 @@ fn expect(src: slice<u8>, mem: slice<mut u8>, code: u64) -> u64:
 # ---------------------------------------------------------------------------
 
 fn name_key_eq(src: slice<u8>, a: u64, b: u64) -> u64:
+    if a == 0 or b == 0:
+        return 0
     if a % 256 != b % 256:
         return 0
     mut i := 0
@@ -542,6 +548,7 @@ fn add_local(mem: slice<mut u8>, key: u64, is_mut: u64, ty: u64, size: u64) -> u
     ms(mem, A_TYPB + i, ty)
     ms(mem, A_OFFB + i, off)
     ms(mem, A_SIZB + i, size)
+    ms(mem, A_RPB + i, 0)
     ms(mem, M_NLOC, i + 1)
     return i
 
@@ -1040,7 +1047,16 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 ep(out, mem, 0xC28948, 3)
                 e_load_local(out, mem, mg(mem, A_OFFB + slot))
             else:
-                e_load_local(out, mem, mg(mem, A_OFFB + slot))
+                if mg(mem, A_TYPB + slot) == 3:
+                    if mg(mem, A_RPB + slot) == 0:
+                        ms(mem, M_CODE, 4)
+                        return 1
+                    ms(mem, A_RPB + slot, 0)
+                    e_load_local(out, mem, mg(mem, A_OFFB + slot) - 8)
+                    ep(out, mem, 0xC28948, 3)
+                    e_load_local(out, mem, mg(mem, A_OFFB + slot))
+                else:
+                    e_load_local(out, mem, mg(mem, A_OFFB + slot))
             return 0
         ci := find_const(src, mem, key)
         if ci != 255:
@@ -1262,6 +1278,103 @@ fn p_linux(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         e_xor_eax(out, mem)
         e_syscall(out, mem)
         return e_result_from_raw(out, mem)
+    if kw_eq(src, s, l, 427071138913, 5) == 1:
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        hlk := add_local(mem, 0, 0, 0, 8)
+        if mg(mem, M_ERR) != 0:
+            return 1
+        ms(mem, M_HEAPLEN, hlk)
+        e_store_local(out, mem, mg(mem, A_OFFB + hlk))
+        e_push(out, mem)
+        e_mov_rax(out, mem, 9)
+        mut p := ep(out, mem, 0xFF31, 2)
+        p = ep(out, mem, 0x24348B48, 4)
+        p = ep(out, mem, 0xC2C748, 3)
+        p = ep(out, mem, 3, 4)
+        p = ep(out, mem, 0xC2C749, 3)
+        p = ep(out, mem, 34, 4)
+        p = ep(out, mem, 0xC0C749, 3)
+        p = ep(out, mem, 4294967295, 4)
+        p = ep(out, mem, 0xC93145, 3)
+        e_syscall(out, mem)
+        p = ep(out, mem, 0x8348, 2)
+        p = ep(out, mem, 0xC4, 1)
+        p = ep(out, mem, 8, 1)
+        return e_result_from_raw(out, mem)
+    if kw_eq(src, s, l, 495623371106, 5) == 1:
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        hlk := mg(mem, M_HEAPLEN)
+        mut p := ep(out, mem, 0xC18948, 3)
+        e_load_local(out, mem, mg(mem, A_OFFB + hlk))
+        p = ep(out, mem, 0xC28948, 3)
+        p = ep(out, mem, 0xC88948, 3)
+        ms(mem, M_ETYPE, 2)
+        return 0
+    if kw_eq(src, s, l, 1701147238, 4) == 1:
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        hlk := mg(mem, M_HEAPLEN)
+        mut p := ep(out, mem, 0xC78948, 3)
+        e_load_local(out, mem, mg(mem, A_OFFB + hlk))
+        p = ep(out, mem, 0xC68948, 3)
+        e_mov_rax(out, mem, 11)
+        e_syscall(out, mem)
+        return e_result_from_raw(out, mem)
+    if kw_eq(src, s, l, 6779489, 3) == 1:
+        if mg(mem, M_TOK) == T_RP:
+            ms(mem, M_ERR, 39)
+            return 1
+        if p_expr(src, out, mem) != 0:
+            return 1
+        if expect(src, mem, T_RP) != 0:
+            return 1
+        okl := new_label(mem)
+        finl := new_label(mem)
+        ac := mg(mem, M_ARGC)
+        av := mg(mem, M_ARGV)
+        mut p := ep(out, mem, 0x8B48, 2)
+        p = ep(out, mem, 0x8D, 1)
+        p = ep(out, mem, 4294967296 - mg(mem, A_OFFB + ac), 4)
+        p = ep(out, mem, 0xC83948, 3)
+        e_jcc(out, mem, 2, okl)
+        p = ep(out, mem, 0xC2C748, 3)
+        p = ep(out, mem, 2, 4)
+        e_mov_rax(out, mem, 1)
+        e_jmp(out, mem, finl)
+        ms(mem, A_LBLB + okl, mg(mem, M_OPOS))
+        p = ep(out, mem, 0x8B48, 2)
+        p = ep(out, mem, 0x8D, 1)
+        p = ep(out, mem, 4294967296 - mg(mem, A_OFFB + av), 4)
+        p = ep(out, mem, 0x8B48, 2)
+        p = ep(out, mem, 0x0C, 1)
+        p = ep(out, mem, 0xC1, 1)
+        p = ep(out, mem, 0xC0C749, 3)
+        p = ep(out, mem, 0, 4)
+        scl := new_label(mem)
+        ecl := new_label(mem)
+        ms(mem, A_LBLB + scl, mg(mem, M_OPOS))
+        p = ep(out, mem, 0x42, 1)
+        p = ep(out, mem, 0x80, 1)
+        p = ep(out, mem, 0x3C, 1)
+        p = ep(out, mem, 0x01, 1)
+        p = ep(out, mem, 0, 1)
+        e_jcc(out, mem, 4, ecl)
+        p = ep(out, mem, 0xC0FF49, 3)
+        e_jmp(out, mem, scl)
+        ms(mem, A_LBLB + ecl, mg(mem, M_OPOS))
+        p = ep(out, mem, 0xCA8948, 3)
+        p = ep(out, mem, 0xC031, 2)
+        ms(mem, A_LBLB + finl, mg(mem, M_OPOS))
+        ms(mem, M_ETYPE, 3)
+        return 0
     ms(mem, M_ERR, 29)
     return 1
 
@@ -1589,13 +1702,19 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
     if mg(mem, M_ETYPE) == 2:
         ty = 2
         sz = 16
+    if mg(mem, M_ETYPE) == 3:
+        ty = 3
+        sz = 16
     slot := add_local(mem, key, mg(mem, M_DMUT), ty, sz)
     if mg(mem, M_ERR) != 0:
         return 1
     off := mg(mem, A_OFFB + slot)
     e_store_local(out, mem, off)
-    if ty == 2:
+    if ty == 2 or ty == 3:
+        ep(out, mem, 0xD08948, 3)
         e_store_local(out, mem, off - 8)
+    if ty == 3:
+        ms(mem, A_RPB + slot, 1)
     return 0
 
 fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
@@ -1650,8 +1769,8 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 1
         if expect(src, mem, T_INDENT) != 0:
             return 1
-        htag := add_local(mem, 4294967294, 0, 0, 8)
-        hpay := add_local(mem, 4294967293, 0, 0, 8)
+        htag := add_local(mem, 0, 0, 0, 8)
+        hpay := add_local(mem, 0, 0, 0, 8)
         if mg(mem, M_ERR) != 0:
             return 1
         e_store_local(out, mem, mg(mem, A_OFFB + htag))
@@ -1849,6 +1968,21 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if lbl < 128:
         ms(mem, A_FNTB + lbl, mg(mem, M_RETTY))
     e_prologue(out, mem)
+    if mg(mem, M_ISMAIN) == 1:
+        ac := add_local(mem, 0, 0, 0, 8)
+        av := add_local(mem, 0, 0, 0, 8)
+        if mg(mem, M_ERR) != 0:
+            return 1
+        ms(mem, M_ARGC, ac)
+        ms(mem, M_ARGV, av)
+        ep(out, mem, 0x8B48, 2)
+        ep(out, mem, 0x85, 1)
+        ep(out, mem, 8, 4)
+        e_store_local(out, mem, mg(mem, A_OFFB + ac))
+        ep(out, mem, 0x8D48, 2)
+        ep(out, mem, 0x85, 1)
+        ep(out, mem, 16, 4)
+        e_store_local(out, mem, mg(mem, A_OFFB + av))
     mut i := 0
     while i < mg(mem, M_PARAMN):
         w := mg(mem, A_PWORDB + i)
@@ -1859,6 +1993,12 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         i = i + 1
     if parse_block(src, out, mem) != 0:
         return 1
+    mut j := 0
+    while j < mg(mem, M_NLOC):
+        if mg(mem, A_RPB + j) == 1:
+            ms(mem, M_CODE, 4)
+            return 1
+        j = j + 1
     return e_fn_end(out, mem)
 
 fn parse_program(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
