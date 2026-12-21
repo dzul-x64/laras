@@ -8,6 +8,7 @@ use hova_frontend::{
     AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, StructDecl, Type, UnOp,
 };
 
+use crate::borrow::{check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, Loan, LoanCopy};
 use crate::check::{BindingId, SemError, SemErrorKind, TypedConst, TypedModule};
 use crate::types::{
     can_widen, checked_align_up, common_type, compute_layout, in_range, is_int_type, FieldLayout,
@@ -1761,24 +1762,6 @@ fn collect_v3_labels(stmts: &[Stmt], out: &mut Vec<String>) {
 
 // --- CFG-based NLL Borrow & Alias Checker ---
 
-#[derive(Clone, Debug)]
-struct Loan {
-    holder: BindingId,
-    root: BindingId,
-    is_mut: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct CfgNode {
-    succs: Vec<usize>,
-    uses: Vec<BindingId>,
-    defs: Vec<BindingId>,
-    owner_reads: Vec<BindingId>,
-    owner_writes: Vec<BindingId>,
-    creates_loan: Option<Loan>,
-    temp_borrows: Vec<(BindingId, bool)>,
-}
-
 fn place_root_id(e: &V3Expr) -> Option<BindingId> {
     match e {
         V3Expr::Var(id, _) => Some(*id),
@@ -1793,12 +1776,19 @@ fn collect_expr_uses(
     uses: &mut Vec<BindingId>,
     owner_reads: &mut Vec<BindingId>,
     temp_borrows: &mut Vec<(BindingId, bool)>,
+    call_arg_groups: &mut Vec<Vec<CallArgLoan>>,
 ) {
     let is_borrow_var = |id: BindingId| {
         binding_types
             .iter()
             .find(|(b, _)| *b == id)
             .map_or(false, |(_, t)| t.is_borrow())
+    };
+    let borrow_mutability = |id: BindingId| -> Option<bool> {
+        binding_types.iter().find(|(b, _)| *b == id).and_then(|(_, t)| match t {
+            ResolvedType::Ptr { is_mut, .. } | ResolvedType::Slice { is_mut, .. } => Some(*is_mut),
+            _ => None,
+        })
     };
     match e {
         V3Expr::Var(id, ty) => {
@@ -1811,20 +1801,20 @@ fn collect_expr_uses(
         }
         V3Expr::ArrayLit(es, _) => {
             for el in es {
-                collect_expr_uses(el, binding_types, uses, owner_reads, temp_borrows);
+                collect_expr_uses(el, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
             }
         }
         V3Expr::StructLit { fields, .. } => {
             for (_, v) in fields {
-                collect_expr_uses(v, binding_types, uses, owner_reads, temp_borrows);
+                collect_expr_uses(v, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
             }
         }
         V3Expr::Field { base, .. } => {
-            collect_expr_uses(base, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(base, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::Index { base, idx, .. } => {
-            collect_expr_uses(base, binding_types, uses, owner_reads, temp_borrows);
-            collect_expr_uses(idx, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(base, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            collect_expr_uses(idx, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::AddrOf {
             place,
@@ -1834,15 +1824,15 @@ fn collect_expr_uses(
         } => {
             temp_borrows.push((*root, *is_mut));
             if let V3Expr::Index { idx, .. } = place.as_ref() {
-                collect_expr_uses(idx, binding_types, uses, owner_reads, temp_borrows);
+                collect_expr_uses(idx, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
             }
         }
         V3Expr::Load { ptr, .. } => {
-            collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::Offset { ptr, delta, .. } => {
-            collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows);
-            collect_expr_uses(delta, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            collect_expr_uses(delta, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::Slice {
             start,
@@ -1854,11 +1844,11 @@ fn collect_expr_uses(
             if let Some(r) = root {
                 temp_borrows.push((*r, *is_mut));
             }
-            collect_expr_uses(start, binding_types, uses, owner_reads, temp_borrows);
-            collect_expr_uses(count, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(start, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            collect_expr_uses(count, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::Len { slice } => {
-            collect_expr_uses(slice, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(slice, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::RawAddress { ptr } => {
             if let V3Expr::Var(id, _) = ptr.as_ref() {
@@ -1866,23 +1856,54 @@ fn collect_expr_uses(
                     uses.push(*id);
                 }
             } else {
-                collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows);
+                collect_expr_uses(ptr, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
             }
         }
         V3Expr::Recover { addr, witness, .. } => {
-            collect_expr_uses(addr, binding_types, uses, owner_reads, temp_borrows);
-            collect_expr_uses(witness, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(addr, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            collect_expr_uses(witness, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::UnOp(_, inner, _) | V3Expr::Cast(inner, _) => {
-            collect_expr_uses(inner, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(inner, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::BinOp(_, l, r, _, _) => {
-            collect_expr_uses(l, binding_types, uses, owner_reads, temp_borrows);
-            collect_expr_uses(r, binding_types, uses, owner_reads, temp_borrows);
+            collect_expr_uses(l, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            collect_expr_uses(r, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
         }
         V3Expr::Call(_, args, _) => {
+            let mut group = Vec::new();
             for a in args {
-                collect_expr_uses(a, binding_types, uses, owner_reads, temp_borrows);
+                match a {
+                    V3Expr::AddrOf { root, is_mut, .. } => {
+                        group.push(CallArgLoan::Temp {
+                            root: *root,
+                            is_mut: *is_mut,
+                        });
+                    }
+                    V3Expr::Slice {
+                        root: Some(root),
+                        is_mut,
+                        ..
+                    } => {
+                        group.push(CallArgLoan::Temp {
+                            root: *root,
+                            is_mut: *is_mut,
+                        });
+                    }
+                    V3Expr::Var(id, _) => {
+                        if let Some(m) = borrow_mutability(*id) {
+                            group.push(CallArgLoan::Holder {
+                                holder: *id,
+                                is_mut: m,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                collect_expr_uses(a, binding_types, uses, owner_reads, temp_borrows, call_arg_groups);
+            }
+            if group.len() >= 2 {
+                call_arg_groups.push(group);
             }
         }
         V3Expr::IntLit(_, _) | V3Expr::BoolLit(_) => {}
@@ -1890,14 +1911,14 @@ fn collect_expr_uses(
 }
 
 fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
-    let mut nodes: Vec<CfgNode> = Vec::new();
+    let mut nodes: Vec<BorrowCfgNode> = Vec::new();
     let mut label_node: Vec<(String, usize)> = Vec::new();
     let mut pending_jumps: Vec<(usize, String)> = Vec::new();
 
     fn build_seq(
         stmts: &[V3Stmt],
         binding_types: &[(BindingId, ResolvedType)],
-        nodes: &mut Vec<CfgNode>,
+        nodes: &mut Vec<BorrowCfgNode>,
         label_node: &mut Vec<(String, usize)>,
         pending_jumps: &mut Vec<(usize, String)>,
         loop_break: Option<usize>,
@@ -1924,17 +1945,23 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
     fn build_stmt(
         s: &V3Stmt,
         binding_types: &[(BindingId, ResolvedType)],
-        nodes: &mut Vec<CfgNode>,
+        nodes: &mut Vec<BorrowCfgNode>,
         label_node: &mut Vec<(String, usize)>,
         pending_jumps: &mut Vec<(usize, String)>,
         loop_break: Option<usize>,
         loop_cont: Option<usize>,
         next: Option<usize>,
     ) -> Option<usize> {
-        let mut n = CfgNode::default();
+        let mut n = BorrowCfgNode::default();
         if let Some(nx) = next {
             n.succs.push(nx);
         }
+        let dst_borrow_mut = |id: BindingId| -> Option<bool> {
+            binding_types.iter().find(|(b, _)| *b == id).and_then(|(_, t)| match t {
+                ResolvedType::Ptr { is_mut, .. } | ResolvedType::Slice { is_mut, .. } => Some(*is_mut),
+                _ => None,
+            })
+        };
         match s {
             V3Stmt::Decl { id, init, .. } => {
                 n.defs.push(*id);
@@ -1955,6 +1982,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                                     &mut n.uses,
                                     &mut n.owner_reads,
                                     &mut n.temp_borrows,
+                                    &mut n.call_arg_groups,
                                 );
                             }
                         }
@@ -1976,6 +2004,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                                 &mut n.uses,
                                 &mut n.owner_reads,
                                 &mut n.temp_borrows,
+                                &mut n.call_arg_groups,
                             );
                             collect_expr_uses(
                                 count,
@@ -1983,6 +2012,48 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                                 &mut n.uses,
                                 &mut n.owner_reads,
                                 &mut n.temp_borrows,
+                                &mut n.call_arg_groups,
+                            );
+                        }
+                        V3Expr::Var(src_id, src_ty) if src_ty.is_borrow() => {
+                            if let Some(dst_mut) = dst_borrow_mut(*id) {
+                                n.copy_loan = Some(LoanCopy {
+                                    dst: *id,
+                                    src: *src_id,
+                                    dst_is_mut: dst_mut,
+                                });
+                            }
+                            if !n.uses.contains(src_id) {
+                                n.uses.push(*src_id);
+                            }
+                        }
+                        V3Expr::Offset { ptr, delta, .. } => {
+                            if let V3Expr::Var(src_id, src_ty) = ptr.as_ref() {
+                                if src_ty.is_borrow() {
+                                    if let Some(dst_mut) = dst_borrow_mut(*id) {
+                                        n.copy_loan = Some(LoanCopy {
+                                            dst: *id,
+                                            src: *src_id,
+                                            dst_is_mut: dst_mut,
+                                        });
+                                    }
+                                }
+                            }
+                            collect_expr_uses(
+                                ptr,
+                                binding_types,
+                                &mut n.uses,
+                                &mut n.owner_reads,
+                                &mut n.temp_borrows,
+                                &mut n.call_arg_groups,
+                            );
+                            collect_expr_uses(
+                                delta,
+                                binding_types,
+                                &mut n.uses,
+                                &mut n.owner_reads,
+                                &mut n.temp_borrows,
+                                &mut n.call_arg_groups,
                             );
                         }
                         other => collect_expr_uses(
@@ -1991,6 +2062,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                             &mut n.uses,
                             &mut n.owner_reads,
                             &mut n.temp_borrows,
+                            &mut n.call_arg_groups,
                         ),
                     }
                 }
@@ -2001,13 +2073,47 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
             V3Stmt::Assign { id, val, .. } => {
                 n.defs.push(*id);
                 n.owner_writes.push(*id);
-                collect_expr_uses(
-                    val,
-                    binding_types,
-                    &mut n.uses,
-                    &mut n.owner_reads,
-                    &mut n.temp_borrows,
-                );
+                match val {
+                    V3Expr::AddrOf {
+                        is_mut, root, place, ..
+                    } => {
+                        n.creates_loan = Some(Loan {
+                            holder: *id,
+                            root: *root,
+                            is_mut: *is_mut,
+                        });
+                        if let V3Expr::Index { idx, .. } = place.as_ref() {
+                            collect_expr_uses(
+                                idx,
+                                binding_types,
+                                &mut n.uses,
+                                &mut n.owner_reads,
+                                &mut n.temp_borrows,
+                                &mut n.call_arg_groups,
+                            );
+                        }
+                    }
+                    V3Expr::Var(src_id, src_ty) if src_ty.is_borrow() => {
+                        if let Some(dst_mut) = dst_borrow_mut(*id) {
+                            n.copy_loan = Some(LoanCopy {
+                                dst: *id,
+                                src: *src_id,
+                                dst_is_mut: dst_mut,
+                            });
+                        }
+                        if !n.uses.contains(src_id) {
+                            n.uses.push(*src_id);
+                        }
+                    }
+                    other => collect_expr_uses(
+                        other,
+                        binding_types,
+                        &mut n.uses,
+                        &mut n.owner_reads,
+                        &mut n.temp_borrows,
+                        &mut n.call_arg_groups,
+                    ),
+                }
                 let idx = nodes.len();
                 nodes.push(n);
                 Some(idx)
@@ -2033,6 +2139,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                         &mut n.uses,
                         &mut n.owner_reads,
                         &mut n.temp_borrows,
+                        &mut n.call_arg_groups,
                     );
                 }
                 collect_expr_uses(
@@ -2041,6 +2148,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                     &mut n.uses,
                     &mut n.owner_reads,
                     &mut n.temp_borrows,
+                    &mut n.call_arg_groups,
                 );
                 let idx = nodes.len();
                 nodes.push(n);
@@ -2053,6 +2161,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                     &mut n.uses,
                     &mut n.owner_reads,
                     &mut n.temp_borrows,
+                    &mut n.call_arg_groups,
                 );
                 collect_expr_uses(
                     val,
@@ -2060,20 +2169,56 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                     &mut n.uses,
                     &mut n.owner_reads,
                     &mut n.temp_borrows,
+                    &mut n.call_arg_groups,
                 );
                 let idx = nodes.len();
                 nodes.push(n);
                 Some(idx)
             }
             V3Stmt::CallStmt { args, .. } => {
+                let mut group = Vec::new();
                 for a in args {
+                    match a {
+                        V3Expr::AddrOf { root, is_mut, .. } => {
+                            group.push(CallArgLoan::Temp {
+                                root: *root,
+                                is_mut: *is_mut,
+                            });
+                        }
+                        V3Expr::Slice {
+                            root: Some(root),
+                            is_mut,
+                            ..
+                        } => {
+                            group.push(CallArgLoan::Temp {
+                                root: *root,
+                                is_mut: *is_mut,
+                            });
+                        }
+                        V3Expr::Var(id, ty) if ty.is_borrow() => {
+                            let is_mut = matches!(
+                                ty,
+                                ResolvedType::Ptr { is_mut: true, .. }
+                                    | ResolvedType::Slice { is_mut: true, .. }
+                            );
+                            group.push(CallArgLoan::Holder {
+                                holder: *id,
+                                is_mut,
+                            });
+                        }
+                        _ => {}
+                    }
                     collect_expr_uses(
                         a,
                         binding_types,
                         &mut n.uses,
                         &mut n.owner_reads,
                         &mut n.temp_borrows,
+                        &mut n.call_arg_groups,
                     );
+                }
+                if group.len() >= 2 {
+                    n.call_arg_groups.push(group);
                 }
                 let idx = nodes.len();
                 nodes.push(n);
@@ -2087,6 +2232,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                     &mut n.uses,
                     &mut n.owner_reads,
                     &mut n.temp_borrows,
+                    &mut n.call_arg_groups,
                 );
                 let idx = nodes.len();
                 nodes.push(n);
@@ -2167,13 +2313,14 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                         loop_cont,
                         next,
                     );
-                    let mut cn = CfgNode::default();
+                    let mut cn = BorrowCfgNode::default();
                     collect_expr_uses(
                         c,
                         binding_types,
                         &mut cn.uses,
                         &mut cn.owner_reads,
                         &mut cn.temp_borrows,
+                        &mut cn.call_arg_groups,
                     );
                     if let Some(be) = b_entry {
                         cn.succs.push(be);
@@ -2191,7 +2338,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
             }
             V3Stmt::While { cond, body } => {
                 let hdr_idx = nodes.len();
-                nodes.push(CfgNode::default());
+                nodes.push(BorrowCfgNode::default());
                 let body_entry = build_seq(
                     body,
                     binding_types,
@@ -2202,13 +2349,14 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
                     Some(hdr_idx),
                     Some(hdr_idx),
                 );
-                let mut hn = CfgNode::default();
+                let mut hn = BorrowCfgNode::default();
                 collect_expr_uses(
                     cond,
                     binding_types,
                     &mut hn.uses,
                     &mut hn.owner_reads,
                     &mut hn.temp_borrows,
+                    &mut hn.call_arg_groups,
                 );
                 if let Some(be) = body_entry {
                     hn.succs.push(be);
@@ -2224,7 +2372,7 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
         }
     }
 
-    let _entry = build_seq(
+    let entry = build_seq(
         &f.body,
         &f.binding_types,
         &mut nodes,
@@ -2240,98 +2388,12 @@ fn check_borrows_fn(f: &V3Fn) -> Result<(), SemError> {
         }
     }
 
-    // Collect all loans created in this function.
-    let loans: Vec<(usize, Loan)> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, n)| n.creates_loan.clone().map(|l| (i, l)))
-        .collect();
-    if loans.is_empty() && nodes.iter().all(|n| n.temp_borrows.len() < 2) {
-        return Ok(());
-    }
-
-    // Backward liveness for borrow-holding bindings.
-    let nlen = nodes.len();
-    let mut live_in: Vec<Vec<BindingId>> = vec![Vec::new(); nlen];
-    let mut live_out: Vec<Vec<BindingId>> = vec![Vec::new(); nlen];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..nlen {
-            let mut out = Vec::new();
-            for &s in &nodes[i].succs {
-                for &v in &live_in[s] {
-                    if !out.contains(&v) {
-                        out.push(v);
-                    }
-                }
-            }
-            let mut inn = nodes[i].uses.clone();
-            for &v in &out {
-                if !nodes[i].defs.contains(&v) && !inn.contains(&v) {
-                    inn.push(v);
-                }
-            }
-            if inn != live_in[i] || out != live_out[i] {
-                live_in[i] = inn;
-                live_out[i] = out;
-                changed = true;
-            }
-        }
-    }
-
-    // Check conflicts at every CFG node.
-    for (i, node) in nodes.iter().enumerate() {
-        // 1. Simultaneous temporary borrows in the same expression/call (e.g. swap(address_of(x), address_of(x)))
-        for a in 0..node.temp_borrows.len() {
-            for b in (a + 1)..node.temp_borrows.len() {
-                let (ra, ma) = node.temp_borrows[a];
-                let (rb, mb) = node.temp_borrows[b];
-                if ra == rb && (ma || mb) {
-                    return Err(SemError::new(
-                        SemErrorKind::AliasConflict,
-                        "simultaneous conflicting mutable borrows of same object",
-                    ));
-                }
-            }
-        }
-        // Active loans at this node (holder is live-in here).
-        let active: Vec<&Loan> = loans
-            .iter()
-            .filter(|(def_idx, l)| *def_idx != i && live_in[i].contains(&l.holder))
-            .map(|(_, l)| l)
-            .collect();
-        // 2. New loan created at node i vs active loans.
-        if let Some(new_l) = &node.creates_loan {
-            for act in &active {
-                if act.root == new_l.root && (act.is_mut || new_l.is_mut) {
-                    return Err(SemError::new(
-                        SemErrorKind::AliasConflict,
-                        "overlapping conflicting borrow of same object",
-                    ));
-                }
-            }
-        }
-        // 3. Owner writes vs any active loan.
-        for &w in &node.owner_writes {
-            if active.iter().any(|l| l.root == w) {
-                return Err(SemError::new(
-                    SemErrorKind::AliasConflict,
-                    "cannot mutate owner while borrowed",
-                ));
-            }
-        }
-        // 4. Owner reads vs any active mutable loan.
-        for &r in &node.owner_reads {
-            if active.iter().any(|l| l.root == r && l.is_mut) {
-                return Err(SemError::new(
-                    SemErrorKind::AliasConflict,
-                    "cannot read owner while mutably borrowed",
-                ));
-            }
-        }
-    }
-    Ok(())
+    let cfg = BorrowCfg {
+        entry,
+        nodes,
+        param_ids: f.params.iter().map(|(id, _)| *id).collect(),
+    };
+    check_borrow_cfg(&cfg)
 }
 
 fn check_v3_fn(

@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod borrow;
 pub mod check;
 pub mod eval;
 pub mod types;

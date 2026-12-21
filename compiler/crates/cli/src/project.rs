@@ -895,7 +895,13 @@ fn resolve_type(
 // Static Initializer Evaluator (pure checked scalar subset, no calls)
 // ---------------------------------------------------------------------------
 
-use hova_semantic::types::{can_widen, common_type, in_range, is_int_type};
+use hova_semantic::borrow::{
+    check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, EscapeRef, Loan, LoanCopy,
+};
+use hova_semantic::types::{
+    can_widen, common_type, eval_cast, eval_checked_bin, eval_shift, in_range, is_int_type,
+    TrapReason, Val,
+};
 
 const MAX_CONST_DEPTH: usize = 64;
 const MAX_CONST_STEPS: usize = 4096;
@@ -950,13 +956,33 @@ enum EvalState {
     Done(ConstVal),
 }
 
-fn scalar_bits(ty: ScalarType) -> Option<u32> {
-    match ty {
-        ScalarType::U8 | ScalarType::I8 => Some(8),
-        ScalarType::U16 | ScalarType::I16 => Some(16),
-        ScalarType::U32 | ScalarType::I32 => Some(32),
-        ScalarType::U64 | ScalarType::I64 => Some(64),
-        _ => None,
+fn const_trap_err(trap: TrapReason, ty: ScalarType) -> ProjErr {
+    match trap {
+        TrapReason::DivByZero => ProjErr::err("CONST", "division or remainder by zero"),
+        TrapReason::Overflow => {
+            ProjErr::err("CONST", format!("checked arithmetic overflow for {:?}", ty))
+        }
+        TrapReason::ShiftOutOfRange => ProjErr::err("CONST", "shift count out of range"),
+        TrapReason::ConvOverflow => {
+            ProjErr::err("CONST", format!("conversion overflow for {:?}", ty))
+        }
+        other => ProjErr::err("CONST", format!("constant trap {}", other.as_str())),
+    }
+}
+
+fn val_to_const_val(v: Val) -> Result<ConstVal, ProjErr> {
+    match v {
+        Val::Int(ty, n) => Ok(ConstVal::Int(ty, n)),
+        Val::Bool(b) => Ok(ConstVal::Bool(b)),
+        Val::Void => Err(ProjErr::err("TYPE", "void value in constant expression")),
+    }
+}
+
+fn is_contextual_int_lit(e: &Expr) -> bool {
+    match e {
+        Expr::IntLit(_) => true,
+        Expr::UnOp(UnOp::Neg, inner) => matches!(inner.as_ref(), Expr::IntLit(_)),
+        _ => false,
     }
 }
 
@@ -1160,8 +1186,7 @@ impl<'a> ConstEval<'a> {
                     .get(mod_id)
                     .ok_or_else(|| ProjErr::err("MODULE", format!("unknown module '{}'", mod_id)))?;
                 if m.consts.contains_key(name) {
-                    let val = self.eval_const_decl(mod_id, name, depth + 1)?;
-                    return self.check_compat(val, expected);
+                    return self.eval_const_decl(mod_id, name, depth + 1);
                 }
                 if m.statics.contains_key(name) {
                     return Err(ProjErr::err(
@@ -1196,16 +1221,9 @@ impl<'a> ConstEval<'a> {
                     let ConstVal::Int(ty, v) = iv else {
                         return Err(ProjErr::err("TYPE", "cannot negate bool constant"));
                     };
-                    let neg = v
-                        .checked_neg()
-                        .ok_or_else(|| ProjErr::err("CONST", "unary negation overflow"))?;
-                    if !in_range(ty, neg) {
-                        return Err(ProjErr::err(
-                            "CONST",
-                            format!("checked negation overflow for {:?}", ty),
-                        ));
-                    }
-                    ConstVal::Int(ty, neg)
+                    return eval_checked_bin(ty, BinOp::Sub, 0, v)
+                        .map_err(|t| const_trap_err(t, ty))
+                        .and_then(val_to_const_val);
                 };
                 self.check_compat(val, expected)
             }
@@ -1246,73 +1264,46 @@ impl<'a> ConstEval<'a> {
                 Ok(ConstVal::Int(ty, res))
             }
             Expr::BinOp(op, l, r) => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                     if expected == Some(ScalarType::Bool) {
                         return Err(ProjErr::err(
                             "TYPE",
-                            "arithmetic expression cannot initialize bool",
+                            "arithmetic/bitwise expression cannot initialize bool",
                         ));
                     }
-                    let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
-                    let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
+                    let (lv, rv) = if !is_contextual_int_lit(l) && is_contextual_int_lit(r) {
+                        let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
+                        let r_exp = match lv {
+                            ConstVal::Int(lt, _) => Some(lt),
+                            _ => expected,
+                        };
+                        let rv = self.eval_const_expr(mod_id, file_idx, r, r_exp, depth + 1)?;
+                        (lv, rv)
+                    } else if is_contextual_int_lit(l) && !is_contextual_int_lit(r) {
+                        let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
+                        let l_exp = match rv {
+                            ConstVal::Int(rt, _) => Some(rt),
+                            _ => expected,
+                        };
+                        let lv = self.eval_const_expr(mod_id, file_idx, l, l_exp, depth + 1)?;
+                        (lv, rv)
+                    } else {
+                        let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
+                        let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
+                        (lv, rv)
+                    };
                     let (ConstVal::Int(lt, a), ConstVal::Int(rt, b)) = (lv, rv) else {
                         return Err(ProjErr::err(
                             "TYPE",
-                            "arithmetic constant expects integer operands",
+                            "arithmetic/bitwise constant expects integer operands",
                         ));
                     };
-                    let ty = expected
-                        .or_else(|| common_type(lt, rt))
-                        .ok_or_else(|| ProjErr::err("TYPE", "incompatible arithmetic operand types"))?;
-                    let res = match op {
-                        BinOp::Add => a.checked_add(b),
-                        BinOp::Sub => a.checked_sub(b),
-                        BinOp::Mul => a.checked_mul(b),
-                        BinOp::Div => {
-                            if b == 0 {
-                                return Err(ProjErr::err("CONST", "div by zero"));
-                            }
-                            a.checked_div(b)
-                        }
-                        BinOp::Rem => {
-                            if b == 0 {
-                                return Err(ProjErr::err("CONST", "rem by zero"));
-                            }
-                            a.checked_rem(b)
-                        }
-                        _ => None,
-                    }
-                    .ok_or_else(|| ProjErr::err("CONST", "checked arithmetic overflow"))?;
-                    if !in_range(ty, res) {
-                        return Err(ProjErr::err(
-                            "CONST",
-                            format!("checked overflow in constant expression for {:?}", ty),
-                        ));
-                    }
-                    Ok(ConstVal::Int(ty, res))
-                }
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                    if expected == Some(ScalarType::Bool) {
-                        return Err(ProjErr::err("TYPE", "bitwise expression expects integer"));
-                    }
-                    let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
-                    let rv = self.eval_const_expr(mod_id, file_idx, r, expected, depth + 1)?;
-                    let (ConstVal::Int(lt, a), ConstVal::Int(rt, b)) = (lv, rv) else {
-                        return Err(ProjErr::err("TYPE", "bitwise constant expects integer operands"));
-                    };
-                    let ty = expected
-                        .or_else(|| common_type(lt, rt))
-                        .ok_or_else(|| ProjErr::err("TYPE", "incompatible bitwise operand types"))?;
-                    let res = match op {
-                        BinOp::BitAnd => a & b,
-                        BinOp::BitOr => a | b,
-                        BinOp::BitXor => a ^ b,
-                        _ => unreachable!(),
-                    };
-                    if !in_range(ty, res) {
-                        return Err(ProjErr::err("CONST", "bitwise result out of range"));
-                    }
-                    Ok(ConstVal::Int(ty, res))
+                    let ty = common_type(lt, rt)
+                        .ok_or_else(|| ProjErr::err("TYPE", "incompatible operand types"))?;
+                    eval_checked_bin(ty, *op, a, b)
+                        .map_err(|t| const_trap_err(t, ty))
+                        .and_then(val_to_const_val)
                 }
                 BinOp::Shl | BinOp::Shr => {
                     if expected == Some(ScalarType::Bool) {
@@ -1320,42 +1311,12 @@ impl<'a> ConstEval<'a> {
                     }
                     let lv = self.eval_const_expr(mod_id, file_idx, l, expected, depth + 1)?;
                     let rv = self.eval_const_expr(mod_id, file_idx, r, None, depth + 1)?;
-                    let (ConstVal::Int(ty, a), ConstVal::Int(_, b)) = (lv, rv) else {
+                    let (ConstVal::Int(ty, a), ConstVal::Int(_, k)) = (lv, rv) else {
                         return Err(ProjErr::err("TYPE", "shift constant expects integer operands"));
                     };
-                    let bits = scalar_bits(ty)
-                        .ok_or_else(|| ProjErr::err("TYPE", "invalid shift target type"))?;
-                    if b < 0 || b >= bits as i128 {
-                        return Err(ProjErr::err("CONST", "shift amount out of range"));
-                    }
-                    let shift = b as u32;
-                    let res = match op {
-                        BinOp::Shl => {
-                            let shifted = if is_unsigned(ty) {
-                                ((a as u128) << shift) as i128
-                            } else {
-                                a.checked_shl(shift).ok_or_else(|| {
-                                    ProjErr::err("CONST", "shift overflow")
-                                })?
-                            };
-                            shifted
-                        }
-                        BinOp::Shr => {
-                            if is_unsigned(ty) {
-                                ((a as u128) >> shift) as i128
-                            } else {
-                                a >> shift
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    if !in_range(ty, res) {
-                        return Err(ProjErr::err(
-                            "CONST",
-                            format!("checked shift overflow for {:?}", ty),
-                        ));
-                    }
-                    Ok(ConstVal::Int(ty, res))
+                    eval_shift(ty, matches!(op, BinOp::Shl), a, k)
+                        .map_err(|t| const_trap_err(t, ty))
+                        .and_then(val_to_const_val)
                 }
                 BinOp::And | BinOp::Or => {
                     if let Some(exp) = expected {
@@ -1429,20 +1390,13 @@ impl<'a> ConstEval<'a> {
             },
             Expr::Cast(inner, dst) => {
                 let iv = self.eval_const_expr(mod_id, file_idx, inner, None, depth + 1)?;
-                let out = match (iv, *dst) {
-                    (ConstVal::Int(_, v), ty) if is_int_type(ty) => {
-                        if !in_range(ty, v) {
-                            return Err(ProjErr::err(
-                                "CONST",
-                                format!("cast value {} out of range for {:?}", v, ty),
-                            ));
-                        }
-                        ConstVal::Int(ty, v)
-                    }
-                    (ConstVal::Bool(b), ScalarType::Bool) => ConstVal::Bool(b),
-                    _ => return Err(ProjErr::err("TYPE", "invalid cast in constant initializer")),
+                let v = match iv {
+                    ConstVal::Int(ty, n) => Val::Int(ty, n),
+                    ConstVal::Bool(b) => Val::Bool(b),
                 };
-                self.check_compat(out, expected)
+                eval_cast(*dst, v)
+                    .map_err(|t| const_trap_err(t, *dst))
+                    .and_then(val_to_const_val)
             }
             Expr::Call(_, _) => Err(ProjErr::err(
                 "CONST",
@@ -1619,6 +1573,7 @@ fn check_project_semantics(
                 ProjErr::err("CONST", format!("non-scalar static '{}' unsupported", st_name))
             })?;
             let val = const_eval.eval_const_expr(mod_id, *fidx, &st.init, Some(st_ty), 0)?;
+            let val = const_eval.check_compat(val, Some(st_ty))?;
             // Verify materialization fits exact target scalar layout before lowering.
             let _ = val.to_le_bytes(st_ty)?;
             static_vals.insert((m.canon_id.clone(), st_name.clone()), val);
@@ -1765,6 +1720,7 @@ fn check_project_semantics(
                     format!("missing return in function '{}.{}'", mod_id, fname),
                 ));
             }
+            check_project_fn_borrows(mods, mod_id, *fidx, fd)?;
         }
     }
 
@@ -2120,7 +2076,6 @@ fn check_call_args(
             format!("call '{}' expected {} args, got {}", name, sig.params.len(), args.len()),
         ));
     }
-    let mut active_loans: Vec<(String, bool)> = Vec::new();
     for (i, (arg, param_ty)) in args.iter().zip(sig.params.iter()).enumerate() {
         let ac = check_expr_ty(mods, sigs, const_vals, cur_mod, file_idx, arg, locals, in_unsafe, is_raw)?;
         if !types_compatible(&ac.ty, param_ty, Some(arg)) {
@@ -2132,28 +2087,523 @@ fn check_call_args(
                 ),
             ));
         }
-        if let Some((root, is_mut_origin)) = ac.loan_origin {
-            let eff_mut = is_mut_origin && matches!(param_ty, PType::Ptr { is_mut: true, .. });
-            active_loans.push((root, eff_mut));
+    }
+    // Escape and simultaneous call-argument loan conflicts are checked by the
+    // shared borrow authority (`hova_semantic::borrow::check_borrow_cfg`).
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared Borrow Checker Adapter for Project Functions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct BorrowBinding {
+    id: usize,
+    is_borrow: bool,
+    ptr_is_mut: bool,
+}
+
+#[derive(Default)]
+struct ProjBorrowBuilder {
+    next_id: usize,
+    scopes: Vec<BTreeMap<String, BorrowBinding>>,
+    bindings: BTreeMap<usize, BorrowBinding>,
+    param_ids: Vec<usize>,
+    nodes: Vec<BorrowCfgNode>,
+}
+
+impl ProjBorrowBuilder {
+    fn new_binding(&mut self, name: &str, is_borrow: bool, ptr_is_mut: bool) -> BorrowBinding {
+        let id = self.next_id;
+        self.next_id += 1;
+        let b = BorrowBinding {
+            id,
+            is_borrow,
+            ptr_is_mut,
+        };
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.insert(name.to_string(), b);
+        }
+        self.bindings.insert(id, b);
+        b
+    }
+
+    fn lookup(&self, name: &str) -> Option<BorrowBinding> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(b) = sc.get(name) {
+                return Some(*b);
+            }
+        }
+        None
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn collect_expr(&self, e: &Expr, node: &mut BorrowCfgNode) {
+        match e {
+            Expr::Var(name) => {
+                if let Some(b) = self.lookup(name) {
+                    if !node.uses.contains(&b.id) {
+                        node.uses.push(b.id);
+                    }
+                    if !b.is_borrow && !node.owner_reads.contains(&b.id) {
+                        node.owner_reads.push(b.id);
+                    }
+                }
+            }
+            Expr::UnOp(_, inner) | Expr::Cast(inner, _) | Expr::Field(inner, _) => {
+                self.collect_expr(inner, node);
+            }
+            Expr::BinOp(_, l, r) => {
+                self.collect_expr(l, node);
+                self.collect_expr(r, node);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, fv) in fields {
+                    self.collect_expr(fv, node);
+                }
+            }
+            Expr::ArrayLit(elems) => {
+                for el in elems {
+                    self.collect_expr(el, node);
+                }
+            }
+            Expr::Index(base, idx) => {
+                self.collect_expr(base, node);
+                self.collect_expr(idx, node);
+            }
+            Expr::Call(segs, args) => {
+                if segs.len() == 1 && segs[0] == "address_of" {
+                    if let Some(Expr::Var(v)) = args.first() {
+                        if let Some(b) = self.lookup(v) {
+                            node.temp_borrows.push((b.id, b.ptr_is_mut));
+                        }
+                    }
+                    return;
+                }
+                if segs.len() == 1 && segs[0] == "load" {
+                    if let Some(arg) = args.first() {
+                        self.collect_expr(arg, node);
+                    }
+                    return;
+                }
+                if segs.len() == 1 && segs[0] == "store" {
+                    if args.len() == 2 {
+                        self.collect_expr(&args[0], node);
+                        self.collect_expr(&args[1], node);
+                        let dst_is_local_holder = matches!(&args[0], Expr::Var(v) if self.lookup(v).is_some_and(|b| !self.param_ids.contains(&b.id)));
+                        let dst_is_temp_local = matches!(&args[0], Expr::Call(s, a) if s.len() == 1 && s[0] == "address_of" && matches!(a.first(), Some(Expr::Var(v)) if self.lookup(v).is_some_and(|b| !self.param_ids.contains(&b.id))));
+                        if !dst_is_local_holder && !dst_is_temp_local {
+                            self.record_escape_expr(&args[1], node);
+                        }
+                    }
+                    return;
+                }
+                if segs.len() == 1 && segs[0] == "raw_exit" {
+                    for a in args {
+                        self.collect_expr(a, node);
+                    }
+                    return;
+                }
+                let mut group = Vec::new();
+                for a in args {
+                    match a {
+                        Expr::Call(s, inner) if s.len() == 1 && s[0] == "address_of" => {
+                            if let Some(Expr::Var(v)) = inner.first() {
+                                if let Some(b) = self.lookup(v) {
+                                    group.push(CallArgLoan::Temp {
+                                        root: b.id,
+                                        is_mut: b.ptr_is_mut,
+                                    });
+                                }
+                            }
+                        }
+                        Expr::Var(v) => {
+                            if let Some(b) = self.lookup(v) {
+                                if b.is_borrow {
+                                    group.push(CallArgLoan::Holder {
+                                        holder: b.id,
+                                        is_mut: b.ptr_is_mut,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.collect_expr(a, node);
+                }
+                if group.len() >= 2 {
+                    node.call_arg_groups.push(group);
+                }
+            }
+            Expr::IntLit(_)
+            | Expr::BoolLit(_)
+            | Expr::SizeOf(_)
+            | Expr::AlignOf(_)
+            | Expr::OffsetOf(_, _) => {}
         }
     }
-    // Check simultaneous call-argument loans remain conflict-free for the duration of the call.
-    for i in 0..active_loans.len() {
-        for j in (i + 1)..active_loans.len() {
-            let (ref r1, m1) = active_loans[i];
-            let (ref r2, m2) = active_loans[j];
-            if r1 == r2 && (m1 || m2) {
-                return Err(ProjErr::err(
-                    "BORROW",
-                    format!(
-                        "simultaneous conflicting loans of '{}' in call '{}'",
-                        r1, name
-                    ),
-                ));
+
+    fn record_escape_expr(&self, e: &Expr, node: &mut BorrowCfgNode) {
+        match e {
+            Expr::Call(s, args) if s.len() == 1 && s[0] == "address_of" => {
+                if let Some(Expr::Var(v)) = args.first() {
+                    if let Some(b) = self.lookup(v) {
+                        node.escapes.push(EscapeRef::TempLocal(b.id));
+                    }
+                }
+            }
+            Expr::Var(v) => {
+                if let Some(b) = self.lookup(v) {
+                    if b.is_borrow {
+                        node.escapes.push(EscapeRef::Holder(b.id));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_stmt_list(&mut self, stmts: &[Stmt]) -> Vec<ProjBorrowStmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for st in stmts {
+            match st {
+                Stmt::Decl {
+                    is_mut,
+                    name,
+                    ty,
+                    init,
+                } => {
+                    let mut node = BorrowCfgNode::default();
+                    let (mut is_borrow, mut ptr_is_mut) = match ty {
+                        Some(Type::Ptr { is_mut: pm, .. }) => (true, *pm),
+                        _ => (false, *is_mut),
+                    };
+                    if let Some(e) = init {
+                        match e {
+                            Expr::Call(s, args) if s.len() == 1 && s[0] == "address_of" => {
+                                is_borrow = true;
+                                let src = args.first().and_then(|a| {
+                                    if let Expr::Var(v) = a {
+                                        self.lookup(v)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let eff_mut = if matches!(ty, Some(Type::Ptr { .. })) {
+                                    ptr_is_mut
+                                } else {
+                                    src.is_some_and(|b| b.ptr_is_mut)
+                                };
+                                ptr_is_mut = eff_mut;
+                                let b = self.new_binding(name, is_borrow, ptr_is_mut);
+                                node.defs.push(b.id);
+                                if let Some(s_bind) = src {
+                                    node.creates_loan = Some(Loan {
+                                        holder: b.id,
+                                        root: s_bind.id,
+                                        is_mut: eff_mut,
+                                    });
+                                }
+                                out.push(ProjBorrowStmt::Node(node));
+                                continue;
+                            }
+                            Expr::Var(v) => {
+                                if let Some(src) = self.lookup(v) {
+                                    if src.is_borrow {
+                                        is_borrow = true;
+                                        let eff_mut = if matches!(ty, Some(Type::Ptr { .. })) {
+                                            ptr_is_mut
+                                        } else {
+                                            src.ptr_is_mut
+                                        };
+                                        ptr_is_mut = eff_mut;
+                                        let b = self.new_binding(name, is_borrow, ptr_is_mut);
+                                        node.defs.push(b.id);
+                                        node.copy_loan = Some(LoanCopy {
+                                            dst: b.id,
+                                            src: src.id,
+                                            dst_is_mut: eff_mut,
+                                        });
+                                        if !node.uses.contains(&src.id) {
+                                            node.uses.push(src.id);
+                                        }
+                                        out.push(ProjBorrowStmt::Node(node));
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.collect_expr(e, &mut node);
+                    }
+                    let b = self.new_binding(name, is_borrow, ptr_is_mut);
+                    node.defs.push(b.id);
+                    out.push(ProjBorrowStmt::Node(node));
+                }
+                Stmt::Assign { name, op, val } => {
+                    let mut node = BorrowCfgNode::default();
+                    if let Some(target) = self.lookup(name) {
+                        node.defs.push(target.id);
+                        node.owner_writes.push(target.id);
+                        if *op != AssignOp::Assign {
+                            if !node.uses.contains(&target.id) {
+                                node.uses.push(target.id);
+                            }
+                        }
+                        match val {
+                            Expr::Call(s, args)
+                                if *op == AssignOp::Assign
+                                    && s.len() == 1
+                                    && s[0] == "address_of" =>
+                            {
+                                if let Some(Expr::Var(v)) = args.first() {
+                                    if let Some(src) = self.lookup(v) {
+                                        node.creates_loan = Some(Loan {
+                                            holder: target.id,
+                                            root: src.id,
+                                            is_mut: target.ptr_is_mut,
+                                        });
+                                    }
+                                }
+                            }
+                            Expr::Var(v)
+                                if *op == AssignOp::Assign && target.is_borrow =>
+                            {
+                                if let Some(src) = self.lookup(v) {
+                                    if src.is_borrow {
+                                        node.copy_loan = Some(LoanCopy {
+                                            dst: target.id,
+                                            src: src.id,
+                                            dst_is_mut: target.ptr_is_mut,
+                                        });
+                                    }
+                                    if !node.uses.contains(&src.id) {
+                                        node.uses.push(src.id);
+                                    }
+                                }
+                            }
+                            other => self.collect_expr(other, &mut node),
+                        }
+                    } else {
+                        // Assigning to a static variable: any local loan escapes.
+                        self.collect_expr(val, &mut node);
+                        self.record_escape_expr(val, &mut node);
+                    }
+                    out.push(ProjBorrowStmt::Node(node));
+                }
+                Stmt::Call { callee, args } => {
+                    let mut node = BorrowCfgNode::default();
+                    self.collect_expr(&Expr::Call(callee.clone(), args.clone()), &mut node);
+                    out.push(ProjBorrowStmt::Node(node));
+                }
+                Stmt::Return(Some(e)) => {
+                    let mut node = BorrowCfgNode::default();
+                    self.collect_expr(e, &mut node);
+                    self.record_escape_expr(e, &mut node);
+                    out.push(ProjBorrowStmt::Return(node));
+                }
+                Stmt::Return(None) => {
+                    out.push(ProjBorrowStmt::Return(BorrowCfgNode::default()));
+                }
+                Stmt::Break => out.push(ProjBorrowStmt::Break),
+                Stmt::Continue => out.push(ProjBorrowStmt::Continue),
+                Stmt::Unsafe(body) => {
+                    self.push_scope();
+                    let inner = self.resolve_stmt_list(body);
+                    self.pop_scope();
+                    out.push(ProjBorrowStmt::Seq(inner));
+                }
+                Stmt::If {
+                    branches,
+                    else_body,
+                } => {
+                    let mut rbranches = Vec::with_capacity(branches.len());
+                    for (cond, body) in branches {
+                        let mut cnode = BorrowCfgNode::default();
+                        self.collect_expr(cond, &mut cnode);
+                        self.push_scope();
+                        let rbody = self.resolve_stmt_list(body);
+                        self.pop_scope();
+                        rbranches.push((cnode, rbody));
+                    }
+                    let relse = else_body.as_ref().map(|eb| {
+                        self.push_scope();
+                        let rb = self.resolve_stmt_list(eb);
+                        self.pop_scope();
+                        rb
+                    });
+                    out.push(ProjBorrowStmt::If {
+                        branches: rbranches,
+                        else_body: relse,
+                    });
+                }
+                Stmt::While { cond, body } => {
+                    let mut hnode = BorrowCfgNode::default();
+                    self.collect_expr(cond, &mut hnode);
+                    self.push_scope();
+                    let rbody = self.resolve_stmt_list(body);
+                    self.pop_scope();
+                    out.push(ProjBorrowStmt::While {
+                        cond: hnode,
+                        body: rbody,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn build_seq(
+        &mut self,
+        stmts: &[ProjBorrowStmt],
+        loop_break: Option<usize>,
+        loop_cont: Option<usize>,
+        fallthrough: Option<usize>,
+    ) -> Option<usize> {
+        let mut next = fallthrough;
+        for st in stmts.iter().rev() {
+            next = self.build_stmt(st, loop_break, loop_cont, next);
+        }
+        next
+    }
+
+    fn build_stmt(
+        &mut self,
+        st: &ProjBorrowStmt,
+        loop_break: Option<usize>,
+        loop_cont: Option<usize>,
+        next: Option<usize>,
+    ) -> Option<usize> {
+        match st {
+            ProjBorrowStmt::Node(n) => {
+                let mut node = n.clone();
+                if let Some(nx) = next {
+                    node.succs.push(nx);
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                Some(idx)
+            }
+            ProjBorrowStmt::Return(n) => {
+                let mut node = n.clone();
+                node.succs.clear();
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                Some(idx)
+            }
+            ProjBorrowStmt::Break => {
+                let mut node = BorrowCfgNode::default();
+                if let Some(b) = loop_break {
+                    node.succs.push(b);
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                Some(idx)
+            }
+            ProjBorrowStmt::Continue => {
+                let mut node = BorrowCfgNode::default();
+                if let Some(c) = loop_cont {
+                    node.succs.push(c);
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                Some(idx)
+            }
+            ProjBorrowStmt::Seq(inner) => self.build_seq(inner, loop_break, loop_cont, next),
+            ProjBorrowStmt::If {
+                branches,
+                else_body,
+            } => {
+                let mut head = next;
+                if let Some(eb) = else_body {
+                    head = self.build_seq(eb, loop_break, loop_cont, next);
+                }
+                for (cnode, body) in branches.iter().rev() {
+                    let b_entry = self.build_seq(body, loop_break, loop_cont, next);
+                    let mut cn = cnode.clone();
+                    if let Some(be) = b_entry {
+                        cn.succs.push(be);
+                    }
+                    if let Some(alt) = head {
+                        if !cn.succs.contains(&alt) {
+                            cn.succs.push(alt);
+                        }
+                    }
+                    let cidx = self.nodes.len();
+                    self.nodes.push(cn);
+                    head = Some(cidx);
+                }
+                head
+            }
+            ProjBorrowStmt::While { cond, body } => {
+                let hdr_idx = self.nodes.len();
+                self.nodes.push(BorrowCfgNode::default());
+                let body_entry = self.build_seq(body, next, Some(hdr_idx), Some(hdr_idx));
+                let mut hn = cond.clone();
+                if let Some(be) = body_entry {
+                    hn.succs.push(be);
+                }
+                if let Some(nx) = next {
+                    if !hn.succs.contains(&nx) {
+                        hn.succs.push(nx);
+                    }
+                }
+                self.nodes[hdr_idx] = hn;
+                Some(hdr_idx)
             }
         }
     }
-    Ok(())
+}
+
+enum ProjBorrowStmt {
+    Node(BorrowCfgNode),
+    Return(BorrowCfgNode),
+    Break,
+    Continue,
+    Seq(Vec<ProjBorrowStmt>),
+    If {
+        branches: Vec<(BorrowCfgNode, Vec<ProjBorrowStmt>)>,
+        else_body: Option<Vec<ProjBorrowStmt>>,
+    },
+    While {
+        cond: BorrowCfgNode,
+        body: Vec<ProjBorrowStmt>,
+    },
+}
+
+fn check_project_fn_borrows(
+    _mods: &BTreeMap<String, ModUnit>,
+    _cur_mod: &str,
+    _file_idx: usize,
+    fd: &FnDecl,
+) -> Result<(), ProjErr> {
+    let mut b = ProjBorrowBuilder::default();
+    b.push_scope();
+    for p in &fd.params {
+        let (is_borrow, ptr_is_mut) = match &p.ty {
+            Type::Ptr { is_mut, .. } => (true, *is_mut),
+            _ => (false, false),
+        };
+        let bind = b.new_binding(&p.name, is_borrow, ptr_is_mut);
+        b.param_ids.push(bind.id);
+    }
+    let resolved = b.resolve_stmt_list(&fd.body);
+    let entry = b.build_seq(&resolved, None, None, None);
+    let cfg = BorrowCfg {
+        entry,
+        nodes: b.nodes,
+        param_ids: b.param_ids,
+    };
+    check_borrow_cfg(&cfg).map_err(|e| ProjErr::err("BORROW", e.msg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3774,5 +4224,176 @@ mod tests {
             &PType::Scalar(ScalarType::I64),
             Some(&Expr::IntLit(42))
         ));
+    }
+
+    #[test]
+    fn f021_shift_uses_shared_operand_width_semantics() {
+        let mods = BTreeMap::new();
+        let mut ev = ConstEval::new(&mods);
+        let u8_shl = ev
+            .eval_const_expr(
+                "app",
+                0,
+                &Expr::BinOp(
+                    BinOp::Shl,
+                    Box::new(Expr::IntLit(128)),
+                    Box::new(Expr::IntLit(1)),
+                ),
+                Some(ScalarType::U8),
+                0,
+            )
+            .expect("128u8 << 1");
+        assert_eq!(u8_shl.to_le_bytes(ScalarType::U8).expect("u8"), vec![0x00]);
+
+        let i8_shl = ev
+            .eval_const_expr(
+                "app",
+                0,
+                &Expr::BinOp(
+                    BinOp::Shl,
+                    Box::new(Expr::IntLit(64)),
+                    Box::new(Expr::IntLit(1)),
+                ),
+                Some(ScalarType::I8),
+                0,
+            )
+            .expect("64i8 << 1");
+        assert_eq!(i8_shl.to_le_bytes(ScalarType::I8).expect("i8"), vec![0x80]);
+
+        let i8_shr = ev
+            .eval_const_expr(
+                "app",
+                0,
+                &Expr::BinOp(
+                    BinOp::Shr,
+                    Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(4)))),
+                    Box::new(Expr::IntLit(1)),
+                ),
+                Some(ScalarType::I8),
+                0,
+            )
+            .expect("-4i8 >> 1");
+        assert_eq!(i8_shr.to_le_bytes(ScalarType::I8).expect("i8"), vec![0xfe]);
+
+        let oob = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Shl,
+                Box::new(Expr::IntLit(1)),
+                Box::new(Expr::IntLit(8)),
+            ),
+            Some(ScalarType::U8),
+            0,
+        );
+        assert!(oob.unwrap_err().msg.contains("shift count"));
+
+        let neg = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Shl,
+                Box::new(Expr::IntLit(1)),
+                Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(1)))),
+            ),
+            Some(ScalarType::U8),
+            0,
+        );
+        assert!(neg.unwrap_err().msg.contains("shift count"));
+    }
+
+    #[test]
+    fn f022_div_rem_min_neg_one_overflows_on_operand_width() {
+        let mods = BTreeMap::new();
+        let mut ev = ConstEval::new(&mods);
+        let min_rem = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Rem,
+                Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(128)))),
+                Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(1)))),
+            ),
+            Some(ScalarType::I8),
+            0,
+        );
+        assert!(min_rem.unwrap_err().msg.contains("overflow"));
+
+        let min_div = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Div,
+                Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(128)))),
+                Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(1)))),
+            ),
+            Some(ScalarType::I8),
+            0,
+        );
+        assert!(min_div.unwrap_err().msg.contains("overflow"));
+
+        let near_rem = ev
+            .eval_const_expr(
+                "app",
+                0,
+                &Expr::BinOp(
+                    BinOp::Rem,
+                    Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(127)))),
+                    Box::new(Expr::UnOp(UnOp::Neg, Box::new(Expr::IntLit(1)))),
+                ),
+                Some(ScalarType::I8),
+                0,
+            )
+            .expect("-127i8 % -1");
+        assert_eq!(near_rem.to_le_bytes(ScalarType::I8).expect("i8"), vec![0x00]);
+
+        let zero_div = ev.eval_const_expr(
+            "app",
+            0,
+            &Expr::BinOp(
+                BinOp::Rem,
+                Box::new(Expr::IntLit(7)),
+                Box::new(Expr::IntLit(0)),
+            ),
+            Some(ScalarType::I8),
+            0,
+        );
+        assert!(zero_div.unwrap_err().msg.contains("zero"));
+    }
+
+    #[test]
+    fn f031_project_borrow_adapter_uses_shared_cfg_engine() {
+        let src_bad = "\
+pub fn main() -> u64:
+    mut x: u64 := 41
+    p: ptr<mut u64> := address_of(x)
+    x = 9
+    util.inc(p)
+    return x
+";
+        let m_bad = parse_source(src_bad).expect("parse bad");
+        let fd_bad = match &m_bad.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("expected fn"),
+        };
+        let mods = BTreeMap::new();
+        let err = check_project_fn_borrows(&mods, "app", 0, fd_bad).unwrap_err();
+        assert_eq!(err.rc, 1);
+        assert!(err.msg.contains("BORROW"), "got: {}", err.msg);
+
+        let src_ok = "\
+pub fn main() -> u64:
+    mut x: u64 := 41
+    p: ptr<mut u64> := address_of(x)
+    util.inc(p)
+    x = 42
+    return x
+";
+        let m_ok = parse_source(src_ok).expect("parse ok");
+        let fd_ok = match &m_ok.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("expected fn"),
+        };
+        assert!(check_project_fn_borrows(&mods, "app", 0, fd_ok).is_ok());
     }
 }
