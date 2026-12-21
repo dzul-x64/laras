@@ -253,12 +253,12 @@ pub fn compute_adt_layout(mods: &BTreeMap<String, V6Mod>, ty: &V6Type) -> Result
                 .get(name)
                 .ok_or_else(|| ProjErr::err("TYPE", format!("unknown union '{}.{}'", mod_id, name)))?;
             let mut vs = Vec::with_capacity(ud.variants.len());
-            for (vname, vty_expr) in &ud.variants {
-                let pty = match vty_expr {
+            for v in &ud.variants {
+                let pty = match &v.payload {
                     Some(te) => Some(resolve_type_expr(mods, mod_id, &BTreeMap::new(), te)?),
                     None => None,
                 };
-                vs.push((vname.clone(), pty));
+                vs.push((v.name.clone(), pty));
             }
             vs
         }
@@ -310,10 +310,17 @@ pub fn validate_adt_tag(tag: u64, variant_count: usize) -> Result<usize, &'stati
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct V6Variant {
+    pub name: String,
+    pub payload: Option<V6TypeExpr>,
+    pub line: SrcSpan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct V6UnionDecl {
     is_pub: bool,
     name: String,
-    variants: Vec<(String, Option<V6TypeExpr>)>,
+    variants: Vec<V6Variant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -378,8 +385,8 @@ enum V6Stmt {
     },
     Return(Option<V6Expr>, SrcSpan),
     If {
-        branches: Vec<(V6Expr, Vec<V6Stmt>)>,
-        else_body: Option<Vec<V6Stmt>>,
+        branches: Vec<(V6Expr, Vec<V6Stmt>, SrcSpan)>,
+        else_body: Option<(Vec<V6Stmt>, SrcSpan)>,
         line: SrcSpan,
     },
     While {
@@ -398,10 +405,13 @@ enum V6Stmt {
 }
 
 /// Source comment trivia kept for the formatter. `inline` marks a comment that
-/// followed code on the same line.
+/// followed code on the same line; `level` is the block depth of a standalone
+/// comment, derived from the lexer's own indentation stack so trailing comments
+/// are not re-attributed to the next node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
     pub line: usize,
+    pub level: usize,
     pub text: String,
     pub inline: bool,
 }
@@ -505,8 +515,17 @@ fn lex_v6(src: &str) -> Result<(Vec<Tok>, Vec<Comment>), ProjErr> {
             None => (line, None),
         };
         if let Some(text) = comment {
+            let spaces = line.bytes().take_while(|b| *b == b' ').count();
+            // Depth from the lexer's own stack: exact matches win, a comment
+            // deeper than the current block belongs to the upcoming block,
+            // and a comment above the current top belongs to the enclosing one.
+            let level = match indents.iter().position(|&v| v == spaces) {
+                Some(i) => i,
+                None => indents.iter().take_while(|&&v| v < spaces).count(),
+            };
             comments.push(Comment {
                 line: line_no,
+                level,
                 text: text.trim_end().to_string(),
                 inline: !code.trim().is_empty(),
             });
@@ -938,6 +957,7 @@ impl V6Parser {
                 self.expect(TokKind::Indent)?;
                 let mut variants = Vec::new();
                 while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                    let vline = self.cur_span();
                     let vname = self.expect_ident()?;
                     let payload = if matches!(self.peek(), TokKind::LParen) {
                         self.bump();
@@ -947,7 +967,11 @@ impl V6Parser {
                     } else {
                         None
                     };
-                    variants.push((vname, payload));
+                    variants.push(V6Variant {
+                        name: vname,
+                        payload,
+                        line: vline,
+                    });
                     self.skip_newlines();
                 }
                 self.expect(TokKind::Dedent)?;
@@ -1086,18 +1110,22 @@ impl V6Parser {
             let cond = self.parse_expr()?;
             self.expect(TokKind::Colon)?;
             let body = self.parse_block()?;
-            let mut branches = vec![(cond, body)];
+            let mut branches = vec![(cond, body, line)];
             self.skip_newlines();
-            while self.eat_kw("elif") {
+            while matches!(self.peek(), TokKind::Ident(s) if s == "elif") {
+                let eline = SrcSpan::new(self.line(), 0, 0);
+                self.bump();
                 let c = self.parse_expr()?;
                 self.expect(TokKind::Colon)?;
                 let b = self.parse_block()?;
-                branches.push((c, b));
+                branches.push((c, b, eline));
                 self.skip_newlines();
             }
-            let else_body = if self.eat_kw("else") {
+            let else_body = if matches!(self.peek(), TokKind::Ident(s) if s == "else") {
+                let eline = SrcSpan::new(self.line(), 0, 0);
+                self.bump();
                 self.expect(TokKind::Colon)?;
-                Some(self.parse_block()?)
+                Some((self.parse_block()?, eline))
             } else {
                 None
             };
@@ -2025,7 +2053,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                 V6Stmt::If { branches, else_body, .. } => {
                     let mut join_preds = Vec::new();
                     let mut branch_preds = cur_preds;
-                    for (cond, body) in branches {
+                    for (cond, body, _) in branches {
                         let mut cnode = BorrowCfgNode::default();
                         let cty = self.check_expr(
                             cond,
@@ -2047,7 +2075,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                         }
                         branch_preds = vec![cidx];
                     }
-                    if let Some(eb) = else_body {
+                    if let Some((eb, _)) = else_body {
                         let saved = self.vars.clone();
                         let (ep, et) = self.check_stmts(eb, branch_preds)?;
                         self.vars = saved;
@@ -3411,7 +3439,7 @@ impl<'a> V6Lower<'a> {
                 V6Stmt::If { branches, else_body, .. } => {
                     let join_bb = self.new_bb();
                     let mut all_term = true;
-                    for (cond, body) in branches {
+                    for (cond, body, _) in branches {
                         let cv = self.lower_expr(cond, Some(&V6Type::Scalar(ScalarType::Bool)))?;
                         let c = self.as_bool(cv)?;
                         let then_bb = self.new_bb();
@@ -3435,7 +3463,7 @@ impl<'a> V6Lower<'a> {
                         }
                         self.start_bb(next_bb);
                     }
-                    if let Some(eb) = else_body {
+                    if let Some((eb, _)) = else_body {
                         let saved = self.vars.clone();
                         let t = self.lower_stmts(eb)?;
                         self.vars = saved;
@@ -4110,34 +4138,42 @@ impl<'a> V6Formatter<'a> {
         self.out.push('\n');
     }
 
-    /// Emits full-line comments that precede `src_line` at this indent.
-    fn drain_before(&mut self, indent: usize, src_line: usize) {
+    /// Emits standalone comments that precede `src_line` at the depth the
+    /// lexer recorded for each comment (never inferred from the next node).
+    fn drain_before(&mut self, src_line: usize) {
         while self.ci < self.comments.len() && self.comments[self.ci].line < src_line {
-            let text = self.comments[self.ci].text.clone();
-            self.line(indent, &text);
+            let c = &self.comments[self.ci];
+            let (level, text) = (c.level, c.text.clone());
+            self.line(level, &text);
             self.ci += 1;
         }
     }
 
-    /// Emits one statement/header line, appending its same-line comment.
+    /// Emits one statement/header line, then its same-line comment exactly once.
     fn emit_line(&mut self, indent: usize, text: &str, src_line: usize) {
         let mut t = text.to_string();
-        if src_line > 0
-            && self.ci < self.comments.len()
-            && self.comments[self.ci].line == src_line
-            && self.comments[self.ci].inline
-        {
-            t.push_str("  ");
-            t.push_str(&self.comments[self.ci].text);
+        let mut after: Option<Comment> = None;
+        if src_line > 0 && self.ci < self.comments.len() && self.comments[self.ci].line == src_line {
+            let c = self.comments[self.ci].clone();
             self.ci += 1;
+            if c.inline {
+                t.push_str("  ");
+                t.push_str(&c.text);
+            } else {
+                // Guard: a standalone comment can never share a code line.
+                after = Some(c);
+            }
         }
         self.line(indent, &t);
+        if let Some(c) = after {
+            self.line(c.level, &c.text);
+        }
     }
 
     fn fmt_stmts(&mut self, stmts: &[V6Stmt], indent: usize) {
         for s in stmts {
             let line = stmt_line(s);
-            self.drain_before(indent, line);
+            self.drain_before(line);
             match s {
                 V6Stmt::Decl {
                     is_mut,
@@ -4181,14 +4217,16 @@ impl<'a> V6Formatter<'a> {
                     else_body,
                     ..
                 } => {
-                    for (i, (cond, body)) in branches.iter().enumerate() {
+                    for (i, (cond, body, bl)) in branches.iter().enumerate() {
+                        self.drain_before(bl.line);
                         let kw = if i == 0 { "if" } else { "elif" };
                         let h = format!("{} {}:", kw, fmt_expr(cond));
-                        self.emit_line(indent, &h, if i == 0 { line } else { 0 });
+                        self.emit_line(indent, &h, bl.line);
                         self.fmt_stmts(body, indent + 1);
                     }
-                    if let Some(eb) = else_body {
-                        self.line(indent, "else:");
+                    if let Some((eb, el)) = else_body {
+                        self.drain_before(el.line);
+                        self.emit_line(indent, "else:", el.line);
                         self.fmt_stmts(eb, indent + 1);
                     }
                 }
@@ -4202,7 +4240,7 @@ impl<'a> V6Formatter<'a> {
                     self.emit_line(indent, &h, line);
                     for arm in arms {
                         let al = arm.line.line;
-                        self.drain_before(indent + 1, al);
+                        self.drain_before(al);
                         let ah = match &arm.bind {
                             Some(b) => format!("{}({}):", arm.variant, b),
                             None => format!("{}:", arm.variant),
@@ -4222,7 +4260,7 @@ pub fn format_v6_mod(m: &V6Mod) -> String {
     let mut f = V6Formatter::new(&m.comments);
     for item in &m.item_order {
         let il = item.line.line;
-        f.drain_before(0, il);
+        f.drain_before(il);
         match &item.kind {
             V6ItemKind::Import(name) => f.emit_line(0, &format!("import {}", name), il),
             V6ItemKind::Const(name) => {
@@ -4242,12 +4280,13 @@ pub fn format_v6_mod(m: &V6Mod) -> String {
                 }
                 t.push_str(&format!("union {}:", u.name));
                 f.emit_line(0, &t, il);
-                for (vn, payload) in &u.variants {
-                    let v = match payload {
-                        Some(pty) => format!("{}({})", vn, fmt_ty(pty)),
-                        None => vn.clone(),
+                for v in &u.variants {
+                    f.drain_before(v.line.line);
+                    let vt = match &v.payload {
+                        Some(pty) => format!("{}({})", v.name, fmt_ty(pty)),
+                        None => v.name.clone(),
                     };
-                    f.line(1, &v);
+                    f.emit_line(1, &vt, v.line.line);
                 }
             }
             V6ItemKind::Fn(name) => {
@@ -4284,8 +4323,16 @@ pub fn format_v6_mod(m: &V6Mod) -> String {
         }
     }
     while f.ci < f.comments.len() {
-        let text = f.comments[f.ci].text.clone();
-        f.line(0, &text);
+        let c = f.comments[f.ci].clone();
+        if c.inline && f.out.ends_with('\n') && f.out.len() > 1 {
+            // Last resort: keep an unattached inline comment on its line.
+            f.out.pop();
+            f.out.push_str("  ");
+            f.out.push_str(&c.text);
+            f.out.push('\n');
+        } else {
+            f.line(c.level, &c.text);
+        }
         f.ci += 1;
     }
     f.out
@@ -4661,6 +4708,141 @@ pub fn main() -> u64:
         let so = format_v6_mod(&parse_app(shifts));
         assert!(so.contains("ident<Option<Option<u64>>>(a) >> 1"));
         assert!(ast_eq_ignoring_spans(&parse_app(shifts), &parse_app(&so)));
+    }
+
+    fn collect_stmt_nodes(stmts: &[V6Stmt], base: &str, out: &mut Vec<(String, usize)>) {
+        for (si, s) in stmts.iter().enumerate() {
+            let p = format!("{}.s{}", base, si);
+            out.push((p.clone(), stmt_line(s)));
+            match s {
+                V6Stmt::If {
+                    branches,
+                    else_body,
+                    ..
+                } => {
+                    for (bi, (_, body, bl)) in branches.iter().enumerate() {
+                        let bp = format!("{}.if{}", p, bi);
+                        out.push((bp.clone(), bl.line));
+                        collect_stmt_nodes(body, &bp, out);
+                    }
+                    if let Some((eb, el)) = else_body {
+                        let ep = format!("{}.else", p);
+                        out.push((ep.clone(), el.line));
+                        collect_stmt_nodes(eb, &ep, out);
+                    }
+                }
+                V6Stmt::While { body, .. } => collect_stmt_nodes(body, &format!("{}.while", p), out),
+                V6Stmt::Match { arms, .. } => {
+                    for (ai, arm) in arms.iter().enumerate() {
+                        let ap = format!("{}.arm{}", p, ai);
+                        out.push((ap.clone(), arm.line.line));
+                        collect_stmt_nodes(&arm.body, &ap, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn node_lines(m: &V6Mod) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for (ii, item) in m.item_order.iter().enumerate() {
+            let base = format!("item{}", ii);
+            out.push((base.clone(), item.line.line));
+            match &item.kind {
+                V6ItemKind::Import(_) | V6ItemKind::Const(_) => {}
+                V6ItemKind::Union(name) => {
+                    for (vi, v) in m.unions.get(name).unwrap().variants.iter().enumerate() {
+                        out.push((format!("{}.variant{}", base, vi), v.line.line));
+                    }
+                }
+                V6ItemKind::Fn(name) => {
+                    collect_stmt_nodes(
+                        &m.fns.get(name).unwrap().body,
+                        &format!("{}.body", base),
+                        &mut out,
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// (node path, side, text) per comment, derived from AST node locations.
+    fn attachments(m: &V6Mod) -> Vec<(String, &'static str, String)> {
+        let nodes = node_lines(m);
+        let mut out = Vec::new();
+        for c in &m.comments {
+            if c.inline {
+                if let Some((p, _)) = nodes.iter().find(|(_, l)| *l == c.line) {
+                    out.push((p.clone(), "inline", c.text.clone()));
+                    continue;
+                }
+            }
+            match nodes.iter().find(|(_, l)| *l > c.line) {
+                Some((p, _)) => out.push((p.clone(), "before", c.text.clone())),
+                None => out.push((String::from("EOF"), "after", c.text.clone())),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn formatter_keeps_comment_attachment() {
+        let cases = [
+            (
+                include_str!("../tests/dx08/variant/input.hova"),
+                include_str!("../tests/dx08/variant/gold.hova"),
+            ),
+            (
+                include_str!("../tests/dx08/branch/input.hova"),
+                include_str!("../tests/dx08/branch/gold.hova"),
+            ),
+            (
+                include_str!("../tests/dx08/nested/input.hova"),
+                include_str!("../tests/dx08/nested/gold.hova"),
+            ),
+            (
+                include_str!("../tests/dx08/plain/input.hova"),
+                include_str!("../tests/dx08/plain/gold.hova"),
+            ),
+        ];
+        for (input, gold) in cases {
+            let mi = parse_app(input);
+            let out = format_v6_mod(&mi);
+            assert_eq!(out, gold, "formatter output must equal gold bytes");
+            let mg = parse_app(gold);
+            assert_eq!(
+                attachments(&mi),
+                attachments(&mg),
+                "attachment must match gold"
+            );
+            assert_eq!(attachments(&mi), attachments(&parse_app(&out)));
+            assert!(ast_eq_ignoring_spans(&mi, &mg));
+            assert_eq!(format_v6_mod(&mg), gold, "gold must be canonical");
+        }
+    }
+
+    #[test]
+    fn formatter_attaches_identical_comments_by_position() {
+        let src = "union Pair:\n    first(u64)  # same\n    second(u8)  # same\npub fn main() -> u64:\n    a := Pair.first(1)\n    match a:\n        first(n):\n            return n\n        second(e):\n            return 2\n";
+        let m = parse_app(src);
+        let out = format_v6_mod(&m);
+        assert_eq!(out.matches("# same").count(), 2);
+        assert!(out.contains("first(u64)  # same"));
+        assert!(out.contains("second(u8)  # same"));
+        assert_eq!(attachments(&m), attachments(&parse_app(&out)));
+    }
+
+    #[test]
+    fn formatter_keeps_trailing_comments_before_dedent_and_eof() {
+        let src = "pub fn main() -> u64:\n    if true:\n        return 1\n        # trailing inner\n    # trailing if\n    return 2\n# eof\n";
+        let m = parse_app(src);
+        let out = format_v6_mod(&m);
+        assert!(out.contains("        # trailing inner"), "got: {}", out);
+        assert!(out.contains("    # trailing if"), "got: {}", out);
+        assert!(out.ends_with("# eof\n"), "got: {}", out);
+        assert_eq!(attachments(&m), attachments(&parse_app(&out)));
     }
 
     #[test]
