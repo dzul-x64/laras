@@ -270,6 +270,9 @@ fn instr_vregs(ins: &MirInstr) -> Vec<VReg> {
         MirInstr::AddrOfLocal { dst, .. } | MirInstr::AddrOfGlobal { dst, .. } => vec![*dst],
         MirInstr::LoadMem { dst, addr, .. } => vec![*dst, *addr],
         MirInstr::StoreMem { addr, src, .. } => vec![*addr, *src],
+        MirInstr::Syscall { dst, num, args, .. } => {
+            vec![*dst, *num, args[0], args[1], args[2], args[3], args[4], args[5]]
+        }
     }
 }
 
@@ -402,7 +405,7 @@ pub fn compute_call_positions(f: &MirFn) -> Vec<usize> {
     let mut pos = 1usize;
     for b in &f.blocks {
         for ins in &b.instrs {
-            if matches!(ins, MirInstr::Call { .. }) {
+            if matches!(ins, MirInstr::Call { .. } | MirInstr::Syscall { .. }) {
                 call_positions.push(pos);
             }
             pos += 1;
@@ -430,6 +433,17 @@ pub fn alloc_fn(cfg: &AllocConfig, f: &MirFn) -> Result<AllocResult, RegallocErr
                 .filter(|reg| !CALLER_SAVED_REGS.contains(reg))
                 .collect();
             pick_free_reg(&callee_pool, &active, r)
+        } else if cfg.require_fixed_abi {
+            if let Some(pidx) = f.params.iter().position(|(pv, _, _)| *pv == r.vreg) {
+                if let Some(&abi_reg) = SYSV_PARAM_REGS.get(pidx) {
+                    pick_free_reg(&[abi_reg], &active, r)
+                        .or_else(|| pick_free_reg(&cfg.pool, &active, r))
+                } else {
+                    pick_free_reg(&cfg.pool, &active, r)
+                }
+            } else {
+                pick_free_reg(&cfg.pool, &active, r)
+            }
         } else {
             pick_free_reg(&cfg.pool, &active, r)
         };

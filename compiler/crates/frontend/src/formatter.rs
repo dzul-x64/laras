@@ -113,6 +113,31 @@ fn format_stmt(level: usize, s: &Stmt, out: &mut String) {
             out.push_str("unsafe:\n");
             format_block(level + 1, body, out);
         }
+        Stmt::Match {
+            scrutinee,
+            ok_arm,
+            err_arm,
+        } => {
+            out.push_str(&ind);
+            out.push_str("match ");
+            out.push_str(&format_expr(scrutinee));
+            out.push_str(":\n");
+            let arm_ind = "    ".repeat(level + 1);
+            if let Some((b, body)) = ok_arm {
+                out.push_str(&arm_ind);
+                out.push_str("ok(");
+                out.push_str(b);
+                out.push_str("):\n");
+                format_block(level + 2, body, out);
+            }
+            if let Some((b, body)) = err_arm {
+                out.push_str(&arm_ind);
+                out.push_str("err(");
+                out.push_str(b);
+                out.push_str("):\n");
+                format_block(level + 2, body, out);
+            }
+        }
         Stmt::If {
             branches,
             else_body,

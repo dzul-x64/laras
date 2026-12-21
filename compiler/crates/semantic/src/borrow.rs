@@ -47,6 +47,10 @@ pub struct BorrowCfgNode {
     pub temp_borrows: Vec<(BindingId, bool)>,
     pub call_arg_groups: Vec<Vec<CallArgLoan>>,
     pub escapes: Vec<EscapeRef>,
+    pub creates_owner: Option<BindingId>,
+    pub consumes_owner: Vec<BindingId>,
+    pub uses_owner: Vec<BindingId>,
+    pub is_normal_exit: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -315,6 +319,112 @@ pub fn check_borrow_cfg(cfg: &BorrowCfg) -> Result<(), SemError> {
                         ));
                     }
                 }
+            }
+        }
+    }
+
+    // 6. Forward linear-resource ownership dataflow (v0.5 file/heap handles).
+    // Tracks live (unconsumed) and possibly-consumed linear owners across all reachable paths.
+    let has_ownership = cfg.nodes.iter().any(|n| {
+        n.creates_owner.is_some()
+            || !n.consumes_owner.is_empty()
+            || !n.uses_owner.is_empty()
+            || n.is_normal_exit
+    });
+    if has_ownership {
+        let mut own_live_in: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut own_live_out: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut cons_in: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut cons_out: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut oqueue: VecDeque<usize> = VecDeque::new();
+        let mut in_oqueue = vec![false; nlen];
+        for i in 0..nlen {
+            if reachable[i] {
+                oqueue.push_back(i);
+                in_oqueue[i] = true;
+            }
+        }
+        while let Some(i) = oqueue.pop_front() {
+            in_oqueue[i] = false;
+            let mut new_lin: BTreeSet<BindingId> = BTreeSet::new();
+            let mut new_cin: BTreeSet<BindingId> = BTreeSet::new();
+            for &p in &preds[i] {
+                new_lin.extend(own_live_out[p].iter().copied());
+                new_cin.extend(cons_out[p].iter().copied());
+            }
+            let node = &cfg.nodes[i];
+            let mut new_lout = new_lin.clone();
+            let mut new_cout = new_cin.clone();
+            if let Some(b) = node.creates_owner {
+                new_lout.insert(b);
+                new_cout.remove(&b);
+            }
+            for &b in &node.consumes_owner {
+                new_lout.remove(&b);
+                new_cout.insert(b);
+            }
+            if new_lin != own_live_in[i]
+                || new_lout != own_live_out[i]
+                || new_cin != cons_in[i]
+                || new_cout != cons_out[i]
+            {
+                own_live_in[i] = new_lin;
+                own_live_out[i] = new_lout;
+                cons_in[i] = new_cin;
+                cons_out[i] = new_cout;
+                for &s in &node.succs {
+                    if s < nlen && reachable[s] && !in_oqueue[s] {
+                        oqueue.push_back(s);
+                        in_oqueue[s] = true;
+                    }
+                }
+            }
+        }
+
+        for i in 0..nlen {
+            if !reachable[i] {
+                continue;
+            }
+            let node = &cfg.nodes[i];
+            let mut cur_live = own_live_in[i].clone();
+            let mut cur_cons = cons_in[i].clone();
+            if let Some(b) = node.creates_owner {
+                cur_live.insert(b);
+                cur_cons.remove(&b);
+            }
+            for &b in &node.uses_owner {
+                if cur_cons.contains(&b) {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "CONSUMED: resource used after close/free",
+                    ));
+                }
+            }
+            for &b in &node.consumes_owner {
+                if cur_cons.contains(&b) {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "CONSUMED: resource closed or freed more than once",
+                    ));
+                }
+                // Check if any slice/ref loan derived from `b` is still live AFTER this consume.
+                if reach_in[i]
+                    .iter()
+                    .any(|l| l.root == b && live_out[i].contains(&l.holder))
+                {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "LIFETIME: borrow of resource remains live after free/close",
+                    ));
+                }
+                cur_live.remove(&b);
+                cur_cons.insert(b);
+            }
+            if node.is_normal_exit && !cur_live.is_empty() {
+                return Err(SemError::new(
+                    SemErrorKind::LifetimeEscape,
+                    "LEAK: linear resource still live at normal exit",
+                ));
             }
         }
     }
@@ -628,5 +738,89 @@ mod tests {
             param_ids: vec![0],
         };
         assert!(check_borrow_cfg(&cfg_param).is_ok());
+    }
+
+    #[test]
+    fn v05_linear_owner_double_consume_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.creates_owner = Some(1);
+        let mut n1 = node(vec![2]);
+        n1.consumes_owner.push(1);
+        let mut n2 = node(vec![3]);
+        n2.consumes_owner.push(1);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("CONSUMED"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_linear_owner_leak_on_exit_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.creates_owner = Some(1);
+        let mut n1 = node(vec![]);
+        n1.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("LEAK"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_linear_owner_use_after_free_slice_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.creates_owner = Some(1);
+        let mut n1 = node(vec![2]);
+        n1.defs.push(2);
+        n1.creates_loan = Some(Loan {
+            holder: 2,
+            root: 1,
+            is_mut: true,
+        });
+        let mut n2 = node(vec![3]);
+        n2.consumes_owner.push(1);
+        let mut n3 = node(vec![]);
+        n3.uses.push(2);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_linear_owner_borrow_use_before_free_ok() {
+        let mut n0 = node(vec![1]);
+        n0.creates_owner = Some(1);
+        let mut n1 = node(vec![2]);
+        n1.defs.push(2);
+        n1.creates_loan = Some(Loan {
+            holder: 2,
+            root: 1,
+            is_mut: true,
+        });
+        let mut n2 = node(vec![3]);
+        n2.uses.push(2);
+        let mut n3 = node(vec![4]);
+        n3.consumes_owner.push(1);
+        let mut n4 = node(vec![]);
+        n4.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3, n4],
+            param_ids: vec![],
+        };
+        assert!(check_borrow_cfg(&cfg).is_ok());
     }
 }

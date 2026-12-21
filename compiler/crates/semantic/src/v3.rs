@@ -55,7 +55,7 @@ fn stmt_is_v3(s: &Stmt) -> bool {
             ty.as_ref().map_or(false, ty_is_v3) || init.as_ref().map_or(false, expr_is_v3)
         }
         Stmt::Assign { val, .. } => expr_is_v3(val),
-        Stmt::AssignPlace { .. } | Stmt::Unsafe(_) => true,
+        Stmt::AssignPlace { .. } | Stmt::Unsafe(_) | Stmt::Match { .. } => true,
         Stmt::If {
             branches,
             else_body,
@@ -298,6 +298,10 @@ fn resolve_type(
             is_mut: *is_mut,
             inner: Box::new(resolve_type(inner, struct_names)?),
         }),
+        Type::Result(_, _) => Err(SemError::new(
+            SemErrorKind::TypeMismatch,
+            "Result<T, E> is only supported in profile 0.5 projects",
+        )),
     }
 }
 
@@ -1493,6 +1497,10 @@ fn check_v3_stmt(st: &mut V3State<'_>, stmt: &Stmt) -> Result<V3Stmt, SemError> 
             st.in_unsafe = prev;
             Ok(V3Stmt::Unsafe(tb))
         }
+        Stmt::Match { .. } => Err(SemError::new(
+            SemErrorKind::TypeMismatch,
+            "match on Result is only supported in profile 0.5 projects",
+        )),
         Stmt::If {
             branches,
             else_body,

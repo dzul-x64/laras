@@ -42,6 +42,9 @@ fn instr_uses(i: &SirInstr) -> Vec<SlotId> {
         | SirInstr::LogNot { src, .. } => vec![*src],
         SirInstr::LoadMem { addr, .. } => vec![*addr],
         SirInstr::StoreMem { addr, src, .. } => vec![*addr, *src],
+        SirInstr::Syscall { num, args, .. } => {
+            vec![*num, args[0], args[1], args[2], args[3], args[4], args[5]]
+        }
         SirInstr::WrapBin { lhs, rhs, .. } | SirInstr::PureBin { lhs, rhs, .. } => {
             vec![*lhs, *rhs]
         }
@@ -60,7 +63,8 @@ fn instr_def(i: &SirInstr) -> Option<SlotId> {
         | SirInstr::PureBin { dst, .. }
         | SirInstr::AddrOfLocal { dst, .. }
         | SirInstr::AddrOfGlobal { dst, .. }
-        | SirInstr::LoadMem { dst, .. } => Some(*dst),
+        | SirInstr::LoadMem { dst, .. }
+        | SirInstr::Syscall { dst, .. } => Some(*dst),
         SirInstr::StoreMem { .. } => None,
         SirInstr::Call { dst, .. } => *dst,
     }

@@ -209,13 +209,14 @@ fn emit_mir_fn(
     let epilogue_label = format!("fn_{}_epilogue", f.name);
 
     // Reserve three extra stack slots for saving rax/rcx/rdx around width/flag ops,
-    // plus six call-arg staging slots if this function makes any Call instructions.
-    let has_call = f
-        .blocks
-        .iter()
-        .any(|b| b.instrs.iter().any(|i| matches!(i, MirInstr::Call { .. })));
+    // plus seven staging slots if this function makes any Call or Syscall instructions.
+    let has_call = f.blocks.iter().any(|b| {
+        b.instrs
+            .iter()
+            .any(|i| matches!(i, MirInstr::Call { .. } | MirInstr::Syscall { .. }))
+    });
     let call_arg_base_slot = alloc.spill_slots + 3;
-    let base_bytes = (call_arg_base_slot + if has_call { 6 } else { 0 }) * 8;
+    let base_bytes = (call_arg_base_slot + if has_call { 7 } else { 0 }) * 8;
     let mut cur_off = base_bytes;
     let mut obj_disps: Vec<(usize, i64)> = Vec::with_capacity(f.stack_objs.len());
     for obj in &f.stack_objs {
@@ -1034,6 +1035,34 @@ fn emit_mir_instr(
             };
             items.push(Item::Instr(ins));
         }
+        MirInstr::Syscall {
+            dst,
+            num,
+            args,
+            ..
+        } => {
+            // Stage num + 6 args into stack slots first to prevent any register-clobber cycles.
+            let operands = [
+                *num, args[0], args[1], args[2], args[3], args[4], args[5],
+            ];
+            for (idx, v) in operands.iter().enumerate() {
+                emit_load_vreg(items, assigns, *v, SCRATCH_A)?;
+                items.push(Item::Instr(X64Instr::StoreRbpDisp32 {
+                    src: SCRATCH_A,
+                    disp: spill_disp(call_arg_base_slot + idx),
+                }));
+            }
+            // Linux x86-64 syscall ABI: rax=num, rdi=a0, rsi=a1, rdx=a2, r10=a3, r8=a4, r9=a5.
+            const SYSCALL_REGS: [u8; 7] = [0, 7, 6, 2, 10, 8, 9];
+            for (idx, &hw) in SYSCALL_REGS.iter().enumerate() {
+                items.push(Item::Instr(X64Instr::LoadRbpDisp32 {
+                    dst: hw,
+                    disp: spill_disp(call_arg_base_slot + idx),
+                }));
+            }
+            items.push(Item::Instr(X64Instr::Syscall));
+            emit_store_vreg(items, assigns, *dst, 0)?;
+        }
     }
     Ok(())
 }
@@ -1554,21 +1583,37 @@ pub fn compile_module_object(
 }
 
 /// Emit the separate `_start` entry stub object for `kind=exe` normal entries.
-/// Calls `entry_sym` via a real `R_X86_64_PLT32` relocation, then exits with the
-/// low 8 bits of `rax` via Linux x86-64 `SYS_exit` (60).
+/// Captures `argc`/`argv` from the initial kernel stack into `__hova_rt_argc` and
+/// `__hova_rt_argv` before calling `entry_sym` via `R_X86_64_PLT32`, then exits
+/// with the low 8 bits of `rax` via Linux x86-64 `SYS_exit` (60).
 pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
-    // call entry_sym (E8 00 00 00 00) -> R_X86_64_PLT32 at offset 1, addend -4
-    // mov rdi, rax   (48 89 C7)
-    // mov eax, 60    (B8 3C 00 00 00)
-    // syscall        (0F 05)
+    // mov rax, [rsp]                    (48 8B 04 24)
+    // lea r11, [rip + __hova_rt_argc]   (4C 8D 1D 00 00 00 00) -> PC32 @ 7, addend -4
+    // mov [r11], rax                    (49 89 03)
+    // lea rax, [rsp + 8]                (48 8D 44 24 08)
+    // lea r11, [rip + __hova_rt_argv]   (4C 8D 1D 00 00 00 00) -> PC32 @ 22, addend -4
+    // mov [r11], rax                    (49 89 03)
+    // call entry_sym                    (E8 00 00 00 00)       -> PLT32 @ 30, addend -4
+    // mov rdi, rax                      (48 89 C7)
+    // mov eax, 60                       (B8 3C 00 00 00)
+    // syscall                           (0F 05)
     let text = vec![
-        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05,
+        0x48, 0x8B, 0x04, 0x24,
+        0x4C, 0x8D, 0x1D, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x89, 0x03,
+        0x48, 0x8D, 0x44, 0x24, 0x08,
+        0x4C, 0x8D, 0x1D, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x89, 0x03,
+        0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0xC7,
+        0xB8, 0x3C, 0x00, 0x00, 0x00,
+        0x0F, 0x05,
     ];
     let text_len = text.len() as u64;
     ObjectSpec {
         text,
         rodata: Vec::new(),
-        data: Vec::new(),
+        data: vec![0u8; 16],
         symbols: vec![
             SymDef {
                 name: String::from("_start"),
@@ -1579,6 +1624,22 @@ pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
                 is_func: true,
             },
             SymDef {
+                name: String::from("__hova_rt_argc"),
+                section: SymSection::Data,
+                offset: 0,
+                size: 8,
+                global: true,
+                is_func: false,
+            },
+            SymDef {
+                name: String::from("__hova_rt_argv"),
+                section: SymSection::Data,
+                offset: 8,
+                size: 8,
+                global: true,
+                is_func: false,
+            },
+            SymDef {
                 name: String::from(entry_sym),
                 section: SymSection::Undef,
                 offset: 0,
@@ -1587,11 +1648,25 @@ pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
                 is_func: true,
             },
         ],
-        relocs: vec![RelocSpec {
-            offset: 1,
-            sym_name: String::from(entry_sym),
-            r_type: R_X86_64_PLT32,
-            addend: -4,
-        }],
+        relocs: vec![
+            RelocSpec {
+                offset: 7,
+                sym_name: String::from("__hova_rt_argc"),
+                r_type: R_X86_64_PC32,
+                addend: -4,
+            },
+            RelocSpec {
+                offset: 22,
+                sym_name: String::from("__hova_rt_argv"),
+                r_type: R_X86_64_PC32,
+                addend: -4,
+            },
+            RelocSpec {
+                offset: 30,
+                sym_name: String::from(entry_sym),
+                r_type: R_X86_64_PLT32,
+                addend: -4,
+            },
+        ],
     }
 }

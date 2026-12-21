@@ -165,6 +165,18 @@ impl<'a> Parser<'a> {
                 Ok(Type::Addr)
             }
             TokenKind::Ident(ref name)
+                if name == "Result"
+                    && matches!(self.peek_kind(1), Some(TokenKind::Sym("<"))) =>
+            {
+                self.advance(); // Result
+                self.advance(); // <
+                let ok_ty = self.parse_type()?;
+                self.expect_sym(",")?;
+                let err_ty = self.parse_type()?;
+                self.expect_sym(">")?;
+                Ok(Type::Result(Box::new(ok_ty), Box::new(err_ty)))
+            }
+            TokenKind::Ident(ref name)
                 if (name == "ptr" || name == "slice")
                     && matches!(self.peek_kind(1), Some(TokenKind::Sym("<"))) =>
             {
@@ -740,6 +752,78 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let body = self.parse_block()?;
                 Ok(Stmt::Unsafe(body))
+            }
+            TokenKind::Kw(ref k) if k == "match" => {
+                self.advance();
+                let scrutinee = self.parse_disj()?;
+                self.expect_sym(":")?;
+                self.expect_newline()?;
+                if !matches!(self.peek().kind, TokenKind::Indent) {
+                    return Err(Diagnostic::new(
+                        "E2020",
+                        FailureClass::ParseAmbig,
+                        self.span(),
+                        "indented match arms",
+                        format!("{:?}", self.peek().kind),
+                        "indent ok(...) and err(...) arms after 'match <expr>:'",
+                    ));
+                }
+                self.advance(); // Indent
+                let mut ok_arm: Option<(String, Vec<Stmt>)> = None;
+                let mut err_arm: Option<(String, Vec<Stmt>)> = None;
+                while !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
+                    let arm_name = self.expect_ident()?;
+                    self.expect_sym("(")?;
+                    let bind = self.expect_ident()?;
+                    self.expect_sym(")")?;
+                    let body = self.parse_block()?;
+                    match arm_name.as_str() {
+                        "ok" => {
+                            if ok_arm.is_some() {
+                                return Err(Diagnostic::new(
+                                    "E2021",
+                                    FailureClass::ParseAmbig,
+                                    self.span(),
+                                    "unique match arm",
+                                    "duplicate ok(...) arm",
+                                    "each match statement may have at most one ok(...) arm",
+                                ));
+                            }
+                            ok_arm = Some((bind, body));
+                        }
+                        "err" => {
+                            if err_arm.is_some() {
+                                return Err(Diagnostic::new(
+                                    "E2022",
+                                    FailureClass::ParseAmbig,
+                                    self.span(),
+                                    "unique match arm",
+                                    "duplicate err(...) arm",
+                                    "each match statement may have at most one err(...) arm",
+                                ));
+                            }
+                            err_arm = Some((bind, body));
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                "E2023",
+                                FailureClass::ParseAmbig,
+                                self.span(),
+                                "'ok' or 'err' match arm",
+                                format!("'{}'", other),
+                                "Result match supports only ok(...) and err(...) arms",
+                            ));
+                        }
+                    }
+                }
+                if matches!(self.peek().kind, TokenKind::Dedent) {
+                    self.advance();
+                }
+                Ok(Stmt::Match {
+                    scrutinee,
+                    ok_arm,
+                    err_arm,
+                })
             }
             TokenKind::Kw(ref k) if k == "while" => {
                 self.advance();

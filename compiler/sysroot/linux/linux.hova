@@ -1,0 +1,154 @@
+import machine
+
+const SYS_READ: u64 = 0
+const SYS_WRITE: u64 = 1
+const SYS_CLOSE: u64 = 3
+const SYS_MMAP: u64 = 9
+const SYS_MUNMAP: u64 = 11
+const SYS_OPENAT: u64 = 257
+
+const ERR_ENOENT: u64 = 2
+const ERR_EINTR: u64 = 4
+const ERR_EIO: u64 = 5
+const ERR_ENOMEM: u64 = 12
+const ERR_EINVAL: u64 = 22
+
+const ERRNO_MIN_RAW: u64 = 18446744073709547521
+const MAX_MMAP_LEN: u64 = 9223372036854771712
+const DIR_FD_SANDBOX: u64 = 3
+const O_OPEN_READ_FLAGS: u64 = 655360
+const O_CREATE_NEW_FLAGS: u64 = 655553
+const CREATE_MODE_0600: u64 = 384
+const PROT_RW: u64 = 3
+const MAP_PRIV_ANON: u64 = 34
+const MMAP_FD_NONE: u64 = 18446744073709551615
+
+pub fn stdin() -> ReadHandle:
+    return machine.read_handle(0)
+
+pub fn stdout() -> WriteHandle:
+    return machine.write_handle(1)
+
+pub fn stderr() -> WriteHandle:
+    return machine.write_handle(2)
+
+pub fn arg(i: u64) -> Result<slice<u8>, u64>:
+    count := machine.argc()
+    if i >= count:
+        return machine.err(ERR_ENOENT)
+    p := machine.argv_ptr(i)
+    mut n: u64 := 0
+    while machine.load_u8(p + n) != 0:
+        n = n + 1
+    return machine.ok(machine.make_slice(p, n))
+
+pub fn read(h: ReadHandle, buf: slice<mut u8>) -> Result<u64, u64>:
+    len := machine.slice_len(buf)
+    if len == 0:
+        return machine.ok(0)
+    fd := machine.unwrap_read_fd(h)
+    ptr := machine.slice_ptr(buf)
+    while true:
+        raw := machine.syscall(SYS_READ, fd, ptr, len, 0, 0, 0)
+        if raw >= ERRNO_MIN_RAW:
+            e := machine.wrap_sub(0, raw)
+            if e == ERR_EINTR:
+                continue
+            return machine.err(e)
+        return machine.ok(raw)
+    return machine.err(ERR_EIO)
+
+pub fn write_all(h: WriteHandle, buf: slice<u8>) -> Result<u64, u64>:
+    total := machine.slice_len(buf)
+    if total == 0:
+        return machine.ok(0)
+    fd := machine.unwrap_write_fd(h)
+    base := machine.slice_ptr(buf)
+    mut sent: u64 := 0
+    mut rem: u64 := total
+    while rem > 0:
+        raw := machine.syscall(SYS_WRITE, fd, base + sent, rem, 0, 0, 0)
+        if raw >= ERRNO_MIN_RAW:
+            e := machine.wrap_sub(0, raw)
+            if e == ERR_EINTR:
+                continue
+            return machine.err(e)
+        if raw == 0:
+            return machine.err(ERR_EIO)
+        if raw > rem:
+            return machine.err(ERR_EIO)
+        sent = sent + raw
+        rem = rem - raw
+    return machine.ok(sent)
+
+pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
+    len := machine.slice_len(name)
+    if len == 0 or len > 255:
+        return machine.err(ERR_EINVAL)
+    if len == 1 and name[0] == 46:
+        return machine.err(ERR_EINVAL)
+    if len == 2 and name[0] == 46 and name[1] == 46:
+        return machine.err(ERR_EINVAL)
+    mut buf: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut i: u64 := 0
+    while i < len:
+        c := name[i]
+        if c == 0 or c == 47 or c > 127:
+            return machine.err(ERR_EINVAL)
+        buf[i] = c
+        i = i + 1
+    buf[len] = 0
+    raw := machine.syscall(SYS_OPENAT, DIR_FD_SANDBOX, machine.addr_of(buf), O_OPEN_READ_FLAGS, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(machine.wrap_fd_read(raw))
+
+pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
+    len := machine.slice_len(name)
+    if len == 0 or len > 255:
+        return machine.err(ERR_EINVAL)
+    if len == 1 and name[0] == 46:
+        return machine.err(ERR_EINVAL)
+    if len == 2 and name[0] == 46 and name[1] == 46:
+        return machine.err(ERR_EINVAL)
+    mut buf: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut i: u64 := 0
+    while i < len:
+        c := name[i]
+        if c == 0 or c == 47 or c > 127:
+            return machine.err(ERR_EINVAL)
+        buf[i] = c
+        i = i + 1
+    buf[len] = 0
+    raw := machine.syscall(SYS_OPENAT, DIR_FD_SANDBOX, machine.addr_of(buf), O_CREATE_NEW_FLAGS, CREATE_MODE_0600, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(machine.wrap_fd_write(raw))
+
+pub fn close(f: OwnedFile) -> Result<u64, u64>:
+    fd := machine.unwrap_fd(f)
+    raw := machine.syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(0)
+
+pub fn alloc(n: u64) -> Result<HeapOwner, u64>:
+    if n == 0:
+        return machine.err(ERR_EINVAL)
+    if n > MAX_MMAP_LEN:
+        return machine.err(ERR_ENOMEM)
+    raw := machine.syscall(SYS_MMAP, 0, n, PROT_RW, MAP_PRIV_ANON, MMAP_FD_NONE, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(machine.make_heap(raw, n))
+
+pub fn bytes(h: HeapOwner) -> slice<mut u8>:
+    return machine.make_mut_slice(machine.heap_ptr(h), machine.heap_len(h))
+
+pub fn free(h: HeapOwner) -> Result<u64, u64>:
+    ptr := machine.heap_ptr(h)
+    len := machine.heap_len(h)
+    raw := machine.syscall(SYS_MUNMAP, ptr, len, 0, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(0)

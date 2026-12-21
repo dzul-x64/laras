@@ -237,6 +237,20 @@ fn lower_sir_instr(f: &SirFn, i: &SirInstr, out: &mut Vec<MirInstr>) -> Result<(
             });
             Ok(())
         }
+        SirInstr::Syscall {
+            dst,
+            num,
+            args,
+            orig,
+        } => {
+            out.push(MirInstr::Syscall {
+                dst: *dst,
+                num: *num,
+                args: *args,
+                orig: *orig,
+            });
+            Ok(())
+        }
     }
 }
 

@@ -198,6 +198,12 @@ pub enum MirInstr {
         w: RegWidth,
         orig: OriginId,
     },
+    Syscall {
+        dst: VReg,
+        num: VReg,
+        args: [VReg; 6],
+        orig: OriginId,
+    },
 }
 
 impl MirInstr {
@@ -225,6 +231,7 @@ impl MirInstr {
                 | Self::Shr { .. }
                 | Self::Cast { .. }
                 | Self::Call { .. }
+                | Self::Syscall { .. }
                 | Self::Cmp { .. }
                 | Self::Test { .. }
         )
@@ -566,6 +573,17 @@ pub fn format_mir_fn(f: &MirFn) -> String {
                         offset,
                         src,
                         orig
+                    ));
+                }
+                MirInstr::Syscall {
+                    dst,
+                    num,
+                    args,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  v{} = syscall(v{}, v{}, v{}, v{}, v{}, v{}, v{}) @{}\n",
+                        dst, num, args[0], args[1], args[2], args[3], args[4], args[5], orig
                     ));
                 }
             }

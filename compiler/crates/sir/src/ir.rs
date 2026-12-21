@@ -92,6 +92,12 @@ pub enum SirInstr {
         ty: ScalarType,
         orig: OriginId,
     },
+    Syscall {
+        dst: SlotId,
+        num: SlotId,
+        args: [SlotId; 6],
+        orig: OriginId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,6 +364,17 @@ pub fn format_sir_fn(f: &SirFn) -> String {
                         offset,
                         src,
                         orig
+                    ));
+                }
+                SirInstr::Syscall {
+                    dst,
+                    num,
+                    args,
+                    orig,
+                } => {
+                    out.push_str(&format!(
+                        "  %{} = syscall(%{}, %{}, %{}, %{}, %{}, %{}, %{}) @{}\n",
+                        dst, num, args[0], args[1], args[2], args[3], args[4], args[5], orig
                     ));
                 }
             }

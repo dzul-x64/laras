@@ -905,6 +905,12 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
         MirInstr::StoreMem { addr, offset, src, w, .. } => {
             format!("mem:st:{}:{}:{}:{}", addr, offset, src, w.bits())
         }
+        MirInstr::Syscall { dst, num, args, .. } => {
+            format!(
+                "syscall:{}:{}:{},{},{},{},{},{}",
+                dst, num, args[0], args[1], args[2], args[3], args[4], args[5]
+            )
+        }
     }
 }
 
@@ -1403,6 +1409,10 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
                 MirInstr::StoreMem { addr, offset, w, .. } => {
                     ("st", w.bits(), format!("a_{}_o_{}", addr, offset))
                 }
+                MirInstr::Syscall { dst, num, .. } => {
+                    vreg_tags.insert(*dst, format!("t_{}", dst));
+                    ("syscall", 64, format!("n_{}", num))
+                }
             };
             parts.push(format!("{}:{}:{}:none:{}", b.id, kind, w, otag));
         }
@@ -1697,6 +1707,10 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                 }
                 SirInstr::StoreMem { addr, offset, ty, .. } => {
                     ("st", scalar_width_bits(*ty), format!("a_{}_o_{}", addr, offset))
+                }
+                SirInstr::Syscall { dst, num, .. } => {
+                    slot_tags.insert(*dst, format!("t_{}", dst));
+                    ("syscall", 64, format!("n_{}", num))
                 }
             };
             parts.push(format!("{}:{}:{}:none:{}", b.id, kind, w, otag));

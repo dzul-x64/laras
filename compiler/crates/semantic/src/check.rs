@@ -1008,9 +1008,9 @@ fn check_stmt(st: &mut CheckState<'_>, stmt: &Stmt) -> Result<TypedStmt, SemErro
                 init: te,
             })
         }
-        Stmt::AssignPlace { .. } | Stmt::Unsafe(_) => Err(SemError::new(
+        Stmt::AssignPlace { .. } | Stmt::Unsafe(_) | Stmt::Match { .. } => Err(SemError::new(
             SemErrorKind::TypeMismatch,
-            "v0.3 statement reached scalar checker",
+            "v0.3/v0.5 statement reached scalar checker",
         )),
     }
 }

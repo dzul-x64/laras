@@ -127,19 +127,19 @@ pub fn sha256_hex(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct ProjErr {
-    rc: u8,
-    msg: String,
+pub(crate) struct ProjErr {
+    pub(crate) rc: u8,
+    pub(crate) msg: String,
 }
 
 impl ProjErr {
-    fn err(cat: &str, msg: impl Into<String>) -> Self {
+    pub(crate) fn err(cat: &str, msg: impl Into<String>) -> Self {
         Self {
             rc: 1,
             msg: format!("PROJECT_ERR {}: {}", cat, msg.into()),
         }
     }
-    fn policy(msg: impl Into<String>) -> Self {
+    pub(crate) fn policy(msg: impl Into<String>) -> Self {
         Self {
             rc: 3,
             msg: format!("ERR_POLICY {}", msg.into()),
@@ -151,7 +151,7 @@ impl ProjErr {
 // Manifest & Lock Verification
 // ---------------------------------------------------------------------------
 
-const REQUIRED_KEYS: &[&str] = &[
+pub(crate) const REQUIRED_KEYS: &[&str] = &[
     "profile", "target", "os", "abi", "features", "opt", "root", "kind", "entry", "policy", "dep",
     "native",
 ];
@@ -191,7 +191,7 @@ fn check_policy_feature(feat: &str) -> Result<(), ProjErr> {
     Ok(())
 }
 
-fn validate_rel_path(raw: &str, label: &str) -> Result<String, ProjErr> {
+pub(crate) fn validate_rel_path(raw: &str, label: &str) -> Result<String, ProjErr> {
     if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
         return Err(ProjErr::err("ROOT", format!("invalid {} path '{}'", label, raw)));
     }
@@ -341,7 +341,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, ProjErr> {
     })
 }
 
-fn find_ld_path() -> Result<PathBuf, ProjErr> {
+pub(crate) fn find_ld_path() -> Result<PathBuf, ProjErr> {
     if let Ok(path_env) = env::var("PATH") {
         for dir in path_env.split(':') {
             if dir.is_empty() {
@@ -357,7 +357,7 @@ fn find_ld_path() -> Result<PathBuf, ProjErr> {
     Err(ProjErr::err("LOCK", "cannot locate GNU ld in PATH"))
 }
 
-fn collect_snapshot(
+pub(crate) fn collect_snapshot(
     base: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
@@ -398,7 +398,7 @@ fn collect_snapshot(
     Ok(())
 }
 
-fn verify_lock(
+pub(crate) fn verify_lock(
     manifest_dir: &Path,
     snapshot: &BTreeMap<String, Vec<u8>>,
 ) -> Result<PathBuf, ProjErr> {
@@ -662,9 +662,9 @@ fn load_module_graph(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct CanonicalModId {
-    pkg: String,
-    segments: Vec<String>,
+pub(crate) struct CanonicalModId {
+    pub(crate) pkg: String,
+    pub(crate) segments: Vec<String>,
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -682,7 +682,7 @@ fn encode_len_hex(s: &str) -> String {
 }
 
 impl CanonicalModId {
-    fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let mut out = format!("c{}_p{}", self.segments.len(), encode_len_hex(&self.pkg));
         for seg in &self.segments {
             out.push('_');
@@ -713,7 +713,7 @@ fn canonical_mod_id(manifest: &Manifest, mod_id: &str) -> CanonicalModId {
     }
 }
 
-fn mangle_fn(cid: &CanonicalModId, fn_name: &str) -> String {
+pub(crate) fn mangle_fn(cid: &CanonicalModId, fn_name: &str) -> String {
     format!("__hova_fn__{}__{}", cid.encode(), encode_len_hex(fn_name))
 }
 
@@ -2421,6 +2421,7 @@ impl ProjBorrowBuilder {
                     self.pop_scope();
                     out.push(ProjBorrowStmt::Seq(inner));
                 }
+                Stmt::Match { .. } => {}
                 Stmt::If {
                     branches,
                     else_body,
@@ -2712,6 +2713,12 @@ fn check_block(
                     definitely_returns = true;
                 }
             }
+            Stmt::Match { .. } => {
+                return Err(ProjErr::err(
+                    "RESULT",
+                    "match statement is only supported in profile 0.5 projects",
+                ));
+            }
             Stmt::If { branches, else_body } => {
                 let mut all_return = else_body.is_some();
                 let mut init_intersect: Option<BTreeSet<String>> = None;
@@ -2877,6 +2884,7 @@ fn collect_addr_taken_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             Stmt::Decl { init: Some(e), .. } => collect_addr_taken_expr(e, out),
             Stmt::Assign { val, .. } => collect_addr_taken_expr(val, out),
             Stmt::Unsafe(b) => collect_addr_taken_stmts(b, out),
+            Stmt::Match { .. } => {}
             Stmt::If { branches, else_body } => {
                 for (c, b) in branches {
                     collect_addr_taken_expr(c, out);
@@ -3532,6 +3540,12 @@ impl<'a> ModLower<'a> {
                 Stmt::Unsafe(body) => {
                     self.lower_stmts(body)?;
                 }
+                Stmt::Match { .. } => {
+                    return Err(ProjErr::err(
+                        "LOWER",
+                        "match statement is only supported in profile 0.5 projects",
+                    ));
+                }
                 Stmt::If { branches, else_body } => {
                     let join_bb = self.fresh_bb();
                     for (cond, body) in branches {
@@ -3807,7 +3821,7 @@ fn lower_module_to_sir(
 // Atomic publish & temp staging
 // ---------------------------------------------------------------------------
 
-fn write_evidence_copy(evidence_dir: &Path, ld_inputs: &[PathBuf]) {
+pub(crate) fn write_evidence_copy(evidence_dir: &Path, ld_inputs: &[PathBuf]) {
     let _ = fs::create_dir_all(evidence_dir);
     let mut list = String::new();
     for p in ld_inputs {
@@ -3821,7 +3835,7 @@ fn write_evidence_copy(evidence_dir: &Path, ld_inputs: &[PathBuf]) {
     let _ = fs::write(evidence_dir.join("ld_inputs.txt"), list);
 }
 
-fn atomic_publish(out_path: &Path, bytes: &[u8], executable: bool) -> Result<(), ProjErr> {
+pub(crate) fn atomic_publish(out_path: &Path, bytes: &[u8], executable: bool) -> Result<(), ProjErr> {
     let parent = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3863,13 +3877,20 @@ fn atomic_publish(out_path: &Path, bytes: &[u8], executable: bool) -> Result<(),
 // Entrypoints
 // ---------------------------------------------------------------------------
 
-fn parse_project_args(args: &[String], require_out: bool) -> Result<(PathBuf, Option<PathBuf>), ProjErr> {
+fn parse_project_args(
+    args: &[String],
+    require_out: bool,
+) -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>), ProjErr> {
     let mut manifest: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "-o" && i + 1 < args.len() {
             out = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--sysroot" && i + 1 < args.len() {
+            sysroot = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else if manifest.is_none() {
             manifest = Some(PathBuf::from(&args[i]));
@@ -3882,11 +3903,11 @@ fn parse_project_args(args: &[String], require_out: bool) -> Result<(PathBuf, Op
     if require_out && out.is_none() {
         return Err(ProjErr::err("CLI", "missing -o OUTPUT"));
     }
-    Ok((m, out))
+    Ok((m, out, sysroot))
 }
 
 fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
-    let (manifest_path, out_path) = parse_project_args(args, do_build)?;
+    let (manifest_path, out_path, sysroot_opt) = parse_project_args(args, do_build)?;
     let manifest_abs = fs::canonicalize(&manifest_path)
         .map_err(|e| ProjErr::err("MANIFEST", format!("cannot open manifest: {}", e)))?;
     let manifest_dir = manifest_abs
@@ -3896,6 +3917,26 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         .map_err(|e| ProjErr::err("MANIFEST", format!("cannot read manifest: {}", e)))?;
     let manifest_text = String::from_utf8(manifest_bytes)
         .map_err(|_| ProjErr::err("MANIFEST", "hova.mod is not valid UTF-8"))?;
+
+    // Dispatch profile=0.5 projects to the v0.5 pipeline; keep v0.4 untouched.
+    let is_v05 = manifest_text
+        .lines()
+        .any(|l| l == "profile=0.5");
+    if is_v05 {
+        return crate::v05::run_v05_project(
+            manifest_dir,
+            &manifest_text,
+            sysroot_opt.as_deref(),
+            out_path.as_deref(),
+            do_build,
+        );
+    }
+    if sysroot_opt.is_some() {
+        return Err(ProjErr::err(
+            "CLI",
+            "--sysroot is only valid for profile=0.5 projects",
+        ));
+    }
 
     // 1. Validate manifest (policy rc 3, schema/entry/root rc 1).
     let manifest = parse_manifest(&manifest_text)?;

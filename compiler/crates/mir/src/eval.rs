@@ -313,7 +313,8 @@ pub fn eval_mir_fn(m: &MirModule, fn_name: &str, args: &[i128], fuel: usize) -> 
                 MirInstr::AddrOfLocal { .. }
                 | MirInstr::AddrOfGlobal { .. }
                 | MirInstr::LoadMem { .. }
-                | MirInstr::StoreMem { .. } => {
+                | MirInstr::StoreMem { .. }
+                | MirInstr::Syscall { .. } => {
                     return SirOutcome::Fault(format!("memory op requires native ELF execution"));
                 }
             }

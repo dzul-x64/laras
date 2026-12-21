@@ -172,7 +172,8 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                 SirInstr::AddrOfLocal { .. }
                 | SirInstr::AddrOfGlobal { .. }
                 | SirInstr::LoadMem { .. }
-                | SirInstr::StoreMem { .. } => {
+                | SirInstr::StoreMem { .. }
+                | SirInstr::Syscall { .. } => {
                     return SirOutcome::Fault(format!("memory op requires native ELF execution"));
                 }
             }

@@ -177,6 +177,7 @@ pub enum Type {
         is_mut: bool,
         inner: alloc::boxed::Box<Type>,
     },
+    Result(alloc::boxed::Box<Type>, alloc::boxed::Box<Type>),
 }
 
 impl Type {
@@ -209,6 +210,9 @@ impl Type {
                 is_mut: true,
                 inner,
             } => format!("slice<mut {}>", inner.to_str_repr()),
+            Self::Result(ok, err) => {
+                format!("Result<{}, {}>", ok.to_str_repr(), err.to_str_repr())
+            }
         }
     }
 }
@@ -259,6 +263,11 @@ pub enum Stmt {
         val: Expr,
     },
     Unsafe(Vec<Stmt>),
+    Match {
+        scrutinee: Expr,
+        ok_arm: Option<(String, Vec<Stmt>)>,
+        err_arm: Option<(String, Vec<Stmt>)>,
+    },
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Option<Vec<Stmt>>,
@@ -376,6 +385,7 @@ pub fn is_keyword(s: &str) -> bool {
             | "void"
             | "struct"
             | "unsafe"
+            | "match"
     )
 }
 
@@ -462,6 +472,21 @@ fn stmt_fingerprint(s: &Stmt) -> String {
             )
         }
         Stmt::Unsafe(body) => format!("(unsafe [{}])", block_fingerprint(body)),
+        Stmt::Match {
+            scrutinee,
+            ok_arm,
+            err_arm,
+        } => {
+            let ok_s = match ok_arm {
+                Some((b, body)) => format!("(ok {} [{}])", b, block_fingerprint(body)),
+                None => String::from("_"),
+            };
+            let err_s = match err_arm {
+                Some((b, body)) => format!("(err {} [{}])", b, block_fingerprint(body)),
+                None => String::from("_"),
+            };
+            format!("(match {} {} {})", expr_fingerprint(scrutinee), ok_s, err_s)
+        }
         Stmt::If {
             branches,
             else_body,
