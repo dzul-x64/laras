@@ -51,6 +51,8 @@ pub struct BorrowCfgNode {
     pub consumes_owner: Vec<BindingId>,
     pub uses_owner: Vec<BindingId>,
     pub is_normal_exit: bool,
+    pub creates_result: Vec<BindingId>,
+    pub handles_result: Vec<BindingId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -425,6 +427,101 @@ pub fn check_borrow_cfg(cfg: &BorrowCfg) -> Result<(), SemError> {
                     SemErrorKind::LifetimeEscape,
                     "LEAK: linear resource still live at normal exit",
                 ));
+            }
+        }
+    }
+
+    // 7. Forward fallible Result obligation & consumption dataflow (v0.5).
+    // Tracks may-pending unhandled Result bindings and may-consumed (matched/moved) Result bindings.
+    let has_results = cfg
+        .nodes
+        .iter()
+        .any(|n| !n.creates_result.is_empty() || !n.handles_result.is_empty());
+    if has_results {
+        let mut res_in: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut res_out: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut res_cons_in: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut res_cons_out: Vec<BTreeSet<BindingId>> = vec![BTreeSet::new(); nlen];
+        let mut rqueue: VecDeque<usize> = VecDeque::new();
+        let mut in_rqueue = vec![false; nlen];
+        for i in 0..nlen {
+            if reachable[i] {
+                rqueue.push_back(i);
+                in_rqueue[i] = true;
+            }
+        }
+        while let Some(i) = rqueue.pop_front() {
+            in_rqueue[i] = false;
+            let mut new_in: BTreeSet<BindingId> = BTreeSet::new();
+            let mut new_cin: BTreeSet<BindingId> = BTreeSet::new();
+            for &p in &preds[i] {
+                new_in.extend(res_out[p].iter().copied());
+                new_cin.extend(res_cons_out[p].iter().copied());
+            }
+            let node = &cfg.nodes[i];
+            let mut new_out = new_in.clone();
+            let mut new_cout = new_cin.clone();
+            for &b in &node.handles_result {
+                new_out.remove(&b);
+                new_cout.insert(b);
+            }
+            for &b in &node.creates_result {
+                new_out.insert(b);
+                new_cout.remove(&b);
+            }
+            if new_in != res_in[i]
+                || new_out != res_out[i]
+                || new_cin != res_cons_in[i]
+                || new_cout != res_cons_out[i]
+            {
+                res_in[i] = new_in;
+                res_out[i] = new_out;
+                res_cons_in[i] = new_cin;
+                res_cons_out[i] = new_cout;
+                for &s in &node.succs {
+                    if s < nlen && reachable[s] && !in_rqueue[s] {
+                        rqueue.push_back(s);
+                        in_rqueue[s] = true;
+                    }
+                }
+            }
+        }
+
+        for i in 0..nlen {
+            if !reachable[i] {
+                continue;
+            }
+            let node = &cfg.nodes[i];
+            for &b in &node.handles_result {
+                if res_cons_in[i].contains(&b) {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "RESULT: Result value already matched or moved",
+                    ));
+                }
+            }
+            for &b in node.defs.iter().chain(node.creates_result.iter()) {
+                if res_in[i].contains(&b) && !node.handles_result.contains(&b) {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "RESULT: unhandled Result overwritten or lost before match",
+                    ));
+                }
+            }
+            if node.is_normal_exit {
+                let mut cur = res_in[i].clone();
+                for &b in &node.handles_result {
+                    cur.remove(&b);
+                }
+                for &b in &node.creates_result {
+                    cur.insert(b);
+                }
+                if !cur.is_empty() {
+                    return Err(SemError::new(
+                        SemErrorKind::LifetimeEscape,
+                        "RESULT: unhandled Result value at exit",
+                    ));
+                }
             }
         }
     }
@@ -819,6 +916,156 @@ mod tests {
         let cfg = BorrowCfg {
             entry: Some(0),
             nodes: vec![n0, n1, n2, n3, n4],
+            param_ids: vec![],
+        };
+        assert!(check_borrow_cfg(&cfg).is_ok());
+    }
+
+    #[test]
+    fn v05_result_unused_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![]);
+        n1.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_result_branch_only_rejected() {
+        let mut n0 = node(vec![1, 2]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![3]);
+        n1.handles_result.push(1);
+        let n2 = node(vec![3]);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_result_both_branches_ok() {
+        let mut n0 = node(vec![1, 2]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![3]);
+        n1.handles_result.push(1);
+        let mut n2 = node(vec![3]);
+        n2.handles_result.push(1);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        assert!(check_borrow_cfg(&cfg).is_ok());
+    }
+
+    #[test]
+    fn v05_result_overwrite_pending_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![2]);
+        n1.defs.push(1);
+        n1.creates_result.push(1);
+        let mut n2 = node(vec![]);
+        n2.handles_result.push(1);
+        n2.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_result_loop_recreation_rejected() {
+        let n0 = node(vec![1]);
+        let n1 = node(vec![2, 3]);
+        let mut n2 = node(vec![1]);
+        n2.defs.push(1);
+        n2.creates_result.push(1);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_result_move_transfer_ok() {
+        let mut n0 = node(vec![1]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![2]);
+        n1.handles_result.push(1);
+        n1.defs.push(2);
+        n1.creates_result.push(2);
+        let mut n2 = node(vec![3]);
+        n2.handles_result.push(2);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        assert!(check_borrow_cfg(&cfg).is_ok());
+    }
+
+    #[test]
+    fn v05_result_double_match_rejected() {
+        let mut n0 = node(vec![1]);
+        n0.defs.push(1);
+        n0.creates_result.push(1);
+        let mut n1 = node(vec![2]);
+        n1.handles_result.push(1);
+        let mut n2 = node(vec![3]);
+        n2.handles_result.push(1);
+        let mut n3 = node(vec![]);
+        n3.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2, n3],
+            param_ids: vec![],
+        };
+        let err = check_borrow_cfg(&cfg).unwrap_err();
+        assert!(err.msg.contains("RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn v05_result_unreachable_ignored() {
+        let mut n0 = node(vec![]);
+        n0.is_normal_exit = true;
+        let mut n1 = node(vec![2]);
+        n1.defs.push(1);
+        n1.creates_result.push(1);
+        let mut n2 = node(vec![]);
+        n2.is_normal_exit = true;
+        let cfg = BorrowCfg {
+            entry: Some(0),
+            nodes: vec![n0, n1, n2],
             param_ids: vec![],
         };
         assert!(check_borrow_cfg(&cfg).is_ok());

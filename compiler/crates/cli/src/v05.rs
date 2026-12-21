@@ -17,7 +17,9 @@ use hova_frontend::parse_source;
 use hova_link::validate_elf64_exec_multi;
 use hova_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
 use hova_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
-use hova_semantic::borrow::{check_borrow_cfg, BorrowCfg, BorrowCfgNode, Loan};
+use hova_semantic::borrow::{
+    check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, EscapeRef, Loan, LoanCopy,
+};
 use hova_semantic::types::{can_widen, in_range, is_int_type, TrapReason};
 use hova_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId, StackObjSpec};
 use hova_sir::validate_sir_module;
@@ -729,6 +731,7 @@ struct V5Env<'a> {
     next_id: usize,
     nodes: Vec<BorrowCfgNode>,
     ret_ty: V5Type,
+    loop_stack: Vec<(usize, Vec<usize>)>, // (continue_target, break_preds)
 }
 
 impl<'a> V5Env<'a> {
@@ -741,6 +744,77 @@ impl<'a> V5Env<'a> {
             next_id: 1,
             nodes: Vec::new(),
             ret_ty,
+            loop_stack: Vec::new(),
+        }
+    }
+
+    fn record_loan_init(
+        &self,
+        dst_bid: usize,
+        dst_ty: &V5Type,
+        init_expr: &Expr,
+        node: &mut BorrowCfgNode,
+    ) {
+        if let Expr::Call(segs, args) = init_expr {
+            if segs.len() == 2 && segs[0] == "linux" && segs[1] == "bytes" {
+                if let Some(Expr::Var(hname)) = args.first() {
+                    if let Some((hid, _, _)) = self.vars.get(hname) {
+                        node.creates_loan = Some(Loan {
+                            holder: dst_bid,
+                            root: *hid,
+                            is_mut: true,
+                        });
+                    }
+                }
+            } else if segs.len() == 1 && segs[0] == "slice" {
+                if let Some(Expr::Var(base_name)) = args.first() {
+                    if let Some((base_bid, base_ty, base_mut)) = self.vars.get(base_name) {
+                        match base_ty {
+                            V5Type::Slice {
+                                is_mut: src_mut, ..
+                            } => {
+                                let dst_is_mut = match dst_ty {
+                                    V5Type::Slice { is_mut, .. } => *is_mut,
+                                    _ => *src_mut,
+                                };
+                                node.copy_loan = Some(LoanCopy {
+                                    dst: dst_bid,
+                                    src: *base_bid,
+                                    dst_is_mut,
+                                });
+                            }
+                            V5Type::Array(_, _) => {
+                                let dst_is_mut = match dst_ty {
+                                    V5Type::Slice { is_mut, .. } => *is_mut,
+                                    _ => *base_mut,
+                                };
+                                node.creates_loan = Some(Loan {
+                                    holder: dst_bid,
+                                    root: *base_bid,
+                                    is_mut: dst_is_mut,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if let Expr::Var(src_name) = init_expr {
+            if matches!(dst_ty, V5Type::Slice { .. }) {
+                if let Some((src_bid, V5Type::Slice { is_mut: src_mut, .. }, _)) =
+                    self.vars.get(src_name)
+                {
+                    let dst_is_mut = match dst_ty {
+                        V5Type::Slice { is_mut, .. } => *is_mut,
+                        _ => *src_mut,
+                    };
+                    node.copy_loan = Some(LoanCopy {
+                        dst: dst_bid,
+                        src: *src_bid,
+                        dst_is_mut,
+                    });
+                }
+            }
         }
     }
 
@@ -1063,7 +1137,72 @@ impl<'a> V5Env<'a> {
                                 format!("argument type mismatch for param '{}'", p.name),
                             ));
                         }
+                        if matches!(pt, V5Type::Result { .. }) {
+                            if let Expr::Var(vname) = &args[idx] {
+                                if let Some((vbid, V5Type::Result { .. }, _)) =
+                                    self.vars.get(vname)
+                                {
+                                    node.handles_result.push(*vbid);
+                                }
+                            }
+                        }
                     }
+                }
+                let mut call_group: Vec<CallArgLoan> = Vec::new();
+                for (a, at) in args.iter().zip(arg_tys.iter()) {
+                    match a {
+                        Expr::Var(vname) => {
+                            if let V5Type::Slice { is_mut, .. } = at {
+                                if let Some((bid, _, _)) = self.vars.get(vname) {
+                                    call_group.push(CallArgLoan::Holder {
+                                        holder: *bid,
+                                        is_mut: *is_mut,
+                                    });
+                                }
+                            }
+                        }
+                        Expr::Call(csegs, cargs)
+                            if csegs.len() == 1 && csegs[0] == "slice" =>
+                        {
+                            if let Some(Expr::Var(bname)) = cargs.first() {
+                                if let Some((bbid, bty, bmut)) = self.vars.get(bname) {
+                                    match bty {
+                                        V5Type::Array(_, _) => {
+                                            call_group.push(CallArgLoan::Temp {
+                                                root: *bbid,
+                                                is_mut: *bmut,
+                                            });
+                                        }
+                                        V5Type::Slice { is_mut, .. } => {
+                                            call_group.push(CallArgLoan::Holder {
+                                                holder: *bbid,
+                                                is_mut: *is_mut,
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        Expr::Call(csegs, cargs)
+                            if csegs.len() == 2
+                                && csegs[0] == "linux"
+                                && csegs[1] == "bytes" =>
+                        {
+                            if let Some(Expr::Var(hname)) = cargs.first() {
+                                if let Some((hid, _, _)) = self.vars.get(hname) {
+                                    call_group.push(CallArgLoan::Temp {
+                                        root: *hid,
+                                        is_mut: true,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if call_group.len() >= 2 {
+                    node.call_arg_groups.push(call_group);
                 }
                 match &fd.ret_ty {
                     Some(t) => resolve_v5_type(t),
@@ -1121,19 +1260,14 @@ impl<'a> V5Env<'a> {
                     };
                     let bid = self.fresh_id();
                     node.defs.push(bid);
-                    // Record loan if initialized from linux.bytes(h)
-                    if let Expr::Call(segs, args) = init_expr {
-                        if segs.len() == 2 && segs[0] == "linux" && segs[1] == "bytes" {
-                            if let Some(Expr::Var(hname)) = args.first() {
-                                if let Some((hid, _, _)) = self.vars.get(hname) {
-                                    node.creates_loan = Some(Loan {
-                                        holder: bid,
-                                        root: *hid,
-                                        is_mut: true,
-                                    });
-                                }
+                    self.record_loan_init(bid, &bind_ty, init_expr, &mut node);
+                    if matches!(bind_ty, V5Type::Result { .. }) {
+                        if let Expr::Var(src) = init_expr {
+                            if let Some((src_bid, V5Type::Result { .. }, _)) = self.vars.get(src) {
+                                node.handles_result.push(*src_bid);
                             }
                         }
+                        node.creates_result.push(bid);
                     }
                     let idx = self.push_node(node);
                     for p in cur_preds {
@@ -1160,6 +1294,21 @@ impl<'a> V5Env<'a> {
                         return Err(ProjErr::err("TYPE", "assignment type mismatch"));
                     }
                     node.defs.push(bid);
+                    self.record_loan_init(bid, &vty, val, &mut node);
+                    if matches!(vty, V5Type::Result { .. }) {
+                        if let Expr::Var(src) = val {
+                            if let Some((src_bid, V5Type::Result { .. }, _)) = self.vars.get(src) {
+                                if *src_bid != bid {
+                                    node.handles_result.push(*src_bid);
+                                    node.creates_result.push(bid);
+                                }
+                            } else {
+                                node.creates_result.push(bid);
+                            }
+                        } else {
+                            node.creates_result.push(bid);
+                        }
+                    }
                     let idx = self.push_node(node);
                     for p in cur_preds {
                         self.nodes[p].succs.push(idx);
@@ -1218,6 +1367,48 @@ impl<'a> V5Env<'a> {
                         let rty = self.check_expr(e, &mut node)?;
                         if !v5_compat(&rty, &self.ret_ty, Some(e)) {
                             return Err(ProjErr::err("TYPE", "return type mismatch"));
+                        }
+                        match e {
+                            Expr::Var(vname) => {
+                                if let Some((rbid, vty, _)) = self.vars.get(vname) {
+                                    if matches!(vty, V5Type::Result { .. }) {
+                                        node.handles_result.push(*rbid);
+                                    }
+                                    if vty.is_linear() {
+                                        node.consumes_owner.push(*rbid);
+                                    }
+                                    if matches!(vty, V5Type::Slice { .. }) {
+                                        node.escapes.push(EscapeRef::Holder(*rbid));
+                                    }
+                                }
+                            }
+                            Expr::Call(segs, args) => {
+                                if segs.len() == 1 && segs[0] == "slice" {
+                                    if let Some(Expr::Var(bname)) = args.first() {
+                                        if let Some((bbid, bty, _)) = self.vars.get(bname) {
+                                            match bty {
+                                                V5Type::Array(_, _) => {
+                                                    node.escapes.push(EscapeRef::TempLocal(*bbid));
+                                                }
+                                                V5Type::Slice { .. } => {
+                                                    node.escapes.push(EscapeRef::Holder(*bbid));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                } else if segs.len() == 2
+                                    && segs[0] == "linux"
+                                    && segs[1] == "bytes"
+                                {
+                                    if let Some(Expr::Var(hname)) = args.first() {
+                                        if let Some((hid, _, _)) = self.vars.get(hname) {
+                                            node.escapes.push(EscapeRef::TempLocal(*hid));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     node.is_normal_exit = true;
@@ -1279,15 +1470,19 @@ impl<'a> V5Env<'a> {
                     for p in cur_preds {
                         self.nodes[p].succs.push(cidx);
                     }
+                    self.loop_stack.push((cidx, Vec::new()));
                     let saved = self.vars.clone();
                     let (bp, bt) = self.check_stmts(body, vec![cidx])?;
                     self.vars = saved;
+                    let (_, break_preds) = self.loop_stack.pop().unwrap_or((cidx, Vec::new()));
                     if !bt {
                         for p in bp {
                             self.nodes[p].succs.push(cidx);
                         }
                     }
-                    cur_preds = vec![cidx];
+                    let mut exits = vec![cidx];
+                    exits.extend(break_preds);
+                    cur_preds = exits;
                 }
                 Stmt::Match {
                     scrutinee,
@@ -1305,6 +1500,11 @@ impl<'a> V5Env<'a> {
                             "incomplete match: both ok(...) and err(...) arms required",
                         ));
                     }
+                    if let Expr::Var(vname) = scrutinee {
+                        if let Some((sbid, V5Type::Result { .. }, _)) = self.vars.get(vname) {
+                            snode.handles_result.push(*sbid);
+                        }
+                    }
                     let sidx = self.push_node(snode);
                     for p in cur_preds {
                         self.nodes[p].succs.push(sidx);
@@ -1319,6 +1519,9 @@ impl<'a> V5Env<'a> {
                     onode.defs.push(ok_id);
                     if ok_ty.is_linear() {
                         onode.creates_owner = Some(ok_id);
+                    }
+                    if matches!(ok_ty.as_ref(), V5Type::Result { .. }) {
+                        onode.creates_result.push(ok_id);
                     }
                     let oidx = self.push_node(onode);
                     self.nodes[sidx].succs.push(oidx);
@@ -1351,7 +1554,20 @@ impl<'a> V5Env<'a> {
                     cur_preds = exits;
                     terminated = all_term;
                 }
-                Stmt::Break | Stmt::Continue => {
+                Stmt::Continue => {
+                    if let Some(cont_target) = self.loop_stack.last().map(|(c, _)| *c) {
+                        for p in &cur_preds {
+                            self.nodes[*p].succs.push(cont_target);
+                        }
+                    }
+                    cur_preds = Vec::new();
+                    terminated = true;
+                }
+                Stmt::Break => {
+                    if let Some((_, break_preds)) = self.loop_stack.last_mut() {
+                        break_preds.extend(cur_preds.iter().copied());
+                    }
+                    cur_preds = Vec::new();
                     terminated = true;
                 }
                 _ => {
@@ -1371,13 +1587,17 @@ fn check_v5_fn(mods: &BTreeMap<String, V5Mod>, mod_id: &str, fd: &FnDecl) -> Res
     };
     let mut env = V5Env::new(mods, mod_id, m.is_sysroot, ret_ty);
     let mut param_ids = Vec::new();
+    let mut entry_node = BorrowCfgNode::default();
     for p in &fd.params {
         let pt = resolve_v5_type(&p.ty)?;
         let id = env.fresh_id();
+        if matches!(pt, V5Type::Result { .. }) {
+            entry_node.creates_result.push(id);
+        }
         env.vars.insert(p.name.clone(), (id, pt, false));
         param_ids.push(id);
     }
-    let entry = env.push_node(BorrowCfgNode::default());
+    let entry = env.push_node(entry_node);
     let (exits, terminated) = env.check_stmts(&fd.body, vec![entry])?;
     if !terminated {
         let mut exit_node = BorrowCfgNode::default();
@@ -1392,7 +1612,20 @@ fn check_v5_fn(mods: &BTreeMap<String, V5Mod>, mod_id: &str, fd: &FnDecl) -> Res
         nodes: env.nodes,
         param_ids,
     };
-    check_borrow_cfg(&cfg).map_err(|e| ProjErr::err("BORROW", e.msg))
+    check_borrow_cfg(&cfg).map_err(|e| {
+        let cat = if e.msg.starts_with("RESULT:") {
+            "RESULT"
+        } else if e.msg.starts_with("LIFETIME:") {
+            "LIFETIME"
+        } else if e.msg.starts_with("CONSUMED:") {
+            "CONSUMED"
+        } else if e.msg.starts_with("LEAK:") {
+            "LEAK"
+        } else {
+            "BORROW"
+        };
+        ProjErr::err(cat, e.msg)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2847,4 +3080,425 @@ pub fn run_v05_project(
     atomic_publish(out_opt.unwrap(), &exe_bytes, true)?;
     let _ = fs::remove_dir_all(&stage);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_app_main(src: &str) -> Result<(), ProjErr> {
+        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.hova").to_vec();
+        let linux_mod = parse_v5_mod(
+            "linux",
+            true,
+            vec![(String::from("@linux/linux.hova"), sysroot_src)],
+        )?;
+        let app_mod = parse_v5_mod(
+            "app",
+            false,
+            vec![(String::from("src/app/main.hova"), src.as_bytes().to_vec())],
+        )?;
+        let mut mods = BTreeMap::new();
+        mods.insert(String::from("linux"), linux_mod);
+        mods.insert(String::from("app"), app_mod);
+        let fd = mods["app"].fns.get("main").expect("main fn required");
+        check_v5_fn(&mods, "app", fd)
+    }
+
+    #[test]
+    fn f01_unused_result_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    return 42
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_branch_only_result_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    if b[0] == 65:
+        return 42
+    match r:
+        ok(n):
+            return n
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_handled_result_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    match r:
+        ok(n):
+            if n == 4:
+                return 42
+            return 98
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f01_both_branches_handled_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    if b[0] == 65:
+        match r:
+            ok(n):
+                return 42
+            err(e):
+                return 99
+    match r:
+        ok(n):
+            if n == 4:
+                return 42
+            return 98
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f01_overwrite_unhandled_result_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    mut r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    r = linux.write_all(linux.stdout(), slice(b, 0, 4))
+    match r:
+        ok(n):
+            return 42
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_move_unhandled_result_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r1 := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    r2 := r1
+    return 42
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_move_handled_result_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r1 := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    r2 := r1
+    match r2:
+        ok(n):
+            return 42
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f01_loop_continue_unhandled_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    mut i: u64 := 0
+    while i < 2:
+        i = i + 1
+        r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+        if i == 1:
+            continue
+        match r:
+            ok(n):
+                return 42
+            err(e):
+                return 99
+    return 0
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_loop_handled_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    mut i: u64 := 0
+    while i < 2:
+        i = i + 1
+        r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+        match r:
+            ok(n):
+                i = i + 0
+            err(e):
+                return 99
+    return 42
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f01_shadow_outer_unhandled_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    if b[0] == 65:
+        r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+        match r:
+            ok(n):
+                return 42
+            err(e):
+                return 99
+    return 0
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f01_double_match_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    mut b: [u8; 4] := [65, 0, 255, 10]
+    r := linux.write_all(linux.stdout(), slice(b, 0, 4))
+    match r:
+        ok(n):
+            b[0] = 66
+        err(e):
+            return 99
+    match r:
+        ok(n):
+            return 42
+        err(e):
+            return 98
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_alias_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := s
+            match linux.free(h):
+                ok(status):
+                    return t[0] as u64
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_alias_last_before_free_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := s
+            n := t[0] as u64
+            match linux.free(h):
+                ok(status):
+                    return n + 42
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f02_chain_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            mid := s
+            t := mid
+            match linux.free(h):
+                ok(status):
+                    return t[0] as u64
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_chain_last_before_free_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            mid := s
+            t := mid
+            n := t[0] as u64
+            match linux.free(h):
+                ok(status):
+                    return n + 42
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f02_subslice_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := slice(s, 0, 1)
+            match linux.free(h):
+                ok(status):
+                    return t[0] as u64
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_subslice_last_before_free_ok() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := slice(s, 0, 1)
+            n := t[0] as u64
+            match linux.free(h):
+                ok(status):
+                    return n + 42
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        assert!(check_app_main(src).is_ok());
+    }
+
+    #[test]
+    fn f02_mut_alias_simultaneous_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := s
+            v := (s[0] as u64) + (t[0] as u64)
+            match linux.free(h):
+                ok(status):
+                    return v
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR BORROW"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_branch_alias_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := s
+            match linux.free(h):
+                ok(status):
+                    if status == 0:
+                        return t[0] as u64
+                    return 1
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_loop_break_alias_after_free_rejected() {
+        let src = r#"import linux
+pub fn main() -> u64:
+    match linux.alloc(4097):
+        ok(h):
+            s := linux.bytes(h)
+            t := s
+            mut i: u64 := 0
+            while i < 1:
+                i = i + 1
+                break
+            match linux.free(h):
+                ok(status):
+                    return t[0] as u64
+                err(e):
+                    return 96
+        err(e):
+            return 99
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR LIFETIME"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn f02_escape_local_slice_rejected() {
+        let src = r#"pub fn main() -> slice<u8>:
+    b: [u8; 4] := [1, 2, 3, 4]
+    s := slice(b, 0, 4)
+    return s
+"#;
+        let err = check_app_main(src).unwrap_err();
+        assert!(err.msg.contains("PROJECT_ERR BORROW"), "got: {}", err.msg);
+    }
 }
