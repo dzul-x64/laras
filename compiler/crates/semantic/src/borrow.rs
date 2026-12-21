@@ -497,7 +497,8 @@ pub fn check_borrow_cfg(cfg: &BorrowCfg) -> Result<(), SemError> {
                     return Err(SemError::new(
                         SemErrorKind::LifetimeEscape,
                         "RESULT: Result value already matched or moved",
-                    ));
+                    )
+                    .with_binding(b));
                 }
             }
             for &b in node.defs.iter().chain(node.creates_result.iter()) {
@@ -505,7 +506,8 @@ pub fn check_borrow_cfg(cfg: &BorrowCfg) -> Result<(), SemError> {
                     return Err(SemError::new(
                         SemErrorKind::LifetimeEscape,
                         "RESULT: unhandled Result overwritten or lost before match",
-                    ));
+                    )
+                    .with_binding(b));
                 }
             }
             if node.is_normal_exit {
@@ -516,11 +518,12 @@ pub fn check_borrow_cfg(cfg: &BorrowCfg) -> Result<(), SemError> {
                 for &b in &node.creates_result {
                     cur.insert(b);
                 }
-                if !cur.is_empty() {
+                if let Some(&b) = cur.iter().next() {
                     return Err(SemError::new(
                         SemErrorKind::LifetimeEscape,
                         "RESULT: unhandled Result value at exit",
-                    ));
+                    )
+                    .with_binding(b));
                 }
             }
         }

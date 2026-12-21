@@ -22,6 +22,7 @@ use hova_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotI
 use hova_sir::validate_sir_module;
 
 use crate::codegen::{compile_module_object, emit_project_start_stub_obj, ModuleFnMeta};
+use crate::diag::SrcSpan;
 use crate::project::{
     atomic_publish, collect_snapshot, mangle_fn, verify_lock, write_evidence_copy, CanonicalModId,
     ProjErr,
@@ -308,14 +309,14 @@ pub fn validate_adt_tag(tag: u64, variant_count: usize) -> Result<usize, &'stati
 // AST & Module structures
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct V6UnionDecl {
+#[derive(Clone, Debug, PartialEq)]
+pub struct V6UnionDecl {
     is_pub: bool,
     name: String,
     variants: Vec<(String, Option<V6TypeExpr>)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct V6FnDecl {
     is_pub: bool,
     name: String,
@@ -325,11 +326,11 @@ struct V6FnDecl {
     body: Vec<V6Stmt>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum V6Expr {
     IntLit(i128),
     BoolLit(bool),
-    Var(String),
+    Var { name: String, span: SrcSpan },
     Some(Box<V6Expr>),
     NoneLit,
     Ok(Box<V6Expr>),
@@ -351,44 +352,76 @@ enum V6Expr {
     Binary(BinOp, Box<V6Expr>, Box<V6Expr>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MatchArm {
     variant: String,
     bind: Option<String>,
     body: Vec<V6Stmt>,
+    line: SrcSpan,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum V6Stmt {
     Decl {
         is_mut: bool,
         name: String,
+        name_span: SrcSpan,
         ty: Option<V6TypeExpr>,
         init: V6Expr,
+        line: SrcSpan,
     },
     Assign {
         name: String,
+        name_span: SrcSpan,
         val: V6Expr,
+        line: SrcSpan,
     },
-    Return(Option<V6Expr>),
+    Return(Option<V6Expr>, SrcSpan),
     If {
         branches: Vec<(V6Expr, Vec<V6Stmt>)>,
         else_body: Option<Vec<V6Stmt>>,
+        line: SrcSpan,
     },
     While {
         cond: V6Expr,
         body: Vec<V6Stmt>,
+        line: SrcSpan,
     },
-    Break,
-    Continue,
+    Break(SrcSpan),
+    Continue(SrcSpan),
     Match {
         scrutinee: V6Expr,
         arms: Vec<MatchArm>,
+        line: SrcSpan,
     },
-    Expr(V6Expr),
+    Expr(V6Expr, SrcSpan),
 }
 
-#[derive(Clone, Debug)]
+/// Source comment trivia kept for the formatter. `inline` marks a comment that
+/// followed code on the same line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comment {
+    pub line: usize,
+    pub text: String,
+    pub inline: bool,
+}
+
+/// Source order of top-level items (maps alone would reorder the file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V6ItemRef {
+    pub kind: V6ItemKind,
+    pub line: SrcSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum V6ItemKind {
+    Import(String),
+    Const(String),
+    Union(String),
+    Fn(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct V6Mod {
     pub id: String,
     pub canon_id: CanonicalModId,
@@ -396,6 +429,8 @@ pub struct V6Mod {
     pub consts: BTreeMap<String, (bool, V6TypeExpr, i128)>,
     pub unions: BTreeMap<String, V6UnionDecl>,
     pub fns: BTreeMap<String, V6FnDecl>,
+    pub comments: Vec<Comment>,
+    pub item_order: Vec<V6ItemRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -443,25 +478,39 @@ enum TokKind {
 struct Tok {
     kind: TokKind,
     line: usize,
+    col: usize,
+    end: usize,
 }
 
-fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
+fn lex_v6(src: &str) -> Result<(Vec<Tok>, Vec<Comment>), ProjErr> {
     let mut toks = Vec::new();
+    let mut comments: Vec<Comment> = Vec::new();
     let mut indents: Vec<usize> = vec![0];
     let mut paren_depth: usize = 0;
 
     for (line_idx, raw_line) in src.lines().enumerate() {
         let line_no = line_idx + 1;
         let line = raw_line.trim_end_matches('\r');
-        // Strip comments
-        let code = match line.find('#') {
-            Some(i) => &line[..i],
-            None => line,
+        // Split comment trivia from code; the formatter needs the trivia.
+        let hash = line.find('#');
+        let slash = line.find("//");
+        let cut = match (hash, slash) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-        let code = match code.find("//") {
-            Some(i) => &code[..i],
-            None => code,
+        let (code, comment) = match cut {
+            Some(i) => (&line[..i], Some(&line[i..])),
+            None => (line, None),
         };
+        if let Some(text) = comment {
+            comments.push(Comment {
+                line: line_no,
+                text: text.trim_end().to_string(),
+                inline: !code.trim().is_empty(),
+            });
+        }
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -477,6 +526,8 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
                 toks.push(Tok {
                     kind: TokKind::Indent,
                     line: line_no,
+                    col: 0,
+                    end: 0,
                 });
             } else if spaces < cur {
                 while let Some(&top) = indents.last() {
@@ -485,6 +536,8 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
                         toks.push(Tok {
                             kind: TokKind::Dedent,
                             line: line_no,
+                            col: 0,
+                            end: 0,
                         });
                     } else {
                         break;
@@ -513,6 +566,8 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
                 toks.push(Tok {
                     kind: TokKind::Ident(s.to_string()),
                     line: line_no,
+                    col: start + 1,
+                    end: i + 1,
                 });
                 continue;
             }
@@ -531,9 +586,12 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
                 toks.push(Tok {
                     kind: TokKind::Int(val),
                     line: line_no,
+                    col: start + 1,
+                    end: i + 1,
                 });
                 continue;
             }
+            let start = i;
             let two = if i + 1 < bytes.len() {
                 Some((b, bytes[i + 1]))
             } else {
@@ -615,12 +673,19 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
                     }
                 }
             };
-            toks.push(Tok { kind, line: line_no });
+            toks.push(Tok {
+                kind,
+                line: line_no,
+                col: start + 1,
+                end: i + 1,
+            });
         }
         if paren_depth == 0 {
             toks.push(Tok {
                 kind: TokKind::Newline,
                 line: line_no,
+                col: 0,
+                end: 0,
             });
         }
     }
@@ -630,13 +695,17 @@ fn lex_v6(src: &str) -> Result<Vec<Tok>, ProjErr> {
         toks.push(Tok {
             kind: TokKind::Dedent,
             line: 0,
+            col: 0,
+            end: 0,
         });
     }
     toks.push(Tok {
         kind: TokKind::Eof,
         line: 0,
+        col: 0,
+        end: 0,
     });
-    Ok(toks)
+    Ok((toks, comments))
 }
 
 // ---------------------------------------------------------------------------
@@ -647,14 +716,34 @@ struct V6Parser {
     toks: Vec<Tok>,
     pos: usize,
     pending_gt: bool, // contextual split of `>>` into `>` + `>` in type arg lists
+    comments: Vec<Comment>,
 }
 
 impl V6Parser {
-    fn new(toks: Vec<Tok>) -> Self {
+    fn new(toks: Vec<Tok>, comments: Vec<Comment>) -> Self {
         Self {
             toks,
             pos: 0,
             pending_gt: false,
+            comments,
+        }
+    }
+
+    fn cur_span(&self) -> SrcSpan {
+        match self.toks.get(self.pos) {
+            Some(t) => SrcSpan::new(t.line, t.col.max(1), t.end.max(t.col + 1)),
+            None => SrcSpan::default(),
+        }
+    }
+
+    fn expect_ident_span(&mut self) -> Result<(String, SrcSpan), ProjErr> {
+        let span = self.cur_span();
+        match self.bump() {
+            TokKind::Ident(s) => Ok((s, span)),
+            other => Err(ProjErr::err(
+                "PARSE",
+                format!("expected identifier, got {:?} at line {}", other, self.line()),
+            )),
         }
     }
 
@@ -825,12 +914,19 @@ impl V6Parser {
             consts: BTreeMap::new(),
             unions: BTreeMap::new(),
             fns: BTreeMap::new(),
+            comments: Vec::new(),
+            item_order: Vec::new(),
         };
         self.skip_newlines();
         while !matches!(self.peek(), TokKind::Eof) {
+            let item_line = SrcSpan::new(self.line(), 0, 0);
             if self.eat_kw("import") {
                 let imp = self.expect_ident()?;
-                m.imports.insert(imp);
+                m.imports.insert(imp.clone());
+                m.item_order.push(V6ItemRef {
+                    kind: V6ItemKind::Import(imp),
+                    line: item_line,
+                });
                 self.skip_newlines();
                 continue;
             }
@@ -861,7 +957,11 @@ impl V6Parser {
                 if m.unions.contains_key(&name) {
                     return Err(ProjErr::err("NAME", format!("duplicate union '{}'", name)));
                 }
-                m.unions.insert(name.clone(), V6UnionDecl { is_pub, name, variants });
+                m.unions.insert(name.clone(), V6UnionDecl { is_pub, name: name.clone(), variants });
+                m.item_order.push(V6ItemRef {
+                    kind: V6ItemKind::Union(name),
+                    line: item_line,
+                });
             } else if self.eat_kw("const") {
                 let name = self.expect_ident()?;
                 self.expect(TokKind::Colon)?;
@@ -882,7 +982,11 @@ impl V6Parser {
                         ));
                     }
                 };
-                m.consts.insert(name, (is_pub, ty, val));
+                m.consts.insert(name.clone(), (is_pub, ty, val));
+                m.item_order.push(V6ItemRef {
+                    kind: V6ItemKind::Const(name),
+                    line: item_line,
+                });
             } else if self.eat_kw("fn") {
                 let name = self.expect_ident()?;
                 let mut type_params = Vec::new();
@@ -929,13 +1033,17 @@ impl V6Parser {
                     name.clone(),
                     V6FnDecl {
                         is_pub,
-                        name,
+                        name: name.clone(),
                         type_params,
                         params,
                         ret_ty,
                         body,
                     },
                 );
+                m.item_order.push(V6ItemRef {
+                    kind: V6ItemKind::Fn(name),
+                    line: item_line,
+                });
             } else {
                 return Err(ProjErr::err(
                     "PARSE",
@@ -944,6 +1052,7 @@ impl V6Parser {
             }
             self.skip_newlines();
         }
+        m.comments = std::mem::take(&mut self.comments);
         Ok(m)
     }
 
@@ -960,17 +1069,18 @@ impl V6Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<V6Stmt, ProjErr> {
+        let line = SrcSpan::new(self.line(), 0, 0);
         if self.eat_kw("return") {
             if matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
-                return Ok(V6Stmt::Return(None));
+                return Ok(V6Stmt::Return(None, line));
             }
-            return Ok(V6Stmt::Return(Some(self.parse_expr()?)));
+            return Ok(V6Stmt::Return(Some(self.parse_expr()?), line));
         }
         if self.eat_kw("break") {
-            return Ok(V6Stmt::Break);
+            return Ok(V6Stmt::Break(line));
         }
         if self.eat_kw("continue") {
-            return Ok(V6Stmt::Continue);
+            return Ok(V6Stmt::Continue(line));
         }
         if self.eat_kw("if") {
             let cond = self.parse_expr()?;
@@ -991,13 +1101,17 @@ impl V6Parser {
             } else {
                 None
             };
-            return Ok(V6Stmt::If { branches, else_body });
+            return Ok(V6Stmt::If {
+                branches,
+                else_body,
+                line,
+            });
         }
         if self.eat_kw("while") {
             let cond = self.parse_expr()?;
             self.expect(TokKind::Colon)?;
             let body = self.parse_block()?;
-            return Ok(V6Stmt::While { cond, body });
+            return Ok(V6Stmt::While { cond, body, line });
         }
         if self.eat_kw("match") {
             let scrutinee = self.parse_expr()?;
@@ -1006,6 +1120,7 @@ impl V6Parser {
             self.expect(TokKind::Indent)?;
             let mut arms = Vec::new();
             while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                let arm_line = SrcSpan::new(self.line(), 0, 0);
                 let variant = self.expect_ident()?;
                 let bind = if matches!(self.peek(), TokKind::LParen) {
                     self.bump();
@@ -1017,14 +1132,23 @@ impl V6Parser {
                 };
                 self.expect(TokKind::Colon)?;
                 let body = self.parse_block()?;
-                arms.push(MatchArm { variant, bind, body });
+                arms.push(MatchArm {
+                    variant,
+                    bind,
+                    body,
+                    line: arm_line,
+                });
                 self.skip_newlines();
             }
             self.expect(TokKind::Dedent)?;
-            return Ok(V6Stmt::Match { scrutinee, arms });
+            return Ok(V6Stmt::Match {
+                scrutinee,
+                arms,
+                line,
+            });
         }
         if self.eat_kw("mut") {
-            let name = self.expect_ident()?;
+            let (name, name_span) = self.expect_ident_span()?;
             let ty = if matches!(self.peek(), TokKind::Colon) {
                 self.bump();
                 Some(self.parse_type()?)
@@ -1036,22 +1160,26 @@ impl V6Parser {
             return Ok(V6Stmt::Decl {
                 is_mut: true,
                 name,
+                name_span,
                 ty,
                 init,
+                line,
             });
         }
         // Lookahead for `name :=`, `name: T :=`, `name =`.
         if let TokKind::Ident(_) = self.peek() {
             let saved = self.pos;
-            let name = self.expect_ident()?;
+            let (name, name_span) = self.expect_ident_span()?;
             if matches!(self.peek(), TokKind::ColonEq) {
                 self.bump();
                 let init = self.parse_expr()?;
                 return Ok(V6Stmt::Decl {
                     is_mut: false,
                     name,
+                    name_span,
                     ty: None,
                     init,
+                    line,
                 });
             }
             if matches!(self.peek(), TokKind::Colon) {
@@ -1062,18 +1190,25 @@ impl V6Parser {
                 return Ok(V6Stmt::Decl {
                     is_mut: false,
                     name,
+                    name_span,
                     ty: Some(ty),
                     init,
+                    line,
                 });
             }
             if matches!(self.peek(), TokKind::Eq) {
                 self.bump();
                 let val = self.parse_expr()?;
-                return Ok(V6Stmt::Assign { name, val });
+                return Ok(V6Stmt::Assign {
+                    name,
+                    name_span,
+                    val,
+                    line,
+                });
             }
             self.pos = saved;
         }
-        Ok(V6Stmt::Expr(self.parse_expr()?))
+        Ok(V6Stmt::Expr(self.parse_expr()?, line))
     }
 
     fn parse_expr(&mut self) -> Result<V6Expr, ProjErr> {
@@ -1247,6 +1382,7 @@ impl V6Parser {
     }
 
     fn parse_primary(&mut self) -> Result<V6Expr, ProjErr> {
+        let tok_span = self.cur_span();
         match self.bump() {
             TokKind::Int(n) => Ok(V6Expr::IntLit(n)),
             TokKind::LParen => {
@@ -1349,7 +1485,10 @@ impl V6Parser {
                             args,
                         });
                     }
-                    Ok(V6Expr::Var(name))
+                    Ok(V6Expr::Var {
+                        name,
+                        span: tok_span,
+                    })
                 }
             },
             other => Err(ProjErr::err(
@@ -1365,8 +1504,8 @@ pub fn parse_v6_source(
     canon_id: CanonicalModId,
     src: &str,
 ) -> Result<V6Mod, ProjErr> {
-    let toks = lex_v6(src)?;
-    let mut p = V6Parser::new(toks);
+    let (toks, comments) = lex_v6(src)?;
+    let mut p = V6Parser::new(toks, comments);
     p.parse_module(mod_id, canon_id)
 }
 
@@ -1640,6 +1779,7 @@ struct V6Checker<'a, 'b> {
     nodes: Vec<BorrowCfgNode>,
     loop_stack: Vec<(usize, Vec<usize>)>,
     param_ids: Vec<usize>,
+    bid_spans: BTreeMap<usize, SrcSpan>,
 }
 
 impl<'a, 'b> V6Checker<'a, 'b> {
@@ -1672,6 +1812,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
             nodes: vec![entry],
             loop_stack: Vec::new(),
             param_ids,
+            bid_spans: BTreeMap::new(),
         }
     }
 
@@ -1718,13 +1859,22 @@ impl<'a, 'b> V6Checker<'a, 'b> {
         };
         if let Err(e) = check_borrow_cfg(&cfg) {
             let msg = e.msg;
-            let cat = if msg.starts_with("RESULT") {
+            let cat: &'static str = if msg.starts_with("RESULT") {
                 "RESULT"
             } else if msg.starts_with("LIFETIME") {
                 "LIFETIME"
             } else {
                 "BORROW"
             };
+            let cause = msg
+                .strip_prefix(&format!("{}: ", cat))
+                .unwrap_or(&msg)
+                .to_string();
+            if let Some(b) = e.binding {
+                if let Some(span) = self.bid_spans.get(&b) {
+                    return Err(ProjErr::at(cat, cause, *span));
+                }
+            }
             return Err(ProjErr::err(cat, msg));
         }
         Ok(())
@@ -1740,8 +1890,10 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                 V6Stmt::Decl {
                     is_mut,
                     name,
+                    name_span,
                     ty,
                     init,
+                    ..
                 } => {
                     let mut node = BorrowCfgNode::default();
                     let expected = match ty {
@@ -1771,9 +1923,10 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                         None => rty,
                     };
                     let bid = self.alloc_bid();
+                    self.bid_spans.insert(bid, *name_span);
                     node.defs.push(bid);
                     if bind_ty.is_result() {
-                        if let V6Expr::Var(src) = init {
+                        if let V6Expr::Var { name: src, .. } = init {
                             if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                 if sty.is_result() {
                                     self.handle_result(&mut node, *src_bid)?;
@@ -1789,15 +1942,21 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     cur_preds = vec![idx];
                     self.vars.insert(name.clone(), (bid, bind_ty, *is_mut));
                 }
-                V6Stmt::Assign { name, val } => {
+                V6Stmt::Assign {
+                    name,
+                    name_span,
+                    val,
+                    ..
+                } => {
                     let mut node = BorrowCfgNode::default();
                     let Some((bid, vty, is_mut)) = self.vars.get(name).cloned() else {
                         return Err(ProjErr::err("SCOPE", format!("unknown variable '{}'", name)));
                     };
                     if !is_mut {
-                        return Err(ProjErr::err(
+                        return Err(ProjErr::at(
                             "WRITE",
                             format!("cannot assign to immutable variable '{}'", name),
+                            *name_span,
                         ));
                     }
                     let rty = self.check_expr(val, Some(&vty), &mut node)?;
@@ -1813,7 +1972,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     node.defs.push(bid);
                     if vty.is_result() {
-                        if let V6Expr::Var(src) = val {
+                        if let V6Expr::Var { name: src, .. } = val {
                             if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                 if sty.is_result() && *src_bid != bid {
                                     self.handle_result(&mut node, *src_bid)?;
@@ -1832,7 +1991,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     cur_preds = vec![idx];
                 }
-                V6Stmt::Return(opt_e) => {
+                V6Stmt::Return(opt_e, _) => {
                     let mut node = BorrowCfgNode::default();
                     if let Some(e) = opt_e {
                         let ety = self.check_expr(e, Some(&self.ret_ty.clone()), &mut node)?;
@@ -1847,7 +2006,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                             ));
                         }
                         if self.ret_ty.is_result() {
-                            if let V6Expr::Var(src) = e {
+                            if let V6Expr::Var { name: src, .. } = e {
                                 if let Some((src_bid, sty, _)) = self.vars.get(src) {
                                     if sty.is_result() {
                                         self.handle_result(&mut node, *src_bid)?;
@@ -1863,7 +2022,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     return Ok((Vec::new(), true));
                 }
-                V6Stmt::If { branches, else_body } => {
+                V6Stmt::If { branches, else_body, .. } => {
                     let mut join_preds = Vec::new();
                     let mut branch_preds = cur_preds;
                     for (cond, body) in branches {
@@ -1903,7 +2062,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     cur_preds = join_preds;
                 }
-                V6Stmt::While { cond, body } => {
+                V6Stmt::While { cond, body, .. } => {
                     let mut cnode = BorrowCfgNode::default();
                     let cty = self.check_expr(
                         cond,
@@ -1930,7 +2089,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     cur_preds = vec![cidx];
                     cur_preds.extend(break_preds);
                 }
-                V6Stmt::Continue => {
+                V6Stmt::Continue(_) => {
                     let Some(&(hdr, _)) = self.loop_stack.last() else {
                         return Err(ProjErr::err("CTRL", "continue outside loop"));
                     };
@@ -1939,7 +2098,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     return Ok((Vec::new(), true));
                 }
-                V6Stmt::Break => {
+                V6Stmt::Break(_) => {
                     if self.loop_stack.is_empty() {
                         return Err(ProjErr::err("CTRL", "break outside loop"));
                     }
@@ -1947,14 +2106,14 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     top.1.extend(cur_preds);
                     return Ok((Vec::new(), true));
                 }
-                V6Stmt::Match { scrutinee, arms } => {
+                V6Stmt::Match { scrutinee, arms, .. } => {
                     let mut snode = BorrowCfgNode::default();
                     let sty = self.check_expr(scrutinee, None, &mut snode)?;
                     if !sty.is_adt() {
                         return Err(ProjErr::err("TYPE", "match scrutinee must be union, Option, or Result"));
                     }
                     if sty.is_result() {
-                        if let V6Expr::Var(vn) = scrutinee {
+                        if let V6Expr::Var { name: vn, .. } = scrutinee {
                             if let Some((bid, _, _)) = self.vars.get(vn) {
                                 self.handle_result(&mut snode, *bid)?;
                             }
@@ -2026,7 +2185,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                     }
                     cur_preds = join_preds;
                 }
-                V6Stmt::Expr(e) => {
+                V6Stmt::Expr(e, _) => {
                     let mut node = BorrowCfgNode::default();
                     let ety = self.check_expr(e, None, &mut node)?;
                     if ety.is_result() {
@@ -2068,7 +2227,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                 Ok(V6Type::Scalar(ScalarType::U64))
             }
             V6Expr::BoolLit(_) => Ok(V6Type::Scalar(ScalarType::Bool)),
-            V6Expr::Var(name) => {
+            V6Expr::Var { name, span } => {
                 if let Some((bid, ty, _)) = self.vars.get(name) {
                     node.uses.push(*bid);
                     return Ok(ty.clone());
@@ -2076,7 +2235,11 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                 if let Some((_, cty, _)) = self.engine.mods[&self.cur_mod].consts.get(name) {
                     return resolve_type_expr(self.engine.mods, &self.cur_mod, &self.subst, cty);
                 }
-                Err(ProjErr::err("SCOPE", format!("unknown variable '{}'", name)))
+                Err(ProjErr::at(
+                    "SCOPE",
+                    format!("unknown variable '{}'", name),
+                    *span,
+                ))
             }
             V6Expr::Some(inner) => {
                 let inner_exp = match expected {
@@ -2212,7 +2375,7 @@ impl<'a, 'b> V6Checker<'a, 'b> {
                         ));
                     }
                     if pty.is_result() {
-                        if let V6Expr::Var(vname) = arg {
+                        if let V6Expr::Var { name: vname, .. } = arg {
                             if let Some((vbid, vty, _)) = self.vars.get(vname) {
                                 if vty.is_result() {
                                     self.handle_result(node, *vbid)?;
@@ -2859,7 +3022,7 @@ impl<'a> V6Lower<'a> {
                 let s = self.const_bool(*b);
                 Ok(V6Val::Scalar(s, ScalarType::Bool))
             }
-            V6Expr::Var(name) => {
+            V6Expr::Var { name, .. } => {
                 if let Some((v, _)) = self.vars.get(name).cloned() {
                     return Ok(v);
                 }
@@ -3204,7 +3367,7 @@ impl<'a> V6Lower<'a> {
                     let stored = self.materialize_binding(v, &vty)?;
                     self.vars.insert(name.clone(), (stored, vty));
                 }
-                V6Stmt::Assign { name, val } => {
+                V6Stmt::Assign { name, val, .. } => {
                     let (target, vty) = self
                         .vars
                         .get(name)
@@ -3213,7 +3376,7 @@ impl<'a> V6Lower<'a> {
                     let rhs = self.lower_expr(val, Some(&vty))?;
                     self.assign_binding(&target, rhs, &vty)?;
                 }
-                V6Stmt::Return(opt_e) => {
+                V6Stmt::Return(opt_e, _) => {
                     if let Some(e) = opt_e {
                         let rty = self.ret_ty.clone();
                         let v = self.lower_expr(e, Some(&rty))?;
@@ -3245,7 +3408,7 @@ impl<'a> V6Lower<'a> {
                     }
                     return Ok(true);
                 }
-                V6Stmt::If { branches, else_body } => {
+                V6Stmt::If { branches, else_body, .. } => {
                     let join_bb = self.new_bb();
                     let mut all_term = true;
                     for (cond, body) in branches {
@@ -3295,7 +3458,7 @@ impl<'a> V6Lower<'a> {
                     }
                     self.start_bb(join_bb);
                 }
-                V6Stmt::While { cond, body } => {
+                V6Stmt::While { cond, body, .. } => {
                     let hdr_bb = self.new_bb();
                     let body_bb = self.new_bb();
                     let exit_bb = self.new_bb();
@@ -3326,7 +3489,7 @@ impl<'a> V6Lower<'a> {
                     }
                     self.start_bb(exit_bb);
                 }
-                V6Stmt::Continue => {
+                V6Stmt::Continue(_) => {
                     if let Some(&(hdr, _)) = self.loop_stack.last() {
                         self.finish_bb(SirTerm::Goto {
                             target: hdr,
@@ -3335,7 +3498,7 @@ impl<'a> V6Lower<'a> {
                         return Ok(true);
                     }
                 }
-                V6Stmt::Break => {
+                V6Stmt::Break(_) => {
                     if let Some(&(_, exit)) = self.loop_stack.last() {
                         self.finish_bb(SirTerm::Goto {
                             target: exit,
@@ -3344,7 +3507,7 @@ impl<'a> V6Lower<'a> {
                         return Ok(true);
                     }
                 }
-                V6Stmt::Match { scrutinee, arms } => {
+                V6Stmt::Match { scrutinee, arms, .. } => {
                     let sv = self.lower_expr(scrutinee, None)?;
                     let (src_obj, sty) = match sv {
                         V6Val::AdtObj(obj, ty) => (obj, ty),
@@ -3491,7 +3654,7 @@ impl<'a> V6Lower<'a> {
                     }
                     self.start_bb(join_bb);
                 }
-                V6Stmt::Expr(e) => {
+                V6Stmt::Expr(e, _) => {
                     let _ = self.lower_expr(e, None)?;
                 }
             }
@@ -3777,6 +3940,364 @@ pub fn run_v06_project(
     atomic_publish(out_opt.unwrap(), &exe_bytes, true)?;
     let _ = fs::remove_dir_all(&stage);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Canonical formatter for profile 0.6 (comment trivia preserved)
+// ---------------------------------------------------------------------------
+
+fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::BitOr => 3,
+        BinOp::BitXor => 4,
+        BinOp::BitAnd => 5,
+        BinOp::Eq | BinOp::Ne => 6,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 7,
+        BinOp::Shl | BinOp::Shr => 8,
+        BinOp::Add | BinOp::Sub => 9,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 10,
+    }
+}
+
+fn expr_prec(e: &V6Expr) -> u8 {
+    match e {
+        V6Expr::Binary(op, _, _) => bin_prec(*op),
+        V6Expr::Unary(..) => 11,
+        V6Expr::Cast(..) => 12,
+        _ => 13,
+    }
+}
+
+fn fmt_expr_min(e: &V6Expr, min: u8) -> String {
+    let s = fmt_expr(e);
+    if expr_prec(e) < min {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
+fn fmt_ty(t: &V6TypeExpr) -> String {
+    match t {
+        V6TypeExpr::Scalar(s) => s.as_str().to_string(),
+        V6TypeExpr::Named(n) => n.clone(),
+        V6TypeExpr::QualNamed(m, n) => format!("{}.{}", m, n),
+        V6TypeExpr::Option(i) => format!("Option<{}>", fmt_ty(i)),
+        V6TypeExpr::Result(a, b) => format!("Result<{}, {}>", fmt_ty(a), fmt_ty(b)),
+    }
+}
+
+fn fmt_expr(e: &V6Expr) -> String {
+    match e {
+        V6Expr::IntLit(n) => n.to_string(),
+        V6Expr::BoolLit(b) => b.to_string(),
+        V6Expr::Var { name, .. } => name.clone(),
+        V6Expr::Some(i) => format!("some({})", fmt_expr(i)),
+        V6Expr::NoneLit => String::from("none"),
+        V6Expr::Ok(i) => format!("ok({})", fmt_expr(i)),
+        V6Expr::Err(i) => format!("err({})", fmt_expr(i)),
+        V6Expr::Ctor {
+            mod_alias,
+            union_name,
+            variant,
+            payload,
+        } => {
+            let mut s = String::new();
+            if let Some(m) = mod_alias {
+                s.push_str(m);
+                s.push('.');
+            }
+            s.push_str(union_name);
+            s.push('.');
+            s.push_str(variant);
+            if let Some(p) = payload {
+                s.push('(');
+                s.push_str(&fmt_expr(p));
+                s.push(')');
+            }
+            s
+        }
+        V6Expr::Call {
+            callee_mod,
+            fn_name,
+            type_args,
+            args,
+        } => {
+            let mut s = String::new();
+            if let Some(m) = callee_mod {
+                s.push_str(m);
+                s.push('.');
+            }
+            s.push_str(fn_name);
+            if !type_args.is_empty() {
+                s.push('<');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    s.push_str(&fmt_ty(t));
+                }
+                s.push('>');
+            }
+            s.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&fmt_expr(a));
+            }
+            s.push(')');
+            s
+        }
+        V6Expr::Cast(inner, ty) => {
+            format!("{} as {}", fmt_expr_min(inner, 12), fmt_ty(ty))
+        }
+        V6Expr::Unary(op, inner) => {
+            let operand = fmt_expr_min(inner, 11);
+            match op {
+                UnOp::Neg => format!("-{}", operand),
+                UnOp::LogNot => format!("not {}", operand),
+                UnOp::BitNot => format!("not {}", operand),
+            }
+        }
+        V6Expr::Binary(op, l, r) => {
+            let p = bin_prec(*op);
+            format!(
+                "{} {} {}",
+                fmt_expr_min(l, p),
+                op.as_str(),
+                fmt_expr_min(r, p + 1)
+            )
+        }
+    }
+}
+
+fn stmt_line(s: &V6Stmt) -> usize {
+    match s {
+        V6Stmt::Decl { line, .. }
+        | V6Stmt::Assign { line, .. }
+        | V6Stmt::If { line, .. }
+        | V6Stmt::While { line, .. }
+        | V6Stmt::Match { line, .. } => line.line,
+        V6Stmt::Return(_, l) | V6Stmt::Break(l) | V6Stmt::Continue(l) | V6Stmt::Expr(_, l) => {
+            l.line
+        }
+    }
+}
+
+struct V6Formatter<'a> {
+    comments: &'a [Comment],
+    ci: usize,
+    out: String,
+}
+
+impl<'a> V6Formatter<'a> {
+    fn new(comments: &'a [Comment]) -> Self {
+        Self {
+            comments,
+            ci: 0,
+            out: String::new(),
+        }
+    }
+
+    fn line(&mut self, indent: usize, text: &str) {
+        for _ in 0..indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(text.trim_end());
+        self.out.push('\n');
+    }
+
+    /// Emits full-line comments that precede `src_line` at this indent.
+    fn drain_before(&mut self, indent: usize, src_line: usize) {
+        while self.ci < self.comments.len() && self.comments[self.ci].line < src_line {
+            let text = self.comments[self.ci].text.clone();
+            self.line(indent, &text);
+            self.ci += 1;
+        }
+    }
+
+    /// Emits one statement/header line, appending its same-line comment.
+    fn emit_line(&mut self, indent: usize, text: &str, src_line: usize) {
+        let mut t = text.to_string();
+        if src_line > 0
+            && self.ci < self.comments.len()
+            && self.comments[self.ci].line == src_line
+            && self.comments[self.ci].inline
+        {
+            t.push_str("  ");
+            t.push_str(&self.comments[self.ci].text);
+            self.ci += 1;
+        }
+        self.line(indent, &t);
+    }
+
+    fn fmt_stmts(&mut self, stmts: &[V6Stmt], indent: usize) {
+        for s in stmts {
+            let line = stmt_line(s);
+            self.drain_before(indent, line);
+            match s {
+                V6Stmt::Decl {
+                    is_mut,
+                    name,
+                    ty,
+                    init,
+                    ..
+                } => {
+                    let mut t = String::new();
+                    if *is_mut {
+                        t.push_str("mut ");
+                    }
+                    t.push_str(name);
+                    if let Some(te) = ty {
+                        t.push_str(": ");
+                        t.push_str(&fmt_ty(te));
+                    }
+                    t.push_str(" := ");
+                    t.push_str(&fmt_expr(init));
+                    self.emit_line(indent, &t, line);
+                }
+                V6Stmt::Assign { name, val, .. } => {
+                    let t = format!("{} = {}", name, fmt_expr(val));
+                    self.emit_line(indent, &t, line);
+                }
+                V6Stmt::Return(e, _) => {
+                    let t = match e {
+                        Some(e) => format!("return {}", fmt_expr(e)),
+                        None => String::from("return"),
+                    };
+                    self.emit_line(indent, &t, line);
+                }
+                V6Stmt::Break(_) => self.emit_line(indent, "break", line),
+                V6Stmt::Continue(_) => self.emit_line(indent, "continue", line),
+                V6Stmt::Expr(e, _) => {
+                    let t = fmt_expr(e);
+                    self.emit_line(indent, &t, line);
+                }
+                V6Stmt::If {
+                    branches,
+                    else_body,
+                    ..
+                } => {
+                    for (i, (cond, body)) in branches.iter().enumerate() {
+                        let kw = if i == 0 { "if" } else { "elif" };
+                        let h = format!("{} {}:", kw, fmt_expr(cond));
+                        self.emit_line(indent, &h, if i == 0 { line } else { 0 });
+                        self.fmt_stmts(body, indent + 1);
+                    }
+                    if let Some(eb) = else_body {
+                        self.line(indent, "else:");
+                        self.fmt_stmts(eb, indent + 1);
+                    }
+                }
+                V6Stmt::While { cond, body, .. } => {
+                    let h = format!("while {}:", fmt_expr(cond));
+                    self.emit_line(indent, &h, line);
+                    self.fmt_stmts(body, indent + 1);
+                }
+                V6Stmt::Match { scrutinee, arms, .. } => {
+                    let h = format!("match {}:", fmt_expr(scrutinee));
+                    self.emit_line(indent, &h, line);
+                    for arm in arms {
+                        let al = arm.line.line;
+                        self.drain_before(indent + 1, al);
+                        let ah = match &arm.bind {
+                            Some(b) => format!("{}({}):", arm.variant, b),
+                            None => format!("{}:", arm.variant),
+                        };
+                        self.emit_line(indent + 1, &ah, al);
+                        self.fmt_stmts(&arm.body, indent + 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canonical profile 0.6 formatting: LF, four-space indent, one final LF,
+/// no trailing whitespace, comments kept in relative order.
+pub fn format_v6_mod(m: &V6Mod) -> String {
+    let mut f = V6Formatter::new(&m.comments);
+    for item in &m.item_order {
+        let il = item.line.line;
+        f.drain_before(0, il);
+        match &item.kind {
+            V6ItemKind::Import(name) => f.emit_line(0, &format!("import {}", name), il),
+            V6ItemKind::Const(name) => {
+                let (is_pub, ty, val) = m.consts.get(name).expect("const in order list");
+                let mut t = String::new();
+                if *is_pub {
+                    t.push_str("pub ");
+                }
+                t.push_str(&format!("const {}: {} = {}", name, fmt_ty(ty), val));
+                f.emit_line(0, &t, il);
+            }
+            V6ItemKind::Union(name) => {
+                let u = m.unions.get(name).expect("union in order list");
+                let mut t = String::new();
+                if u.is_pub {
+                    t.push_str("pub ");
+                }
+                t.push_str(&format!("union {}:", u.name));
+                f.emit_line(0, &t, il);
+                for (vn, payload) in &u.variants {
+                    let v = match payload {
+                        Some(pty) => format!("{}({})", vn, fmt_ty(pty)),
+                        None => vn.clone(),
+                    };
+                    f.line(1, &v);
+                }
+            }
+            V6ItemKind::Fn(name) => {
+                let fd = m.fns.get(name).expect("fn in order list");
+                let mut h = String::new();
+                if fd.is_pub {
+                    h.push_str("pub ");
+                }
+                h.push_str("fn ");
+                h.push_str(&fd.name);
+                if !fd.type_params.is_empty() {
+                    h.push('<');
+                    h.push_str(&fd.type_params.join(", "));
+                    h.push('>');
+                }
+                h.push('(');
+                for (i, (pn, pt)) in fd.params.iter().enumerate() {
+                    if i > 0 {
+                        h.push_str(", ");
+                    }
+                    h.push_str(pn);
+                    h.push_str(": ");
+                    h.push_str(&fmt_ty(pt));
+                }
+                h.push(')');
+                if let Some(rt) = &fd.ret_ty {
+                    h.push_str(" -> ");
+                    h.push_str(&fmt_ty(rt));
+                }
+                h.push(':');
+                f.emit_line(0, &h, il);
+                f.fmt_stmts(&fd.body, 1);
+            }
+        }
+    }
+    while f.ci < f.comments.len() {
+        let text = f.comments[f.ci].text.clone();
+        f.line(0, &text);
+        f.ci += 1;
+    }
+    f.out
+}
+
+/// Production AST equality with spans and comment trivia ignored.
+pub fn ast_eq_ignoring_spans(a: &V6Mod, b: &V6Mod) -> bool {
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.comments.clear();
+    b.comments.clear();
+    a == b
 }
 
 // ---------------------------------------------------------------------------
@@ -4070,5 +4591,108 @@ pub fn main() -> u64:
 "#;
         let err = check_src(src).unwrap_err();
         assert!(err.msg.contains("PROJECT_ERR RESULT"), "got: {}", err.msg);
+    }
+
+    fn parse_app(src: &str) -> V6Mod {
+        parse_v6_source(
+            "app",
+            CanonicalModId {
+                pkg: String::from("root"),
+                segments: vec![String::from("app")],
+            },
+            src,
+        )
+        .unwrap()
+    }
+
+    fn fmt_case(input: &str, gold: &str) {
+        let mine = parse_app(input);
+        let out = format_v6_mod(&mine);
+        assert_eq!(out, gold, "formatter output must equal gold bytes");
+        let reparsed = parse_app(&out);
+        assert!(ast_eq_ignoring_spans(&mine, &reparsed), "AST must survive formatting");
+        let gold_ast = parse_app(gold);
+        assert!(
+            ast_eq_ignoring_spans(&gold_ast, &reparsed),
+            "canonical shape must match gold"
+        );
+        assert_eq!(format_v6_mod(&gold_ast), gold, "idempotent on gold");
+        assert_ne!(out, input, "input is not canonical");
+    }
+
+    #[test]
+    fn formatter_matches_dx_gold_pairs() {
+        fmt_case(
+            include_str!("../tests/dx/generic/input.hova"),
+            include_str!("../tests/dx/generic/gold.hova"),
+        );
+        fmt_case(
+            include_str!("../tests/dx/rewrite/input.hova"),
+            include_str!("../tests/dx/rewrite/gold.hova"),
+        );
+        fmt_case(
+            include_str!("../tests/dx/value/input.hova"),
+            include_str!("../tests/dx/value/gold.hova"),
+        );
+        fmt_case(
+            include_str!("../tests/dx/nested/input.hova"),
+            include_str!("../tests/dx/nested/gold.hova"),
+        );
+    }
+
+    #[test]
+    fn formatter_preserves_comments_precedence_and_shifts() {
+        let rewrite = include_str!("../tests/dx/rewrite/input.hova");
+        let out = format_v6_mod(&parse_app(rewrite));
+        assert!(out.contains("# keep this comment"));
+        assert!(out.contains("// preserve"));
+
+        let prec = "pub fn main() -> u64:\n    return (1 + 2) * 3 + 4\n";
+        let po = format_v6_mod(&parse_app(prec));
+        assert_eq!(po, prec);
+        assert!(ast_eq_ignoring_spans(&parse_app(prec), &parse_app(&po)));
+
+        let shifts = r#"fn ident<T>(x: T) -> T:
+    return x
+pub fn main() -> u64:
+    a: Option<Option<u64>> := some(some(84))
+    return ident<Option<Option<u64>>>(a) >> 1
+"#;
+        let so = format_v6_mod(&parse_app(shifts));
+        assert!(so.contains("ident<Option<Option<u64>>>(a) >> 1"));
+        assert!(ast_eq_ignoring_spans(&parse_app(shifts), &parse_app(&so)));
+    }
+
+    #[test]
+    fn diagnostic_spans_come_from_ast() {
+        let cases = [
+            (
+                "pub fn main() -> u64:\n    x: Option<u64> := some(42)\n    x = none\n    match x:\n        some(n):\n            return n\n        none:\n            return 91\n",
+                "WRITE",
+                (3, 5, 6),
+            ),
+            (
+                "union Item:\n    value(u64)\n    empty\npub fn main() -> u64:\n    a := Item.value(42)\n    match a:\n        value(n):\n            return n\n        empty:\n            return n\n",
+                "SCOPE",
+                (10, 20, 21),
+            ),
+            // Same location, different identifier: the span is not a textual search.
+            (
+                "union Item:\n    value(u64)\n    empty\npub fn main() -> u64:\n    a := Item.value(42)\n    match a:\n        value(m):\n            return m\n        empty:\n            return q\n",
+                "SCOPE",
+                (10, 20, 21),
+            ),
+            (
+                "pub fn main() -> u64:\n    x: Result<u64, u8> := ok(42)\n    return 42\n",
+                "RESULT",
+                (2, 5, 6),
+            ),
+        ];
+        for (src, code, want) in cases {
+            let err = check_src(src).unwrap_err();
+            let d = err.diag.expect("span-bearing diagnostic");
+            assert_eq!(d.code, code);
+            assert_eq!((d.span.line, d.span.column, d.span.end_column), want);
+        }
     }
 }

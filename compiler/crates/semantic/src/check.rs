@@ -76,6 +76,8 @@ impl SemErrorKind {
 pub struct SemError {
     pub kind: SemErrorKind,
     pub msg: String,
+    /// Binding the failure is attributable to, when the analysis knows one.
+    pub binding: Option<BindingId>,
 }
 
 impl SemError {
@@ -83,7 +85,13 @@ impl SemError {
         Self {
             kind,
             msg: msg.into(),
+            binding: None,
         }
+    }
+
+    pub(crate) fn with_binding(mut self, binding: BindingId) -> Self {
+        self.binding = Some(binding);
+        self
     }
 }
 

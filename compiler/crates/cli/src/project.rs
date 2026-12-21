@@ -130,6 +130,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub(crate) struct ProjErr {
     pub(crate) rc: u8,
     pub(crate) msg: String,
+    pub(crate) diag: Option<crate::diag::DiagData>,
 }
 
 impl ProjErr {
@@ -137,12 +138,26 @@ impl ProjErr {
         Self {
             rc: 1,
             msg: format!("PROJECT_ERR {}: {}", cat, msg.into()),
+            diag: None,
         }
     }
     pub(crate) fn policy(msg: impl Into<String>) -> Self {
         Self {
             rc: 3,
             msg: format!("ERR_POLICY {}", msg.into()),
+            diag: None,
+        }
+    }
+    pub(crate) fn at(code: &'static str, cause: impl Into<String>, span: crate::diag::SrcSpan) -> Self {
+        let cause = cause.into();
+        Self {
+            rc: 1,
+            msg: format!("PROJECT_ERR {}: {}", code, cause),
+            diag: Some(crate::diag::DiagData {
+                code,
+                span,
+                cause,
+            }),
         }
     }
 }
@@ -3892,6 +3907,14 @@ fn parse_project_args(
         } else if args[i] == "--sysroot" && i + 1 < args.len() {
             sysroot = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--diagnostic-format" && i + 1 < args.len() {
+            if args[i + 1] != "json" {
+                return Err(ProjErr::err(
+                    "CLI",
+                    format!("unsupported diagnostic format '{}'", args[i + 1]),
+                ));
+            }
+            i += 2;
         } else if manifest.is_none() {
             manifest = Some(PathBuf::from(&args[i]));
             i += 1;
@@ -4169,21 +4192,40 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     Ok(())
 }
 
+fn wants_json_diagnostics(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--diagnostic-format" && w[1] == "json")
+}
+
+fn report_proj_err(e: &ProjErr, json: bool) {
+    if let Some(d) = &e.diag {
+        if json {
+            eprintln!("{}", crate::diag::render_json(d.code, d.span, &d.cause));
+        } else {
+            eprintln!("{}", crate::diag::render_text(d.code, d.span, &d.cause));
+        }
+        return;
+    }
+    eprintln!("{}", e.msg);
+}
+
 pub fn run_check_project(args: &[String]) -> ExitCode {
+    let json = wants_json_diagnostics(args);
     match run_project_inner(args, false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{}", e.msg);
+            report_proj_err(&e, json);
             ExitCode::from(e.rc)
         }
     }
 }
 
 pub fn run_build_project(args: &[String]) -> ExitCode {
+    let json = wants_json_diagnostics(args);
     match run_project_inner(args, true) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{}", e.msg);
+            report_proj_err(&e, json);
             ExitCode::from(e.rc)
         }
     }

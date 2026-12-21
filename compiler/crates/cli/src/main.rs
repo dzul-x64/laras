@@ -1,4 +1,5 @@
 mod codegen;
+mod diag;
 mod driver;
 mod project;
 mod sysroot;
@@ -21,6 +22,8 @@ fn usage() {
     eprintln!("  hova check-syntax <file>");
     eprintln!("  hova ast <file>");
     eprintln!("  hova fmt <file> [--check]");
+    eprintln!("  hova fmt <file> --profile 0.6 [--check]");
+    eprintln!("  hova explain <CODE>");
     eprintln!("  hova check <file>");
     eprintln!("  hova eval <file> <fn> [arg1,arg2,...]");
     eprintln!("  hova emit-sir <file>");
@@ -28,9 +31,68 @@ fn usage() {
     eprintln!("  hova emit-mir <file>");
     eprintln!("  hova build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]");
     eprintln!("  hova report <file>");
+    eprintln!("  hova check-project <hova.mod> [--sysroot <dir>] [--diagnostic-format json]");
+    eprintln!("  hova build-project <hova.mod> [--sysroot <dir>] -o <output> [--diagnostic-format json]");
     eprintln!("  hova check-policies");
     eprintln!("  [LEGACY RESEARCH FIXTURE] hova emit-runnable <out.o> <a> <b>");
     eprintln!("  [LEGACY RESEARCH FIXTURE] hova verify-runnable <exe> <a> <b>");
+}
+
+fn run_fmt_v06(args: &[String]) -> ExitCode {
+    let Some(file) = args.first() else {
+        usage();
+        return ExitCode::from(2);
+    };
+    let mut check = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => {
+                check = true;
+                i += 1;
+            }
+            "--profile" => {
+                if args.get(i + 1).map(String::as_str) != Some("0.6") {
+                    eprintln!("PROJECT_ERR CLI: unsupported fmt profile");
+                    return ExitCode::from(2);
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("PROJECT_ERR CLI: unexpected fmt argument '{}'", other);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let src = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading {}: {}", file, e);
+            return ExitCode::from(2);
+        }
+    };
+    let canon = project::CanonicalModId {
+        pkg: String::from("root"),
+        segments: vec![String::from("app")],
+    };
+    let m = match v06::parse_v6_source("app", canon, &src) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{}", e.msg);
+            return ExitCode::from(e.rc);
+        }
+    };
+    let formatted = v06::format_v6_mod(&m);
+    if check {
+        if formatted == src {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    } else {
+        print!("{}", formatted);
+        ExitCode::SUCCESS
+    }
 }
 
 fn parse_arg_val(ty: ScalarType, s: &str) -> Option<Val> {
@@ -132,6 +194,21 @@ fn main() -> ExitCode {
     }
     let cmd = args[1].as_str();
     let path = &args[2];
+    if cmd == "explain" {
+        return match diag::explain(path) {
+            Some(text) => {
+                print!("{}", text);
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("PROJECT_ERR CLI: unknown diagnostic code '{}'", path);
+                ExitCode::from(1)
+            }
+        };
+    }
+    if cmd == "fmt" && args.windows(2).any(|w| w[0] == "--profile" && w[1] == "0.6") {
+        return run_fmt_v06(&args[2..]);
+    }
     if cmd == "emit-obj" {
         use hova_encode::elf::{emit_elf64_rel, validate_elf64_rel};
         use hova_encode::x64::{decode_seq, encode_seq, X64Instr};
