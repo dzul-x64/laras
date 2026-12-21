@@ -2,6 +2,7 @@ mod codegen;
 mod driver;
 mod project;
 mod v05;
+mod v06;
 
 use std::env;
 use std::fs;

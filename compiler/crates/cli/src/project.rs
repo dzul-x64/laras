@@ -3931,6 +3931,19 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
             do_build,
         );
     }
+    // Dispatch profile=0.6 projects to the v0.6 pipeline; keep v0.4/v0.5 untouched.
+    let is_v06 = manifest_text
+        .lines()
+        .any(|l| l == "profile=0.6");
+    if is_v06 {
+        return crate::v06::run_v06_project(
+            manifest_dir,
+            &manifest_text,
+            sysroot_opt.as_deref(),
+            out_path.as_deref(),
+            do_build,
+        );
+    }
     if sysroot_opt.is_some() {
         return Err(ProjErr::err(
             "CLI",
