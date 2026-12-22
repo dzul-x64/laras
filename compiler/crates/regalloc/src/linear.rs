@@ -3,8 +3,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_mir::ir::{MirFn, MirInstr, MirTerm, VReg};
-use hova_mir::isa::{is_legal_view, PhysReg, RegView};
+use laras_mir::ir::{MirFn, MirInstr, MirTerm, VReg};
+use laras_mir::isa::{is_legal_view, PhysReg, RegView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loc {

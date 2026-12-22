@@ -7,14 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use hova_encode::elf::{
+use laras_encode::elf::{
     ObjectSpec, RelocSpec, SymDef, SymSection, R_X86_64_PC32, R_X86_64_PLT32,
 };
-use hova_encode::target::{TargetError, TargetProfile};
-use hova_encode::x64::{encode_one, EncodeError, X64Instr};
-use hova_mir::ir::{MirBlock, MirFn, MirInstr, MirTerm, VReg};
-use hova_mir::isa::{CondCode, PhysReg, RegWidth};
-use hova_regalloc::linear::{lookup_loc, AllocResult, Loc, ValidatedAlloc, SYSV_PARAM_REGS};
+use laras_encode::target::{TargetError, TargetProfile};
+use laras_encode::x64::{encode_one, EncodeError, X64Instr};
+use laras_mir::ir::{MirBlock, MirFn, MirInstr, MirTerm, VReg};
+use laras_mir::isa::{CondCode, PhysReg, RegWidth};
+use laras_regalloc::linear::{lookup_loc, AllocResult, Loc, ValidatedAlloc, SYSV_PARAM_REGS};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodegenError {
@@ -1462,7 +1462,7 @@ fn resolve_and_encode_with_relocs(
     Ok((out, offsets, relocs))
 }
 
-/// Compile one HOVA module into a standalone relocatable `ObjectSpec` with real
+/// Compile one LARAS module into a standalone relocatable `ObjectSpec` with real
 /// ELF relocations for cross-module calls, extern SysV64 calls, and static data.
 pub fn compile_module_object(
     target: &TargetProfile,
@@ -1583,15 +1583,15 @@ pub fn compile_module_object(
 }
 
 /// Emit the separate `_start` entry stub object for `kind=exe` normal entries.
-/// Captures `argc`/`argv` from the initial kernel stack into `__hova_rt_argc` and
-/// `__hova_rt_argv` before calling `entry_sym` via `R_X86_64_PLT32`, then exits
+/// Captures `argc`/`argv` from the initial kernel stack into `__laras_rt_argc` and
+/// `__laras_rt_argv` before calling `entry_sym` via `R_X86_64_PLT32`, then exits
 /// with the low 8 bits of `rax` via Linux x86-64 `SYS_exit` (60).
 pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
     // mov rax, [rsp]                    (48 8B 04 24)
-    // lea r11, [rip + __hova_rt_argc]   (4C 8D 1D 00 00 00 00) -> PC32 @ 7, addend -4
+    // lea r11, [rip + __laras_rt_argc]   (4C 8D 1D 00 00 00 00) -> PC32 @ 7, addend -4
     // mov [r11], rax                    (49 89 03)
     // lea rax, [rsp + 8]                (48 8D 44 24 08)
-    // lea r11, [rip + __hova_rt_argv]   (4C 8D 1D 00 00 00 00) -> PC32 @ 22, addend -4
+    // lea r11, [rip + __laras_rt_argv]   (4C 8D 1D 00 00 00 00) -> PC32 @ 22, addend -4
     // mov [r11], rax                    (49 89 03)
     // call entry_sym                    (E8 00 00 00 00)       -> PLT32 @ 30, addend -4
     // mov rdi, rax                      (48 89 C7)
@@ -1624,7 +1624,7 @@ pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
                 is_func: true,
             },
             SymDef {
-                name: String::from("__hova_rt_argc"),
+                name: String::from("__laras_rt_argc"),
                 section: SymSection::Data,
                 offset: 0,
                 size: 8,
@@ -1632,7 +1632,7 @@ pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
                 is_func: false,
             },
             SymDef {
-                name: String::from("__hova_rt_argv"),
+                name: String::from("__laras_rt_argv"),
                 section: SymSection::Data,
                 offset: 8,
                 size: 8,
@@ -1651,13 +1651,13 @@ pub fn emit_project_start_stub_obj(entry_sym: &str) -> ObjectSpec {
         relocs: vec![
             RelocSpec {
                 offset: 7,
-                sym_name: String::from("__hova_rt_argc"),
+                sym_name: String::from("__laras_rt_argc"),
                 r_type: R_X86_64_PC32,
                 addend: -4,
             },
             RelocSpec {
                 offset: 22,
-                sym_name: String::from("__hova_rt_argv"),
+                sym_name: String::from("__laras_rt_argv"),
                 r_type: R_X86_64_PC32,
                 addend: -4,
             },

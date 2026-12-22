@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R11 three-way differential verification: native ELF vs Rust `hova eval` vs Python oracle."""
+"""R11 three-way differential verification: native ELF vs Rust `laras eval` vs Python oracle."""
 from __future__ import annotations
 
 import subprocess
@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/release/hova"
-NATIVE_DIR = ROOT / "compiler/hova_native"
+LARAS = ROOT / "compiler/target/release/laras"
+NATIVE_DIR = ROOT / "compiler/laras_native"
 
 
 def oracle_arith(a: int, b: int, c: int) -> int:
@@ -57,14 +57,14 @@ def main() -> int:
             failed += 1
 
     suites = [
-        ("arith_eval.hova", "eval_weighted", [
+        ("arith_eval.laras", "eval_weighted", [
             ([10, 4, 2], oracle_arith(10, 4, 2)),
             ([0, 0, 0], oracle_arith(0, 0, 0)),
             ([4, 10, 3], oracle_arith(4, 10, 3)),
             ([1000, 250, 50], oracle_arith(1000, 250, 50)),
             ([-10, -20, -5], oracle_arith(-10, -20, -5)),
         ]),
-        ("token_classify.hova", "classify_ascii", [
+        ("token_classify.laras", "classify_ascii", [
             ([48], oracle_classify(48)),   # '0'
             ([57], oracle_classify(57)),   # '9'
             ([65], oracle_classify(65)),   # 'A'
@@ -74,13 +74,13 @@ def main() -> int:
             ([10], oracle_classify(10)),   # '\n'
             ([43], oracle_classify(43)),   # '+'
         ]),
-        ("elf_magic_check.hova", "is_elf_magic", [
+        ("elf_magic_check.laras", "is_elf_magic", [
             ([127, 69, 76, 70], oracle_elf_magic(127, 69, 76, 70)),
             ([127, 69, 76, 71], oracle_elf_magic(127, 69, 76, 71)),
             ([0, 0, 0, 0], oracle_elf_magic(0, 0, 0, 0)),
             ([77, 90, 144, 0], oracle_elf_magic(77, 90, 144, 0)),
         ]),
-        ("hova_lexer.hova", "classify_lex_byte", [
+        ("laras_lexer.laras", "classify_lex_byte", [
             ([32], oracle_lex_byte(32)),
             ([48], oracle_lex_byte(48)),
             ([65], oracle_lex_byte(65)),
@@ -100,7 +100,7 @@ def main() -> int:
 
                 # Oracle 1: Native ELF
                 rb = subprocess.run(
-                    [str(HOVA), "build", str(src), "-o", str(exe), "--args", arg_str],
+                    [str(LARAS), "build", str(src), "-o", str(exe), "--args", arg_str],
                     capture_output=True, text=True, cwd=str(ROOT),
                 )
                 is_elf = exe.is_file() and exe.read_bytes()[:4] == b"\x7fELF"
@@ -109,7 +109,7 @@ def main() -> int:
 
                 # Oracle 2: Rust semantic evaluator
                 re = subprocess.run(
-                    [str(HOVA), "eval", str(src), fn_name, *[str(x) for x in args]],
+                    [str(LARAS), "eval", str(src), fn_name, *[str(x) for x in args]],
                     capture_output=True, text=True, cwd=str(ROOT),
                 )
                 eval_out = re.stdout.strip() if re.returncode == 0 else "ERR"
@@ -120,7 +120,7 @@ def main() -> int:
                 rec(f"3way_{fname}_{idx}", ok,
                     f"elf={native_out} eval={eval_out!r} py={py_val}")
 
-    print(f"R11_DIFFERENTIAL: passed={passed} failed={failed} total={passed + failed} (full_rust_to_hova_migration=UNPROVEN)")
+    print(f"R11_DIFFERENTIAL: passed={passed} failed={failed} total={passed + failed} (full_rust_to_laras_migration=UNPROVEN)")
     return 0 if failed == 0 else 1
 
 

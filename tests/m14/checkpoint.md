@@ -5,8 +5,8 @@
   - `compiler/crates/encode/src/target.rs`: isolated `TargetProfile` boundary (`baseline64` active; `aarch64Target`/`riscv64Target` denied).
   - `compiler/crates/encode/src/x64.rs`: extended `encode_one`/`decode_one` with 64-bit/8-bit arithmetic, comparisons, branches, calls, prologue/epilogue, and `[rbp+disp32]` spill instructions.
   - `compiler/crates/cli/src/codegen.rs`: real two-pass instruction selection and layout from actual allocated MIR (`r10`/`r11` scratch, flag-safe `W8` via real hardware `add/sub al, cl`, explicit separate `_start` decimal-printing stub and `ud2` trap stub).
-  - `compiler/crates/cli/src/driver.rs`: shared `hova build` driver staging `.o` and ELF64 in private temp dir, linking via GNU `ld`, validating with `validate_elf64_exec` before publishing.
-  - `compiler/crates/cli/src/main.rs`: wired `hova build` and labelled `emit-runnable`/`verify-runnable` as `[LEGACY RESEARCH FIXTURE]`.
+  - `compiler/crates/cli/src/driver.rs`: shared `laras build` driver staging `.o` and ELF64 in private temp dir, linking via GNU `ld`, validating with `validate_elf64_exec` before publishing.
+  - `compiler/crates/cli/src/main.rs`: wired `laras build` and labelled `emit-runnable`/`verify-runnable` as `[LEGACY RESEARCH FIXTURE]`.
   - `compiler/crates/regalloc/src/linear.rs` & `formal/Regalloc/Alloc.lean`: fixed loop back-edge live-range extension bug caught by native `sum_range(1, 10)` execution (Lean/Rust parity restored).
   - `compiler/crates/mir/src/lower.rs`: added lossless widening `CheckedCast` lowering (`u8 -> i64`/`u64`, etc.).
   - `docs/DEFERRED_FEATURES_DESIGN.md`: non-normative design notes for all 4 deferred rows.

@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/debug/hova"
-GOOD_FIX = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
-BAD_TYPE_FIX = ROOT / "tests/m14_m21/helium_corpus/negative/01_wrong_type_add.hova"
+LARAS = ROOT / "compiler/target/debug/laras"
+GOOD_FIX = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
+BAD_TYPE_FIX = ROOT / "tests/m14_m21/helium_corpus/negative/01_wrong_type_add.laras"
 LOG_PATH = ROOT / "evidence/r00_r12/replay/r04_atomic_publish.log"
 
 
@@ -40,12 +40,12 @@ def main() -> int:
         d = Path(td)
         out = d / "out.elf"
         rep = d / "report.txt"
-        bad_syn = d / "bad_syntax.hova"
+        bad_syn = d / "bad_syntax.laras"
         bad_syn.write_text("fn broken( { return 1 }\n", encoding="utf-8")
 
         # 1. Valid build establishes initial artifact
         r0 = subprocess.run(
-            [str(HOVA), "build", str(GOOD_FIX), "-o", str(out), "--args", "10,20", "--report", str(rep)],
+            [str(LARAS), "build", str(GOOD_FIX), "-o", str(out), "--args", "10,20", "--report", str(rep)],
             capture_output=True, text=True, cwd=str(ROOT),
         )
         ok0 = r0.returncode == 0 and out.is_file() and rep.is_file()
@@ -58,7 +58,7 @@ def main() -> int:
             if extra_env:
                 e.update(extra_env)
             r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), env=e)
-            stages = list(d.glob(".hova_stage_*"))
+            stages = list(d.glob(".laras_stage_*"))
             ok = (
                 r.returncode != 0
                 and out.is_file()
@@ -69,21 +69,21 @@ def main() -> int:
             )
             rec(label, ok, f"rc={r.returncode} preserved={sha256_file(out)==orig_sha if out.is_file() else False} leftover_stage={len(stages)}")
 
-        check_preserved("fail_syntax_preserves_old", [str(HOVA), "build", str(bad_syn), "-o", str(out), "--report", str(rep)])
-        check_preserved("fail_semantic_preserves_old", [str(HOVA), "build", str(BAD_TYPE_FIX), "-o", str(out), "--report", str(rep)])
-        check_preserved("fail_deferred_preserves_old", [str(HOVA), "build", str(GOOD_FIX), "-o", str(out), "--feature", "avx512", "--report", str(rep)])
+        check_preserved("fail_syntax_preserves_old", [str(LARAS), "build", str(bad_syn), "-o", str(out), "--report", str(rep)])
+        check_preserved("fail_semantic_preserves_old", [str(LARAS), "build", str(BAD_TYPE_FIX), "-o", str(out), "--report", str(rep)])
+        check_preserved("fail_deferred_preserves_old", [str(LARAS), "build", str(GOOD_FIX), "-o", str(out), "--feature", "avx512", "--report", str(rep)])
         check_preserved(
             "fail_invalid_opt_proof_preserves_old",
-            [str(HOVA), "build", str(GOOD_FIX), "-o", str(out), "--opt", "all", "--report", str(rep)],
-            extra_env={"HOVA_PROOF_DIR": str(d / "no_proofs")},
+            [str(LARAS), "build", str(GOOD_FIX), "-o", str(out), "--opt", "all", "--report", str(rep)],
+            extra_env={"LARAS_PROOF_DIR": str(d / "no_proofs")},
         )
 
         # Restored valid build updates cleanly with no leftover stage files
         r_ok = subprocess.run(
-            [str(HOVA), "build", str(GOOD_FIX), "-o", str(out), "--args", "11,22", "--report", str(rep)],
+            [str(LARAS), "build", str(GOOD_FIX), "-o", str(out), "--args", "11,22", "--report", str(rep)],
             capture_output=True, text=True, cwd=str(ROOT),
         )
-        stages = list(d.glob(".hova_stage_*"))
+        stages = list(d.glob(".laras_stage_*"))
         new_sha = sha256_file(out) if out.is_file() else ""
         rec("restored_valid_build_updates", r_ok.returncode == 0 and new_sha != orig_sha and len(stages) == 0, f"rc={r_ok.returncode} changed={new_sha!=orig_sha} leftover_stage={len(stages)}")
 

@@ -3,7 +3,7 @@
 All four identifiers below remain strictly **DEFERRED** throughout M14–M21.
 No user-facing enable flag, implicit fallback, host auto-selection, or certified
 output may activate them. Policy checks (`requireAuthorized` in Lean and
-`require_authorized` in `hova-ext`) deny them at the earliest boundary.
+`require_authorized` in `laras-ext`) deny them at the earliest boundary.
 
 ---
 

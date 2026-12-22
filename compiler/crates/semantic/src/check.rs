@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use hova_frontend::{AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, UnOp};
+use laras_frontend::{AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, UnOp};
 
 use crate::types::{can_widen, common_type, in_range, is_int_type, StructLayout};
 

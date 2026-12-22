@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use hova_frontend::ScalarType;
+use laras_frontend::ScalarType;
 
 use crate::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId};
 

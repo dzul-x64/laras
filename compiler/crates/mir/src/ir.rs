@@ -3,8 +3,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_semantic::TrapReason;
-use hova_sir::ir::{BlockId, OriginId};
+use laras_semantic::TrapReason;
+use laras_sir::ir::{BlockId, OriginId};
 
 use crate::isa::{CondCode, IsaFeature, RegWidth};
 
@@ -333,7 +333,7 @@ pub struct MirFn {
     pub ret_width: RegWidth,
     pub ret_is_bool: bool,
     pub ret_signed: bool,
-    pub stack_objs: Vec<hova_sir::ir::StackObjSpec>,
+    pub stack_objs: Vec<laras_sir::ir::StackObjSpec>,
     pub entry: BlockId,
     pub blocks: Vec<MirBlock>,
 }

@@ -18,7 +18,7 @@ echo "lean_hygiene=OK"
 
 echo "== [2/4] Rust encode tests, release build and dependency check"
 (cd "$ROOT/compiler" && cargo test --quiet && cargo build --release --quiet)
-EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
+EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
 if [[ -n "$EXT_DEPS" ]]; then
   echo "ERROR: unexpected external Cargo dependencies:"
   echo "$EXT_DEPS"
@@ -29,7 +29,7 @@ echo "rust_external_deps=0"
 echo "== [3/4] Emit ELF64 .o and verify with objdump"
 TMPD="$(mktemp -d /tmp/m06-replay.XXXXXX)"
 trap 'rm -rf "$TMPD"' EXIT
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 OBJ="$TMPD/checked_add_u8.o"
 "$RUST_BIN" emit-obj "$OBJ"
 

@@ -7,7 +7,7 @@
 **Next milestone:** **M07 / PO-09** (pinned external linker `ld` + verified ELF64 executable artifact validator and tamper rejection)
 
 ## Roles Actually Executed
-- **Neon Medium** (orchestrator / implementer): `formal/Encode/*`, `formal/Encode.lean`, `compiler/crates/encode/*`, `hova emit-obj`, `tools/replay_m06.sh`, `docs/ledger.md`.
+- **Neon Medium** (orchestrator / implementer): `formal/Encode/*`, `formal/Encode.lean`, `compiler/crates/encode/*`, `laras emit-obj`, `tools/replay_m06.sh`, `docs/ledger.md`.
 - **Helium Medium** (`Gemini Helium (Medium)` subagent):
   - Independent Reviewer (`739f5bbb-d8c6-4823-899d-49e320151fa0`): **Verdict: PASS**, zero blockers, 3/3 mutation controls caught.
 

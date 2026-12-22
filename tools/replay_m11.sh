@@ -12,9 +12,9 @@ if grep -rnE '\b(sorry|admit|axiom|partial|unsafe|native_decide)\b' "$ROOT/forma
 fi
 echo "lean_hygiene=OK"
 
-echo "== [2/2] Rust hova-unsafe-check tests and zero-dependency check"
-(cd "$ROOT/compiler" && cargo test -p hova-unsafe-check --quiet)
-EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree -p hova-unsafe-check --prefix none --edges normal | grep -vE '^$|^hova-unsafe-check\b' || true)"
+echo "== [2/2] Rust laras-unsafe-check tests and zero-dependency check"
+(cd "$ROOT/compiler" && cargo test -p laras-unsafe-check --quiet)
+EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree -p laras-unsafe-check --prefix none --edges normal | grep -vE '^$|^laras-unsafe-check\b' || true)"
 if [[ -n "$EXT_DEPS" ]]; then
   echo "ERROR: unexpected external deps: $EXT_DEPS"; exit 1
 fi

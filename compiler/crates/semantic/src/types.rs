@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use hova_frontend::{BinOp, ScalarType};
+use laras_frontend::{BinOp, ScalarType};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedType {

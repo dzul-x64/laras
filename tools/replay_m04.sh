@@ -31,7 +31,7 @@ while IFS= read -r dep; do
   if [ -z "$dep" ]; then
     continue
   fi
-  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
+  if [[ ! "$dep" =~ ^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
     echo "FAIL unexpected external dependency: $dep"
     exit 1
   fi
@@ -40,13 +40,13 @@ echo "rust_external_deps=0"
 
 LEAN_SRC="$ROOT/formal/.lake/build/bin/sem_check"
 LEAN_MIR="$ROOT/formal/.lake/build/bin/mir_check"
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 
 echo "== [3/4] Validate lowered MIR on supported vertical-slice fixtures (determinism)"
 supported_files=(
-  "positive/01_checked_and_wrapping.hova"
-  "positive/06_control_flow_and_loops.hova"
-  "positive/07_labels_and_valid_jump.hova"
+  "positive/01_checked_and_wrapping.laras"
+  "positive/06_control_flow_and_loops.laras"
+  "positive/07_labels_and_valid_jump.laras"
 )
 for rel in "${supported_files[@]}"; do
   base=$(basename "$rel")
@@ -68,7 +68,7 @@ done
 echo "== [4/4] 5-way differential evaluation on 13 supported cases"
 pos_count=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*(positive/(01_checked_and_wrapping|06_control_flow_and_loops|07_labels_and_valid_jump)\.hova)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*(positive/(01_checked_and_wrapping|06_control_flow_and_loops|07_labels_and_valid_jump)\.laras)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     fn="${BASH_REMATCH[3]}"
     args=$(echo "${BASH_REMATCH[4]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')

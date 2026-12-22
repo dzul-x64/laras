@@ -7,8 +7,8 @@ pub mod linear;
 mod tests {
     use super::linear::*;
     use alloc::vec;
-    use hova_mir::ir::{MirBlock, MirFn, MirInstr, MirTerm};
-    use hova_mir::isa::{PhysReg, RegWidth};
+    use laras_mir::ir::{MirBlock, MirFn, MirInstr, MirTerm};
+    use laras_mir::isa::{PhysReg, RegWidth};
 
     fn high_pressure_fn() -> MirFn {
         MirFn {
@@ -184,7 +184,7 @@ mod tests {
         );
         // F03: >6 params must fail explicitly instead of silently truncating via zip.
         let mut f7 = f.clone();
-        f7.params = (0..7).map(|i| (i, hova_mir::isa::RegWidth::W64, false)).collect();
+        f7.params = (0..7).map(|i| (i, laras_mir::isa::RegWidth::W64, false)).collect();
         let assigns7: alloc::vec::Vec<_> = (0..7).map(|i| (i, Loc::Phys(PhysReg::Rdi))).collect();
         assert!(matches!(
             check_fixed_abi(&cfg_on, &f7, &assigns7),

@@ -1,4 +1,4 @@
-use hova_frontend::ScalarType;
+use laras_frontend::ScalarType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsaFeature {

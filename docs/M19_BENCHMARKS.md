@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|
 | `--opt none` | `35` (RC=0) | `4784` | `disabled` | `disabled` | `theorem_available` |
 | `--opt all` | `35` (RC=0) | `4784` | `applied_noop` | `applied_transformed` | `theorem_available` |
-| `--opt all` (`HOVA_PROOF_DIR=empty`) | `35` (RC=0) | `4784` | `missing_proof` | `missing_proof` | `missing_proof` |
+| `--opt all` (`LARAS_PROOF_DIR=empty`) | `35` (RC=0) | `4784` | `missing_proof` | `missing_proof` | `missing_proof` |
 
 > No universal speedup is claimed. Binary size is unchanged on `copy_prog` because copy propagation redirects source vreg uses without deleting dead `Mov` instructions (since DCE is deferred below).
 
@@ -26,6 +26,6 @@
 
 ## A5 Corrective Addendum (2026-12-20)
 - Added MIR-level translation validator `formal/Opt/MirOpt.lean` (`checkInstrPair_sound`, refusing flag-producing and overflowing folds) and executable `formal/OptCheck.lean` (`opt_check`).
-- `driver.rs` (`check_opt_proof_status`) now verifies non-empty regular files (`Opt/Proofs.olean` & `Opt/MirOpt.olean`), rejecting missing/empty/directory artifacts with `rc=4` in `hova report`.
+- `driver.rs` (`check_opt_proof_status`) now verifies non-empty regular files (`Opt/Proofs.olean` & `Opt/MirOpt.olean`), rejecting missing/empty/directory artifacts with `rc=4` in `laras report`.
 - Removed masked `|| true` from `tools/replay_m19.sh` (nested `replay_m12.sh`).
 - Paired size check observed in `replay_m19.sh`: `copy_prog exe_bytes: opt_none=4784 opt_all=4784`.

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
-HOVA="$ROOT/compiler/target/release/hova"
+LARAS="$ROOT/compiler/target/release/laras"
 CORR_CHECK="$ROOT/formal/.lake/build/bin/corr_check"
 CORPUS="$ROOT/tests/m14_m21/helium_corpus/positive"
 TMP="$(mktemp -d)"
@@ -40,21 +40,21 @@ import Compose.Correspondence
 EOF
 (cd "$ROOT/formal" && lake env lean "$TMP/axioms_m15.lean")
 
-echo "== [3/4] Build release hova & verify live exported v3 certificates via Lean corr_check =="
+echo "== [3/4] Build release laras & verify live exported v3 certificates via Lean corr_check =="
 (cd "$ROOT/compiler" && cargo build --release --locked --offline >/dev/null)
 for f in \
-  "$CORPUS/01_arith_u8_checked.hova" \
-  "$CORPUS/03_arith_full_width.hova" \
-  "$CORPUS/05_branches_and_flag_clobber.hova" \
-  "$CORPUS/06_loop_sum_and_empty.hova"; do
+  "$CORPUS/01_arith_u8_checked.laras" \
+  "$CORPUS/03_arith_full_width.laras" \
+  "$CORPUS/05_branches_and_flag_clobber.laras" \
+  "$CORPUS/06_loop_sum_and_empty.laras"; do
   name="$(basename "$f")"
   cert="$TMP/${name}.cert"
-  "$HOVA" export-correspondence "$f" "$cert" >/dev/null
+  "$LARAS" export-correspondence "$f" "$cert" >/dev/null
   "$CORR_CHECK" "$cert"
 done
 
 echo "== [4/4] Negative controls (cmp -s guarded: swapped IR, altered cond, altered width, wrong ABI, stale target, old v1, old v2, reordered ops, reversed operands, altered const) =="
-BASE="$TMP/01_arith_u8_checked.hova.cert"
+BASE="$TMP/01_arith_u8_checked.laras.cert"
 mutate_reject() {
   local label="$1" expr="$2"
   local out="$TMP/${label}.cert"

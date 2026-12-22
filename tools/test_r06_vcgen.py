@@ -11,11 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_vc_inventory as inv
 
 REPO = Path(__file__).resolve().parents[1]
-HOVA = REPO / "compiler/target/release/hova"
+LARAS = REPO / "compiler/target/release/laras"
 
 
 def run_vcgen(src_path: Path) -> tuple[int, str]:
-    p = subprocess.run([str(HOVA), "vcgen", str(src_path)], text=True, capture_output=True)
+    p = subprocess.run([str(LARAS), "vcgen", str(src_path)], text=True, capture_output=True)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -32,8 +32,8 @@ def main() -> int:
             failed += 1
             print(f"[FAIL] {name}: {detail}")
 
-    # 1. Native G06 regression: bad_branch.hova MUST refute (rc != 0) on entry.ifT
-    bb_path = REPO / "R00-R12_e91381a/regression/bad_branch.hova"
+    # 1. Native G06 regression: bad_branch.laras MUST refute (rc != 0) on entry.ifT
+    bb_path = REPO / "R00-R12_e91381a/regression/bad_branch.laras"
     rc, out = run_vcgen(bb_path)
     check(
         "g06_bad_branch_refuted_nonzero",
@@ -43,8 +43,8 @@ def main() -> int:
     ok_inv, inv_errs = inv.check_inventory(bb_path.read_text(encoding="utf-8"), out)
     check("g07_bad_branch_inventory_exact", ok_inv, str(inv_errs))
 
-    # 2. Native G06 regression: contradictory.hova MUST refute (rc != 0) PRE_NON_VACUOUS
-    ct_path = REPO / "R00-R12_e91381a/regression/contradictory.hova"
+    # 2. Native G06 regression: contradictory.laras MUST refute (rc != 0) PRE_NON_VACUOUS
+    ct_path = REPO / "R00-R12_e91381a/regression/contradictory.laras"
     rc, out = run_vcgen(ct_path)
     check(
         "g06_contradictory_refuted_nonzero",
@@ -65,7 +65,7 @@ def main() -> int:
             "        return 0\n"
             "    return 0\n"
         )
-        p = tmp / "safe_branch.hova"
+        p = tmp / "safe_branch.laras"
         p.write_text(safe_src, encoding="utf-8")
         rc, out = run_vcgen(p)
         check("g06_safe_branch_discharged", rc == 0 and "refuted=0 unsupported=0" in out, f"rc={rc} out={out!r}")
@@ -78,7 +78,7 @@ def main() -> int:
             "        return 0\n"
             "    return 1\n"
         )
-        p = tmp / "rev_branch.hova"
+        p = tmp / "rev_branch.laras"
         p.write_text(rev_src, encoding="utf-8")
         rc, out = run_vcgen(p)
         check(
@@ -97,7 +97,7 @@ def main() -> int:
             "        return 0\n"
             "    return 0\n"
         )
-        p = tmp / "nested_bad.hova"
+        p = tmp / "nested_bad.laras"
         p.write_text(nest_src, encoding="utf-8")
         rc, out = run_vcgen(p)
         check(
@@ -115,7 +115,7 @@ def main() -> int:
             "        r = 5\n"
             "    return r\n"
         )
-        p = tmp / "cond_assign.hova"
+        p = tmp / "cond_assign.laras"
         p.write_text(ca_src, encoding="utf-8")
         rc, out = run_vcgen(p)
         check("g06_cond_assign_refuted", rc != 0 and "REFUTED" in out, f"rc={rc} out={out!r}")
@@ -129,7 +129,7 @@ def main() -> int:
             "        return 99\n"
             "    return 0\n"
         )
-        p = tmp / "infeasible.hova"
+        p = tmp / "infeasible.laras"
         p.write_text(inf_src, encoding="utf-8")
         rc, out = run_vcgen(p)
         check("g06_infeasible_branch_safe", rc == 0 and "refuted=0 unsupported=0" in out, f"rc={rc} out={out!r}")
@@ -145,7 +145,7 @@ def main() -> int:
             "    ensures result == a\n"
             "    return a\n"
         )
-        p = tmp / "five.hova"
+        p = tmp / "five.laras"
         p.write_text(five_src, encoding="utf-8")
         rc, five_out = run_vcgen(p)
         ok_five, errs_five = inv.check_inventory(five_src, five_out)
@@ -186,7 +186,7 @@ def main() -> int:
 
         # 9. E3: cond_assign join-collapse MUST be rejected; exact 2 paths MUST pass inventory
         # even though proof validity fails on entry.ifT!
-        ca_rc, ca_out = run_vcgen(tmp / "cond_assign.hova")
+        ca_rc, ca_out = run_vcgen(tmp / "cond_assign.laras")
         ok_ca_inv, errs_ca_inv = inv.check_inventory(ca_src, ca_out)
         check(
             "e3_cond_assign_inventory_exact_two_paths",
@@ -207,7 +207,7 @@ def main() -> int:
             "        r = 0\n"
             "    return r\n"
         )
-        sj_p = tmp / "safe_join.hova"
+        sj_p = tmp / "safe_join.laras"
         sj_p.write_text(sj_src, encoding="utf-8")
         sj_rc, sj_out = run_vcgen(sj_p)
         ok_sj_inv, errs_sj_inv = inv.check_inventory(sj_src, sj_out)
@@ -229,7 +229,7 @@ def main() -> int:
             "        i = i - 1\n"
             "    return i\n"
         )
-        cd_p = tmp / "countdown.hova"
+        cd_p = tmp / "countdown.laras"
         cd_p.write_text(cd_src, encoding="utf-8")
         cd_rc, cd_out = run_vcgen(cd_p)
         ok_cd_inv, errs_cd_inv = inv.check_inventory(cd_src, cd_out)
@@ -241,7 +241,7 @@ def main() -> int:
 
         # 12. E4: bad_step (i = i - 2) MUST refute LOOP_INV_PRESERVE with witness
         bs_src = cd_src.replace("i = i - 1", "i = i - 2")
-        bs_p = tmp / "bad_step.hova"
+        bs_p = tmp / "bad_step.laras"
         bs_p.write_text(bs_src, encoding="utf-8")
         bs_rc, bs_out = run_vcgen(bs_p)
         check(
@@ -252,7 +252,7 @@ def main() -> int:
 
         # 13. E4: bad_exit (ensures result == n) MUST refute POSTCONDITION (no pre-loop reuse)
         be_src = cd_src.replace("ensures result == 0", "ensures result == n")
-        be_p = tmp / "bad_exit.hova"
+        be_p = tmp / "bad_exit.laras"
         be_p.write_text(be_src, encoding="utf-8")
         be_rc, be_out = run_vcgen(be_p)
         check(

@@ -11,39 +11,39 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use hova_frontend::{ast::module_fingerprint, format_module, parse_source, ScalarType};
-use hova_mir::{
+use laras_frontend::{ast::module_fingerprint, format_module, parse_source, ScalarType};
+use laras_mir::{
     eval_mir_fn, format_mir_module, lower_sir_module_to_mir, validate_mir_module, BASELINE64,
 };
-use hova_semantic::{check_module, eval_fn, in_range, Val};
-use hova_sir::{eval_sir_fn, format_sir_module, lower_module, validate_sir_module};
+use laras_semantic::{check_module, eval_fn, in_range, Val};
+use laras_sir::{eval_sir_fn, format_sir_module, lower_module, validate_sir_module};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage_text() -> String {
     let mut s = String::new();
     s.push_str("usage:\n");
-    s.push_str("  hova --version\n");
-    s.push_str("  hova --help\n");
-    s.push_str("  hova new <dir> [--sysroot <dir>]\n");
-    s.push_str("  hova lock <hova.mod> [--sysroot <dir>]\n");
-    s.push_str("  hova check-syntax <file>\n");
-    s.push_str("  hova ast <file>\n");
-    s.push_str("  hova fmt <file> [--check]\n");
-    s.push_str("  hova fmt <file> --profile 0.6 [--check]\n");
-    s.push_str("  hova explain <CODE>\n");
-    s.push_str("  hova check <file>\n");
-    s.push_str("  hova eval <file> <fn> [arg1,arg2,...]\n");
-    s.push_str("  hova emit-sir <file>\n");
-    s.push_str("  hova eval-sir <file> <fn> [arg1,arg2,...]\n");
-    s.push_str("  hova emit-mir <file>\n");
-    s.push_str("  hova build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]\n");
-    s.push_str("  hova report <file>\n");
-    s.push_str("  hova check-project <hova.mod> [--sysroot <dir>] [--diagnostic-format json]\n");
-    s.push_str("  hova build-project <hova.mod> [--sysroot <dir>] -o <output> [--diagnostic-format json]\n");
-    s.push_str("  hova check-policies\n");
-    s.push_str("  [LEGACY RESEARCH FIXTURE] hova emit-runnable <out.o> <a> <b>\n");
-    s.push_str("  [LEGACY RESEARCH FIXTURE] hova verify-runnable <exe> <a> <b>\n");
+    s.push_str("  laras --version\n");
+    s.push_str("  laras --help\n");
+    s.push_str("  laras new <dir> [--sysroot <dir>]\n");
+    s.push_str("  laras lock <laras.mod> [--sysroot <dir>]\n");
+    s.push_str("  laras check-syntax <file>\n");
+    s.push_str("  laras ast <file>\n");
+    s.push_str("  laras fmt <file> [--check]\n");
+    s.push_str("  laras fmt <file> --profile 0.6 [--check]\n");
+    s.push_str("  laras explain <CODE>\n");
+    s.push_str("  laras check <file>\n");
+    s.push_str("  laras eval <file> <fn> [arg1,arg2,...]\n");
+    s.push_str("  laras emit-sir <file>\n");
+    s.push_str("  laras eval-sir <file> <fn> [arg1,arg2,...]\n");
+    s.push_str("  laras emit-mir <file>\n");
+    s.push_str("  laras build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]\n");
+    s.push_str("  laras report <file>\n");
+    s.push_str("  laras check-project <laras.mod> [--sysroot <dir>] [--diagnostic-format json]\n");
+    s.push_str("  laras build-project <laras.mod> [--sysroot <dir>] -o <output> [--diagnostic-format json]\n");
+    s.push_str("  laras check-policies\n");
+    s.push_str("  [LEGACY RESEARCH FIXTURE] laras emit-runnable <out.o> <a> <b>\n");
+    s.push_str("  [LEGACY RESEARCH FIXTURE] laras verify-runnable <exe> <a> <b>\n");
     s
 }
 
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
     if args.len() >= 2 {
         match args[1].as_str() {
             "--version" | "-V" => {
-                println!("hova {}", VERSION);
+                println!("laras {}", VERSION);
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
@@ -154,11 +154,11 @@ fn main() -> ExitCode {
         return driver::run_export_correspondence(&args[2..]);
     }
     if args.len() >= 2 && args[1] == "check-policies" {
-        use hova_abi::{check_cache_valid, check_qualified_call, AbiError, AbiType, CacheEntry, FnSig};
-        use hova_ext::{check_atomic_load_order, check_simd_lane, require_authorized, ExtRow, MemOrder};
-        use hova_memory::{check_read, MemError, MemObj, Ptr};
-        use hova_opt::{eval, fold_const, prop_copy, Expr, OptResult};
-        use hova_unsafe_check::{validate_op, Effect, PrivilegeLevel, UnsafeError};
+        use laras_abi::{check_cache_valid, check_qualified_call, AbiError, AbiType, CacheEntry, FnSig};
+        use laras_ext::{check_atomic_load_order, check_simd_lane, require_authorized, ExtRow, MemOrder};
+        use laras_memory::{check_read, MemError, MemObj, Ptr};
+        use laras_opt::{eval, fold_const, prop_copy, Expr, OptResult};
+        use laras_unsafe_check::{validate_op, Effect, PrivilegeLevel, UnsafeError};
 
         // M09 ABI drift & cache invalidation
         let s1 = FnSig {
@@ -238,8 +238,8 @@ fn main() -> ExitCode {
         return run_fmt_v06(&args[2..]);
     }
     if cmd == "emit-obj" {
-        use hova_encode::elf::{emit_elf64_rel, validate_elf64_rel};
-        use hova_encode::x64::{decode_seq, encode_seq, X64Instr};
+        use laras_encode::elf::{emit_elf64_rel, validate_elf64_rel};
+        use laras_encode::x64::{decode_seq, encode_seq, X64Instr};
         let seq = [
             X64Instr::Add8RR { dst: 0, src: 1 },
             X64Instr::JcRel8(1),
@@ -273,8 +273,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cmd == "verify-exec" {
-        use hova_encode::x64::{encode_seq, X64Instr};
-        use hova_link::validate_elf64_exec;
+        use laras_encode::x64::{encode_seq, X64Instr};
+        use laras_link::validate_elf64_exec;
         let seq = [
             X64Instr::Add8RR { dst: 0, src: 1 },
             X64Instr::JcRel8(1),
@@ -315,9 +315,9 @@ fn main() -> ExitCode {
         }
     }
     if cmd == "emit-runnable" && args.len() >= 5 {
-        eprintln!("[LEGACY RESEARCH FIXTURE] emit-runnable uses a fixed M08 checked-add template; use 'hova build' for real compilation");
-        use hova_encode::elf::{emit_elf64_rel, validate_elf64_rel};
-        use hova_encode::x64::{decode_seq, encode_seq, X64Instr};
+        eprintln!("[LEGACY RESEARCH FIXTURE] emit-runnable uses a fixed M08 checked-add template; use 'laras build' for real compilation");
+        use laras_encode::elf::{emit_elf64_rel, validate_elf64_rel};
+        use laras_encode::x64::{decode_seq, encode_seq, X64Instr};
         let a: u8 = match args[3].parse() {
             Ok(v) => v,
             Err(_) => { eprintln!("BAD_ARG a"); return ExitCode::from(2); }
@@ -357,9 +357,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cmd == "verify-runnable" && args.len() >= 5 {
-        eprintln!("[LEGACY RESEARCH FIXTURE] verify-runnable checks a fixed M08 checked-add template; use 'hova build' for real compilation");
-        use hova_encode::x64::{encode_seq, X64Instr};
-        use hova_link::validate_elf64_exec;
+        eprintln!("[LEGACY RESEARCH FIXTURE] verify-runnable checks a fixed M08 checked-add template; use 'laras build' for real compilation");
+        use laras_encode::x64::{encode_seq, X64Instr};
+        use laras_link::validate_elf64_exec;
         let a: u8 = match args[3].parse() {
             Ok(v) => v,
             Err(_) => { eprintln!("BAD_ARG a"); return ExitCode::from(2); }
@@ -445,15 +445,15 @@ fn main() -> ExitCode {
             let sir_instrs: usize = sm.fns.iter().flat_map(|f| &f.blocks).map(|b| b.instrs.len()).sum();
             let mir_blocks: usize = mm.fns.iter().map(|f| f.blocks.len()).sum();
             let mir_instrs: usize = mm.fns.iter().flat_map(|f| &f.blocks).map(|b| b.instrs.len()).sum();
-            let cfg = hova_regalloc::linear::AllocConfig::default();
+            let cfg = laras_regalloc::linear::AllocConfig::default();
             let mut total_spills = 0usize;
             let mut total_spill_traffic = 0usize;
             let mut total_abi_traffic = 0usize;
             let mut max_frame = 0usize;
             for f in &mm.fns {
-                match hova_regalloc::linear::alloc_fn(&cfg, f) {
+                match laras_regalloc::linear::alloc_fn(&cfg, f) {
                     Ok(res) => {
-                        if let Err(e) = hova_regalloc::linear::validate_alloc(&cfg, f, &res) {
+                        if let Err(e) = laras_regalloc::linear::validate_alloc(&cfg, f, &res) {
                             println!("REPORT regalloc=ERR {}", e.to_str_repr());
                             return ExitCode::from(1);
                         }
@@ -543,7 +543,7 @@ fn main() -> ExitCode {
         },
         "vcgen" => match check_module(&module) {
             Ok(tm) => {
-                let rep = hova_semantic::generate_and_check_vcs(&tm);
+                let rep = laras_semantic::generate_and_check_vcs(&tm);
                 for ob in &rep.obligations {
                     println!(
                         "VC|{}|{}|{}|{}|{}|{}|{}",
@@ -751,19 +751,19 @@ fn main() -> ExitCode {
                 println!("REJECT MIR {}", e);
                 return ExitCode::from(1);
             }
-            let cfg = hova_regalloc::linear::AllocConfig {
-                pool: hova_regalloc::linear::pool_of_count(pool_n),
+            let cfg = laras_regalloc::linear::AllocConfig {
+                pool: laras_regalloc::linear::pool_of_count(pool_n),
                 allow_spill,
                 require_fixed_abi: true,
             };
             let mut ok = true;
             for f in &mm.fns {
-                match hova_regalloc::linear::alloc_fn(&cfg, f) {
+                match laras_regalloc::linear::alloc_fn(&cfg, f) {
                     Err(e) => {
                         println!("REJECT {}", e.to_str_repr());
                         ok = false;
                     }
-                    Ok(res) => match hova_regalloc::linear::validate_alloc(&cfg, f, &res) {
+                    Ok(res) => match laras_regalloc::linear::validate_alloc(&cfg, f, &res) {
                         Err(e) => {
                             println!("REJECT {}", e.to_str_repr());
                             ok = false;

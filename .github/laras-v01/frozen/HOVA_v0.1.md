@@ -1,8 +1,8 @@
-# HOVA v0.1 • Kontrak compiler baseline
+# LARAS v0.1 • Kontrak compiler baseline
 
 **FROZEN 1 • 20 Desember 2026 • Status eksekusi BELUM DIUJI.** Keputusan desain untuk dzul-x64/programming-language pada [32dbc61dc52bd7b616553edc9142acb3560c5878](https://github.com/dzul-x64/programming-language/tree/32dbc61dc52bd7b616553edc9142acb3560c5878). Rujukan SES AUD 241a33ba767c1869da1c7579b3721fe433510763. Kontrak ini berlaku untuk milestone internal. Spesifikasi bahasa 0.1.0-draft tetap menjadi tujuan bahasa yang lebih luas.
 
-**Klaim tunggal yang boleh ditutup** — satu binary HOVA yang teridentifikasi, dibangun dari satu snapshot bersih, berhasil membuat dan menjalankan program Linux x86-64 baseline64 pada kasus positif terlampir serta menolak kasus negatif sesuai kontrak. Hasil berlaku untuk kasus dan konfigurasi terukur saja. Self-hosting, produksi, kebenaran universal, optimisasi terverifikasi dan seluruh ruang input berada di luar klaim ini.
+**Klaim tunggal yang boleh ditutup** — satu binary LARAS yang teridentifikasi, dibangun dari satu snapshot bersih, berhasil membuat dan menjalankan program Linux x86-64 baseline64 pada kasus positif terlampir serta menolak kasus negatif sesuai kontrak. Hasil berlaku untuk kasus dan konfigurasi terukur saja. Self-hosting, produksi, kebenaran universal, optimisasi terverifikasi dan seluruh ruang input berada di luar klaim ini.
 
 ## 1. Satu jalur produk
 
@@ -25,7 +25,7 @@ Konfigurasi wajib baseline64 Linux x86-64, SysV, --opt none, tanpa fitur opsiona
 | Alat ukur | Satu runner kecil milik reviewer atau eksekusi manual ekuivalen. Percayai pembacaan file, pencatatan identitas, status wait, register RIP, pemetaan ELF dan pembandingan literal. Simpan sumber alat dan versi. Jangan tambahkan hakim kedua. |
 | Lingkungan | Satu host Linux x86-64, kernel, loader, CPU, filesystem, tool observasi dan isolasi proses yang dipercaya. Asumsi tidak ada manipulasi host, runner atau arsip setelah diambil reviewer. |
 | Provenance | Untuk klaim asal binary, percayai checkout bersih, Rust/Cargo, dependency terkunci dan GNU ld yang dipin. Catat path aktual karena driver memanggil ld lewat PATH. Untuk hasil teramati, keluaran compiler dan linker tetap diuji. |
-| Objek uji | HOVA, runtime stub, executable, laporan internal, source fingerprint, trap_off dan status dari agen tidak boleh menentukan sendiri nilai harapan atau hasil akhir. |
+| Objek uji | LARAS, runtime stub, executable, laporan internal, source fingerprint, trap_off dan status dari agen tidak boleh menentukan sendiri nilai harapan atau hasil akhir. |
 
 Ini batas praktis untuk pengujian empiris, bukan teorema minimalitas. Lean, SMT, VCGen, layanan signing, nonce database, HMAC dan evaluator bertingkat tidak diperlukan untuk klaim ini. Jika pembuat perubahan mengendalikan satu-satunya observasi, tandai SELF-REVIEW dan tunggu replay reviewer. Reviewer boleh menjalankan langsung pada host miliknya tanpa membangun layanan CI. Tidak diperlukan bukti bahwa reviewer telah diverifikasi oleh reviewer lain.
 
@@ -64,14 +64,14 @@ Total normal 65 ID, 79 pemanggilan build dan 51 eksekusi ELF. Jumlah ini tidak m
 Pada mesin reviewer, simpan paket di luar checkout. Jalankan sha256sum -c SHA256SUMS dari direktori paket. Gunakan workspace baru tanpa target lama, tanpa kredensial, akses tulis hanya pada direktori sementara uji dan build. Catat git rev-parse HEAD, git status --porcelain termasuk input tambahan, rustc -Vv, cargo -V, uname -a, command -v ld, ld --version dan hash alat. Pin toolchain identik selama run. Bangun dari root repo:
 
 ~~~sh
-cargo build --locked --release --manifest-path compiler/Cargo.toml -p hova-cli --bin hova
-sha256sum compiler/target/release/hova
+cargo build --locked --release --manifest-path compiler/Cargo.toml -p laras-cli --bin laras
+sha256sum compiler/target/release/laras
 ~~~
 
 Gunakan target directory default yang baru atau catat path ekuivalen eksplisit. Ambil fixture relatif terhadap direktori paket. Tabel mengunci fn dan args. Abaikan opsi yang kolomnya kosong. Argumen negatif dilewatkan sebagai satu string setelah --args. Gunakan path output absolut unik. Contoh:
 
 ~~~sh
-"$HOVA" build "$PACK/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova" -o "$TMP/case1" --target baseline64 --opt none --fn checked_add_u8 --args 127,1
+"$LARAS" build "$PACK/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras" -o "$TMP/case1" --target baseline64 --opt none --fn checked_add_u8 --args 127,1
 ~~~
 
 Tambahkan --feature sesuai kolom dan --exit-status hanya untuk EXIT. Jangan menggunakan --report, --gen-dir, --no-spill, opt lain atau alias wrapper sebagai pengganti. Jalankan hanya ELF hasil build sukses dalam sandbox. Cek format ELF64 little-endian x86-64 ET_EXEC, entry pada PT_LOAD executable, tanpa interpreter dinamis. Simpan hash, header dan stdout/stderr. Untuk trap gunakan debugger atau ptrace milik reviewer agar RIP saat SIGILL dan byte 0f 0b dapat dibandingkan dengan disassembly executable yang sama. Jika tracer menghentikan proses, teruskan sinyal dan catat terminasi. Periksa cabang yang menyebabkan overflow pada input tersebut. Gunakan trap_off hanya sebagai petunjuk.

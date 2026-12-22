@@ -18,7 +18,7 @@ echo "lean_hygiene=OK"
 
 echo "== [2/4] Rust regalloc tests, release build and dependency check"
 (cd "$ROOT/compiler" && cargo test --quiet && cargo build --release --quiet)
-EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
+EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
 if [[ -n "$EXT_DEPS" ]]; then
   echo "ERROR: unexpected external Cargo dependencies:"
   echo "$EXT_DEPS"
@@ -28,11 +28,11 @@ echo "rust_external_deps=0"
 
 echo "== [3/4] Lean vs Rust deterministic allocation comparison on vertical slice"
 LEAN_BIN="$ROOT/formal/.lake/build/bin/regalloc_check"
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 FIXTURES=(
-  "$ROOT/tests/m02/helium_fixtures/positive/01_checked_and_wrapping.hova"
-  "$ROOT/tests/m02/helium_fixtures/positive/06_control_flow_and_loops.hova"
-  "$ROOT/tests/m02/helium_fixtures/positive/07_labels_and_valid_jump.hova"
+  "$ROOT/tests/m02/helium_fixtures/positive/01_checked_and_wrapping.laras"
+  "$ROOT/tests/m02/helium_fixtures/positive/06_control_flow_and_loops.laras"
+  "$ROOT/tests/m02/helium_fixtures/positive/07_labels_and_valid_jump.laras"
 )
 
 validated=0
@@ -59,7 +59,7 @@ for f in "${FIXTURES[@]}"; do
 done
 
 echo "== [4/4] High-pressure spill vs --no-spill rejection check"
-f="$ROOT/tests/m02/helium_fixtures/positive/01_checked_and_wrapping.hova"
+f="$ROOT/tests/m02/helium_fixtures/positive/01_checked_and_wrapping.laras"
 lspill="$("$LEAN_BIN" alloc "$f" --pool 2)"
 rspill="$("$RUST_BIN" alloc-mir "$f" --pool 2)"
 if [[ "$lspill" != "$rspill" ]]; then

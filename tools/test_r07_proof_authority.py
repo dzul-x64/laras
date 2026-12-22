@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/debug/hova"
-GOOD_FIX = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+LARAS = ROOT / "compiler/target/debug/laras"
+GOOD_FIX = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
 LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r07_proof_authority.log"
 
 
@@ -51,19 +51,19 @@ def main() -> int:
         # 1. Disabled control: --opt none succeeds even with missing proof dir
         out_dis = d / "dis.elf"
         r_dis = subprocess.run(
-            [str(HOVA), "build", str(GOOD_FIX), "-o", str(out_dis), "--opt", "none", "--args", "1,2"],
+            [str(LARAS), "build", str(GOOD_FIX), "-o", str(out_dis), "--opt", "none", "--args", "1,2"],
             capture_output=True, text=True, cwd=str(ROOT),
-            env=dict(os.environ, HOVA_PROOF_DIR=str(d / "missing_dir")),
+            env=dict(os.environ, LARAS_PROOF_DIR=str(d / "missing_dir")),
         )
         rec("disabled_opt_none_missing_proofs", r_dis.returncode == 0 and out_dis.is_file(), f"rc={r_dis.returncode}")
 
         # 2. Valid control: --opt all with live pinned proofs + transformed copy/fold fixture
-        fold_fix = d / "fold.hova"
+        fold_fix = d / "fold.laras"
         fold_fix.write_text("pub fn f(a: u64, b: u64) -> u64:\n    x: u64 := a\n    y: u64 := x\n    return y + b\n", encoding="utf-8")
         out_val = d / "val.elf"
         rep_val = d / "val_rep.txt"
         r_val = subprocess.run(
-            [str(HOVA), "build", str(fold_fix), "-o", str(out_val), "--fn", "f", "--args", "10,25", "--opt", "all", "--report", str(rep_val)],
+            [str(LARAS), "build", str(fold_fix), "-o", str(out_val), "--fn", "f", "--args", "10,25", "--opt", "all", "--report", str(rep_val)],
             capture_output=True, text=True, cwd=str(ROOT),
         )
         kv = parse_kv(rep_val.read_text(encoding="utf-8")) if rep_val.is_file() else {}
@@ -82,7 +82,7 @@ def main() -> int:
         out_noop = d / "noop.elf"
         rep_noop = d / "noop_rep.txt"
         r_noop = subprocess.run(
-            [str(HOVA), "build", str(GOOD_FIX), "-o", str(out_noop), "--args", "10,20", "--opt", "all", "--report", str(rep_noop)],
+            [str(LARAS), "build", str(GOOD_FIX), "-o", str(out_noop), "--args", "10,20", "--opt", "all", "--report", str(rep_noop)],
             capture_output=True, text=True, cwd=str(ROOT),
         )
         kvn = parse_kv(rep_noop.read_text(encoding="utf-8")) if rep_noop.is_file() else {}
@@ -106,41 +106,41 @@ def main() -> int:
             env.update(env_override)
             out_bad = d / f"bad_{label}.elf"
             rb = subprocess.run(
-                [str(HOVA), "build", str(fold_fix), "-o", str(out_bad), "--fn", "f", "--args", "10,25", "--opt", "all"],
+                [str(LARAS), "build", str(fold_fix), "-o", str(out_bad), "--fn", "f", "--args", "10,25", "--opt", "all"],
                 capture_output=True, text=True, cwd=str(ROOT), env=env,
             )
             rr = subprocess.run(
-                [str(HOVA), "report", str(GOOD_FIX)],
+                [str(LARAS), "report", str(GOOD_FIX)],
                 capture_output=True, text=True, cwd=str(ROOT), env=env,
             )
             ok = rb.returncode == 4 and not out_bad.exists() and rr.returncode == 4
             rec(label, ok, f"build_rc={rb.returncode} artifact_exists={out_bad.exists()} report_rc={rr.returncode}")
 
         # Adverse 1: missing proof dir
-        check_adverse("adverse_missing_dir", {"HOVA_PROOF_DIR": str(d / "nope")})
+        check_adverse("adverse_missing_dir", {"LARAS_PROOF_DIR": str(d / "nope")})
 
         # Adverse 2: empty 0-byte .olean files
         opt2, bin2 = make_proof_tree("empty_oleans")
         (opt2 / "Proofs.olean").write_bytes(b"")
         (opt2 / "MirOpt.olean").write_bytes(b"")
         shutil.copy2(ROOT / "formal/.lake/build/bin/opt_check", bin2 / "opt_check")
-        check_adverse("adverse_empty_oleans", {"HOVA_PROOF_DIR": str(d / "empty_oleans/lib/lean")})
+        check_adverse("adverse_empty_oleans", {"LARAS_PROOF_DIR": str(d / "empty_oleans/lib/lean")})
 
         # Adverse 3: 1-byte fake .olean files
         opt3, bin3 = make_proof_tree("onebyte_oleans")
         (opt3 / "Proofs.olean").write_bytes(b"x")
         (opt3 / "MirOpt.olean").write_bytes(b"y")
         shutil.copy2(ROOT / "formal/.lake/build/bin/opt_check", bin3 / "opt_check")
-        check_adverse("adverse_1byte_fake_oleans", {"HOVA_PROOF_DIR": str(d / "onebyte_oleans/lib/lean")})
+        check_adverse("adverse_1byte_fake_oleans", {"LARAS_PROOF_DIR": str(d / "onebyte_oleans/lib/lean")})
 
         # Adverse 4: swapped .olean files
         opt4, bin4 = make_proof_tree("swapped_oleans")
         shutil.copy2(ROOT / "formal/.lake/build/lib/lean/Opt/MirOpt.olean", opt4 / "Proofs.olean")
         shutil.copy2(ROOT / "formal/.lake/build/lib/lean/Opt/Proofs.olean", opt4 / "MirOpt.olean")
         shutil.copy2(ROOT / "formal/.lake/build/bin/opt_check", bin4 / "opt_check")
-        check_adverse("adverse_swapped_oleans", {"HOVA_PROOF_DIR": str(d / "swapped_oleans/lib/lean")})
+        check_adverse("adverse_swapped_oleans", {"LARAS_PROOF_DIR": str(d / "swapped_oleans/lib/lean")})
 
-        # Adverse 5: jointly substituted HOVA_PROOF_DIR + HOVA_PROOF_ROOT with matching fake hashes
+        # Adverse 5: jointly substituted LARAS_PROOF_DIR + LARAS_PROOF_ROOT with matching fake hashes
         opt5, bin5 = make_proof_tree("joint_sub")
         p5 = opt5 / "Proofs.olean"
         m5 = opt5 / "MirOpt.olean"
@@ -157,13 +157,13 @@ def main() -> int:
         )
         check_adverse(
             "adverse_joint_dir_and_root_substitution",
-            {"HOVA_PROOF_DIR": str(d / "joint_sub/lib/lean"), "HOVA_PROOF_ROOT": str(fake_root)},
+            {"LARAS_PROOF_DIR": str(d / "joint_sub/lib/lean"), "LARAS_PROOF_ROOT": str(fake_root)},
         )
 
         # Restored valid control
         out_res = d / "res.elf"
         r_res = subprocess.run(
-            [str(HOVA), "build", str(fold_fix), "-o", str(out_res), "--fn", "f", "--args", "10,25", "--opt", "all"],
+            [str(LARAS), "build", str(fold_fix), "-o", str(out_res), "--fn", "f", "--args", "10,25", "--opt", "all"],
             capture_output=True, text=True, cwd=str(ROOT),
         )
         rec("restored_valid_opt_all", r_res.returncode == 0 and out_res.is_file(), f"rc={r_res.returncode}")

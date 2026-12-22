@@ -3,9 +3,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_frontend::{BinOp, ScalarType};
-use hova_semantic::types::is_signed;
-use hova_sir::ir::{SirBlock, SirFn, SirInstr, SirModule, SirTerm};
+use laras_frontend::{BinOp, ScalarType};
+use laras_semantic::types::is_signed;
+use laras_sir::ir::{SirBlock, SirFn, SirInstr, SirModule, SirTerm};
 
 use crate::ir::{MirBlock, MirFn, MirInstr, MirModule, MirTerm};
 use crate::isa::{CondCode, RegWidth};

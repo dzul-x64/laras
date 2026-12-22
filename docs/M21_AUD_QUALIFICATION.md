@@ -18,18 +18,18 @@ See [M08_ASSUMPTIONS_AND_TCB.md](file:///home/da578/Documents/Projects/Rust/prog
 
 | ID | Status | Closure Evidence |
 |---|---|---|
-| F01 | **CLOSED** | Real source-to-ELF64 driver `hova build` (`tools/replay_m14.sh`); legacy `emit-runnable`/`verify-runnable` labelled `[LEGACY RESEARCH FIXTURE]`. |
+| F01 | **CLOSED** | Real source-to-ELF64 driver `laras build` (`tools/replay_m14.sh`); legacy `emit-runnable`/`verify-runnable` labelled `[LEGACY RESEARCH FIXTURE]`. |
 | F02 | **CLOSED** | `Compose.Corr.checkPipelineCorr` (`tools/replay_m15.sh`) and `Compose.Connected.connected_end_to_end_preservation` (`tools/replay_m18.sh`); `po10_actual_pipeline_compiles` labelled fixture regression. |
 | F03 | **CLOSED** | Private-field `ValidatedAlloc`, mandatory `check_fixed_abi` inside `validate_alloc`, explicit `UnsupportedExtraParam` rejecting >6 args (`tools/replay_m16.sh`). |
 | F04 | **CLOSED** | Checked `off + expected_text.len() <= matched_seg_file_end`, `DynamicSegmentForbidden`, `AmbiguousExecMapping` (`tools/replay_m17.sh`). |
 | F05 | **CLOSED (certificate-scoped)** | Live host correspondence certificates verified by Lean `corr_check` and connected to ELF64 validation under `HostAssumptions`. |
-| F06–07 | **CLOSED** | Real `fold_const`/`prop_copy` integrated in `hova build --opt`; literal `opt_*_sound=true` removed from `hova report` (`tools/replay_m19.sh`). |
+| F06–07 | **CLOSED** | Real `fold_const`/`prop_copy` integrated in `laras build --opt`; literal `opt_*_sound=true` removed from `laras report` (`tools/replay_m19.sh`). |
 | F08 | **CLOSED** | `docs/M13_EXTENSION_MATRIX.md` explicitly labels authorized rows as predicate/contract scope only; 10/10 deferred/unknown denials (`tools/replay_m20.sh`). |
 
 ## 4. Controls & Evaluator Self-Audit (`tools/replay_m21.sh`)
 - Two-run isolated build reproducibility: identical SHA-256 `0aef5652b703ac6ebf3416dfa187cb531610ef8ab8fdd83e6f3c22094c581b5c`.
 - Corrupted ELF (`e_machine` flip): rejected (`rc=126`).
-- Removed proof artifact (`HOVA_PROOF_DIR` empty): `hova report` flips to `missing_proof`.
+- Removed proof artifact (`LARAS_PROOF_DIR` empty): `laras report` flips to `missing_proof`.
 - Stale correspondence cert digest: rejected by `corr_check`.
 - Empty correspondence cert: rejected by `corr_check`.
 - Deferred feature (`avx512`): rejected (`rc=3`, zero emitted artifact).
@@ -38,13 +38,13 @@ See [M08_ASSUMPTIONS_AND_TCB.md](file:///home/da578/Documents/Projects/Rust/prog
 ## 5. Independent Review & Aggregate Replay
 - **Aggregate Replay (`tools/replay_all.sh`)**: **PASS** — `AGGREGATE REPLAY OK (22/22 scripts PASS)` (`experiments/m00/replay.sh` and `tools/replay_m01.sh` through `tools/replay_m21.sh`).
 - **Independent Qualification (Helium Medium `04108fba-31ca-43ad-b3c7-2cd419a412f2`)**: **PASS**
-  - Froze 3 new independent holdout `.hova` cases in `tests/m21/helium_holdout/` (`manifest.md` with SHA-256 digests).
+  - Froze 3 new independent holdout `.laras` cases in `tests/m21/helium_holdout/` (`manifest.md` with SHA-256 digests).
   - 6/6 native executions matched exact mathematical expectations (`55`, `42`, `0`, `255`, `SIGILL` overflow, `SIGILL` underflow).
   - 3/3 deferred denials (`avx512`, `riscv64Target`, `relaxedWeakMemory`) returned `rc=3` with zero emitted artifacts.
   - 4/4 M15 `corr_check` tamper probes (`:add:`→`:mul:`, `:carry;`→`:overflow;`) returned `CORR_REJECTED` (`rc=1`).
-  - M19 stripped-proof probe (`HOVA_PROOF_DIR=/tmp/nonexistent`) reported `opt_fold=missing_proof opt_copy=missing_proof` with no literal `opt_fold_sound=true`.
+  - M19 stripped-proof probe (`LARAS_PROOF_DIR=/tmp/nonexistent`) reported `opt_fold=missing_proof opt_copy=missing_proof` with no literal `opt_fold_sound=true`.
   - Lean hygiene scan across `formal/`: `CLEAN: zero matches`.
-  - Minor non-blocking discrepancy noted: `hova --help` omits `export-correspondence` (working subcommand used by `tools/replay_m15.sh`), and `hova report` exits `0` when `HOVA_PROOF_DIR` is missing (CI gates must inspect report fields).
+  - Minor non-blocking discrepancy noted: `laras --help` omits `export-correspondence` (working subcommand used by `tools/replay_m15.sh`), and `laras report` exits `0` when `LARAS_PROOF_DIR` is missing (CI gates must inspect report fields).
 
 ## 6. Residual Risks
 - `SirInstr::Call` and narrowing `CheckedCast` are rejected explicitly at `mir_lower` (not yet lowered).
@@ -64,7 +64,7 @@ See [M08_ASSUMPTIONS_AND_TCB.md](file:///home/da578/Documents/Projects/Rust/prog
 - **Overall Verdict**: **HOLD** (A2–A7 `CLOSED`; A1 circularity removed & `checked_add_u8` 65,536-pair slice proved non-circularly, full arbitrary-program loaded-bytes x86-64 simulation `UNPROVEN`).
 
 ### SES AUD-01..AUD-08 Reconciliation
-- **AUD-01 (Scope/Revision/Inputs)**: Frozen in `tests/a1_a7/preflight.md`; absent external inputs (`HOVA_AUD_6a10eaa.md`, external SES AUD checkout) explicitly recorded.
+- **AUD-01 (Scope/Revision/Inputs)**: Frozen in `tests/a1_a7/preflight.md`; absent external inputs (`LARAS_AUD_6a10eaa.md`, external SES AUD checkout) explicitly recorded.
 - **AUD-02 (Claim→Consumer→Deps)**: Mapped in `docs/A1_A7_LEDGER.md` and `docs/M20_IDDE_TRACEABILITY_MATRIX.md`.
 - **AUD-03 (Independent Oracles & Commands)**: Python arbitrary-precision A3 oracle (`tools/test_a3_width_signedness.py`), Helium A4 inventory (`tests/a4/*`), `corr_check` v2, `opt_check`.
 - **AUD-04 (Valid & Negative Controls)**: A4 11/11, A2 6/6 guarded negs + 2/2 Helium mutations, A5 `missing_proof`/empty/dir `rc=4` + `opt_check` 2/2 refused folds, A6 12/12 synthetic controls, A1 4/4 negs, M20 10/10 deferred denials, M21 5/5 self-audit.
@@ -72,9 +72,9 @@ See [M08_ASSUMPTIONS_AND_TCB.md](file:///home/da578/Documents/Projects/Rust/prog
 - **AUD-06 (Baseline→Fix→Regression)**: Baseline witnesses retained in `tests/a1_a7/a4_baseline.log` and `tests/a1_a7/a3_baseline.log`.
 - **AUD-07 (Fail-Closed Decision)**: Overall **HOLD** due to honest A1 scope gap (arbitrary-program loaded-bytes simulation); no deferred features activated.
 - **AUD-08 (Reproducibility & Independence)**: Root A vs Root B clean builds matched 3/3 ELF SHA-256s identically:
-  - `01_arith_u8_checked.hova` (`120,5`): `89ee7647a34314d68cbd22435ab9b6d1ec64f523eb38b48300b9ebf31d324ac6`
-  - `01_arith_u8_checked.hova` (`255,1`): `1e6516a565e3acd5b473bbfb1dc67c433374380e0244b08c9eb0165d3a87591d`
-  - `06_loop_sum_and_empty.hova` (`1,10`): `651544a72525ca92afe3abf1231fd45aaa37ab9de06795618582de2032cde36a`
+  - `01_arith_u8_checked.laras` (`120,5`): `89ee7647a34314d68cbd22435ab9b6d1ec64f523eb38b48300b9ebf31d324ac6`
+  - `01_arith_u8_checked.laras` (`255,1`): `1e6516a565e3acd5b473bbfb1dc67c433374380e0244b08c9eb0165d3a87591d`
+  - `06_loop_sum_and_empty.laras` (`1,10`): `651544a72525ca92afe3abf1231fd45aaa37ab9de06795618582de2032cde36a`
 
 ### Separate Executed Counts (Not Conflated)
 - **Replay scripts (M00–M21)**: `22/22 PASS` (Root A)

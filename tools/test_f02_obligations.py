@@ -120,7 +120,7 @@ def main() -> int:
     mut = copy.deepcopy(base)
     for x in mut["obligations"]:
         if x["consumer_status"] == "ACTIVE":
-            x["consumer_symbol"] = "definitely_not_a_real_hova_consumer"
+            x["consumer_symbol"] = "definitely_not_a_real_laras_consumer"
             break
     check_case("g05_fake_consumer_symbol", mut, False, "UNRESOLVED_CONSUMER_SYMBOL")
 

@@ -328,7 +328,7 @@ def consumer_spec(oid: str, primary: str) -> tuple[str, str, str, str, str]:
             "main",
             "PENDING_IMPLEMENTATION",
             "python3 -I -B tools/test_r11_differential.py",
-            "differential Rust vs HOVA-native component comparison; full migration open",
+            "differential Rust vs LARAS-native component comparison; full migration open",
         ),
         "R12": (
             "tools/test_r12_reproducibility.py",
@@ -428,7 +428,7 @@ def build_atomic_clause(oid: str, meta: dict, repo: Path) -> dict:
             "counterexample_found",
             "policy_change",
         ],
-        "owner": "HOVA_executor_Helium_reviewed_by_Neon",
+        "owner": "LARAS_executor_Helium_reviewed_by_Neon",
         "status": "UNPROVEN",
     }
 
@@ -485,7 +485,7 @@ def main() -> int:
     manifest_sha, manifest_count = canonical_manifest(repo)
 
     inputs = {
-        "schema": "hova.inputs.2",
+        "schema": "laras.inputs.2",
         "supersedes": "evidence/r00_r12/inputs.json",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "repository": "dzul-x64/programming-language",
@@ -493,8 +493,8 @@ def main() -> int:
         "comparison_commits": {"reaudit_target": c70, "historical_baseline": c6a},
         "git_log_top5": log5.splitlines(),
         "dirty_and_untracked": status.splitlines(),
-        "packet_zip_sha256": sha256_file(repo / "HOVA_e91381a_Neon_Planner_Helium_Executor.zip") if (repo / "HOVA_e91381a_Neon_Planner_Helium_Executor.zip").is_file() else "ABSENT",
-        "authority_packet_zip_sha256": sha256_file(repo / "HOVA_e91381a_Authority.zip") if (repo / "HOVA_e91381a_Authority.zip").is_file() else "ABSENT",
+        "packet_zip_sha256": sha256_file(repo / "LARAS_e91381a_Neon_Planner_Helium_Executor.zip") if (repo / "LARAS_e91381a_Neon_Planner_Helium_Executor.zip").is_file() else "ABSENT",
+        "authority_packet_zip_sha256": sha256_file(repo / "LARAS_e91381a_Authority.zip") if (repo / "LARAS_e91381a_Authority.zip").is_file() else "ABSENT",
         "requirements_index_sha256": req_sha,
         "faults_index_sha256": faults_sha,
         "findings_index_sha256": findings_sha,
@@ -521,7 +521,7 @@ def main() -> int:
     }
 
     authority = {
-        "schema": "hova.authority.4",
+        "schema": "laras.authority.4",
         "supersedes": "evidence/r00_r12_v3/authority.json",
         "policy_version": "r00-r12-001aa4e-v4",
         "scope": "R00-R12+F01-F07+G01-G08+E0-E4",
@@ -569,7 +569,7 @@ def main() -> int:
         obligations.append(build_atomic_clause(gid, meta, repo))
 
     ob_doc = {
-        "schema": "hova.obligations.v4",
+        "schema": "laras.obligations.v4",
         "ledger_role": "INITIAL_UNTOUCHED",
         "supersedes": "evidence/r00_r12_v3/obligations_initial.json",
         "scope": "R00-R12+F01-F07+G01-G08+E0-E4",

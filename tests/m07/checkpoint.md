@@ -7,7 +7,7 @@
 **Next milestone:** **M08 / PO-10** (end-to-end composed proof for the delimited `checked_add_u8` slice)
 
 ## Roles Actually Executed
-- **Neon Medium** (orchestrator / implementer): `formal/Link/*`, `formal/Link.lean`, `compiler/crates/link/*`, `hova verify-exec`, `tools/replay_m07.sh`, `docs/ledger.md`.
+- **Neon Medium** (orchestrator / implementer): `formal/Link/*`, `formal/Link.lean`, `compiler/crates/link/*`, `laras verify-exec`, `tools/replay_m07.sh`, `docs/ledger.md`.
 - **Helium Medium** (`Gemini Helium (Medium)` subagent):
   - Independent Reviewer (`eb880ee5-a854-4e20-ab15-8ebfbcaf504a`): **Verdict: PASS**, zero blockers, 3/3 mutation controls caught.
 

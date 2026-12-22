@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent A3 width & signedness mathematical oracle & native ELF verifier.
 
-Tests EVERY required A3 witness from HOVA_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md
+Tests EVERY required A3 witness from LARAS_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md
 on real compiled static ELF64 binaries across --opt none, fold, copy, all.
 Distinguishes normal stdout value 132 (rc=0) from ud2 SIGILL trap (rc=132).
 """
@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOVA = Path(os.environ.get("HOVA_BIN", str(ROOT / "compiler/target/release/hova")))
+LARAS = Path(os.environ.get("LARAS_BIN", str(ROOT / "compiler/target/release/laras")))
 
 # Exact mathematical ranges (arbitrary precision Python ints)
 RANGES = {
@@ -81,8 +81,8 @@ CASES = [
 OPT_MODES = ["none", "fold", "copy", "all"]
 
 def main() -> int:
-    if not HOVA.is_file():
-        print(f"A3_FAIL missing hova binary: {HOVA}", file=sys.stderr)
+    if not LARAS.is_file():
+        print(f"A3_FAIL missing laras binary: {LARAS}", file=sys.stderr)
         return 1
     passed = 0
     failed = 0
@@ -93,13 +93,13 @@ def main() -> int:
                 exp_kind, exp_val = oracle_wrapping_add(ty, a, b)
             else:
                 exp_kind, exp_val = oracle_checked(ty, op, a, b)
-            src_path = tmp / f"{cid}.hova"
+            src_path = tmp / f"{cid}.laras"
             src_path.write_text(src_text, encoding="utf-8")
             for mode in OPT_MODES:
                 bin_path = tmp / f"{cid}_{mode}"
                 bproc = subprocess.run(
                     [
-                        str(HOVA), "build", str(src_path),
+                        str(LARAS), "build", str(src_path),
                         "-o", str(bin_path),
                         "--fn", fn,
                         "--args", f"{a},{b}",

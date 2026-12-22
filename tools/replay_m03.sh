@@ -31,7 +31,7 @@ while IFS= read -r dep; do
   if [ -z "$dep" ]; then
     continue
   fi
-  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
+  if [[ ! "$dep" =~ ^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
     echo "FAIL unexpected external dependency: $dep"
     exit 1
   fi
@@ -40,11 +40,11 @@ echo "rust_external_deps=0"
 
 LEAN_SRC="$ROOT/formal/.lake/build/bin/sem_check"
 LEAN_SIR="$ROOT/formal/.lake/build/bin/sir_check"
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 
 echo "== [3/4] Validate lowered SIR on 8 positive fixtures (Lean + Rust + determinism)"
 val_count=0
-for f in "$FIX"/positive/*.hova; do
+for f in "$FIX"/positive/*.laras; do
   base=$(basename "$f")
   lean_val=$("$LEAN_SIR" validate "$f")
   if [ "$lean_val" != "OK" ]; then
@@ -68,7 +68,7 @@ fi
 echo "== [4/4] 4-way differential evaluation on 47 positive cases"
 pos_count=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*(positive/[^[:space:]|]+\.hova)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*(positive/[^[:space:]|]+\.laras)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     fn="${BASH_REMATCH[2]}"
     args=$(echo "${BASH_REMATCH[3]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')

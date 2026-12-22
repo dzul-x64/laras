@@ -27,7 +27,7 @@ def make_plan_and_run(tmp: Path) -> tuple[Path, Path]:
         {"unit_id": "r06_vcgen", "group": "suite", "anchor": "R06", "phase": "R06", "argv": [sys.executable, "-c", "print('R06_VCGEN: ok=1 failed=0 total=1')"], "expected_rc": 0, "allow_empty_log": False},
         {"unit_id": "neg_ctrl", "group": "suite", "anchor": "F01", "phase": "R01", "argv": [sys.executable, "-c", "import sys; print('EXPECTED_REJECT'); sys.exit(2)"], "expected_rc": 2, "allow_empty_log": False},
     ]
-    plan = {"schema": "hova.expected_plan.1", "historical_count": 1, "units": plan_units}
+    plan = {"schema": "laras.expected_plan.1", "historical_count": 1, "units": plan_units}
     plan_path = tmp / "plan.json"
     plan_raw = (json.dumps(plan, indent=2) + "\n").encode("utf-8")
     plan_path.write_bytes(plan_raw)
@@ -44,7 +44,7 @@ def make_plan_and_run(tmp: Path) -> tuple[Path, Path]:
         ev = col.run_unit(u, run_dir, "run-test-1", cand_sha, git_head, tc_sha, plan_sha, tmp, {})
         events.append(ev)
     manifest = {
-        "schema": "hova.run_manifest.2",
+        "schema": "laras.run_manifest.2",
         "run_id": "run-test-1",
         "candidate_sha256": cand_sha,
         "git_head": git_head,

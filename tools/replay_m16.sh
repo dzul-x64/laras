@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
-HOVA="$ROOT/compiler/target/release/hova"
+LARAS="$ROOT/compiler/target/release/laras"
 CORPUS="$ROOT/tests/m14_m21/helium_corpus/positive"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -18,12 +18,12 @@ fi
 echo "lean_hygiene=OK"
 
 echo "== [2/4] Rust regalloc unit tests & release build =="
-(cd "$ROOT/compiler" && cargo test -p hova-regalloc --locked --offline --quiet && cargo build --release --locked --offline >/dev/null)
+(cd "$ROOT/compiler" && cargo test -p laras-regalloc --locked --offline --quiet && cargo build --release --locked --offline >/dev/null)
 echo "rust_regalloc_tests=OK"
 
 echo "== [3/4] 7-arg extra parameter explicitly rejected (no silent zip truncation) =="
 set +e
-out7="$("$HOVA" build "$CORPUS/12_abi_seven_arg_stack.hova" -o "$TMP/seven" --fn seven_arg --args 1,2,3,4,5,6,7 2>&1)"
+out7="$("$LARAS" build "$CORPUS/12_abi_seven_arg_stack.laras" -o "$TMP/seven" --fn seven_arg --args 1,2,3,4,5,6,7 2>&1)"
 rc7=$?
 set -e
 if [[ "$rc7" -eq 0 || -e "$TMP/seven" ]]; then
@@ -33,15 +33,15 @@ fi
 echo "PASS seven_arg_rejected ($out7)"
 
 echo "== [4/4] High-pressure --no-spill check & valid 0/6-arg control =="
-cat >"$TMP/abi_0_6.hova" <<'EOF'
+cat >"$TMP/abi_0_6.laras" <<'EOF'
 pub fn zero_arg() -> u64:
     return 42
 
 pub fn six_arg(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64:
     return a + b + c + d + e + f
 EOF
-"$HOVA" build "$TMP/abi_0_6.hova" -o "$TMP/zero" --fn zero_arg >/dev/null
-"$HOVA" build "$TMP/abi_0_6.hova" -o "$TMP/six" --fn six_arg --args 1,2,3,4,5,6 >/dev/null
+"$LARAS" build "$TMP/abi_0_6.laras" -o "$TMP/zero" --fn zero_arg >/dev/null
+"$LARAS" build "$TMP/abi_0_6.laras" -o "$TMP/six" --fn six_arg --args 1,2,3,4,5,6 >/dev/null
 zout="$(timeout 2s "$TMP/zero")"
 sout="$(timeout 2s "$TMP/six")"
 if [[ "$zout" != "42" || "$sout" != "21" ]]; then
@@ -51,7 +51,7 @@ fi
 echo "PASS zero_arg='$zout' six_arg='$sout'"
 
 set +e
-outp="$("$HOVA" build "$CORPUS/13_high_reg_pressure.hova" -o "$TMP/pressure" --fn high_pressure --args 1,2,3,4,5,6 --no-spill 2>&1)"
+outp="$("$LARAS" build "$CORPUS/13_high_reg_pressure.laras" -o "$TMP/pressure" --fn high_pressure --args 1,2,3,4,5,6 --no-spill 2>&1)"
 rcp=$?
 set -e
 echo "INFO high_pressure_no_spill rc=$rcp out='$outp'"

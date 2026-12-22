@@ -1,7 +1,7 @@
-//! HOVA v0.6 Language Abstractions pipeline (`profile=0.6`).
+//! LARAS v0.6 Language Abstractions pipeline (`profile=0.6`).
 //! Implements named unions, Option<T>, Result<T, E>, exhaustive match,
 //! and explicit-type-arg generic functions with cross-module monomorphization
-//! and deduplication. Reuses shared `hova_semantic::borrow`, separate `ET_REL`
+//! and deduplication. Reuses shared `laras_semantic::borrow`, separate `ET_REL`
 //! compilation, and static Linux x86-64 ELF validation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -10,16 +10,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use hova_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
-use hova_encode::target::resolve_target;
-use hova_frontend::ast::{BinOp, ScalarType, UnOp};
-use hova_link::validate_elf64_exec_multi;
-use hova_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
-use hova_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
-use hova_semantic::borrow::{check_borrow_cfg, BorrowCfg, BorrowCfgNode};
-use hova_semantic::types::{in_range, is_int_type, TrapReason};
-use hova_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId, StackObjSpec};
-use hova_sir::validate_sir_module;
+use laras_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
+use laras_encode::target::resolve_target;
+use laras_frontend::ast::{BinOp, ScalarType, UnOp};
+use laras_link::validate_elf64_exec_multi;
+use laras_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
+use laras_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
+use laras_semantic::borrow::{check_borrow_cfg, BorrowCfg, BorrowCfgNode};
+use laras_semantic::types::{in_range, is_int_type, TrapReason};
+use laras_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId, StackObjSpec};
+use laras_sir::validate_sir_module;
 
 use crate::codegen::{compile_module_object, emit_project_start_stub_obj, ModuleFnMeta};
 use crate::diag::SrcSpan;
@@ -49,7 +49,7 @@ pub struct V06Manifest {
 
 pub fn parse_v06_manifest(text: &str) -> Result<V06Manifest, ProjErr> {
     if text.contains('\r') {
-        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in hova.mod"));
+        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in laras.mod"));
     }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let total_lines = text.split('\n').count();
@@ -64,10 +64,10 @@ pub fn parse_v06_manifest(text: &str) -> Result<V06Manifest, ProjErr> {
             .split_once('=')
             .ok_or_else(|| ProjErr::err("MANIFEST", format!("missing '=' at line {}", idx + 1)))?;
         if !V06_REQUIRED_KEYS.contains(&k) {
-            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in laras.mod", k)));
         }
         if map.contains_key(k) {
-            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in laras.mod", k)));
         }
         map.insert(k.to_string(), v.to_string());
     }
@@ -3808,7 +3808,7 @@ fn load_v6_graph(
         let prefix = format!("{}/{}/", manifest.root, mod_id);
         let mut sources = Vec::new();
         for (rel, bytes) in snapshot {
-            if rel.starts_with(&prefix) && rel.ends_with(".hova") {
+            if rel.starts_with(&prefix) && rel.ends_with(".laras") {
                 sources.push((rel.clone(), bytes.clone()));
             }
         }
@@ -3884,7 +3884,7 @@ pub fn run_v06_project(
 
     let target = resolve_target(&manifest.target)
         .map_err(|e| ProjErr::policy(format!("target error: {:?}", e)))?;
-    let stage = env::temp_dir().join(format!("hova_v06_{}", std::process::id()));
+    let stage = env::temp_dir().join(format!("laras_v06_{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage)
         .map_err(|e| ProjErr::err("IO", format!("cannot create stage dir: {}", e)))?;
@@ -3938,7 +3938,7 @@ pub fn run_v06_project(
         .map_err(|e| ProjErr::err("IO", format!("write stub___start.o: {}", e)))?;
     ld_inputs.insert(0, stub_path);
 
-    if let Ok(ev) = env::var("HOVA_EVIDENCE_DIR") {
+    if let Ok(ev) = env::var("LARAS_EVIDENCE_DIR") {
         if !ev.is_empty() {
             write_evidence_copy(Path::new(&ev), &ld_inputs);
         }
@@ -4670,26 +4670,26 @@ pub fn main() -> u64:
     #[test]
     fn formatter_matches_dx_gold_pairs() {
         fmt_case(
-            include_str!("../tests/dx/generic/input.hova"),
-            include_str!("../tests/dx/generic/gold.hova"),
+            include_str!("../tests/dx/generic/input.laras"),
+            include_str!("../tests/dx/generic/gold.laras"),
         );
         fmt_case(
-            include_str!("../tests/dx/rewrite/input.hova"),
-            include_str!("../tests/dx/rewrite/gold.hova"),
+            include_str!("../tests/dx/rewrite/input.laras"),
+            include_str!("../tests/dx/rewrite/gold.laras"),
         );
         fmt_case(
-            include_str!("../tests/dx/value/input.hova"),
-            include_str!("../tests/dx/value/gold.hova"),
+            include_str!("../tests/dx/value/input.laras"),
+            include_str!("../tests/dx/value/gold.laras"),
         );
         fmt_case(
-            include_str!("../tests/dx/nested/input.hova"),
-            include_str!("../tests/dx/nested/gold.hova"),
+            include_str!("../tests/dx/nested/input.laras"),
+            include_str!("../tests/dx/nested/gold.laras"),
         );
     }
 
     #[test]
     fn formatter_preserves_comments_precedence_and_shifts() {
-        let rewrite = include_str!("../tests/dx/rewrite/input.hova");
+        let rewrite = include_str!("../tests/dx/rewrite/input.laras");
         let out = format_v6_mod(&parse_app(rewrite));
         assert!(out.contains("# keep this comment"));
         assert!(out.contains("// preserve"));
@@ -4791,20 +4791,20 @@ pub fn main() -> u64:
     fn formatter_keeps_comment_attachment() {
         let cases = [
             (
-                include_str!("../tests/dx08/variant/input.hova"),
-                include_str!("../tests/dx08/variant/gold.hova"),
+                include_str!("../tests/dx08/variant/input.laras"),
+                include_str!("../tests/dx08/variant/gold.laras"),
             ),
             (
-                include_str!("../tests/dx08/branch/input.hova"),
-                include_str!("../tests/dx08/branch/gold.hova"),
+                include_str!("../tests/dx08/branch/input.laras"),
+                include_str!("../tests/dx08/branch/gold.laras"),
             ),
             (
-                include_str!("../tests/dx08/nested/input.hova"),
-                include_str!("../tests/dx08/nested/gold.hova"),
+                include_str!("../tests/dx08/nested/input.laras"),
+                include_str!("../tests/dx08/nested/gold.laras"),
             ),
             (
-                include_str!("../tests/dx08/plain/input.hova"),
-                include_str!("../tests/dx08/plain/gold.hova"),
+                include_str!("../tests/dx08/plain/input.laras"),
+                include_str!("../tests/dx08/plain/gold.laras"),
             ),
         ];
         for (input, gold) in cases {

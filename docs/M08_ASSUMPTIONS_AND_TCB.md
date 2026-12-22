@@ -20,7 +20,7 @@
 ## 3. Trusted Computing Base (TCB)
 1. Lean `4.37.1` type checker / kernel and host OS execution environment.
 2. Rust `1.100.1` compiler (`rustc`) compiling the zero-dependency `compiler/` workspace.
-3. GNU `ld` `2.44` linking behavior (mitigated by post-link validation of `PT_LOAD`, W^X, `e_entry`, and exact `.text` bytes in `hova-link`).
+3. GNU `ld` `2.44` linking behavior (mitigated by post-link validation of `PT_LOAD`, W^X, `e_entry`, and exact `.text` bytes in `laras-link`).
 4. Linux kernel ELF loader semantics and hardware x86-64 ISA conformance to the modeled subset (`add`, `jc`/`jb`, `mov`, `ret`, `ud2`, `int3`).
 5. Physical resources: sufficient stack/RAM, no hardware fault/cosmic-ray bit flips, no concurrent binary modification after SHA-256 verification.
 

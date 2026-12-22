@@ -1,8 +1,8 @@
-//! R06 Verification Condition Generator (VCGen) over typed HOVA IR (`no_std` + `alloc`).
+//! R06 Verification Condition Generator (VCGen) over typed LARAS IR (`no_std` + `alloc`).
 //! Zero external dependencies (SES LSS-09), zero `unsafe`.
 //!
 //! G06/G07 soundness properties:
-//! - Joint precondition satisfiability over the exact HOVA scalar type domain
+//! - Joint precondition satisfiability over the exact LARAS scalar type domain
 //!   with concrete witness verification (never assumes non-literal predicates
 //!   are non-vacuous).
 //! - Path-sensitive symbolic execution over `If`/`elif`/`else`, assignments,
@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_frontend::{AssignOp, BinOp, ScalarType, UnOp};
+use laras_frontend::{AssignOp, BinOp, ScalarType, UnOp};
 
 use crate::check::{BindingId, TypedExpr, TypedFn, TypedModule, TypedStmt};
 
@@ -1265,7 +1265,7 @@ pub fn generate_and_check_vcs(m: &TypedModule) -> VcReport {
 mod tests {
     use super::*;
     use crate::check::check_module;
-    use hova_frontend::parse_source;
+    use laras_frontend::parse_source;
 
     fn run_vc(src: &str) -> VcReport {
         let ast = parse_source(src).expect("parse");

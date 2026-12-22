@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Independent G07 Verification Condition (VC) inventory checker.
 
-Parses `.hova` contract source independently of the Rust compiler/VCGen,
+Parses `.laras` contract source independently of the Rust compiler/VCGen,
 enumerates expected `(fn, path_sig, kind, normalized_formula)` obligations
 from the source AST/CFG structure, and verifies exact multiset equality
-against `hova vcgen` stdout.
+against `laras vcgen` stdout.
 
 Rejects:
 - omitted obligation (e.g. 1 of 5 same-kind postconditions dropped)

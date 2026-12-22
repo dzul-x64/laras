@@ -2,8 +2,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use hova_frontend::BinOp;
-use hova_semantic::types::{
+use laras_frontend::BinOp;
+use laras_semantic::types::{
     bit_width, eval_cast, eval_checked_bin, eval_shift, eval_wrapping_bin, wrap_int, TrapReason, Val,
 };
 
@@ -235,7 +235,7 @@ pub fn eval_sir_fn(m: &SirModule, fn_name: &str, args: &[Val], fuel: usize) -> S
                     ..
                 } => match env_get(&cur.env, *src) {
                     Some(Val::Int(_, n)) => match n.checked_neg() {
-                        Some(neg) if hova_semantic::in_range(*ty, neg) => {
+                        Some(neg) if laras_semantic::in_range(*ty, neg) => {
                             env_set(&mut cur.env, *dst, Val::Int(*ty, neg));
                             cur.bb = *ok_next;
                             cur.pc = 0;

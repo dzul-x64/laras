@@ -33,8 +33,8 @@ fn collect_sysroot_dir(
         if meta.is_dir() {
             collect_sysroot_dir(base, &p, out)?;
         } else if meta.is_file() {
-            if p.extension().and_then(|s| s.to_str()) != Some("hova") {
-                return Err(ProjErr::policy("PRIVILEGE: non-.hova file in sysroot"));
+            if p.extension().and_then(|s| s.to_str()) != Some("laras") {
+                return Err(ProjErr::policy("PRIVILEGE: non-.laras file in sysroot"));
             }
             let rel = p
                 .strip_prefix(base)
@@ -87,30 +87,30 @@ pub(crate) fn verify_and_collect_sysroot(
 ///
 /// An explicit `--sysroot DIR` always wins (and is verified by the caller).
 /// Otherwise the sysroot is resolved from the installed executable layout
-/// `<prefix>/bin/hova` -> `<prefix>/share/hova/sysroot/linux`. There is no
+/// `<prefix>/bin/laras` -> `<prefix>/share/laras/sysroot/linux`. There is no
 /// search of the current directory, PATH or a source checkout.
 pub(crate) fn resolve_sysroot(explicit: Option<&Path>) -> Result<PathBuf, ProjErr> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
     let exe = std::env::current_exe()
-        .map_err(|e| ProjErr::err("SYSROOT", format!("cannot locate the hova executable: {}", e)))?;
+        .map_err(|e| ProjErr::err("SYSROOT", format!("cannot locate the laras executable: {}", e)))?;
     let exe = fs::canonicalize(&exe)
         .map_err(|e| ProjErr::err("SYSROOT", format!("cannot resolve {}: {}", exe.display(), e)))?;
     let bin = exe
         .parent()
-        .ok_or_else(|| ProjErr::err("SYSROOT", "hova executable has no parent directory"))?;
+        .ok_or_else(|| ProjErr::err("SYSROOT", "laras executable has no parent directory"))?;
     let prefix = bin
         .parent()
-        .ok_or_else(|| ProjErr::err("SYSROOT", "hova executable has no installation prefix"))?;
-    let candidate = prefix.join("share/hova/sysroot/linux");
+        .ok_or_else(|| ProjErr::err("SYSROOT", "laras executable has no installation prefix"))?;
+    let candidate = prefix.join("share/laras/sysroot/linux");
     if candidate.is_dir() {
         return Ok(candidate);
     }
     Err(ProjErr::err(
         "SYSROOT",
         format!(
-            "Linux sysroot not found at '{}': pass --sysroot DIR, or install the sysroot at '<prefix>/share/hova/sysroot/linux' next to '<prefix>/bin/hova'",
+            "Linux sysroot not found at '{}': pass --sysroot DIR, or install the sysroot at '<prefix>/share/laras/sysroot/linux' next to '<prefix>/bin/laras'",
             candidate.display()
         ),
     ))
@@ -128,7 +128,7 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "hova_sysroot_test_{}_{}_{}",
+            "laras_sysroot_test_{}_{}_{}",
             std::process::id(),
             tag,
             std::time::SystemTime::now()
@@ -172,18 +172,18 @@ mod tests {
             let dir = scratch(case);
             let sys = dir.join("linux");
             copy_tree(&repo_sysroot(), &sys);
-            let first = sys.join("linux.hova");
+            let first = sys.join("linux.laras");
             match case {
                 "changed" => {
                     let mut b = fs::read(&first).unwrap();
                     b.push(b'\n');
                     fs::write(&first, b).unwrap();
                 }
-                "extra" => fs::write(sys.join("additional.hova"), b"# extra\n").unwrap(),
+                "extra" => fs::write(sys.join("additional.laras"), b"# extra\n").unwrap(),
                 "missing" => fs::remove_file(&first).unwrap(),
                 "foreign" => fs::write(sys.join("note.txt"), b"note\n").unwrap(),
                 "symlink" => {
-                    std::os::unix::fs::symlink("linux.hova", sys.join("alias.hova")).unwrap()
+                    std::os::unix::fs::symlink("linux.laras", sys.join("alias.laras")).unwrap()
                 }
                 _ => unreachable!(),
             }
@@ -206,7 +206,7 @@ mod tests {
         }
         // A project lock can never establish sysroot trust; it is checked after
         // the compiler-trusted sysroot set and against the compiler and ld.
-        fs::write(dir.join("hova.lock"), "compiler=deadbeef\nld=deadbeef\n").unwrap();
+        fs::write(dir.join("laras.lock"), "compiler=deadbeef\nld=deadbeef\n").unwrap();
         let err = verify_lock(&dir, &snapshot).unwrap_err();
         assert_eq!(err.rc, 1);
         assert!(err.msg.contains("LOCK"), "got: {}", err.msg);

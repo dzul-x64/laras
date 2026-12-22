@@ -4,18 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
-HOVA="$ROOT/compiler/target/release/hova"
-SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+LARAS="$ROOT/compiler/target/release/laras"
+SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "== [1/3] Lean Ext matrix proofs & hova check-policies =="
+echo "== [1/3] Lean Ext matrix proofs & laras check-policies =="
 (cd "$ROOT/formal" && lake build Ext >/dev/null)
-"$HOVA" check-policies >/dev/null
+"$LARAS" check-policies >/dev/null
 echo "PASS ext_proofs_and_policies"
 
 echo "== [2/3] Valid baseline64 control on denial harness =="
-"$HOVA" build "$SRC" -o "$TMP/ctrl_ok" --fn checked_add_u8 --args 120,5 --target baseline64 >/dev/null
+"$LARAS" build "$SRC" -o "$TMP/ctrl_ok" --fn checked_add_u8 --args 120,5 --target baseline64 >/dev/null
 out="$(timeout 2s "$TMP/ctrl_ok")"
 if [[ "$out" != "125" ]]; then
   echo "FAIL baseline64 control expected 125 got '$out'"
@@ -30,7 +30,7 @@ deny_case() {
   local out_file="$TMP/deny_${label}"
   rm -f "$out_file"
   set +e
-  "$HOVA" build "$SRC" -o "$out_file" --fn checked_add_u8 --args 120,5 "$@" >/dev/null 2>&1
+  "$LARAS" build "$SRC" -o "$out_file" --fn checked_add_u8 --args 120,5 "$@" >/dev/null 2>&1
   local rc=$?
   set -e
   if [[ "$rc" -eq 0 ]]; then

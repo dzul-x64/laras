@@ -12,9 +12,9 @@ if grep -rnE '\b(sorry|admit|axiom|partial|unsafe|native_decide)\b' "$ROOT/forma
 fi
 echo "lean_hygiene=OK"
 
-echo "== [2/2] Rust hova-memory tests and zero-dependency check"
-(cd "$ROOT/compiler" && cargo test -p hova-memory --quiet)
-EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree -p hova-memory --prefix none --edges normal | grep -vE '^$|^hova-memory\b' || true)"
+echo "== [2/2] Rust laras-memory tests and zero-dependency check"
+(cd "$ROOT/compiler" && cargo test -p laras-memory --quiet)
+EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree -p laras-memory --prefix none --edges normal | grep -vE '^$|^laras-memory\b' || true)"
 if [[ -n "$EXT_DEPS" ]]; then
   echo "ERROR: unexpected external deps: $EXT_DEPS"; exit 1
 fi

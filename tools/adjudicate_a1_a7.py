@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed A7 decision adjudicator for HOVA R01 (repairs F03, A7.1, A7.2).
+"""Fail-closed A7 decision adjudicator for LARAS R01 (repairs F03, A7.1, A7.2).
 
 Enforces:
 - Strict JSON parsing (rejects duplicate keys, non-finite numbers, bool-as-int,
@@ -279,7 +279,7 @@ def adjudicate(
         else:
             pol_schema = locked_policy.get("schema")
             pol_purpose = locked_policy.get("purpose")
-            if pol_schema == "hova.policy.test.1" or pol_purpose != "production":
+            if pol_schema == "laras.policy.test.1" or pol_purpose != "production":
                 errors.append(
                     f"POLICY: TEST_POLICY_ON_PRODUCTION_ROUTE: schema={pol_schema!r} purpose={pol_purpose!r}"
                 )
@@ -557,7 +557,7 @@ def adjudicate(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="HOVA A7 fail-closed decision adjudicator (E0/F03 hardened)")
+    ap = argparse.ArgumentParser(description="LARAS A7 fail-closed decision adjudicator (E0/F03 hardened)")
     ap.add_argument("input_json", help="Path to decision input JSON")
     ap.add_argument("--out", help="Optional path to write JSON verdict")
     ap.add_argument("--policy", type=Path, help="Locked external policy JSON (required in STANDARD mode)")

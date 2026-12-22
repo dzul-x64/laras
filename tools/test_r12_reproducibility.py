@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/release/hova"
-NATIVE_DIR = ROOT / "compiler/hova_native"
+LARAS = ROOT / "compiler/target/release/laras"
+NATIVE_DIR = ROOT / "compiler/laras_native"
 
 MAX_BUILD_MS = 5000.0
 MAX_ELF_BYTES = 65536
@@ -34,10 +34,10 @@ def main() -> int:
             failed += 1
 
     targets = [
-        ("arith_eval.hova", "10,4,2"),
-        ("token_classify.hova", "65"),
-        ("elf_magic_check.hova", "127,69,76,70"),
-        ("hova_lexer.hova", "65"),
+        ("arith_eval.laras", "10,4,2"),
+        ("token_classify.laras", "65"),
+        ("elf_magic_check.laras", "127,69,76,70"),
+        ("laras_lexer.laras", "65"),
     ]
 
     with tempfile.TemporaryDirectory() as td:
@@ -53,12 +53,12 @@ def main() -> int:
             o2 = d2 / f"{fname}.elf"
 
             t0 = time.monotonic()
-            r1 = subprocess.run([str(HOVA), "build", str(src), "-o", str(o1), "--args", args],
+            r1 = subprocess.run([str(LARAS), "build", str(src), "-o", str(o1), "--args", args],
                                 capture_output=True, text=True)
             dt1_ms = (time.monotonic() - t0) * 1000.0
 
             t1 = time.monotonic()
-            r2 = subprocess.run([str(HOVA), "build", str(src), "-o", str(o2), "--args", args],
+            r2 = subprocess.run([str(LARAS), "build", str(src), "-o", str(o2), "--args", args],
                                 capture_output=True, text=True)
             dt2_ms = (time.monotonic() - t1) * 1000.0
 
@@ -75,19 +75,19 @@ def main() -> int:
                 rec(f"repro_{fname}", False, f"rc1={r1.returncode} rc2={r2.returncode}")
 
         # Corruption & recovery control
-        orig_bytes = (NATIVE_DIR / "arith_eval.hova").read_bytes()
-        corrupt_src = d / "corrupt.hova"
+        orig_bytes = (NATIVE_DIR / "arith_eval.laras").read_bytes()
+        corrupt_src = d / "corrupt.laras"
         corrupt_out = d / "corrupt.elf"
         corrupt_src.write_bytes(orig_bytes + b"\nINVALID SYNTAX @@@\n")
-        r_bad = subprocess.run([str(HOVA), "build", str(corrupt_src), "-o", str(corrupt_out), "--args", "10,4,2"],
+        r_bad = subprocess.run([str(LARAS), "build", str(corrupt_src), "-o", str(corrupt_out), "--args", "10,4,2"],
                                capture_output=True, text=True)
         rec("corrupt_source_fails_closed", r_bad.returncode != 0 and not corrupt_out.exists(),
             f"rc={r_bad.returncode} artifact={corrupt_out.exists()}")
 
         corrupt_src.write_bytes(orig_bytes)
-        r_rec = subprocess.run([str(HOVA), "build", str(corrupt_src), "-o", str(corrupt_out), "--args", "10,4,2"],
+        r_rec = subprocess.run([str(LARAS), "build", str(corrupt_src), "-o", str(corrupt_out), "--args", "10,4,2"],
                                capture_output=True, text=True)
-        ref_sha = sha256_file(d1 / "arith_eval.hova.elf")
+        ref_sha = sha256_file(d1 / "arith_eval.laras.elf")
         rec_sha = sha256_file(corrupt_out) if corrupt_out.is_file() else "NONE"
         rec("restored_source_matches_original_sha",
             r_rec.returncode == 0 and rec_sha == ref_sha,

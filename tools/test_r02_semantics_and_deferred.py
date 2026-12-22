@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R02 verification: M13 hova-ext tests + deferred feature/target denials + positive control."""
+"""R02 verification: M13 laras-ext tests + deferred feature/target denials + positive control."""
 from __future__ import annotations
 
 import hashlib
@@ -9,8 +9,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/debug/hova"
-FIXTURE = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+LARAS = ROOT / "compiler/target/debug/laras"
+FIXTURE = ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
 LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r02_deferred_and_m13.log"
 
 DEFERRED = ["avx512", "aarch64Target", "riscv64Target", "relaxedWeakMemory"]
@@ -39,11 +39,11 @@ def main() -> int:
 
     # 1. Preserve historical M13 extension predicates
     r_ext = subprocess.run(
-        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "hova-ext"],
+        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "laras-ext"],
         capture_output=True,
         text=True,
     )
-    rec("M13_hova_ext_tests", r_ext.returncode == 0, f"rc={r_ext.returncode}")
+    rec("M13_laras_ext_tests", r_ext.returncode == 0, f"rc={r_ext.returncode}")
 
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -51,7 +51,7 @@ def main() -> int:
 
         # 2. Positive control: valid baseline64 build
         r_pos = subprocess.run(
-            [str(HOVA), "build", str(FIXTURE), "-o", str(valid_out), "--target", "baseline64", "--args", "10,20"],
+            [str(LARAS), "build", str(FIXTURE), "-o", str(valid_out), "--target", "baseline64", "--args", "10,20"],
             capture_output=True,
             text=True,
             cwd=str(ROOT),
@@ -64,7 +64,7 @@ def main() -> int:
         for ident in DEFERRED + ["unknownFutureExt"]:
             fresh_out = d / f"denied_{ident}.elf"
             r = subprocess.run(
-                [str(HOVA), "build", str(FIXTURE), "-o", str(fresh_out), "--feature", ident],
+                [str(LARAS), "build", str(FIXTURE), "-o", str(fresh_out), "--feature", ident],
                 capture_output=True,
                 text=True,
                 cwd=str(ROOT),
@@ -78,7 +78,7 @@ def main() -> int:
 
             # Pre-existing valid artifact must remain untouched
             r2 = subprocess.run(
-                [str(HOVA), "build", str(FIXTURE), "-o", str(valid_out), "--feature", ident],
+                [str(LARAS), "build", str(FIXTURE), "-o", str(valid_out), "--feature", ident],
                 capture_output=True,
                 text=True,
                 cwd=str(ROOT),
@@ -94,7 +94,7 @@ def main() -> int:
         for tid in TARGET_IDS:
             fresh_out = d / f"denied_target_{tid}.elf"
             r = subprocess.run(
-                [str(HOVA), "build", str(FIXTURE), "-o", str(fresh_out), "--target", tid],
+                [str(LARAS), "build", str(FIXTURE), "-o", str(fresh_out), "--target", tid],
                 capture_output=True,
                 text=True,
                 cwd=str(ROOT),
@@ -118,11 +118,11 @@ def main() -> int:
     # 6. Arity 7 must reject with UnsupportedExtraParam and preserve existing output
     with tempfile.TemporaryDirectory() as td7:
         d7 = Path(td7)
-        p7 = d7 / "a7.hova"
+        p7 = d7 / "a7.laras"
         o7 = d7 / "a7.elf"
         p7.write_text("pub fn f(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64) -> u64:\n    return p0 + p6\n", encoding="utf-8")
         o7.write_bytes(b"KEEP_EXISTING")
-        r7 = subprocess.run([str(HOVA), "build", str(p7), "-o", str(o7), "--target", "baseline64", "--args", "1,2,3,4,5,6,7"], capture_output=True, text=True, cwd=str(ROOT))
+        r7 = subprocess.run([str(LARAS), "build", str(p7), "-o", str(o7), "--target", "baseline64", "--args", "1,2,3,4,5,6,7"], capture_output=True, text=True, cwd=str(ROOT))
         msg7 = (r7.stdout + r7.stderr).strip()
         rec("F04_cli_arity_7_rejected_preserves_existing", r7.returncode != 0 and "UnsupportedExtraParam" in msg7 and o7.read_bytes() == b"KEEP_EXISTING", f"rc={r7.returncode}")
 

@@ -5,15 +5,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
 
-RUN_DIR="${HOVA_RUN_DIR:-$(mktemp -d)}"
+RUN_DIR="${LARAS_RUN_DIR:-$(mktemp -d)}"
 mkdir -p "$RUN_DIR"
 LOG="$RUN_DIR/replay_a1_a7.log"
 
 {
-  echo "=== HOVA A1-A7 CORRECTIVE REPLAY (REAUDIT 70de17e) ==="
+  echo "=== LARAS A1-A7 CORRECTIVE REPLAY (REAUDIT 70de17e) ==="
   echo "ROOT=$ROOT"
   echo "RUN_DIR=$RUN_DIR"
-  echo "RUN_ID=${HOVA_RUN_ID:-local-$(date -u +%Y%m%dT%H%M%SZ)}"
+  echo "RUN_ID=${LARAS_RUN_ID:-local-$(date -u +%Y%m%dT%H%M%SZ)}"
   echo "DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
   echo "--- [A4] Strict corpus & holdout inventory gate + 11 self-tests + 13 evaluator challenges ---"
@@ -46,8 +46,8 @@ LOG="$RUN_DIR/replay_a1_a7.log"
 } 2>&1 | tee "$LOG"
 
 # Atomically publish log only on full success (no partial green artifact)
-if [[ -n "${HOVA_EVIDENCE_OUT:-}" ]]; then
-  mkdir -p "$(dirname "$HOVA_EVIDENCE_OUT")"
-  cp "$LOG" "${HOVA_EVIDENCE_OUT}.tmp"
-  mv "${HOVA_EVIDENCE_OUT}.tmp" "$HOVA_EVIDENCE_OUT"
+if [[ -n "${LARAS_EVIDENCE_OUT:-}" ]]; then
+  mkdir -p "$(dirname "$LARAS_EVIDENCE_OUT")"
+  cp "$LOG" "${LARAS_EVIDENCE_OUT}.tmp"
+  mv "${LARAS_EVIDENCE_OUT}.tmp" "$LARAS_EVIDENCE_OUT"
 fi

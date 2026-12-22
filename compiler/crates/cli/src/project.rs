@@ -1,8 +1,8 @@
-//! HOVA v0.4 multi-module project driver (`check-project` / `build-project`).
+//! LARAS v0.4 multi-module project driver (`check-project` / `build-project`).
 //!
 //! Enforces the frozen I0–I5 contract:
-//! - Strict `hova.mod` manifest validation (policy rc 3, schema/entry/root rc 1)
-//! - In-memory immutable snapshot + `hova.lock` SHA-256 verification
+//! - Strict `laras.mod` manifest validation (policy rc 3, schema/entry/root rc 1)
+//! - In-memory immutable snapshot + `laras.lock` SHA-256 verification
 //! - Directory-as-module graph, non-transitive per-file imports, cycle detection
 //! - Cross-module visibility, static initializer evaluation, ABI & borrow checks
 //! - Separate compilation (`ET_REL` per reachable module with real relocations)
@@ -16,20 +16,20 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use hova_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
-use hova_encode::target::resolve_target;
-use hova_ext::{require_authorized, ExtRow};
-use hova_frontend::ast::{
+use laras_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
+use laras_encode::target::resolve_target;
+use laras_ext::{require_authorized, ExtRow};
+use laras_frontend::ast::{
     AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, ScalarType, Stmt, StaticDecl,
     StructDecl, Type, UnOp,
 };
-use hova_frontend::parse_source;
-use hova_link::validate_elf64_exec_multi;
-use hova_mir::lower_sir_module_to_mir;
-use hova_mir::{validate_mir_module, BASELINE64};
-use hova_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
-use hova_sir::ir::{SirBlock, SirFn, SirInstr, SirModule, SirTerm, StackObjSpec};
-use hova_sir::validate_sir_module;
+use laras_frontend::parse_source;
+use laras_link::validate_elf64_exec_multi;
+use laras_mir::lower_sir_module_to_mir;
+use laras_mir::{validate_mir_module, BASELINE64};
+use laras_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
+use laras_sir::ir::{SirBlock, SirFn, SirInstr, SirModule, SirTerm, StackObjSpec};
+use laras_sir::validate_sir_module;
 
 use crate::codegen::{
     compile_module_object, emit_project_start_stub_obj, ModuleFnMeta, StaticDataSpec,
@@ -237,7 +237,7 @@ pub(crate) fn validate_rel_path(raw: &str, label: &str) -> Result<String, ProjEr
 
 fn parse_manifest(text: &str) -> Result<Manifest, ProjErr> {
     if text.contains('\r') {
-        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in hova.mod"));
+        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in laras.mod"));
     }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for (idx, line) in text.split('\n').enumerate() {
@@ -251,10 +251,10 @@ fn parse_manifest(text: &str) -> Result<Manifest, ProjErr> {
             .split_once('=')
             .ok_or_else(|| ProjErr::err("MANIFEST", format!("missing '=' at line {}", idx + 1)))?;
         if !REQUIRED_KEYS.contains(&k) {
-            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in laras.mod", k)));
         }
         if map.contains_key(k) {
-            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in laras.mod", k)));
         }
         map.insert(k.to_string(), v.to_string());
     }
@@ -402,7 +402,7 @@ pub(crate) fn collect_snapshot(
         if meta.is_dir() {
             collect_snapshot(base, &p, out)?;
         } else if meta.is_file() {
-            if rel_str == "hova.lock" {
+            if rel_str == "laras.lock" {
                 continue;
             }
             let bytes = fs::read(&p)
@@ -437,25 +437,25 @@ pub(crate) fn verify_lock(
     manifest_dir: &Path,
     snapshot: &BTreeMap<String, Vec<u8>>,
 ) -> Result<PathBuf, ProjErr> {
-    let lock_path = manifest_dir.join("hova.lock");
+    let lock_path = manifest_dir.join("laras.lock");
     let lock_meta = fs::symlink_metadata(&lock_path)
-        .map_err(|_| ProjErr::err("LOCK", "missing hova.lock"))?;
+        .map_err(|_| ProjErr::err("LOCK", "missing laras.lock"))?;
     if lock_meta.file_type().is_symlink() || !lock_meta.is_file() {
-        return Err(ProjErr::err("LOCK", "hova.lock must be a regular file"));
+        return Err(ProjErr::err("LOCK", "laras.lock must be a regular file"));
     }
     let lock_bytes = fs::read(&lock_path)
-        .map_err(|e| ProjErr::err("LOCK", format!("cannot read hova.lock: {}", e)))?;
+        .map_err(|e| ProjErr::err("LOCK", format!("cannot read laras.lock: {}", e)))?;
     let lock_text = String::from_utf8(lock_bytes)
-        .map_err(|_| ProjErr::err("LOCK", "hova.lock is not valid UTF-8"))?;
+        .map_err(|_| ProjErr::err("LOCK", "laras.lock is not valid UTF-8"))?;
     if !lock_text.ends_with('\n') || lock_text.contains('\r') {
-        return Err(ProjErr::err("LOCK", "hova.lock must use LF endings with trailing LF"));
+        return Err(ProjErr::err("LOCK", "laras.lock must use LF endings with trailing LF"));
     }
 
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
     for line in lock_text[..lock_text.len() - 1].split('\n') {
         let (k, v) = line
             .split_once('=')
-            .ok_or_else(|| ProjErr::err("LOCK", "malformed line in hova.lock"))?;
+            .ok_or_else(|| ProjErr::err("LOCK", "malformed line in laras.lock"))?;
         if expected.insert(k.to_string(), v.to_string()).is_some() {
             return Err(ProjErr::err("LOCK", format!("duplicate lock key '{}'", k)));
         }
@@ -469,7 +469,7 @@ pub(crate) fn verify_lock(
         return Err(ProjErr::err(
             "LOCK",
             format!(
-                "hova.lock file set mismatch (unlocked: {:?}, stale: {:?}); review the change, then run 'hova lock hova.mod'",
+                "laras.lock file set mismatch (unlocked: {:?}, stale: {:?}); review the change, then run 'laras lock laras.mod'",
                 unlocked, stale
             ),
         ));
@@ -481,7 +481,7 @@ pub(crate) fn verify_lock(
                 return Err(ProjErr::err(
                     "LOCK",
                     format!(
-                        "hash mismatch for '{}'; review the change, then run 'hova lock hova.mod'",
+                        "hash mismatch for '{}'; review the change, then run 'laras lock laras.mod'",
                         k
                     ),
                 ));
@@ -514,7 +514,7 @@ struct ModUnit {
     consts: BTreeMap<String, (ConstDecl, usize)>,   // name -> (decl, file_idx)
     fns: BTreeMap<String, (FnDecl, usize)>,         // name -> (decl, file_idx)
     statics: BTreeMap<String, (StaticDecl, usize)>, // name -> (decl, file_idx)
-    externs: BTreeMap<String, (hova_frontend::ast::ExternFnDecl, usize)>,
+    externs: BTreeMap<String, (laras_frontend::ast::ExternFnDecl, usize)>,
 }
 
 fn discover_module_files(
@@ -525,7 +525,7 @@ fn discover_module_files(
     let mut out = Vec::new();
     for (k, v) in snapshot {
         if let Some(rest) = k.strip_prefix(&prefix) {
-            if !rest.contains('/') && rest.ends_with(".hova") {
+            if !rest.contains('/') && rest.ends_with(".laras") {
                 out.push((k.clone(), v.clone()));
             }
         }
@@ -564,7 +564,7 @@ fn load_module(
     let mut consts: BTreeMap<String, (ConstDecl, usize)> = BTreeMap::new();
     let mut fns: BTreeMap<String, (FnDecl, usize)> = BTreeMap::new();
     let mut statics: BTreeMap<String, (StaticDecl, usize)> = BTreeMap::new();
-    let mut externs: BTreeMap<String, (hova_frontend::ast::ExternFnDecl, usize)> = BTreeMap::new();
+    let mut externs: BTreeMap<String, (laras_frontend::ast::ExternFnDecl, usize)> = BTreeMap::new();
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
 
     for (fidx, (rel_path, bytes)) in files_raw.into_iter().enumerate() {
@@ -750,11 +750,11 @@ fn canonical_mod_id(manifest: &Manifest, mod_id: &str) -> CanonicalModId {
 }
 
 pub(crate) fn mangle_fn(cid: &CanonicalModId, fn_name: &str) -> String {
-    format!("__hova_fn__{}__{}", cid.encode(), encode_len_hex(fn_name))
+    format!("__laras_fn__{}__{}", cid.encode(), encode_len_hex(fn_name))
 }
 
 fn mangle_static(cid: &CanonicalModId, name: &str) -> String {
-    format!("__hova_st__{}__{}", cid.encode(), encode_len_hex(name))
+    format!("__laras_st__{}__{}", cid.encode(), encode_len_hex(name))
 }
 
 // ---------------------------------------------------------------------------
@@ -931,10 +931,10 @@ fn resolve_type(
 // Static Initializer Evaluator (pure checked scalar subset, no calls)
 // ---------------------------------------------------------------------------
 
-use hova_semantic::borrow::{
+use laras_semantic::borrow::{
     check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, EscapeRef, Loan, LoanCopy,
 };
-use hova_semantic::types::{
+use laras_semantic::types::{
     can_widen, common_type, eval_cast, eval_checked_bin, eval_shift, in_range, is_int_type,
     TrapReason, Val,
 };
@@ -2125,7 +2125,7 @@ fn check_call_args(
         }
     }
     // Escape and simultaneous call-argument loan conflicts are checked by the
-    // shared borrow authority (`hova_semantic::borrow::check_borrow_cfg`).
+    // shared borrow authority (`laras_semantic::borrow::check_borrow_cfg`).
     Ok(())
 }
 
@@ -3275,7 +3275,7 @@ impl<'a> ModLower<'a> {
                 });
                 self.switch_bb(trap_bb);
                 self.seal(SirTerm::Trap {
-                    reason: hova_semantic::TrapReason::Overflow,
+                    reason: laras_semantic::TrapReason::Overflow,
                     orig: 0,
                 });
                 self.switch_bb(ok_bb);
@@ -3347,7 +3347,7 @@ impl<'a> ModLower<'a> {
                     });
                     self.switch_bb(trap_bb);
                     self.seal(SirTerm::Trap {
-                        reason: hova_semantic::TrapReason::Overflow,
+                        reason: laras_semantic::TrapReason::Overflow,
                         orig: 0,
                     });
                     self.switch_bb(ok_bb);
@@ -3741,7 +3741,7 @@ fn apply_assign_op(
         });
         ctx.switch_bb(trap_bb);
         ctx.seal(SirTerm::Trap {
-            reason: hova_semantic::TrapReason::Overflow,
+            reason: laras_semantic::TrapReason::Overflow,
             orig: 0,
         });
         ctx.switch_bb(ok_bb);
@@ -3879,7 +3879,7 @@ pub(crate) fn atomic_publish(out_path: &Path, bytes: &[u8], executable: bool) ->
     fs::create_dir_all(parent)
         .map_err(|e| ProjErr::err("IO", format!("cannot create output dir: {}", e)))?;
     let tmp_name = format!(
-        ".hova_tmp_{}_{}",
+        ".laras_tmp_{}_{}",
         std::process::id(),
         out_path
             .file_name()
@@ -3943,7 +3943,7 @@ fn parse_project_args(
             return Err(ProjErr::err("CLI", format!("unexpected argument '{}'", args[i])));
         }
     }
-    let m = manifest.ok_or_else(|| ProjErr::err("CLI", "missing path to hova.mod"))?;
+    let m = manifest.ok_or_else(|| ProjErr::err("CLI", "missing path to laras.mod"))?;
     if require_out && out.is_none() {
         return Err(ProjErr::err("CLI", "missing -o OUTPUT"));
     }
@@ -3960,7 +3960,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     let manifest_bytes = fs::read(&manifest_abs)
         .map_err(|e| ProjErr::err("MANIFEST", format!("cannot read manifest: {}", e)))?;
     let manifest_text = String::from_utf8(manifest_bytes)
-        .map_err(|_| ProjErr::err("MANIFEST", "hova.mod is not valid UTF-8"))?;
+        .map_err(|_| ProjErr::err("MANIFEST", "laras.mod is not valid UTF-8"))?;
 
     // Dispatch profile=0.5 projects to the v0.5 pipeline; keep v0.4 untouched.
     let is_v05 = manifest_text
@@ -3998,7 +3998,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     // 1. Validate manifest (policy rc 3, schema/entry/root rc 1).
     let manifest = parse_manifest(&manifest_text)?;
 
-    // 2. Snapshot project directory & verify hova.lock (all subsequent reads use snapshot).
+    // 2. Snapshot project directory & verify laras.lock (all subsequent reads use snapshot).
     let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_snapshot(manifest_dir, manifest_dir, &mut snapshot)?;
     let ld_path = verify_lock(manifest_dir, &snapshot)?;
@@ -4030,7 +4030,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     // 5. Separate compilation: one validated ET_REL object per reachable module.
     let target = resolve_target(&manifest.target)
         .map_err(|e| ProjErr::policy(format!("target error: {:?}", e)))?;
-    let stage = env::temp_dir().join(format!("hova_proj_{}", std::process::id()));
+    let stage = env::temp_dir().join(format!("laras_proj_{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage)
         .map_err(|e| ProjErr::err("IO", format!("cannot create stage dir: {}", e)))?;
@@ -4139,7 +4139,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         };
         validate_elf64_rel_full(&lib_bytes)
             .map_err(|e| ProjErr::err("ELF_REL", format!("{:?}", e)))?;
-        if let Ok(ev) = env::var("HOVA_EVIDENCE_DIR") {
+        if let Ok(ev) = env::var("LARAS_EVIDENCE_DIR") {
             if !ev.is_empty() {
                 write_evidence_copy(Path::new(&ev), &ld_inputs);
             }
@@ -4181,7 +4181,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         ld_inputs.push(nat_path);
     }
 
-    if let Ok(ev) = env::var("HOVA_EVIDENCE_DIR") {
+    if let Ok(ev) = env::var("LARAS_EVIDENCE_DIR") {
         if !ev.is_empty() {
             write_evidence_copy(Path::new(&ev), &ld_inputs);
         }

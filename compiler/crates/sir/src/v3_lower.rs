@@ -1,10 +1,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use hova_frontend::{AssignOp, BinOp, ScalarType, UnOp};
-use hova_semantic::check::BindingId;
-use hova_semantic::types::{array_stride, compute_layout, ResolvedType, StructLayout, TrapReason};
-use hova_semantic::v3::{V3Expr, V3Fn, V3Stmt};
+use laras_frontend::{AssignOp, BinOp, ScalarType, UnOp};
+use laras_semantic::check::BindingId;
+use laras_semantic::types::{array_stride, compute_layout, ResolvedType, StructLayout, TrapReason};
+use laras_semantic::v3::{V3Expr, V3Fn, V3Stmt};
 
 use crate::ir::{BlockId, OriginId, SirBlock, SirFn, SirInstr, SirTerm, SlotId, StackObjSpec};
 

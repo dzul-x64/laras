@@ -62,7 +62,7 @@ def make_valid_payload() -> tuple[dict, dict]:
         "required_cases": exp_keys,
     }
     policy = {
-        "schema": "hova.policy.test.1",
+        "schema": "laras.policy.test.1",
         "candidate_sha256": cand,
         "roots": ["ROOT_A", "ROOT_B"],
         "required_theorem_dependencies": ["thm_a1"],
@@ -124,10 +124,10 @@ def main() -> int:
         # 3b. G04: production policy without operator decision MUST remain HOLD / BLOCKED,
         # while local_analysis_status distinguishes valid unsigned local analysis.
         prod_policy = copy.deepcopy(base_policy)
-        prod_policy["schema"] = "hova.policy.prod.1"
+        prod_policy["schema"] = "laras.policy.prod.1"
         prod_policy["purpose"] = "production"
-        prod_policy["trusted_issuers"] = ["hova-operator-ci"]
-        prod_policy["audience"] = "hova-prod-adjudicator"
+        prod_policy["trusted_issuers"] = ["laras-operator-ci"]
+        prod_policy["audience"] = "laras-prod-adjudicator"
         prod_pol_path = tmp / "prod_policy.json"
         prod_pol_bytes = json.dumps(prod_policy, indent=2).encode("utf-8")
         prod_pol_path.write_bytes(prod_pol_bytes)
@@ -264,8 +264,8 @@ def main() -> int:
 
         def sign_decision(**overrides):
             dec = {
-                "issuer": "hova-operator-ci",
-                "audience": "hova-prod-adjudicator",
+                "issuer": "laras-operator-ci",
+                "audience": "laras-prod-adjudicator",
                 "run_id": "op-run-001",
                 "nonce": "nonce-001",
                 "purpose": "production",
@@ -288,7 +288,7 @@ def main() -> int:
                 "--policy-sha256", prod_pol_sha,
                 "--operator-decision", str(dec_ok),
                 "--operator-hmac-key-file", str(key_path),
-                "--expected-audience", "hova-prod-adjudicator",
+                "--expected-audience", "laras-prod-adjudicator",
             ],
         )
         check(
@@ -307,7 +307,7 @@ def main() -> int:
                 "--policy-sha256", prod_pol_sha,
                 "--operator-decision", str(dec_bad_iss),
                 "--operator-hmac-key-file", str(key_path),
-                "--expected-audience", "hova-prod-adjudicator",
+                "--expected-audience", "laras-prod-adjudicator",
             ],
         )
         check("e0_reject_bad_issuer", rc == 1 and out["verdict"] == "HOLD" and any("UNTRUSTED_DECISION" in e for e in out["errors"]), str(out))
@@ -321,7 +321,7 @@ def main() -> int:
                 "--policy-sha256", prod_pol_sha,
                 "--operator-decision", str(dec_bad_aud),
                 "--operator-hmac-key-file", str(key_path),
-                "--expected-audience", "hova-prod-adjudicator",
+                "--expected-audience", "laras-prod-adjudicator",
             ],
         )
         check("e0_reject_wrong_audience", rc == 1 and out["verdict"] == "HOLD" and any("AUDIENCE" in e for e in out["errors"]), str(out))
@@ -337,7 +337,7 @@ def main() -> int:
                 "--policy-sha256", prod_pol_sha,
                 "--operator-decision", str(dec_replay),
                 "--operator-hmac-key-file", str(key_path),
-                "--expected-audience", "hova-prod-adjudicator",
+                "--expected-audience", "laras-prod-adjudicator",
                 "--consumed-nonces-file", str(nonces_path),
             ],
         )
@@ -352,7 +352,7 @@ def main() -> int:
                 "--policy-sha256", prod_pol_sha,
                 "--operator-decision", str(dec_bad_purp),
                 "--operator-hmac-key-file", str(key_path),
-                "--expected-audience", "hova-prod-adjudicator",
+                "--expected-audience", "laras-prod-adjudicator",
             ],
         )
         check("e0_reject_wrong_purpose", rc == 1 and out["verdict"] == "HOLD" and any("POLICY" in e for e in out["errors"]), str(out))

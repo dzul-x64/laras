@@ -3,8 +3,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_frontend::{BinOp, ScalarType};
-use hova_semantic::TrapReason;
+use laras_frontend::{BinOp, ScalarType};
+use laras_semantic::TrapReason;
 
 pub type BlockId = usize;
 pub type SlotId = usize;

@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 
-use hova_frontend::{AssignOp, BinOp, ScalarType, UnOp};
-use hova_semantic::check::{BindingId, TypedExpr, TypedFn, TypedModule, TypedStmt};
-use hova_semantic::TrapReason;
+use laras_frontend::{AssignOp, BinOp, ScalarType, UnOp};
+use laras_semantic::check::{BindingId, TypedExpr, TypedFn, TypedModule, TypedStmt};
+use laras_semantic::TrapReason;
 
 use crate::ir::{BlockId, OriginId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId};
 
@@ -675,7 +675,7 @@ pub fn lower_fn(f: &TypedFn) -> SirFn {
 }
 
 pub fn lower_module(m: &TypedModule) -> SirModule {
-    let erased = hova_semantic::check::erase_contracts_and_ghost(m);
+    let erased = laras_semantic::check::erase_contracts_and_ghost(m);
     let m = &erased;
     let mut fns: Vec<SirFn> = m.fns.iter().map(lower_fn).collect();
     for vf in &m.v3_fns {

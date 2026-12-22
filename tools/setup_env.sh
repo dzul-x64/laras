@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
 
-echo "== HOVA Environment Check =="
+echo "== LARAS Environment Check =="
 echo "ROOT=$ROOT"
 echo "ELAN_HOME=${ELAN_HOME:-<unset>}"
 echo "rustc: $(rustc --version)"

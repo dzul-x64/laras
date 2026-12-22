@@ -21,9 +21,9 @@ mod tests {
     use super::*;
     use alloc::string::String;
     use alloc::vec;
-    use hova_frontend::{parse_source, ScalarType};
-    use hova_semantic::{check_module, TrapReason, Val};
-    use hova_sir::{lower_module, validate_sir_module, SirOutcome};
+    use laras_frontend::{parse_source, ScalarType};
+    use laras_semantic::{check_module, TrapReason, Val};
+    use laras_sir::{lower_module, validate_sir_module, SirOutcome};
 
     #[test]
     fn exhaustive_u8_mir_vs_source_65536_pairs() {

@@ -1,5 +1,5 @@
 use core::fmt;
-use hova_sir::ir::BlockId;
+use laras_sir::ir::BlockId;
 
 use crate::ir::{MirFn, MirModule};
 use crate::isa::IsaFeature;

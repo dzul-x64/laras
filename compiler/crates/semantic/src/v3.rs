@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hova_frontend::{
+use laras_frontend::{
     AssignOp, BinOp, Expr, FnDecl, Item, Module, ScalarType, Stmt, StructDecl, Type, UnOp,
 };
 

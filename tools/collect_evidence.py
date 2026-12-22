@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent process collector for HOVA R00-R12 evidence (repairs F01, G01, G02, G03).
+"""Independent process collector for LARAS R00-R12 evidence (repairs F01, G01, G02, G03).
 
 - Computes a deterministic 64-hex lowercase SHA-256 candidate input manifest
   over all declared source/proof/tool trees (separately from git_head 40-hex).
@@ -129,13 +129,13 @@ def compute_candidate_manifest(repo: Path) -> dict:
 
     entries.sort(key=lambda e: e["path"])
     h = hashlib.sha256()
-    h.update(b"hova.candidate_manifest.1\0")
+    h.update(b"laras.candidate_manifest.1\0")
     for e in entries:
         frame = f"{len(e['path'])}:{e['path']}|{e['size']}|{int(e['mode_exec'])}|{e['sha256']}\n".encode("utf-8")
         h.update(frame)
 
     return {
-        "schema": "hova.candidate_manifest.2",
+        "schema": "laras.candidate_manifest.2",
         "file_count": len(entries),
         "candidate_sha256": h.hexdigest(),
         "files_digest_only": False,
@@ -187,7 +187,7 @@ def get_git_info(repo: Path) -> tuple[str, bool]:
 def load_expected_plan(plan_path: Path) -> tuple[dict, str]:
     raw = plan_path.read_bytes()
     plan = json.loads(raw.decode("utf-8"))
-    if plan.get("schema") != "hova.expected_plan.1":
+    if plan.get("schema") != "laras.expected_plan.1":
         raise ValueError(f"INVALID_EXPECTED_PLAN_SCHEMA: {plan.get('schema')}")
     units = plan.get("units")
     if not isinstance(units, list) or not units:
@@ -298,7 +298,7 @@ def run_unit(
 
     exe_resolved = shutil.which(argv[0], path=env.get("PATH")) if argv else None
     event = {
-        "schema": "hova.event.3",
+        "schema": "laras.event.3",
         "unit_id": uid,
         "group": spec.get("group", "suite"),
         "anchor": spec.get("anchor", uid),
@@ -337,7 +337,7 @@ def default_units(repo: Path) -> list[dict]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Collect raw HOVA evidence events.")
+    parser = argparse.ArgumentParser(description="Collect raw LARAS evidence events.")
     parser.add_argument("--run-dir", "--out-dir", dest="run_dir", type=Path, required=True)
     parser.add_argument("--plan", type=Path, default=None, help="Path to expected_plan.json")
     parser.add_argument("--manifest", type=Path, default=None, help="Custom JSON list of unit specs (non-production)")
@@ -360,7 +360,7 @@ def main() -> int:
             print(f"ERROR: --candidate-sha256 must be 64-char lowercase hex, got {args.candidate_sha256!r}", file=sys.stderr)
             return 2
         candidate_sha = args.candidate_sha256
-        manifest_meta = {"schema": "hova.candidate_manifest.1", "file_count": -1, "candidate_sha256": candidate_sha, "override": True}
+        manifest_meta = {"schema": "laras.candidate_manifest.1", "file_count": -1, "candidate_sha256": candidate_sha, "override": True}
     else:
         manifest_meta = compute_candidate_manifest(repo)
         candidate_sha = manifest_meta["candidate_sha256"]
@@ -411,7 +411,7 @@ def main() -> int:
     cand_manifest_rel = "candidate_manifest.json"
     atomic_write_text(run_dir / cand_manifest_rel, json.dumps(manifest_meta, indent=2) + "\n")
     manifest = {
-        "schema": "hova.run_manifest.3",
+        "schema": "laras.run_manifest.3",
         "run_id": run_id,
         "candidate_sha256": candidate_sha,
         "candidate_file_count": manifest_meta.get("file_count", -1),

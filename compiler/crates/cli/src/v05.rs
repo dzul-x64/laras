@@ -1,5 +1,5 @@
-//! HOVA v0.5 System Programming pipeline (`profile=0.5`).
-//! Reuses shared semantic authorities (`hova_semantic::types` and `hova_semantic::borrow`),
+//! LARAS v0.5 System Programming pipeline (`profile=0.5`).
+//! Reuses shared semantic authorities (`laras_semantic::types` and `laras_semantic::borrow`),
 //! separate `ET_REL` compilation (`codegen::compile_module_object`), and static ELF validation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -8,21 +8,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use hova_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
-use hova_encode::target::resolve_target;
-use hova_frontend::ast::{
+use laras_encode::elf::{emit_elf64_rel_full, validate_elf64_rel_full};
+use laras_encode::target::resolve_target;
+use laras_frontend::ast::{
     AssignOp, BinOp, ConstDecl, Expr, FnDecl, Item, Module, ScalarType, Stmt, Type, UnOp,
 };
-use hova_frontend::parse_source;
-use hova_link::validate_elf64_exec_multi;
-use hova_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
-use hova_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
-use hova_semantic::borrow::{
+use laras_frontend::parse_source;
+use laras_link::validate_elf64_exec_multi;
+use laras_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
+use laras_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
+use laras_semantic::borrow::{
     check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, EscapeRef, Loan, LoanCopy,
 };
-use hova_semantic::types::{can_widen, in_range, is_int_type, TrapReason};
-use hova_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId, StackObjSpec};
-use hova_sir::validate_sir_module;
+use laras_semantic::types::{can_widen, in_range, is_int_type, TrapReason};
+use laras_sir::ir::{BlockId, SirBlock, SirFn, SirInstr, SirModule, SirTerm, SlotId, StackObjSpec};
+use laras_sir::validate_sir_module;
 
 use crate::codegen::{compile_module_object, emit_project_start_stub_obj, ModuleFnMeta};
 use crate::project::{
@@ -116,7 +116,7 @@ fn parse_caps(raw: &str) -> Result<u8, ProjErr> {
 
 pub fn parse_v05_manifest(text: &str) -> Result<V05Manifest, ProjErr> {
     if text.contains('\r') {
-        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in hova.mod"));
+        return Err(ProjErr::err("MANIFEST", "CRLF line endings forbidden in laras.mod"));
     }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let total_lines = text.split('\n').count();
@@ -131,10 +131,10 @@ pub fn parse_v05_manifest(text: &str) -> Result<V05Manifest, ProjErr> {
             .split_once('=')
             .ok_or_else(|| ProjErr::err("MANIFEST", format!("missing '=' at line {}", idx + 1)))?;
         if !V05_REQUIRED_KEYS.contains(&k) {
-            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("foreign key '{}' in laras.mod", k)));
         }
         if map.contains_key(k) {
-            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in hova.mod", k)));
+            return Err(ProjErr::err("MANIFEST", format!("duplicate key '{}' in laras.mod", k)));
         }
         map.insert(k.to_string(), v.to_string());
     }
@@ -401,7 +401,7 @@ fn discover_files(snapshot: &BTreeMap<String, Vec<u8>>, dir_prefix: &str) -> Vec
     let mut out = Vec::new();
     for (k, v) in snapshot {
         if let Some(rest) = k.strip_prefix(&prefix) {
-            if !rest.contains('/') && rest.ends_with(".hova") {
+            if !rest.contains('/') && rest.ends_with(".laras") {
                 out.push((k.clone(), v.clone()));
             }
         }
@@ -437,7 +437,7 @@ fn load_v5_graph(
         let (is_sysroot, files) = if mod_id == "linux" {
             let mut fs_vec = Vec::new();
             for (k, v) in snapshot {
-                if k.starts_with("@linux/") && k.ends_with(".hova") {
+                if k.starts_with("@linux/") && k.ends_with(".laras") {
                     fs_vec.push((k.clone(), v.clone()));
                 }
             }
@@ -2120,7 +2120,7 @@ impl<'a> V5Lower<'a> {
                 let addr = self.slot(ScalarType::U64);
                 self.emit(SirInstr::AddrOfGlobal {
                     dst: addr,
-                    sym: String::from("__hova_rt_argc"),
+                    sym: String::from("__laras_rt_argc"),
                     orig: 0,
                 });
                 let dst = self.slot(ScalarType::U64);
@@ -2139,7 +2139,7 @@ impl<'a> V5Lower<'a> {
                 let gaddr = self.slot(ScalarType::U64);
                 self.emit(SirInstr::AddrOfGlobal {
                     dst: gaddr,
-                    sym: String::from("__hova_rt_argv"),
+                    sym: String::from("__laras_rt_argv"),
                     orig: 0,
                 });
                 let argv = self.slot(ScalarType::U64);
@@ -3266,7 +3266,7 @@ pub fn run_v05_project(
 
     let target = resolve_target(&manifest.target)
         .map_err(|e| ProjErr::policy(format!("target error: {:?}", e)))?;
-    let stage = env::temp_dir().join(format!("hova_v05_{}", std::process::id()));
+    let stage = env::temp_dir().join(format!("laras_v05_{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage)
         .map_err(|e| ProjErr::err("IO", format!("cannot create stage dir: {}", e)))?;
@@ -3317,7 +3317,7 @@ pub fn run_v05_project(
         .map_err(|e| ProjErr::err("IO", format!("write stub___start.o: {}", e)))?;
     ld_inputs.insert(0, stub_path);
 
-    if let Ok(ev) = env::var("HOVA_EVIDENCE_DIR") {
+    if let Ok(ev) = env::var("LARAS_EVIDENCE_DIR") {
         if !ev.is_empty() {
             write_evidence_copy(Path::new(&ev), &ld_inputs);
         }
@@ -3354,16 +3354,16 @@ mod tests {
     use super::*;
 
     fn check_app_main(src: &str) -> Result<(), ProjErr> {
-        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.hova").to_vec();
+        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.laras").to_vec();
         let linux_mod = parse_v5_mod(
             "linux",
             true,
-            vec![(String::from("@linux/linux.hova"), sysroot_src)],
+            vec![(String::from("@linux/linux.laras"), sysroot_src)],
         )?;
         let app_mod = parse_v5_mod(
             "app",
             false,
-            vec![(String::from("src/app/main.hova"), src.as_bytes().to_vec())],
+            vec![(String::from("src/app/main.laras"), src.as_bytes().to_vec())],
         )?;
         let mut mods = BTreeMap::new();
         mods.insert(String::from("linux"), linux_mod);
@@ -3770,16 +3770,16 @@ pub fn main() -> u64:
     }
 
     fn check_and_lower_app_main(src: &str) -> Result<SirModule, ProjErr> {
-        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.hova").to_vec();
+        let sysroot_src = include_bytes!("../../../sysroot/linux/linux.laras").to_vec();
         let linux_mod = parse_v5_mod(
             "linux",
             true,
-            vec![(String::from("@linux/linux.hova"), sysroot_src)],
+            vec![(String::from("@linux/linux.laras"), sysroot_src)],
         )?;
         let app_mod = parse_v5_mod(
             "app",
             false,
-            vec![(String::from("src/app/main.hova"), src.as_bytes().to_vec())],
+            vec![(String::from("src/app/main.laras"), src.as_bytes().to_vec())],
         )?;
         let mut mods = BTreeMap::new();
         mods.insert(String::from("linux"), linux_mod);

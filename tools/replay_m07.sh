@@ -18,7 +18,7 @@ echo "lean_hygiene=OK"
 
 echo "== [2/4] Rust link tests, release build and dependency check"
 (cd "$ROOT/compiler" && cargo test --quiet && cargo build --release --quiet)
-EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
+EXT_DEPS="$(cd "$ROOT/compiler" && cargo tree --prefix none --edges normal | grep -vE '^$|^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\b' || true)"
 if [[ -n "$EXT_DEPS" ]]; then
   echo "ERROR: unexpected external Cargo dependencies:"
   echo "$EXT_DEPS"
@@ -31,7 +31,7 @@ LD_VER="$(ld --version | head -n 1)"
 echo "pinned_linker=$LD_VER"
 TMPD="$(mktemp -d /tmp/m07-replay.XXXXXX)"
 trap 'rm -rf "$TMPD"' EXIT
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 OBJ="$TMPD/checked_add_u8.o"
 EXE="$TMPD/checked_add_u8"
 "$RUST_BIN" emit-obj "$OBJ"

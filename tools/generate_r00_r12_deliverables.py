@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure verifier, aggregator, and renderer for HOVA R00-R12 evidence (repairs F01, G01, G02, G03).
+"""Pure verifier, aggregator, and renderer for LARAS R00-R12 evidence (repairs F01, G01, G02, G03).
 
 Guarantees:
 - Requires 64-char lowercase hex candidate_sha256 (rejects 40-char git SHA).
@@ -112,7 +112,7 @@ def load_plan(plan_path: Path) -> tuple[dict[str, dict], list[str], list[str]]:
         doc = _strict_loads(plan_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {}, [], [f"MALFORMED_EXPECTED_PLAN: {exc}"]
-    if not isinstance(doc, dict) or doc.get("schema") != "hova.expected_plan.1":
+    if not isinstance(doc, dict) or doc.get("schema") != "laras.expected_plan.1":
         return {}, [], ["INVALID_EXPECTED_PLAN_SCHEMA"]
     units = doc.get("units")
     if not isinstance(units, list) or not units:
@@ -449,7 +449,7 @@ def build_deliverables(
     suite_expected = sum(1 for u in plan_by_id.values() if u.get("group") != "historical") if plan_by_id else len(suite_obs)
 
     decision = {
-        "schema": "hova.decision.4",
+        "schema": "laras.decision.4",
         "supersedes": "evidence/r00_r12_v3/decision.json",
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "run_id": manifest.get("run_id") if isinstance(manifest, dict) else None,
@@ -491,7 +491,7 @@ def build_deliverables(
     atomic_write_text(out_dir / "decision.json", json.dumps(decision, indent=2) + "\n")
 
     proofs = {
-        "schema": "hova.proofs.3",
+        "schema": "laras.proofs.3",
         "supersedes": "evidence/r00_r12_v2/proofs.json",
         "run_id": decision["run_id"],
         "candidate_sha256": decision["candidate_sha256"],
@@ -532,7 +532,7 @@ def build_deliverables(
                 drow["evidence_units"] = [m["unit_id"] for m in matched]
             derived_rows.append(drow)
         derived_doc = {
-            "schema": "hova.obligations_derived.3",
+            "schema": "laras.obligations_derived.3",
             "ledger_role": "DERIVED_FROM_VALIDATED_RUN",
             "initial_ledger": str(obligations_initial),
             "run_id": decision["run_id"],
@@ -543,7 +543,7 @@ def build_deliverables(
         atomic_write_text(out_dir / "obligations_derived.json", json.dumps(derived_doc, indent=2) + "\n")
 
     lines = [
-        "# HOVA R00-R12 Corrective Report v3 (Computed From Verified Raw Events)",
+        "# LARAS R00-R12 Corrective Report v3 (Computed From Verified Raw Events)",
         "",
         f"- **Verdict**: `{decision['verdict']}`",
         f"- **release_authorised**: `{decision['release_authorised']}`",

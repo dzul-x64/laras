@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Portable environment helper for HOVA verification scripts.
+# Portable environment helper for LARAS verification scripts.
 # Removes hardcoded developer paths while respecting explicit ELAN_HOME /
-# HOVA_ELAN_HOME / PATH settings and failing with a precise prerequisite error.
+# LARAS_ELAN_HOME / PATH settings and failing with a precise prerequisite error.
 
-hova_require_cmd() {
+laras_require_cmd() {
   local cmd="$1"
   local hint="${2:-}"
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -12,9 +12,9 @@ hova_require_cmd() {
   fi
 }
 
-hova_resolve_env() {
-  if [[ -n "${HOVA_ELAN_HOME:-}" ]]; then
-    export ELAN_HOME="$HOVA_ELAN_HOME"
+laras_resolve_env() {
+  if [[ -n "${LARAS_ELAN_HOME:-}" ]]; then
+    export ELAN_HOME="$LARAS_ELAN_HOME"
     if [[ -d "$ELAN_HOME/bin" ]]; then
       export PATH="$ELAN_HOME/bin:$PATH"
     fi
@@ -30,13 +30,13 @@ hova_resolve_env() {
     export PATH="$ELAN_HOME/bin:$PATH"
   fi
 
-  hova_require_cmd cargo "install Rust toolchain or add cargo to PATH" || return $?
-  hova_require_cmd rustc "install Rust toolchain or add rustc to PATH" || return $?
-  hova_require_cmd lean "set ELAN_HOME or HOVA_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
-  hova_require_cmd lake "set ELAN_HOME or HOVA_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
-  hova_require_cmd ld "install GNU binutils" || return $?
-  hova_require_cmd objdump "install GNU binutils" || return $?
-  hova_require_cmd python3 "install Python 3" || return $?
+  laras_require_cmd cargo "install Rust toolchain or add cargo to PATH" || return $?
+  laras_require_cmd rustc "install Rust toolchain or add rustc to PATH" || return $?
+  laras_require_cmd lean "set ELAN_HOME or LARAS_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
+  laras_require_cmd lake "set ELAN_HOME or LARAS_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
+  laras_require_cmd ld "install GNU binutils" || return $?
+  laras_require_cmd objdump "install GNU binutils" || return $?
+  laras_require_cmd python3 "install Python 3" || return $?
 }
 
-hova_resolve_env || exit $?
+laras_resolve_env || exit $?

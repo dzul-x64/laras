@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use hova_frontend::{AssignOp, BinOp, ScalarType, UnOp};
+use laras_frontend::{AssignOp, BinOp, ScalarType, UnOp};
 
 use crate::check::{BindingId, TypedExpr, TypedModule, TypedStmt};
 use crate::types::{

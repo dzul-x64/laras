@@ -8,14 +8,14 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/release/hova"
+LARAS = ROOT / "compiler/target/release/laras"
 CORR_CHECK = ROOT / "formal/.lake/build/bin/corr_check"
 LOG_PATH = ROOT / "evidence/r00_r12_v2/replay/r03_a2_mutations.log"
 
 
 def export_cert(src_path: Path, cert_path: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [str(HOVA), "export-correspondence", str(src_path), str(cert_path)],
+        [str(LARAS), "export-correspondence", str(src_path), str(cert_path)],
         capture_output=True, text=True, cwd=str(ROOT),
     )
 
@@ -71,8 +71,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         for name, src_a, src_b in cases:
-            pa = d / f"{name}_a.hova"
-            pb = d / f"{name}_b.hova"
+            pa = d / f"{name}_a.laras"
+            pb = d / f"{name}_b.laras"
             ca = d / f"{name}_a.cert"
             cb = d / f"{name}_b.cert"
             pa.write_text(src_a, encoding="utf-8")

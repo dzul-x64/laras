@@ -15,7 +15,7 @@ export PATH="$ELAN_HOME/bin:$HOME/.cargo/bin:$PATH"
 echo "== [1/5] Verify frozen Helium M02 fixture digests"
 count_checked=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*((positive|negative)/[^[:space:]|]+\.hova)[[:space:]]*\|.*([0-9a-f]{64})[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*((positive|negative)/[^[:space:]|]+\.laras)[[:space:]]*\|.*([0-9a-f]{64})[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     expected="${BASH_REMATCH[3]}"
     actual=$(sha256sum "$FIX/$rel" | cut -d' ' -f1)
@@ -47,7 +47,7 @@ while IFS= read -r dep; do
   if [ -z "$dep" ]; then
     continue
   fi
-  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
+  if [[ ! "$dep" =~ ^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
     echo "FAIL unexpected external dependency: $dep"
     exit 1
   fi
@@ -55,12 +55,12 @@ done <<< "$deps"
 echo "rust_external_deps=0"
 
 LEAN_BIN="$ROOT/formal/.lake/build/bin/sem_check"
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 
 echo "== [4/5] Differential evaluation on 47 positive cases"
 pos_count=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*(positive/[^[:space:]|]+\.hova)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*(positive/[^[:space:]|]+\.laras)[[:space:]]*\|[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]*\|[[:space:]]*([^|]+?)[[:space:]]*\|[[:space:]]*((VAL|TRAP)[^|]*?)[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     fn="${BASH_REMATCH[2]}"
     args=$(echo "${BASH_REMATCH[3]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
@@ -87,7 +87,7 @@ echo "positive_eval_passed=$pos_count"
 echo "== [5/5] Differential static checking on 12 negative fixtures"
 neg_count=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*(negative/[^[:space:]|]+\.hova)[[:space:]]*\|.*\|[[:space:]]*REJECT[[:space:]]*\|[[:space:]]*(SEM_[A-Z_]+)[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*(negative/[^[:space:]|]+\.laras)[[:space:]]*\|.*\|[[:space:]]*REJECT[[:space:]]*\|[[:space:]]*(SEM_[A-Z_]+)[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     want_class="${BASH_REMATCH[2]}"
     f="$FIX/$rel"

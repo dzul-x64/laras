@@ -1,4 +1,4 @@
-//! v0.9 alpha user path: `hova new` and `hova lock`.
+//! v0.9 alpha user path: `laras new` and `laras lock`.
 //!
 //! Both commands write only into the user's project directory and share the
 //! lock computation with `check-project`/`build-project` (project::computed_lock),
@@ -34,8 +34,8 @@ caps=stdout
 const ALPHA_MAIN: &str = "\
 import linux
 pub fn main() -> u64:
-    mut b: [u8; 13] := [72, 101, 108, 108, 111, 44, 32, 72, 79, 86, 65, 33, 10]
-    match linux.write_all(linux.stdout(), slice(b, 0, 13)):
+    mut b: [u8; 14] := [72, 101, 108, 108, 111, 44, 32, 76, 65, 82, 65, 83, 33, 10]
+    match linux.write_all(linux.stdout(), slice(b, 0, 14)):
         ok(n):
             return 0
         err(e):
@@ -110,7 +110,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProjErr> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(".hova.lock.tmp-{}-{}", std::process::id(), stamp));
+    let tmp = parent.join(format!(".laras.lock.tmp-{}-{}", std::process::id(), stamp));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -148,19 +148,19 @@ fn write_lock(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
         text.push_str(v);
         text.push('\n');
     }
-    atomic_write(&dir.join("hova.lock"), text.as_bytes())
+    atomic_write(&dir.join("laras.lock"), text.as_bytes())
 }
 
 fn populate(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
     fs::create_dir_all(dir.join("src/app"))
         .map_err(|e| ProjErr::err("IO", format!("cannot create project dirs: {}", e)))?;
-    write_new(&dir.join("hova.mod"), ALPHA_MANIFEST.as_bytes())?;
-    write_new(&dir.join("src/app/main.hova"), ALPHA_MAIN.as_bytes())?;
+    write_new(&dir.join("laras.mod"), ALPHA_MANIFEST.as_bytes())?;
+    write_new(&dir.join("src/app/main.laras"), ALPHA_MAIN.as_bytes())?;
     write_lock(dir, sysroot_opt)
 }
 
 fn new_inner(args: &[String]) -> Result<(), ProjErr> {
-    let (dir, sysroot_opt) = parse_args(args, "usage: hova new <dir> [--sysroot <dir>]")?;
+    let (dir, sysroot_opt) = parse_args(args, "usage: laras new <dir> [--sysroot <dir>]")?;
     match fs::symlink_metadata(&dir) {
         Ok(_) => {
             return Err(ProjErr::err(
@@ -189,9 +189,9 @@ fn new_inner(args: &[String]) -> Result<(), ProjErr> {
     fs::create_dir(&dir)
         .map_err(|e| ProjErr::err("IO", format!("cannot create '{}': {}", dir.display(), e)))?;
     if let Err(e) = populate(&dir, sysroot_opt.as_deref()) {
-        let _ = fs::remove_file(dir.join("hova.lock"));
-        let _ = fs::remove_file(dir.join("src/app/main.hova"));
-        let _ = fs::remove_file(dir.join("hova.mod"));
+        let _ = fs::remove_file(dir.join("laras.lock"));
+        let _ = fs::remove_file(dir.join("src/app/main.laras"));
+        let _ = fs::remove_file(dir.join("laras.mod"));
         let _ = fs::remove_dir(dir.join("src/app"));
         let _ = fs::remove_dir(dir.join("src"));
         let _ = fs::remove_dir(&dir);
@@ -203,23 +203,23 @@ fn new_inner(args: &[String]) -> Result<(), ProjErr> {
 
 fn lock_inner(args: &[String]) -> Result<(), ProjErr> {
     let (manifest, sysroot_opt) =
-        parse_args(args, "usage: hova lock <hova.mod> [--sysroot <dir>]")?;
+        parse_args(args, "usage: laras lock <laras.mod> [--sysroot <dir>]")?;
     let manifest_abs = fs::canonicalize(&manifest)
         .map_err(|e| ProjErr::err("MANIFEST", format!("cannot open manifest: {}", e)))?;
     let dir = manifest_abs
         .parent()
         .ok_or_else(|| ProjErr::err("MANIFEST", "manifest has no parent dir"))?;
     let text = fs::read_to_string(&manifest_abs)
-        .map_err(|_| ProjErr::err("MANIFEST", "hova.mod is not valid UTF-8"))?;
+        .map_err(|_| ProjErr::err("MANIFEST", "laras.mod is not valid UTF-8"))?;
     if !text.lines().any(|l| l == "profile=0.5") {
         return Err(ProjErr::err(
             "MANIFEST",
-            "hova lock supports profile=0.5 projects only",
+            "laras lock supports profile=0.5 projects only",
         ));
     }
     parse_v05_manifest(&text)?;
     write_lock(dir, sysroot_opt.as_deref())?;
-    println!("LOCK_OK {}", dir.join("hova.lock").display());
+    println!("LOCK_OK {}", dir.join("laras.lock").display());
     Ok(())
 }
 

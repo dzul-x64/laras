@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/release/hova"
+LARAS = ROOT / "compiler/target/release/laras"
 
 
 def main() -> int:
@@ -24,15 +24,15 @@ def main() -> int:
             failed += 1
 
     r_abi = subprocess.run(
-        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "hova-abi"],
+        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "laras-abi"],
         capture_output=True, text=True,
     )
-    rec("hova_abi_target_descriptor_tests", r_abi.returncode == 0, f"rc={r_abi.returncode}")
+    rec("laras_abi_target_descriptor_tests", r_abi.returncode == 0, f"rc={r_abi.returncode}")
 
     fixtures = [
-        ("arith", ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova", "10,20"),
-        ("branch", ROOT / "tests/m14_m21/helium_corpus/positive/05_branches_and_flag_clobber.hova", "1,10"),
-        ("loop", ROOT / "tests/m14_m21/helium_corpus/positive/06_loop_sum_and_empty.hova", "0,5"),
+        ("arith", ROOT / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras", "10,20"),
+        ("branch", ROOT / "tests/m14_m21/helium_corpus/positive/05_branches_and_flag_clobber.laras", "1,10"),
+        ("loop", ROOT / "tests/m14_m21/helium_corpus/positive/06_loop_sum_and_empty.laras", "0,5"),
     ]
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -40,7 +40,7 @@ def main() -> int:
             exe = d / f"{name}.elf"
             rep = d / f"{name}.report"
             r_b = subprocess.run(
-                [str(HOVA), "build", str(src), "-o", str(exe), "--report", str(rep), "--args", args],
+                [str(LARAS), "build", str(src), "-o", str(exe), "--report", str(rep), "--args", args],
                 capture_output=True, text=True, cwd=str(ROOT),
             )
             rep_txt = rep.read_text(encoding="utf-8") if rep.is_file() else ""

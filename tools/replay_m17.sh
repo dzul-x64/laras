@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
-HOVA="$ROOT/compiler/target/release/hova"
+LARAS="$ROOT/compiler/target/release/laras"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -32,8 +32,8 @@ import Link.Proofs
 EOF
 (cd "$ROOT/formal" && lake env lean "$TMP/axioms_m17.lean")
 
-echo "== [2/3] Rust hova-link tests (12 synthetic A6 controls) =="
-(cd "$ROOT/compiler" && cargo test -p hova-link --locked --offline --quiet && cargo build --release --locked --offline >/dev/null)
+echo "== [2/3] Rust laras-link tests (12 synthetic A6 controls) =="
+(cd "$ROOT/compiler" && cargo test -p laras-link --locked --offline --quiet && cargo build --release --locked --offline >/dev/null)
 echo "rust_link_tamper_tests=OK (12 controls)"
 
 echo "== [3/3] Replay M07 real linked ELF64 check =="

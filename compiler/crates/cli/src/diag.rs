@@ -40,7 +40,7 @@ pub struct DiagData {
     pub cause: String,
 }
 
-/// Stable catalog shared by `hova explain` and structured diagnostics.
+/// Stable catalog shared by `laras explain` and structured diagnostics.
 pub struct CodeInfo {
     pub code: &'static str,
     pub cause: &'static str,
@@ -93,7 +93,7 @@ fn escape_into(out: &mut String, s: &str) {
 pub fn render_json(code: &str, span: SrcSpan, cause: &str) -> String {
     let mut out = String::from("{\"schema\":1,\"severity\":\"error\",\"code\":\"");
     escape_into(&mut out, code);
-    out.push_str("\",\"path\":\"src/app/main.hova\",\"line\":");
+    out.push_str("\",\"path\":\"src/app/main.laras\",\"line\":");
     out.push_str(&span.line.to_string());
     out.push_str(",\"column\":");
     out.push_str(&span.column.to_string());
@@ -111,7 +111,7 @@ pub fn render_json(code: &str, span: SrcSpan, cause: &str) -> String {
 /// readable location.
 pub fn render_text(code: &str, span: SrcSpan, cause: &str) -> String {
     format!(
-        "PROJECT_ERR {}: src/app/main.hova:{}:{}-{}: {}",
+        "PROJECT_ERR {}: src/app/main.laras:{}:{}-{}: {}",
         code, span.line, span.column, span.end_column, cause
     )
 }

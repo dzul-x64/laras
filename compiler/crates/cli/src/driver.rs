@@ -1,4 +1,4 @@
-//! Shared real source-to-executable compiler driver (`hova build`).
+//! Shared real source-to-executable compiler driver (`laras build`).
 //!
 //! Pipeline:
 //!   parse_source -> check_module -> lower_module -> validate_sir_module
@@ -17,15 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hova_encode::elf::{emit_elf64_rel, validate_elf64_rel};
-use hova_encode::target::{resolve_target, TargetError};
-use hova_ext::{require_authorized, ExtRow};
-use hova_frontend::{ast::module_fingerprint, parse_source};
-use hova_link::validate_elf64_exec;
-use hova_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
-use hova_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
-use hova_semantic::check_module;
-use hova_sir::{lower_module, validate_sir_module};
+use laras_encode::elf::{emit_elf64_rel, validate_elf64_rel};
+use laras_encode::target::{resolve_target, TargetError};
+use laras_ext::{require_authorized, ExtRow};
+use laras_frontend::{ast::module_fingerprint, parse_source};
+use laras_link::validate_elf64_exec;
+use laras_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
+use laras_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
+use laras_semantic::check_module;
+use laras_sir::{lower_module, validate_sir_module};
 
 use crate::codegen::compile_to_text;
 
@@ -139,8 +139,8 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
         i += 1;
     }
 
-    let source_path = source_path.ok_or("missing <source> argument for hova build")?;
-    let output_path = output_path.ok_or("missing -o <output> argument for hova build")?;
+    let source_path = source_path.ok_or("missing <source> argument for laras build")?;
+    let output_path = output_path.ok_or("missing -o <output> argument for laras build")?;
     if !matches!(opt_mode.as_str(), "none" | "fold" | "copy" | "all") {
         return Err(format!(
             "unsupported --opt mode '{}' (expected none|fold|copy|all)",
@@ -165,7 +165,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
 
 fn private_temp_dir(tag: &str) -> Result<PathBuf, String> {
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("hova_build_{}_{}", tag, pid));
+    let dir = std::env::temp_dir().join(format!("laras_build_{}_{}", tag, pid));
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create staging dir: {}", e))?;
     Ok(dir)
 }
@@ -495,16 +495,16 @@ struct OptStats {
     checked_blocks: usize,
 }
 
-fn checked_in_width(w: hova_mir::isa::RegWidth, is_signed: bool, val: i128) -> bool {
+fn checked_in_width(w: laras_mir::isa::RegWidth, is_signed: bool, val: i128) -> bool {
     match (w, is_signed) {
-        (hova_mir::isa::RegWidth::W8, false) => (0..=255).contains(&val),
-        (hova_mir::isa::RegWidth::W8, true) => (-128..=127).contains(&val),
-        (hova_mir::isa::RegWidth::W16, false) => (0..=65535).contains(&val),
-        (hova_mir::isa::RegWidth::W16, true) => (-32768..=32767).contains(&val),
-        (hova_mir::isa::RegWidth::W32, false) => (0..=4294967295).contains(&val),
-        (hova_mir::isa::RegWidth::W32, true) => (-2147483648..=2147483647).contains(&val),
-        (hova_mir::isa::RegWidth::W64, false) => (0..=(u64::MAX as i128)).contains(&val),
-        (hova_mir::isa::RegWidth::W64, true) => ((i64::MIN as i128)..=(i64::MAX as i128)).contains(&val),
+        (laras_mir::isa::RegWidth::W8, false) => (0..=255).contains(&val),
+        (laras_mir::isa::RegWidth::W8, true) => (-128..=127).contains(&val),
+        (laras_mir::isa::RegWidth::W16, false) => (0..=65535).contains(&val),
+        (laras_mir::isa::RegWidth::W16, true) => (-32768..=32767).contains(&val),
+        (laras_mir::isa::RegWidth::W32, false) => (0..=4294967295).contains(&val),
+        (laras_mir::isa::RegWidth::W32, true) => (-2147483648..=2147483647).contains(&val),
+        (laras_mir::isa::RegWidth::W64, false) => (0..=(u64::MAX as i128)).contains(&val),
+        (laras_mir::isa::RegWidth::W64, true) => ((i64::MIN as i128)..=(i64::MAX as i128)).contains(&val),
     }
 }
 
@@ -577,7 +577,7 @@ fn stage_exclusive_file(target_path: &str, bytes: &[u8], executable: bool) -> Re
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let stage = parent.join(format!(".hova_stage_{}_{}.tmp", pid, nanos));
+    let stage = parent.join(format!(".laras_stage_{}_{}.tmp", pid, nanos));
 
     let mut file = OpenOptions::new()
         .write(true)
@@ -756,11 +756,11 @@ fn sha256_regular_non_symlink(p: &Path) -> Option<Result<String, &'static str>> 
 
 /// Verify proof artifact integrity against the pinned `formal/proof_root.sha256`
 /// AND verify the manifest digest itself against `APPROVED_PROOF_ROOT_SHA256`
-/// (defeating joint substitution of `HOVA_PROOF_DIR` + `HOVA_PROOF_ROOT`).
+/// (defeating joint substitution of `LARAS_PROOF_DIR` + `LARAS_PROOF_ROOT`).
 pub fn check_opt_proof_status() -> &'static str {
-    let proof_dir = std::env::var("HOVA_PROOF_DIR")
+    let proof_dir = std::env::var("LARAS_PROOF_DIR")
         .unwrap_or_else(|_| String::from("formal/.lake/build/lib/lean"));
-    let root_manifest = std::env::var("HOVA_PROOF_ROOT")
+    let root_manifest = std::env::var("LARAS_PROOF_ROOT")
         .unwrap_or_else(|_| String::from("formal/proof_root.sha256"));
     let root_path = Path::new(&root_manifest);
     match sha256_regular_non_symlink(root_path) {
@@ -830,7 +830,7 @@ pub fn check_opt_proof_status() -> &'static str {
 }
 
 fn resolve_opt_check_path() -> PathBuf {
-    let base = if let Ok(dir) = std::env::var("HOVA_PROOF_DIR") {
+    let base = if let Ok(dir) = std::env::var("LARAS_PROOF_DIR") {
         PathBuf::from(dir)
     } else {
         PathBuf::from("formal/.lake/build/lib/lean")
@@ -841,8 +841,8 @@ fn resolve_opt_check_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("formal/.lake/build/bin/opt_check"))
 }
 
-fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
-    use hova_mir::ir::MirInstr;
+fn serialize_mir_instr_for_opt_check(ins: &laras_mir::ir::MirInstr) -> String {
+    use laras_mir::ir::MirInstr;
     match ins {
         MirInstr::MovImm { dst, w, val, .. } => format!("movi:{}:{}:{}", dst, w.bits(), val),
         MirInstr::Mov { dst, src, w, .. } => format!("mov:{}:{}:{}", dst, src, w.bits()),
@@ -914,7 +914,7 @@ fn serialize_mir_instr_for_opt_check(ins: &hova_mir::ir::MirInstr) -> String {
     }
 }
 
-fn serialize_mir_block_for_opt_check(bb: &hova_mir::ir::MirBlock) -> String {
+fn serialize_mir_block_for_opt_check(bb: &laras_mir::ir::MirBlock) -> String {
     bb.instrs
         .iter()
         .map(serialize_mir_instr_for_opt_check)
@@ -953,8 +953,8 @@ fn invoke_opt_check_on_pairs(mode: &str, pairs: &[(String, String)]) -> Result<u
     Ok(checked)
 }
 
-fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptStats {
-    use hova_mir::ir::{format_mir_module, MirInstr};
+fn apply_verified_mir_opt(mm: &mut laras_mir::ir::MirModule, mode: &str) -> OptStats {
+    use laras_mir::ir::{format_mir_module, MirInstr};
     use std::collections::BTreeMap;
 
     let before_digest = fnv1a_hex(&format_mir_module(mm));
@@ -1267,8 +1267,8 @@ fn apply_verified_mir_opt(mm: &mut hova_mir::ir::MirModule, mode: &str) -> OptSt
     }
 }
 
-fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
-    use hova_mir::ir::{MirInstr, MirTerm};
+fn mir_ops_cert(f: &laras_mir::ir::MirFn) -> String {
+    use laras_mir::ir::{MirInstr, MirTerm};
     use std::collections::BTreeMap;
     let mut vreg_tags: BTreeMap<usize, String> = BTreeMap::new();
     for (idx, (v, _, _)) in f.params.iter().enumerate() {
@@ -1421,10 +1421,10 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
             MirTerm::Jcc { cc, .. } => (
                 "branch",
                 match cc {
-                    hova_mir::isa::CondCode::Carry => "carry",
-                    hova_mir::isa::CondCode::Overflow => "overflow",
-                    hova_mir::isa::CondCode::Eq => "eq",
-                    hova_mir::isa::CondCode::Ne => "ne",
+                    laras_mir::isa::CondCode::Carry => "carry",
+                    laras_mir::isa::CondCode::Overflow => "overflow",
+                    laras_mir::isa::CondCode::Eq => "eq",
+                    laras_mir::isa::CondCode::Ne => "ne",
                     _ => "cmp",
                 },
             ),
@@ -1437,21 +1437,21 @@ fn mir_ops_cert(f: &hova_mir::ir::MirFn) -> String {
     parts.join(";")
 }
 
-fn scalar_width_bits(ty: hova_frontend::ScalarType) -> u32 {
-    hova_mir::isa::RegWidth::of_scalar(ty).bits()
+fn scalar_width_bits(ty: laras_frontend::ScalarType) -> u32 {
+    laras_mir::isa::RegWidth::of_scalar(ty).bits()
 }
 
-fn scalar_is_signed(ty: hova_frontend::ScalarType) -> bool {
-    hova_semantic::types::is_signed(ty)
+fn scalar_is_signed(ty: laras_frontend::ScalarType) -> bool {
+    laras_semantic::types::is_signed(ty)
 }
 
 fn ast_expr_op_kinds(
-    e: &hova_frontend::Expr,
+    e: &laras_frontend::Expr,
     pmap: &std::collections::BTreeMap<String, String>,
     tmp_ord: &mut usize,
     out: &mut Vec<(&'static str, String)>,
 ) -> String {
-    use hova_frontend::{BinOp, Expr};
+    use laras_frontend::{BinOp, Expr};
     match e {
         Expr::BinOp(op, l, r) => {
             let lt = ast_expr_op_kinds(l, pmap, tmp_ord, out);
@@ -1506,12 +1506,12 @@ fn ast_expr_op_kinds(
 }
 
 fn ast_stmt_op_kinds(
-    s: &hova_frontend::Stmt,
+    s: &laras_frontend::Stmt,
     pmap: &mut std::collections::BTreeMap<String, String>,
     tmp_ord: &mut usize,
     out: &mut Vec<(&'static str, String)>,
 ) {
-    use hova_frontend::Stmt;
+    use laras_frontend::Stmt;
     match s {
         Stmt::Decl { name, init: Some(e), .. } => {
             let rhs = ast_expr_op_kinds(e, pmap, tmp_ord, out);
@@ -1522,17 +1522,17 @@ fn ast_stmt_op_kinds(
             let tgt = pmap.get(name).cloned().unwrap_or_else(|| format!("l_{}", name));
             let otag = format!("{},{}", tgt, vt);
             match op {
-                hova_frontend::AssignOp::AddAssign => {
+                laras_frontend::AssignOp::AddAssign => {
                     out.push(("add", otag));
                     pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
                     *tmp_ord += 1;
                 }
-                hova_frontend::AssignOp::SubAssign => {
+                laras_frontend::AssignOp::SubAssign => {
                     out.push(("sub", otag));
                     pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
                     *tmp_ord += 1;
                 }
-                hova_frontend::AssignOp::MulAssign => {
+                laras_frontend::AssignOp::MulAssign => {
                     out.push(("mul", otag));
                     pmap.insert(name.clone(), format!("tmp_{}", *tmp_ord));
                     *tmp_ord += 1;
@@ -1577,7 +1577,7 @@ fn ast_stmt_op_kinds(
     }
 }
 
-fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
+fn ast_fn_cert_record(digest: &str, f: &laras_frontend::FnDecl) -> String {
     let mut pmap: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (idx, p) in f.params.iter().enumerate() {
         pmap.insert(p.name.clone(), format!("p{}", idx));
@@ -1596,7 +1596,7 @@ fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
         .ret_ty
         .as_ref()
         .and_then(|t| t.as_scalar())
-        .unwrap_or(hova_frontend::ScalarType::Void);
+        .unwrap_or(laras_frontend::ScalarType::Void);
     let ret_w = scalar_width_bits(ret_ty);
     let ret_s = if scalar_is_signed(ret_ty) { "true" } else { "false" };
     let mut kinds: Vec<(&'static str, String)> = Vec::new();
@@ -1621,9 +1621,9 @@ fn ast_fn_cert_record(digest: &str, f: &hova_frontend::FnDecl) -> String {
     )
 }
 
-fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
-    use hova_frontend::BinOp;
-    use hova_sir::ir::{SirInstr, SirTerm};
+fn sir_fn_cert_record(digest: &str, sf: &laras_sir::ir::SirFn) -> String {
+    use laras_frontend::BinOp;
+    use laras_sir::ir::{SirInstr, SirTerm};
     use std::collections::BTreeMap;
     let mut slot_tags: BTreeMap<usize, String> = BTreeMap::new();
     for (idx, (s, _)) in sf.params.iter().enumerate() {
@@ -1675,7 +1675,7 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                     slot_tags.insert(*dst, src_tag);
                     (
                         "mov",
-                        scalar_width_bits(sf.slot_type(*dst).unwrap_or(hova_frontend::ScalarType::I64)),
+                        scalar_width_bits(sf.slot_type(*dst).unwrap_or(laras_frontend::ScalarType::I64)),
                         String::from("none"),
                     )
                 }
@@ -1742,7 +1742,7 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
                 parts.push(format!("{}:branch:{}:overflow:none", b.id, ret_w));
             }
             SirTerm::CheckedCast { dst, src, dst_ty, .. } => {
-                use hova_frontend::ScalarType;
+                use laras_frontend::ScalarType;
                 let src_ty = sf.slot_type(*src).unwrap_or(*dst_ty);
                 slot_tags.insert(*dst, format!("{}_cast_{}", get_tag(&slot_tags, *src), dst_ty.as_str()));
                 let lossless = src_ty == *dst_ty
@@ -1795,7 +1795,7 @@ fn sir_fn_cert_record(digest: &str, sf: &hova_sir::ir::SirFn) -> String {
 /// verification by Lean's `corr_check` executable (`Compose.Corr.checkPipelineCorr`).
 pub fn run_export_correspondence(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: hova export-correspondence <source.hova> <out.cert>");
+        eprintln!("usage: laras export-correspondence <source.laras> <out.cert>");
         return ExitCode::from(2);
     }
     let src_path = &args[0];
@@ -1848,7 +1848,7 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
 
     // Stage 1: independent AST records from parsed AST.
     for item in &ast.items {
-        if let hova_frontend::Item::Fn(fd) = item {
+        if let laras_frontend::Item::Fn(fd) = item {
             lines.push(ast_fn_cert_record(&digest, fd));
         }
     }
@@ -1878,9 +1878,9 @@ pub fn run_export_correspondence(args: &[String]) -> ExitCode {
             .params
             .iter()
             .filter_map(|(v, _, _)| {
-                hova_regalloc::linear::lookup_loc(&res.assignments, *v).and_then(|l| match l {
-                    hova_regalloc::linear::Loc::Phys(r) => {
-                        Some(hova_regalloc::linear::phys_reg_name(r))
+                laras_regalloc::linear::lookup_loc(&res.assignments, *v).and_then(|l| match l {
+                    laras_regalloc::linear::Loc::Phys(r) => {
+                        Some(laras_regalloc::linear::phys_reg_name(r))
                     }
                     _ => None,
                 })

@@ -1,12 +1,12 @@
-"""HOVA FROZEN 1. Observer only, never issues DONE."""
+"""LARAS FROZEN 1. Observer only, never issues DONE."""
 import csv, ctypes as C, hashlib, json, os, re, shutil, signal, struct, subprocess as sp
 import sys, time, traceback
 from pathlib import Path
 
 F = Path(__file__).resolve().parent / 'frozen'
 E = Path('/evidence')
-T = Path('/tmp/hova')
-BIN = T / 'target/release/hova'
+T = Path('/tmp/laras')
+BIN = T / 'target/release/laras'
 ENV = dict(PATH='/rust/bin:/usr/bin:/bin', HOME=str(T), CARGO_HOME=str(T/'cargo'),
            CARGO_TARGET_DIR=str(T/'target'), LC_ALL='C', TMPDIR=str(T))
 MATRIX = 'ade6f5221c94c9a1ef1aed1d3cba15340035ca02af258603ce31b6dfc8e5711f'
@@ -238,12 +238,12 @@ def main():
     for name,option in [('rustc','-Vv'),('cargo','-V'),('ld','--version'),('uname','-a')]:
         require(run(E,name,[name,option])==0,'tool '+name,Block)
     require(run(E,'cargo-build',['cargo','build','--locked','--release','--manifest-path',
-                'compiler/Cargo.toml','-p','hova-cli','--bin','hova'],timeout=900)==0,
+                'compiler/Cargo.toml','-p','laras-cli','--bin','laras'],timeout=900)==0,
             'D0 build failed: inspect cargo-build.stderr for source vs environment',Block)
     require(BIN.is_file() and not BIN.is_symlink(),'no binary',Block)
     binary=digest(BIN)
     save(E/'D0.json',dict(binary=binary,matrix=MATRIX,ld=shutil.which('ld',path=ENV['PATH'])))
-    shutil.copyfile(BIN,E/'hova.bin')
+    shutil.copyfile(BIN,E/'laras.bin')
     shutil.copyfile(F/'V01.tsv',E/'V01.tsv')
     records=[]
     for row,mode in jobs:

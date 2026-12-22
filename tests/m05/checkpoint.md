@@ -7,7 +7,7 @@
 **Next milestone:** **M06 / PO-07–08** (verified x86-64 encoder and narrow ELF64 object writer with independent `objdump`/`nasm` cross-checks)
 
 ## Roles Actually Executed
-- **Neon Medium** (orchestrator / implementer): `formal/Regalloc/*`, `formal/Regalloc.lean`, `formal/RegallocCheck.lean`, `compiler/crates/regalloc/*`, `hova alloc-mir`, `tools/replay_m05.sh`, `docs/ledger.md`.
+- **Neon Medium** (orchestrator / implementer): `formal/Regalloc/*`, `formal/Regalloc.lean`, `formal/RegallocCheck.lean`, `compiler/crates/regalloc/*`, `laras alloc-mir`, `tools/replay_m05.sh`, `docs/ledger.md`.
 - **Helium Medium** (`Gemini Helium (Medium)` subagent):
   - Independent Reviewer (`bc6f60e7-15ea-48a0-977c-1a31d81ce077`): **Verdict: PASS**, zero blockers, 3/3 mutation controls caught.
 
@@ -15,8 +15,8 @@
 - `./tools/replay_m05.sh` → `M05 replay OK (validated=3 spill_check=OK)`
   - Lean `formal/`: `Build completed successfully (64 jobs)`, `lean_hygiene=OK`
   - `#print axioms` on 14 `Regalloc.Proofs` theorems: only `[propext, Classical.choice, Quot.sound]` (or no axioms)
-  - Rust `compiler/`: all tests pass (incl. 4 `hova-regalloc` unit tests); `rust_external_deps=0`
-  - 3/3 vertical-slice fixtures matched deterministically between Lean `regalloc_check` and Rust `hova alloc-mir`
+  - Rust `compiler/`: all tests pass (incl. 4 `laras-regalloc` unit tests); `rust_external_deps=0`
+  - 3/3 vertical-slice fixtures matched deterministically between Lean `regalloc_check` and Rust `laras alloc-mir`
   - High-pressure `--pool 2` spills (`spills>=1`) and `--pool 2 --no-spill` rejects with `SPILL_FORBIDDEN` in both Lean and Rust
 - Helium Medium mutation controls in `/tmp/m05-review/` (cleaned up):
   1. Disable `cfg.allow_spill` check in `alloc_fn` (`linear.rs`) → caught (`high_pressure_spills_and_rejects_no_spill` FAILED)

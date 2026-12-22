@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/release/hova"
-NATIVE_DIR = ROOT / "compiler/hova_native"
+LARAS = ROOT / "compiler/target/release/laras"
+NATIVE_DIR = ROOT / "compiler/laras_native"
 CRATES_DIR = ROOT / "compiler/crates"
 
 
@@ -66,12 +66,12 @@ def main() -> int:
     rec("rust_seed_provenance", r_rustc.returncode == 0 and r_rustc.stdout.strip() != "",
         r_rustc.stdout.strip())
 
-    # 3. Compile & execute every HOVA-native bootstrap utility module
+    # 3. Compile & execute every LARAS-native bootstrap utility module
     samples = [
-        ("arith_eval.hova", "10,4,2", "8"),
-        ("token_classify.hova", "65", "2"),
-        ("elf_magic_check.hova", "127,69,76,70", "1"),
-        ("hova_lexer.hova", "65", "2"),
+        ("arith_eval.laras", "10,4,2", "8"),
+        ("token_classify.laras", "65", "2"),
+        ("elf_magic_check.laras", "127,69,76,70", "1"),
+        ("laras_lexer.laras", "65", "2"),
     ]
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -79,7 +79,7 @@ def main() -> int:
             src = NATIVE_DIR / fname
             exe = d / f"{fname}.elf"
             rb = subprocess.run(
-                [str(HOVA), "build", str(src), "-o", str(exe), "--args", args],
+                [str(LARAS), "build", str(src), "-o", str(exe), "--args", args],
                 capture_output=True, text=True, cwd=str(ROOT),
             )
             rr = subprocess.run([str(exe)], capture_output=True, text=True) if exe.is_file() else None
@@ -90,13 +90,13 @@ def main() -> int:
         # 4. Unapproved/deferred feature denied with rc=3 and zero artifact
         bad_exe = d / "bad_feat.elf"
         r_def = subprocess.run(
-            [str(HOVA), "build", str(NATIVE_DIR / "arith_eval.hova"), "-o", str(bad_exe), "--feature", "avx512"],
+            [str(LARAS), "build", str(NATIVE_DIR / "arith_eval.laras"), "-o", str(bad_exe), "--feature", "avx512"],
             capture_output=True, text=True, cwd=str(ROOT),
         )
         rec("deferred_feature_denied_rc3", r_def.returncode == 3 and not bad_exe.exists(),
             f"rc={r_def.returncode} artifact={bad_exe.exists()}")
 
-    print(f"R10_BOOTSTRAP_CLOSURE: passed={passed} failed={failed} total={passed + failed} (full_self_host_compiler_in_hova=UNPROVEN)")
+    print(f"R10_BOOTSTRAP_CLOSURE: passed={passed} failed={failed} total={passed + failed} (full_self_host_compiler_in_laras=UNPROVEN)")
     return 0 if failed == 0 else 1
 
 

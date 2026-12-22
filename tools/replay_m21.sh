@@ -4,16 +4,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/env.sh
 source "$ROOT/tools/env.sh"
-HOVA="$ROOT/compiler/target/release/hova"
+LARAS="$ROOT/compiler/target/release/laras"
 CORR_CHECK="$ROOT/formal/.lake/build/bin/corr_check"
-SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
-LOOP_SRC="$ROOT/tests/m14_m21/helium_corpus/positive/06_loop_sum_and_empty.hova"
+SRC="$ROOT/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
+LOOP_SRC="$ROOT/tests/m14_m21/helium_corpus/positive/06_loop_sum_and_empty.laras"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "== [1/4] Two-run isolated build reproducibility =="
-"$HOVA" build "$SRC" -o "$TMP/run1" --fn checked_add_u8 --args 120,5 >/dev/null
-"$HOVA" build "$SRC" -o "$TMP/run2" --fn checked_add_u8 --args 120,5 >/dev/null
+"$LARAS" build "$SRC" -o "$TMP/run1" --fn checked_add_u8 --args 120,5 >/dev/null
+"$LARAS" build "$SRC" -o "$TMP/run2" --fn checked_add_u8 --args 120,5 >/dev/null
 sha1="$(sha256sum "$TMP/run1" | awk '{print $1}')"
 sha2="$(sha256sum "$TMP/run2" | awk '{print $1}')"
 if [[ "$sha1" != "$sha2" ]]; then
@@ -36,7 +36,7 @@ echo "PASS corpus_and_holdout_inventory_verified"
 
 echo "== [3/4] Evaluator self-audit (5 injected fault controls) =="
 # Control 1: Corrupted ELF artifact byte after validation must be rejected
-"$HOVA" build "$LOOP_SRC" -o "$TMP/valid_loop" --fn sum_range --args 1,10 >/dev/null
+"$LARAS" build "$LOOP_SRC" -o "$TMP/valid_loop" --fn sum_range --args 1,10 >/dev/null
 cp "$TMP/valid_loop" "$TMP/corrupt_loop"
 python3 - "$TMP/corrupt_loop" <<'PY'
 import sys
@@ -46,7 +46,7 @@ b = bytearray(open(p, 'rb').read())
 b[18] ^= 0x01
 open(p, 'wb').write(b)
 PY
-# Re-verify corrupt ELF fails cleanly via hova-link / cannot pass execution
+# Re-verify corrupt ELF fails cleanly via laras-link / cannot pass execution
 set +e
 "$TMP/corrupt_loop" >/dev/null 2>&1
 rc_bad_elf=$?
@@ -59,7 +59,7 @@ echo "PASS audit_corrupted_elf_rejected (rc=$rc_bad_elf)"
 
 # Control 2: Removed proof artifact must flip report to missing_proof and exit nonzero
 set +e
-rep_miss="$(HOVA_PROOF_DIR="$TMP/no_proofs" "$HOVA" report "$SRC")"
+rep_miss="$(LARAS_PROOF_DIR="$TMP/no_proofs" "$LARAS" report "$SRC")"
 rc_miss=$?
 set -e
 if [[ "$rc_miss" -eq 0 || "$rep_miss" != *"missing_proof"* ]]; then
@@ -69,7 +69,7 @@ fi
 echo "PASS audit_removed_proof_detected (rc=$rc_miss)"
 
 # Control 3: Tampered correspondence cert (wrong digest / swapped IR) rejected by corr_check
-"$HOVA" export-correspondence "$SRC" "$TMP/good.cert" >/dev/null
+"$LARAS" export-correspondence "$SRC" "$TMP/good.cert" >/dev/null
 "$CORR_CHECK" "$TMP/good.cert" >/dev/null
 sed 's/^DIGEST|.*$/DIGEST|0000000000000000/' "$TMP/good.cert" >"$TMP/stale.cert"
 if "$CORR_CHECK" "$TMP/stale.cert" >/dev/null 2>&1; then
@@ -89,7 +89,7 @@ echo "PASS audit_empty_cert_rejected"
 # Control 5: Deferred feature denial under build must emit no artifact
 rm -f "$TMP/denied_out"
 set +e
-"$HOVA" build "$SRC" -o "$TMP/denied_out" --fn checked_add_u8 --args 120,5 --feature avx512 >/dev/null 2>&1
+"$LARAS" build "$SRC" -o "$TMP/denied_out" --fn checked_add_u8 --args 120,5 --feature avx512 >/dev/null 2>&1
 rc_den=$?
 set -e
 if [[ "$rc_den" -eq 0 || -e "$TMP/denied_out" ]]; then

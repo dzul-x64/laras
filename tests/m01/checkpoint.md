@@ -21,15 +21,15 @@
   - Differential Lean vs Rust on all 8 positive fixtures: identical canonical AST fingerprints, formatter round-trip, and idempotence (`fmt(fmt(x)) == fmt(x)`)
   - Differential Lean vs Rust on all 20 negative fixtures: all rejected with matching failure classes (`LEX_INDENT`, `LEX_LITERAL`, `PARSE_BLOCK`, `PARSE_AMBIG`, `PARSE_SYNTAX`)
 - Helium Medium mutation controls in `/tmp/m01-review/`:
-  1. Break tab-indent rejection (`lexer.rs`) → caught by `negative/01_tab_indent.hova`
-  2. Break label vs uninit-decl (`parser.rs`) → caught by `positive/04_labels_and_jumps.hova`
-  3. Break formatter indent (`formatter.rs`, `4 -> 2`) → caught by `positive/01_decls_and_consts.hova`
+  1. Break tab-indent rejection (`lexer.rs`) → caught by `negative/01_tab_indent.laras`
+  2. Break label vs uninit-decl (`parser.rs`) → caught by `positive/04_labels_and_jumps.laras`
+  3. Break formatter indent (`formatter.rs`, `4 -> 2`) → caught by `positive/01_decls_and_consts.laras`
 
 ## Self-Assessment (Contract Section 6)
 - **Strongest plausible counterexample**: Universal `format_roundtrip` for all `wfModule m = true` is not yet proved inductively in Lean (only conditionally in `format_idempotent_of_roundtrip`, dynamically verified on all fixtures, and witnessed on `smallWitnessTokens`).
 - **Untested assumption**: Formatter currently drops `#` comments (lexer preserves them in `LexOutput.comments` with exact spans, but `format_module` does not re-emit them yet).
 - **Alternative explanation for passing result**: Shared design between Lean and Rust parsers could share an unexamined edge case; mitigated by Helium's independent fixtures authored before implementation.
-- **Impact on callers**: `hova` CLI exposes `check-syntax`, `ast`, and `fmt [--check]`.
+- **Impact on callers**: `laras` CLI exposes `check-syntax`, `ast`, and `fmt [--check]`.
 - **Refuting command**: `./tools/replay_m01.sh`.
 
 ## Non-Blocking Residual Risks (from Helium Medium Review)

@@ -2,7 +2,7 @@
 
 Status labels reflect **actually demonstrated** scope at M20. No silent unsupported behaviour is claimed as supported.
 
-| # | IDDE Domain | Syntax | Semantic Check | Interp Eval | SIR Lower | MIR Lower | Native ELF64 (`hova build`) | Lean Proof | Scope / Explicit Exclusions |
+| # | IDDE Domain | Syntax | Semantic Check | Interp Eval | SIR Lower | MIR Lower | Native ELF64 (`laras build`) | Lean Proof | Scope / Explicit Exclusions |
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | Lexical & Syntax (4-space indent, grammar) | Supported | — | — | — | — | Via driver | `Source.*` | Formatter drops comments; finite Lean parser fuel. |
 | 2 | Types & Declarations (`u8`–`u64`, `i8`–`i64`, `bool`, `:=`, `mut`) | Supported | Supported | Supported | Supported | Supported | Supported (int/bool) | `Semantic.widen_preserves_range`, `commonType_sound` | No heap generics/enums/structs yet. |
@@ -10,7 +10,7 @@ Status labels reflect **actually demonstrated** scope at M20. No silent unsuppor
 | 4 | Conversions (`as`, lossless widen) | Supported | Supported | Supported | Supported | Lossless widen only | Supported for lossless widen | `widen_preserves_range` | Narrowing `CheckedCast` rejected explicitly at `mir_lower`. |
 | 5 | Booleans & Short-Circuit (`and`, `or`, `not`) | Supported | Supported | Supported | Supported | Supported | Supported via branch/cmp | `short_circuit_*` | Full trap-skipping verified in M02/M03. |
 | 6 | Control Flow (`if`/`else`, `while`, `break`, `continue`, labels/`jump`) | Supported | Supported | Supported | Supported | Supported | Supported (`sum_range`, `loop_break_continue`, `branch_arms`) | `Mir.*`, `Regalloc.*` back-edge sync | Jump-over-init rejected in M02. |
-| 7 | Functions, Modules & ABI (SysV AMD64) | Supported | Supported | Supported | Supported | Single-fn / multi-fn module | 0–6 register args (`7+` rejected `UnsupportedExtraParam`) | `Abi.*`, `Regalloc.extra_param_rejected` | `SirInstr::Call` not yet lowered in MIR baseline; multi-file separate linking standalone in `hova-abi`. |
+| 7 | Functions, Modules & ABI (SysV AMD64) | Supported | Supported | Supported | Supported | Single-fn / multi-fn module | 0–6 register args (`7+` rejected `UnsupportedExtraParam`) | `Abi.*`, `Regalloc.extra_param_rejected` | `SirInstr::Call` not yet lowered in MIR baseline; multi-file separate linking standalone in `laras-abi`. |
 | 8 | Memory, Provenance & Aliasing | Policy model | Static model | — | — | — | Not wired to raw pointers | `Memory.*` | Finite `List MemObj` static model; raw pointer codegen unsupported. |
 | 9 | Effects, Unchecked Blocks & Privilege (Ring 3 vs Ring 0) | Policy model | Static model | — | — | — | Ring 3 user-space static ELF only | `Unsafe.*` | Ring 0 runtime execution outside host verification. |
 | 10 | Optimisation & Diagnostics | — | — | — | — | `fold_const`, `prop_copy` | Opt-in `--opt fold\|copy\|all` | `Opt.foldConst_sound`, `Opt.propCopy_sound` | DCE/SCCP/spill-opt deferred (`docs/M19_BENCHMARKS.md`). |

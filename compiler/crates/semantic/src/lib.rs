@@ -20,7 +20,7 @@ pub use vcgen::{generate_and_check_vcs, VcKind, VcObligation, VcReport, VcStatus
 mod tests {
     use super::*;
     use crate::types::{eval_checked_bin, eval_wrapping_bin};
-    use hova_frontend::{BinOp, ScalarType};
+    use laras_frontend::{BinOp, ScalarType};
 
     #[test]
     fn exhaustive_u8_checked_and_wrapping_65536_pairs() {

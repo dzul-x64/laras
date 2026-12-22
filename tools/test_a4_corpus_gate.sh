@@ -31,14 +31,14 @@ make_full_tree() {
            replay_m21.sh; do
     cat >"$dst/tools/$s" <<'STUB'
 #!/usr/bin/env bash
-echo "DOWNSTREAM_RAN" >> "${HOVA_DOWNSTREAM_MARKER:?}"
+echo "DOWNSTREAM_RAN" >> "${LARAS_DOWNSTREAM_MARKER:?}"
 exit 0
 STUB
     chmod +x "$dst/tools/$s"
   done
   cat >"$dst/experiments/m00/replay.sh" <<'STUB'
 #!/usr/bin/env bash
-echo "DOWNSTREAM_RAN" >> "${HOVA_DOWNSTREAM_MARKER:?}"
+echo "DOWNSTREAM_RAN" >> "${LARAS_DOWNSTREAM_MARKER:?}"
 exit 0
 STUB
   chmod +x "$dst/experiments/m00/replay.sh"
@@ -51,7 +51,7 @@ expect_rc() {
   local want_token="${4:-}"
   local roots="${5:-$dir/tests/a4/inventory_roots.sha256}"
   set +e
-  out="$(HOVA_RUN_ID="selftest-$label" python3 "$VERIFIER" --root "$dir" --roots-file "$roots" 2>&1)"
+  out="$(LARAS_RUN_ID="selftest-$label" python3 "$VERIFIER" --root "$dir" --roots-file "$roots" 2>&1)"
   rc=$?
   set -e
   if [[ "$rc" -ne "$want_rc" ]]; then
@@ -71,13 +71,13 @@ expect_rc "valid_copy" 0 "$TMP/c1" "CORPUS_VERIFY_STATUS=PASS CODE=0 REASON=OK R
 
 # 2. Mutated fixture (1-byte change) with exact causal fields
 make_copy "$TMP/c2"
-FIX_REL="tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+FIX_REL="tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
 EXP_SHA="$(sha256sum "$TMP/c2/$FIX_REL" | awk '{print $1}')"
 echo " " >> "$TMP/c2/$FIX_REL"
 OBS_SHA="$(sha256sum "$TMP/c2/$FIX_REL" | awk '{print $1}')"
 expect_rc "mutated_fixture" 16 "$TMP/c2" "REASON=HASH_MISMATCH"
 set +e
-mut_out="$(HOVA_RUN_ID="selftest-mut-detail" python3 "$VERIFIER" --root "$TMP/c2" 2>&1)"
+mut_out="$(LARAS_RUN_ID="selftest-mut-detail" python3 "$VERIFIER" --root "$TMP/c2" 2>&1)"
 mut_rc=$?
 set -e
 if [[ "$mut_rc" -ne 16 || "$mut_out" != *"REL_PATH=$FIX_REL"* || "$mut_out" != *"EXPECTED_SHA256=$EXP_SHA"* || "$mut_out" != *"OBSERVED_SHA256=$OBS_SHA"* ]]; then
@@ -100,10 +100,10 @@ from pathlib import Path
 root = Path(sys.argv[1])
 inv_p = root / "tests/a4/corpus_inventory.json"
 inv = json.loads(inv_p.read_text())
-f_p = root / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+f_p = root / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
 data = f_p.read_bytes()
 for rec in inv["files"]:
-    if rec["path"] == "positive/01_arith_u8_checked.hova":
+    if rec["path"] == "positive/01_arith_u8_checked.laras":
         rec["sha256"] = hashlib.sha256(data).hexdigest()
         rec["bytes"] = len(data)
 inv_p.write_text(json.dumps(inv, indent=2) + "\n")
@@ -112,7 +112,7 @@ expect_rc "jointly_modified_fixture_and_inventory" 11 "$TMP/c4" "REASON=ROOT_DIG
 
 # 5. Extra unexpected file in corpus
 make_copy "$TMP/c5"
-echo "extra" > "$TMP/c5/tests/m14_m21/helium_corpus/positive/99_extra.hova"
+echo "extra" > "$TMP/c5/tests/m14_m21/helium_corpus/positive/99_extra.laras"
 expect_rc "extra_file" 15 "$TMP/c5" "REASON=EXTRA_FILE"
 
 # 6. Duplicate/replaced identity with unchanged total
@@ -136,8 +136,8 @@ expect_rc "duplicate_identity_same_total" 11 "$TMP/c6" "REASON=EXTERNAL_ANCHOR_M
 
 # 7. Symlink escape
 make_copy "$TMP/c7"
-echo "secret" > "$TMP/outside.hova"
-ln -sf "$TMP/outside.hova" "$TMP/c7/tests/m14_m21/helium_corpus/positive/99_link.hova"
+echo "secret" > "$TMP/outside.laras"
+ln -sf "$TMP/outside.laras" "$TMP/c7/tests/m14_m21/helium_corpus/positive/99_link.laras"
 expect_rc "symlink_escape" 13 "$TMP/c7" "REASON=SYMLINK"
 
 # 8. Modified expected.json
@@ -159,7 +159,7 @@ make_full_tree "$TMP/agg"
 MARKER="$TMP/agg_downstream.marker"
 rm -f "$MARKER"
 set +e
-val_out="$(HOVA_RUN_ID="agg-valid" HOVA_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
+val_out="$(LARAS_RUN_ID="agg-valid" LARAS_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
 val_rc=$?
 set -e
 if [[ "$val_rc" -ne 0 || ! -f "$MARKER" ]]; then
@@ -171,7 +171,7 @@ echo "PASS [aggregate_valid_control] rc=0 downstream_ran=yes"
 rm -f "$MARKER"
 echo " " >> "$TMP/agg/$FIX_REL"
 set +e
-agg_out="$(HOVA_RUN_ID="agg-corrupt" HOVA_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
+agg_out="$(LARAS_RUN_ID="agg-corrupt" LARAS_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
 agg_rc=$?
 set -e
 if [[ "$agg_rc" -ne 16 ]]; then
@@ -191,7 +191,7 @@ echo "PASS [aggregate_propagation] exact rc=16 HASH_MISMATCH path=$FIX_REL no_do
 cp -a "$ROOT/$FIX_REL" "$TMP/agg/$FIX_REL"
 rm -f "$MARKER"
 set +e
-rst_out="$(HOVA_RUN_ID="agg-restored" HOVA_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
+rst_out="$(LARAS_RUN_ID="agg-restored" LARAS_DOWNSTREAM_MARKER="$MARKER" bash "$TMP/agg/tools/replay_all.sh" 2>&1)"
 rst_rc=$?
 set -e
 if [[ "$rst_rc" -ne 0 || ! -f "$MARKER" ]]; then

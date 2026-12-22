@@ -84,7 +84,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         shutil.copytree(ROOT / "tests", d / "tests")
-        env = dict(os.environ, HOVA_RUN_ID="r01-post-fix")
+        env = dict(os.environ, LARAS_RUN_ID="r01-post-fix")
 
         def run_a4(extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
             cmd = ["python3", str(VERIFIER), "--root", str(d)] + (extra_args or [])
@@ -113,7 +113,7 @@ def main() -> int:
             record("A4_unit_manifest_counts", False, "manifest file missing")
 
         # 2. Mutate checked_add_u8 fixture alone (+ -> -) -> rc=16 HASH_MISMATCH
-        f = d / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.hova"
+        f = d / "tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras"
         inv = d / "tests/a4/corpus_inventory.json"
         roots = d / "tests/a4/inventory_roots.sha256"
         orig_f_sha = sha256_file(f)
@@ -123,7 +123,7 @@ def main() -> int:
         r1 = run_a4()
         record(
             "A4.1_fixture_mutated_only",
-            r1.returncode == 16 and "HASH_MISMATCH" in r1.stderr and "01_arith_u8_checked.hova" in r1.stderr and "r01-post-fix" in r1.stderr,
+            r1.returncode == 16 and "HASH_MISMATCH" in r1.stderr and "01_arith_u8_checked.laras" in r1.stderr and "r01-post-fix" in r1.stderr,
             f"rc={r1.returncode} err={r1.stderr.strip().replace(chr(10), ' | ')}",
         )
 
@@ -155,9 +155,9 @@ def main() -> int:
             f"rc={r4.returncode} err={r4.stderr.strip().replace(chr(10), ' | ')}",
         )
 
-        # 6. Substituted HOVA_EXTERNAL_ROOTS_SHA256 env -> MUST REJECT rc=11
+        # 6. Substituted LARAS_EXTERNAL_ROOTS_SHA256 env -> MUST REJECT rc=11
         shutil.copytree(ROOT / "tests", d / "tests", dirs_exist_ok=True)
-        r5 = run_a4(extra_env={"HOVA_EXTERNAL_ROOTS_SHA256": "0" * 64})
+        r5 = run_a4(extra_env={"LARAS_EXTERNAL_ROOTS_SHA256": "0" * 64})
         record(
             "A4.2_wrong_external_env_sha",
             r5.returncode == 11 and "EXTERNAL_ANCHOR_MISMATCH" in r5.stderr,
@@ -167,8 +167,8 @@ def main() -> int:
         # 7. Restored valid control with real external authority mirror if present
         r6 = run_a4(
             extra_args=(
-                ["--external-roots-file", "/tmp/hova_r00_authority/inventory_roots.sha256"]
-                if Path("/tmp/hova_r00_authority/inventory_roots.sha256").is_file()
+                ["--external-roots-file", "/tmp/laras_r00_authority/inventory_roots.sha256"]
+                if Path("/tmp/laras_r00_authority/inventory_roots.sha256").is_file()
                 else []
             )
         )

@@ -15,7 +15,7 @@ fn sysroot() -> PathBuf {
 fn scratch(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!(
-        "hova_alpha_test_{}_{}_{}",
+        "laras_alpha_test_{}_{}_{}",
         std::process::id(),
         tag,
         n
@@ -25,19 +25,19 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
-fn hova(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hova"))
+fn laras(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_laras"))
         .args(args)
         .output()
-        .expect("run hova")
+        .expect("run laras")
 }
 
-fn hova_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hova"))
+fn laras_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_laras"))
         .current_dir(dir)
         .args(args)
         .output()
-        .expect("run hova")
+        .expect("run laras")
 }
 
 fn ok(out: &Output) {
@@ -51,7 +51,7 @@ fn ok(out: &Output) {
 
 fn new_project(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
-    ok(&hova(&[
+    ok(&laras(&[
         "new",
         p.to_str().unwrap(),
         "--sysroot",
@@ -61,20 +61,20 @@ fn new_project(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn check_build_run(project: &Path, out_name: &str, want: &str) {
-    ok(&hova_in(
+    ok(&laras_in(
         project,
         &[
             "check-project",
-            "hova.mod",
+            "laras.mod",
             "--sysroot",
             sysroot().to_str().unwrap(),
         ],
     ));
-    ok(&hova_in(
+    ok(&laras_in(
         project,
         &[
             "build-project",
-            "hova.mod",
+            "laras.mod",
             "--sysroot",
             sysroot().to_str().unwrap(),
             "-o",
@@ -90,19 +90,19 @@ fn check_build_run(project: &Path, out_name: &str, want: &str) {
 
 #[test]
 fn version_and_help_are_public() {
-    let v = hova(&["--version"]);
+    let v = laras(&["--version"]);
     ok(&v);
     let first = String::from_utf8_lossy(&v.stdout)
         .lines()
         .next()
         .unwrap()
         .to_string();
-    assert_eq!(first, "hova 0.9.0-alpha.1");
-    let h = hova(&["--help"]);
+    assert_eq!(first, "laras 0.9.0-alpha.1");
+    let h = laras(&["--help"]);
     ok(&h);
     let text = String::from_utf8_lossy(&h.stdout);
     assert!(text.contains("build-project"));
-    assert!(text.contains("hova new"));
+    assert!(text.contains("laras new"));
     assert!(h.stderr.is_empty());
 }
 
@@ -110,19 +110,19 @@ fn version_and_help_are_public() {
 fn new_edit_relock_and_rebuild() {
     let dir = scratch("flow");
     let project = new_project(&dir, "hello");
-    assert!(project.join("hova.mod").is_file());
-    assert!(project.join("src/app/main.hova").is_file());
-    assert!(project.join("hova.lock").is_file());
-    check_build_run(&project, "hello", "Hello, HOVA!\n");
+    assert!(project.join("laras.mod").is_file());
+    assert!(project.join("src/app/main.laras").is_file());
+    assert!(project.join("laras.lock").is_file());
+    check_build_run(&project, "hello", "Hello, LARAS!\n");
 
-    let src = project.join("src/app/main.hova");
+    let src = project.join("src/app/main.laras");
     let text = fs::read_to_string(&src).unwrap();
     fs::write(&src, text.replace("33, 10", "63, 10")).unwrap();
-    let stale = hova_in(
+    let stale = laras_in(
         &project,
         &[
             "build-project",
-            "hova.mod",
+            "laras.mod",
             "--sysroot",
             sysroot().to_str().unwrap(),
             "-o",
@@ -138,11 +138,11 @@ fn new_edit_relock_and_rebuild() {
     assert!(diag.to_lowercase().contains("lock"), "{}", diag);
     assert!(!project.join("stale").exists());
 
-    ok(&hova_in(
+    ok(&laras_in(
         &project,
-        &["lock", "hova.mod", "--sysroot", sysroot().to_str().unwrap()],
+        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
     ));
-    check_build_run(&project, "changed", "Hello, HOVA?\n");
+    check_build_run(&project, "changed", "Hello, LARAS?\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -150,7 +150,7 @@ fn new_edit_relock_and_rebuild() {
 fn new_refuses_existing_target_and_symlink() {
     let dir = scratch("exists");
     let first = new_project(&dir, "hello");
-    let again = hova(&[
+    let again = laras(&[
         "new",
         first.to_str().unwrap(),
         "--sysroot",
@@ -161,7 +161,7 @@ fn new_refuses_existing_target_and_symlink() {
 
     let link = dir.join("link");
     symlink(&first, &link).unwrap();
-    let via_link = hova(&[
+    let via_link = laras(&[
         "new",
         link.to_str().unwrap(),
         "--sysroot",
@@ -180,12 +180,12 @@ fn modified_sysroot_is_rejected_and_new_cleans_up() {
         let ent = ent.unwrap();
         fs::copy(ent.path(), copy.join(ent.file_name())).unwrap();
     }
-    let first = copy.join("linux.hova");
+    let first = copy.join("linux.laras");
     let mut bytes = fs::read(&first).unwrap();
     bytes.push(b'\n');
     fs::write(&first, bytes).unwrap();
     let target = dir.join("bad");
-    let out = hova(&[
+    let out = laras(&[
         "new",
         target.to_str().unwrap(),
         "--sysroot",
@@ -203,10 +203,10 @@ fn missing_ld_is_reported() {
     let project = new_project(&dir, "hello");
     let empty = dir.join("empty-path");
     fs::create_dir_all(&empty).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_hova"))
+    let out = Command::new(env!("CARGO_BIN_EXE_laras"))
         .current_dir(&project)
         .env("PATH", &empty)
-        .args(["lock", "hova.mod", "--sysroot", sysroot().to_str().unwrap()])
+        .args(["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -219,28 +219,28 @@ fn missing_ld_is_reported() {
 fn broken_source_keeps_the_lock_and_diagnoses() {
     let dir = scratch("broken");
     let project = new_project(&dir, "hello");
-    check_build_run(&project, "hello", "Hello, HOVA!\n");
-    let lock = project.join("hova.lock");
+    check_build_run(&project, "hello", "Hello, LARAS!\n");
+    let lock = project.join("laras.lock");
     let before = fs::read(&lock).unwrap();
-    let src = project.join("src/app/main.hova");
+    let src = project.join("src/app/main.laras");
     let mut text = fs::read_to_string(&src).unwrap();
     let saved = text.clone();
     text.push_str("\n???\n");
     fs::write(&src, text).unwrap();
 
-    let relock = hova_in(
+    let relock = laras_in(
         &project,
-        &["lock", "hova.mod", "--sysroot", sysroot().to_str().unwrap()],
+        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
     );
     if !relock.status.success() {
         assert_eq!(fs::read(&lock).unwrap(), before, "lock must not be damaged");
     }
 
-    let build = hova_in(
+    let build = laras_in(
         &project,
         &[
             "build-project",
-            "hova.mod",
+            "laras.mod",
             "--sysroot",
             sysroot().to_str().unwrap(),
             "-o",
@@ -263,10 +263,10 @@ fn broken_source_keeps_the_lock_and_diagnoses() {
 
     // Recovery: restore the source, refresh the lock, build and run again.
     fs::write(&src, &saved).unwrap();
-    ok(&hova_in(
+    ok(&laras_in(
         &project,
-        &["lock", "hova.mod", "--sysroot", sysroot().to_str().unwrap()],
+        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
     ));
-    check_build_run(&project, "restored", "Hello, HOVA!\n");
+    check_build_run(&project, "restored", "Hello, LARAS!\n");
     let _ = fs::remove_dir_all(&dir);
 }

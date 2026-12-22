@@ -7,7 +7,7 @@
 **Next milestone:** **M04 / PO-05** (machine IR with virtual operands, register views, flags, implicit operands, feature gating, and ISA lowering proofs)
 
 ## Roles Actually Executed
-- **Neon Medium** (orchestrator / implementer): `formal/Sir/*`, `formal/SirCheck.lean`, `compiler/crates/sir/*`, `hova emit-sir` / `hova eval-sir`, `tools/replay_m03.sh`, `docs/ledger.md`.
+- **Neon Medium** (orchestrator / implementer): `formal/Sir/*`, `formal/SirCheck.lean`, `compiler/crates/sir/*`, `laras emit-sir` / `laras eval-sir`, `tools/replay_m03.sh`, `docs/ledger.md`.
 - **Helium Medium** (`Gemini Helium (Medium)` subagent):
   - Independent Reviewer (`fdf58c9c-d618-4c2e-b760-3e8171efb7ab`): **Overall Verdict: PASS**, zero blockers, 3/3 mutation controls caught, 5 non-blocking residual risks noted below.
 
@@ -16,7 +16,7 @@
   - Lean `formal/`: `Build completed successfully (42 jobs)`, `lean_hygiene=OK`
   - `#print axioms` on 8 `Sir.Proofs` theorems: `[propext, Classical.choice, Quot.sound]` only
   - Rust `compiler/`: all tests pass (incl. `exhaustive_u8_sir_vs_source_65536_pairs` & `negative_cfg_validator_cases`); `rust_external_deps=0`
-  - 8/8 positive fixtures validated by both Lean `sir_check validate` and Rust `hova emit-sir` (byte-deterministic across 2 runs)
+  - 8/8 positive fixtures validated by both Lean `sir_check validate` and Rust `laras emit-sir` (byte-deterministic across 2 runs)
   - 47/47 positive cases agreed **4-way**: Lean Source == Rust Source == Lean SIR == Rust SIR == expected `VAL`/`TRAP`
 - Helium Medium mutation controls in `/tmp/m03-review/`:
   1. Reverse binary operand order (`rhs` before `lhs`) in `lower.rs` → caught by `left_to_right_trap(0, 255)` (`TRAP OVERFLOW` vs `TRAP DIV_BY_ZERO`)
@@ -27,7 +27,7 @@
 - **Strongest plausible counterexample**: `formal/Sir/Proofs.lean` proves `checkedAdd_u8_sir_simulation` and `wrappingAdd_u8_sir_simulation` over canonical hand-written `SirFn`s rather than proving universal `lowerModule` semantic preservation over arbitrary `TypedModule`s.
 - **Untested assumption**: `validateSirFn` uses bounded fixpoint fuel (`blocks.len() * 4 + 8`) and checks full `bool` typing on `logNot`/`branch` without re-checking every operand/return type equality.
 - **Alternative explanation for passing result**: Shared lowering structure between Lean and Rust SIR; mitigated by independent M02 frozen oracle manifest & 4-way differential evaluation.
-- **Impact on callers**: `hova` CLI adds `emit-sir <file>` and `eval-sir <file> <fn> [args]`.
+- **Impact on callers**: `laras` CLI adds `emit-sir <file>` and `eval-sir <file> <fn> [args]`.
 - **Refuting command**: `./tools/replay_m03.sh`.
 
 ## Non-Blocking Residual Risks (from Helium Medium Review)

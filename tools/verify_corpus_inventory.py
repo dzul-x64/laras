@@ -39,7 +39,7 @@ APPROVED_INVENTORY_ROOTS_SHA256 = "1efbaf3c8c52e670e0f98a42d52ae02bf973c64eef3d2
 
 
 def die(code: int, tag: str, msg: str, **fields: object) -> None:
-    run_id = os.environ.get("HOVA_RUN_ID", "unset")
+    run_id = os.environ.get("LARAS_RUN_ID", "unset")
     print(f"A4_FAIL [{tag}] {msg}", file=sys.stderr)
     extra = " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
     print(
@@ -248,7 +248,7 @@ def verify_corpus(repo_root: Path, inv: dict) -> dict[str, int]:
     for label, exp, act in (
         ("positive_files", inv.get("positive_files"), pos_files),
         ("negative_files", inv.get("negative_files"), neg_files),
-        ("total_hova_files", inv.get("total_hova_files"), pos_files + neg_files),
+        ("total_laras_files", inv.get("total_laras_files"), pos_files + neg_files),
         ("positive_cases", inv.get("positive_cases"), pos_cases_inv),
         ("negative_cases", inv.get("negative_cases"), neg_cases_inv),
     ):
@@ -307,7 +307,7 @@ def verify_corpus(repo_root: Path, inv: dict) -> dict[str, int]:
     return {
         "positive_files": pos_files,
         "negative_files": neg_files,
-        "total_hova_files": pos_files + neg_files,
+        "total_laras_files": pos_files + neg_files,
         "positive_cases": ej_pos,
         "negative_cases": ej_neg,
     }
@@ -434,7 +434,7 @@ def verify_external_anchor(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="HOVA A4 strict corpus & holdout verifier")
+    ap = argparse.ArgumentParser(description="LARAS A4 strict corpus & holdout verifier")
     ap.add_argument("--root", default=".", help="repository root directory")
     ap.add_argument(
         "--roots-file",
@@ -443,12 +443,12 @@ def main() -> int:
     )
     ap.add_argument(
         "--external-roots-file",
-        default=os.environ.get("HOVA_EXTERNAL_ROOTS_FILE", ""),
+        default=os.environ.get("LARAS_EXTERNAL_ROOTS_FILE", ""),
         help="optional external read-only authority copy of inventory_roots.sha256",
     )
     ap.add_argument(
         "--external-roots-sha256",
-        default=os.environ.get("HOVA_EXTERNAL_ROOTS_SHA256", ""),
+        default=os.environ.get("LARAS_EXTERNAL_ROOTS_SHA256", ""),
         help="optional externally supplied SHA-256 of inventory_roots.sha256",
     )
     ap.add_argument(
@@ -505,9 +505,9 @@ def main() -> int:
             for f in holdout_inv.get("files", [])
         ]
         manifest = {
-            "schema": "hova.a4.manifest.1",
+            "schema": "laras.a4.manifest.1",
             "approved_roots_sha256": APPROVED_INVENTORY_ROOTS_SHA256,
-            "corpus_file_count": c_counts["total_hova_files"],
+            "corpus_file_count": c_counts["total_laras_files"],
             "corpus_positive_files": c_counts["positive_files"],
             "corpus_negative_files": c_counts["negative_files"],
             "corpus_paths": sorted(corpus_paths),
@@ -518,11 +518,11 @@ def main() -> int:
         }
         out_p.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    run_id = os.environ.get("HOVA_RUN_ID", "unset")
+    run_id = os.environ.get("LARAS_RUN_ID", "unset")
     total_cases = c_counts["positive_cases"] + c_counts["negative_cases"]
     print(
         "A4_OK "
-        f"corpus_files={c_counts['total_hova_files']} "
+        f"corpus_files={c_counts['total_laras_files']} "
         f"(pos={c_counts['positive_files']},neg={c_counts['negative_files']}) "
         f"cases={total_cases} "
         f"(pos={c_counts['positive_cases']},neg={c_counts['negative_cases']}) "
@@ -530,7 +530,7 @@ def main() -> int:
     )
     print(
         f"CORPUS_VERIFY_STATUS=PASS CODE=0 REASON=OK RUN_ID={run_id} "
-        f"CORPUS_FILES={c_counts['total_hova_files']} "
+        f"CORPUS_FILES={c_counts['total_laras_files']} "
         f"CASES={total_cases} "
         f"HOLDOUTS={h_counts['holdout_files']}"
     )

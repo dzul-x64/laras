@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """20-case adversarial matrix verifying E0-E4 + R00-R12 contracts (valid, fault, restored).
 
-Covers every family in HOVA 001aa4e cases.tsv without copying authority material into the repo.
+Covers every family in LARAS 001aa4e cases.tsv without copying authority material into the repo.
 """
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ import check_vc_inventory as chk_vc
 import collect_evidence as col
 import generate_r00_r12_deliverables as rep
 
-HOVA = ROOT / "compiler/target/release/hova"
+LARAS = ROOT / "compiler/target/release/laras"
 
 
 def run_vcgen_text(src: str, tmp: Path, name: str) -> tuple[int, str]:
-    p = tmp / f"{name}.hova"
+    p = tmp / f"{name}.laras"
     p.write_text(src, encoding="utf-8")
-    proc = subprocess.run([str(HOVA), "vcgen", str(p)], capture_output=True, text=True)
+    proc = subprocess.run([str(LARAS), "vcgen", str(p)], capture_output=True, text=True)
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -55,10 +55,10 @@ def main() -> int:
         key_p.write_bytes(key)
         cand = "a" * 64
         pol = {
-            "schema": "hova.policy.prod.1",
+            "schema": "laras.policy.prod.1",
             "purpose": "production",
-            "trusted_issuers": ["hova-op"],
-            "audience": "hova-prod",
+            "trusted_issuers": ["laras-op"],
+            "audience": "laras-prod",
             "candidate_sha256": cand,
             "roots": ["R1", "R2"],
             "required_theorem_dependencies": ["t1"],
@@ -72,8 +72,8 @@ def main() -> int:
 
         def mk_dec(**ov):
             d = {
-                "issuer": "hova-op",
-                "audience": "hova-prod",
+                "issuer": "laras-op",
+                "audience": "laras-prod",
                 "run_id": "mrun-1",
                 "nonce": "mnonce-1",
                 "purpose": "production",
@@ -88,22 +88,22 @@ def main() -> int:
             return p
 
         # 1. auth-origin
-        d_ok, e_ok = adj._verify_operator_decision(mk_dec(), key_p, pol, cand, pol_sha, "hova-prod", None)
-        d_bad, e_bad = adj._verify_operator_decision(mk_dec(issuer="untrusted-local"), key_p, pol, cand, pol_sha, "hova-prod", None)
+        d_ok, e_ok = adj._verify_operator_decision(mk_dec(), key_p, pol, cand, pol_sha, "laras-prod", None)
+        d_bad, e_bad = adj._verify_operator_decision(mk_dec(issuer="untrusted-local"), key_p, pol, cand, pol_sha, "laras-prod", None)
         record("auth-origin", "G04", d_ok is not None and e_ok is None and d_bad is None and "UNTRUSTED_DECISION" in (e_bad or ""), f"ok={e_ok} bad={e_bad}")
 
         # 2. auth-context
-        d_aud, e_aud = adj._verify_operator_decision(mk_dec(audience="wrong"), key_p, pol, cand, pol_sha, "hova-prod", None)
+        d_aud, e_aud = adj._verify_operator_decision(mk_dec(audience="wrong"), key_p, pol, cand, pol_sha, "laras-prod", None)
         record("auth-context", "G04", d_aud is None and "AUDIENCE" in (e_aud or ""), str(e_aud))
 
         # 3. auth-replay
         np = tmp / "nonces.json"
         np.write_text(json.dumps(["mrun-1:mnonce-1"]), encoding="utf-8")
-        d_rep, e_rep = adj._verify_operator_decision(mk_dec(), key_p, pol, cand, pol_sha, "hova-prod", np)
+        d_rep, e_rep = adj._verify_operator_decision(mk_dec(), key_p, pol, cand, pol_sha, "laras-prod", np)
         record("auth-replay", "F03", d_rep is None and "REPLAY" in (e_rep or ""), str(e_rep))
 
         # 4. auth-domain
-        d_dom, e_dom = adj._verify_operator_decision(mk_dec(purpose="synthetic"), key_p, pol, cand, pol_sha, "hova-prod", None)
+        d_dom, e_dom = adj._verify_operator_decision(mk_dec(purpose="synthetic"), key_p, pol, cand, pol_sha, "laras-prod", None)
         record("auth-domain", "A7", d_dom is None and "POLICY" in (e_dom or ""), str(e_dom))
 
         # 5. one-failure (A7.1) - via adjudicate with 1 FAIL obs

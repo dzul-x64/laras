@@ -11,6 +11,6 @@
 - **A1**: **`UNPROVEN` (OPEN)** for the full promised M14–M21 profile. Cross-pairing of valid cert `Q` with program `P` is now fixed and proved rejected in `formal/Compose/Connected.lean` (17/17 standard/zero axioms), and the loaded-bytes theorem holds for all 65,536 `(u8, u8)` pairs of `checkedAddU8` plus 4 witnesses across 3 distinct artifacts. Because `AdmittedProg` does not cover arbitrary multi-function/spill/16-32-64-bit M14–M21 programs, the fail-closed decision rule requires **HOLD**.
 - **Deferred Features**: `relaxedWeakMemory`, `riscv64Target`, `aarch64Target`, and `avx512` remain strictly **DENIED** (`rc=3`, zero artifacts). No M22 work has begun.
 - **Deterministic Root A == Root B ELF Match**:
-  - `01_arith_u8_checked.hova`: `89ee7647a34314d68cbd22435ab9b6d1ec64f523eb38b48300b9ebf31d324ac6`
-  - `06_loop_sum_and_empty.hova`: `651544a72525ca92afe3abf1231fd45aaa37ab9de06795618582de2032cde36a`
+  - `01_arith_u8_checked.laras`: `89ee7647a34314d68cbd22435ab9b6d1ec64f523eb38b48300b9ebf31d324ac6`
+  - `06_loop_sum_and_empty.laras`: `651544a72525ca92afe3abf1231fd45aaa37ab9de06795618582de2032cde36a`
 - **Machine-Readable Obligation Map**: [obligation_map.json](../tests/reaudit_70de17e/obligation_map.json)

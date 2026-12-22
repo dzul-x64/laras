@@ -1,6 +1,6 @@
 # M17 Checkpoint — Verified Object & Linked Executable (F04, F05)
 
-- **Status**: PASS (F04 closed in both Rust `hova-link` and Lean `Link.ElfExec`/`Link.Proofs`)
+- **Status**: PASS (F04 closed in both Rust `laras-link` and Lean `Link.ElfExec`/`Link.Proofs`)
 - **Key Changes**:
   - `compiler/crates/link/src/lib.rs`:
     - Added `PT_DYNAMIC`, `PT_INTERP` rejection (`DynamicSegmentForbidden`).

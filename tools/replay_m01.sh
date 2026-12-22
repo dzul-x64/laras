@@ -19,7 +19,7 @@ mkdir -p "$OUT/run1" "$OUT/run2"
 echo "== [1/5] Verify frozen Helium fixture digests"
 count_checked=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*\`((positive|negative)/[^\`]+\.hova)\`.*\`([0-9a-f]{64})\`[[:space:]]*\| ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*\`((positive|negative)/[^\`]+\.laras)\`.*\`([0-9a-f]{64})\`[[:space:]]*\| ]]; then
     rel="${BASH_REMATCH[1]}"
     expected="${BASH_REMATCH[3]}"
     actual=$(sha256sum "$FIX/$rel" | cut -d' ' -f1)
@@ -51,7 +51,7 @@ while IFS= read -r dep; do
   if [ -z "$dep" ]; then
     continue
   fi
-  if [[ ! "$dep" =~ ^hova-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
+  if [[ ! "$dep" =~ ^laras-(frontend|semantic|sir|mir|regalloc|encode|link|abi|memory|unsafe-check|opt|ext|cli)\ (v0\.1\.0|feature\ \"default\") ]]; then
     echo "FAIL unexpected external dependency: $dep"
     exit 1
   fi
@@ -59,11 +59,11 @@ done <<< "$deps"
 echo "rust_external_deps=0"
 
 LEAN_BIN="$ROOT/formal/.lake/build/bin/source_check"
-RUST_BIN="$ROOT/compiler/target/release/hova"
+RUST_BIN="$ROOT/compiler/target/release/laras"
 
 echo "== [4/5] Differential verification on 8 positive fixtures + determinism"
 pos_count=0
-for f in "$FIX"/positive/*.hova; do
+for f in "$FIX"/positive/*.laras; do
   base=$(basename "$f")
   lean_out=$("$LEAN_BIN" "$f")
   rust_out=$("$RUST_BIN" check-syntax "$f")
@@ -95,7 +95,7 @@ fi
 echo "== [5/5] Differential verification on 20 negative fixtures"
 neg_count=0
 while IFS= read -r line; do
-  if [[ "$line" =~ ^\|[[:space:]]*\`(negative/[^\`]+\.hova)\`.*\`REJECT\`[[:space:]]*\|[[:space:]]*\`([A-Z_]+)\` ]]; then
+  if [[ "$line" =~ ^\|[[:space:]]*\`(negative/[^\`]+\.laras)\`.*\`REJECT\`[[:space:]]*\|[[:space:]]*\`([A-Z_]+)\` ]]; then
     rel="${BASH_REMATCH[1]}"
     want_class="${BASH_REMATCH[2]}"
     f="$FIX/$rel"

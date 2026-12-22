@@ -97,8 +97,8 @@ fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
             walk(base, &p, out);
         } else if meta.is_file() {
             assert!(
-                p.extension().and_then(|s| s.to_str()) == Some("hova"),
-                "only .hova files allowed in sysroot"
+                p.extension().and_then(|s| s.to_str()) == Some("laras"),
+                "only .laras files allowed in sysroot"
             );
             let rel = p
                 .strip_prefix(base)

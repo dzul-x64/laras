@@ -2,9 +2,9 @@
 """Generate R02 capability matrix and bootstrap whitelist from live probes (repairs F04).
 
 Separates:
-- standalone_abi_op (hova-abi SysV AMD64 model: arities 0..7)
-- native_cli_entry (hova build CLI: arities 0..6 SUPPORTED_NATIVE, arity 7 REJECTED_BY_CONTRACT)
-- inter_fn_call (HOVA internal function calls)
+- standalone_abi_op (laras-abi SysV AMD64 model: arities 0..7)
+- native_cli_entry (laras build CLI: arities 0..6 SUPPORTED_NATIVE, arity 7 REJECTED_BY_CONTRACT)
+- inter_fn_call (LARAS internal function calls)
 Never promotes a rejection (UnsupportedExtraParam) to native support.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOVA = ROOT / "compiler/target/debug/hova"
+LARAS = ROOT / "compiler/target/debug/laras"
 OUT_DIR = ROOT / "evidence/r00_r12_v2"
 
 
@@ -24,11 +24,11 @@ def probe_cli_arity(d: Path, n: int) -> dict:
     params = ", ".join(f"p{i}: u64" for i in range(n))
     body = " + ".join(f"p{i}" for i in range(n)) if n > 0 else "42"
     src = f"pub fn f({params}) -> u64:\n    return {body}\n"
-    src_path = d / f"arity_{n}.hova"
+    src_path = d / f"arity_{n}.laras"
     out_path = d / f"arity_{n}.elf"
     src_path.write_text(src, encoding="utf-8")
     args = ",".join(str(i + 1) for i in range(n))
-    cmd = [str(HOVA), "build", str(src_path), "-o", str(out_path), "--target", "baseline64"]
+    cmd = [str(LARAS), "build", str(src_path), "-o", str(out_path), "--target", "baseline64"]
     if n > 0:
         cmd.extend(["--args", args])
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
@@ -71,11 +71,11 @@ def probe_cli_arity(d: Path, n: int) -> dict:
 
 
 def probe_deferred(d: Path, ident: str) -> dict:
-    src_path = d / f"def_{ident}.hova"
+    src_path = d / f"def_{ident}.laras"
     out_path = d / f"def_{ident}.elf"
     src_path.write_text("pub fn f() -> u64:\n    return 1\n", encoding="utf-8")
     proc = subprocess.run(
-        [str(HOVA), "build", str(src_path), "-o", str(out_path), "--feature", ident],
+        [str(LARAS), "build", str(src_path), "-o", str(out_path), "--feature", ident],
         capture_output=True, text=True, cwd=str(ROOT),
     )
     return {
@@ -97,7 +97,7 @@ def probe_capabilities() -> dict:
 
     # 1. Standalone ABI crate test (separate from native CLI entry!)
     r_abi = subprocess.run(
-        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "hova-abi"],
+        ["cargo", "test", "--offline", "--manifest-path", str(ROOT / "compiler/Cargo.toml"), "-p", "laras-abi"],
         capture_output=True, text=True,
     )
     rows.append({
@@ -106,7 +106,7 @@ def probe_capabilities() -> dict:
         "target": "x86_64-linux-sysv-v1",
         "abi": "SysV_AMD64",
         "arity": "0..=7",
-        "config": "hova-abi_unit_tests",
+        "config": "laras-abi_unit_tests",
         "build_rc": r_abi.returncode,
         "artifact_emitted": False,
         "result": "SUPPORTED_MODEL_ONLY" if r_abi.returncode == 0 else "FAIL",
@@ -124,7 +124,7 @@ def probe_capabilities() -> dict:
             rows.append(probe_deferred(d, ident))
 
     return {
-        "schema": "hova.capability_matrix.2",
+        "schema": "laras.capability_matrix.2",
         "supersedes": "evidence/r00_r12/r02_capability_matrix.json",
         "note": "Live-probed per consumer; standalone_abi_op is strictly separated from native_cli_entry. Arity 7 CLI rejection is REJECTED_BY_CONTRACT, never SUPPORTED_NATIVE.",
         "capabilities": rows,
@@ -153,7 +153,7 @@ def build_whitelist() -> dict:
         {"id": "3.18", "item": "Single target baseline64 (SysV AMD64 Linux)", "status": "ALLOWED"},
     ]
     return {
-        "schema": "hova.bootstrap_whitelist.2",
+        "schema": "laras.bootstrap_whitelist.2",
         "supersedes": "evidence/r00_r12/r02_bootstrap_whitelist.json",
         "denied_deferred": ["avx512", "aarch64Target", "riscv64Target", "relaxedWeakMemory"],
         "total_items": len(items),

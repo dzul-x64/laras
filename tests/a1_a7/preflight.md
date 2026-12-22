@@ -1,17 +1,17 @@
-# HOVA A1–A7 Preflight Freeze
+# LARAS A1–A7 Preflight Freeze
 
 - **Timestamp**: 2026-12-20T10:24:54+07:00
 - **Baseline HEAD**: `6a10eaae4282fc61f95429f66fcfb5910e1eab7a`
 - **Target**: `x86_64-unknown-linux-gnu` (`baseline64` static ELF64)
 - **Branch**: `main`
 - **Worktree state** (preserved, not reverted):
-  - `D HOVA_M14-M21_Neon_Medium_Helium_Medium.md`
+  - `D LARAS_M14-M21_Neon_Medium_Helium_Medium.md`
   - `D Programming_Language_M00-M13_Neon_Medium_Helium_Medium.md`
-  - `?? HOVA_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md` (SHA-256: `4cf869c4f55beb9037b13c68a7f3cf093572e7d5486cf273e472d090d3c80fab`)
+  - `?? LARAS_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md` (SHA-256: `4cf869c4f55beb9037b13c68a7f3cf093572e7d5486cf273e472d090d3c80fab`)
 
 ## Absent External Inputs (Recorded)
-- `HOVA_AUD_6a10eaa.md` (referenced SHA-256 `9330a00d8b7f7b69630dbfb9d302ef18c07eb520956b7742fef045c92b1c410c`): not present in workspace; executing from the self-contained reproductions in `HOVA_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md`.
-- External SES AUD repository checkout (`dzul-x64/software-engineering-standard` @ `241a33ba767c1869da1c7579b3721fe433510763`): not mounted locally; applying the AUD-01..AUD-08 checklist embedded in Section 4 of `HOVA_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md`.
+- `LARAS_AUD_6a10eaa.md` (referenced SHA-256 `9330a00d8b7f7b69630dbfb9d302ef18c07eb520956b7742fef045c92b1c410c`): not present in workspace; executing from the self-contained reproductions in `LARAS_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md`.
+- External SES AUD repository checkout (`dzul-x64/software-engineering-standard` @ `241a33ba767c1869da1c7579b3721fe433510763`): not mounted locally; applying the AUD-01..AUD-08 checklist embedded in Section 4 of `LARAS_A1-A7_SES_AUD_Neon_Medium_Helium_Medium.md`.
 
 ## Live Tool Versions
 - `rustc`: `1.102.0-nightly (5f4effd57 2026-11-13)` (note: differs from earlier M14–M21 doc reference to `1.100.1`; recorded honestly)

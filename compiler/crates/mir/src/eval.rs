@@ -1,9 +1,9 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use hova_frontend::ScalarType;
-use hova_semantic::{TrapReason, Val};
-use hova_sir::SirOutcome;
+use laras_frontend::ScalarType;
+use laras_semantic::{TrapReason, Val};
+use laras_sir::SirOutcome;
 
 use crate::ir::{MirInstr, MirModule, MirTerm, VReg};
 use crate::isa::{eval_add_flags, eval_cond, eval_imul_flags, eval_sub_flags, wrap_s, wrap_u, Flags};

@@ -5,7 +5,7 @@
   - `formal/Compose/Correspondence.lean`: canonical `PipelineCert` records and kernel-checked `checkPipelineCorr` (`checkAstToSirEdge`, `checkSirToMirEdge`, `checkMirToAllocEdge`) with soundness and negative-control theorems.
   - `formal/ComposeCheck.lean` (`corr_check` executable in `formal/lakefile.toml`): parses live exported certificates and validates them via `checkPipelineCorr`.
   - `formal/Compose/EndToEnd.lean`: labelled `po10_actual_pipeline_compiles` explicitly as a fixture regression.
-  - `compiler/crates/cli/src/driver.rs` & `main.rs`: added `hova export-correspondence <source.hova> <out.cert>` exporting actual AST/SIR/MIR/Alloc records with FNV-1a source digest.
+  - `compiler/crates/cli/src/driver.rs` & `main.rs`: added `laras export-correspondence <source.laras> <out.cert>` exporting actual AST/SIR/MIR/Alloc records with FNV-1a source digest.
 - **Scope Note**: The certificate checker validates structural/signature/op/width/flag/ABI correspondence across the exported stage records; trusted ingestion of the Rust AST parser and Linux ELF loader remain documented in `docs/M08_ASSUMPTIONS_AND_TCB.md`.
 - **Verification**:
   - `tools/replay_m15.sh`: `M15 replay OK (host_correspondence=OK live_certs=4 neg_controls=4)`

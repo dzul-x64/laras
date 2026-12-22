@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOVA = Path(os.environ.get("HOVA_BIN", str(ROOT / "compiler/target/release/hova")))
+LARAS = Path(os.environ.get("LARAS_BIN", str(ROOT / "compiler/target/release/laras")))
 
 RANGES = {
     "u8": (0, 255),
@@ -67,11 +67,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
         for cid, src, fn, args, want in extra_cases:
-            sp = tdir / f"{cid}.hova"
+            sp = tdir / f"{cid}.laras"
             bp = tdir / f"{cid}.elf"
             sp.write_text(src, encoding="utf-8")
             b = subprocess.run(
-                [str(HOVA), "build", str(sp), "-o", str(bp), "--fn", fn, "--args", ",".join(args), "--opt", "all"],
+                [str(LARAS), "build", str(sp), "-o", str(bp), "--fn", fn, "--args", ",".join(args), "--opt", "all"],
                 capture_output=True, text=True, timeout=15,
             )
             if b.returncode != 0:
