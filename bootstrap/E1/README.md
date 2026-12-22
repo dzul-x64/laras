@@ -104,3 +104,42 @@ lowered, not only the reachable closure.
 B2-B5 need two independent roots, an independently trusted T for DDC, a
 reviewer and observed ELF execution; none are available here. B1 (full
 962-stage replay of the Rust driver) is an independent-reviewer obligation.
+
+## Checked addition rule (v0.9.x)
+
+**Claim.** For `p_add` over two `u64` operands and successful emission: if
+the mathematical sum `s = a + b` is below `2^64`, the emitted code leaves
+`s` in `rax`; if `s >= 2^64`, the code traps before the truncated result can
+be consumed.
+
+**Domain and assumptions.** `a` and `b` are `u64`; the left operand is in
+`rax` and the right operand in `rcx` when `e_add` runs; x86-64 `ADD` sets CF
+on the carry out of bit 63; `JNC` is a rel8 branch; `UD2` raises SIGILL with
+the default terminate action, and E1 installs no SIGILL handler.
+
+**Path.** `p_add` (src/app/main.laras) -> `e_add` -> `ep`/`put` and
+`e_trap_jnc`.
+
+- `e_add` emits `C80148` for 3 bytes. `put` writes the low byte first, so
+  the bytes are `48 01 C8`: REX.W, `ADD r/m64, r64`, ModRM `11 001 000`
+  (`reg=rcx`, `rm=rax`), i.e. `add rax, rcx`. CF is the unsigned carry.
+- `e_trap_jnc` emits `73 02` (`jnc +2`, skipping the next two bytes) then
+  `0F 0B` (`ud2`).
+- `put` reaches `out[q]` through a bounds-checked slice access and
+  `M_OPOS` advances only for the bytes written, so a full output buffer
+  traps instead of silently dropping an instruction.
+
+**Invariant.** After `add`, `rax = s mod 2^64` and `CF = 1` iff
+`s >= 2^64`. For `s < 2^64` the branch skips `ud2` and `rax = s`. For
+`s >= 2^64` `ud2` executes and the truncated `rax` is never observed. The
+guard is inline in the instruction stream, so ignoring the return value of
+`e_add` cannot remove it.
+
+**Status.** Manual derivation against the emitted bytes; no machine check is
+available, so machine-checked status is `Unknown`. The exact gap:
+`compiler/crates/semantic/src/vcgen.rs` checks contracts over the Rust
+compiler's `TypedModule` and does not model the E1 byte emitter, the x86-64
+ISA or Linux signal delivery. The ISA semantics of `ADD`/`JNC`/`UD2`, the
+`put` bounds check emitted by E1 itself, and the seed compiler remain in the
+trusted computing base. The product observation (C2 == C3 and a running
+starter) is evidence of build stability, not of this rule.
