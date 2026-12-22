@@ -1,3 +1,4 @@
+mod alpha;
 mod codegen;
 mod diag;
 mod driver;
@@ -17,25 +18,37 @@ use hova_mir::{
 use hova_semantic::{check_module, eval_fn, in_range, Val};
 use hova_sir::{eval_sir_fn, format_sir_module, lower_module, validate_sir_module};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn usage_text() -> String {
+    let mut s = String::new();
+    s.push_str("usage:\n");
+    s.push_str("  hova --version\n");
+    s.push_str("  hova --help\n");
+    s.push_str("  hova new <dir> [--sysroot <dir>]\n");
+    s.push_str("  hova lock <hova.mod> [--sysroot <dir>]\n");
+    s.push_str("  hova check-syntax <file>\n");
+    s.push_str("  hova ast <file>\n");
+    s.push_str("  hova fmt <file> [--check]\n");
+    s.push_str("  hova fmt <file> --profile 0.6 [--check]\n");
+    s.push_str("  hova explain <CODE>\n");
+    s.push_str("  hova check <file>\n");
+    s.push_str("  hova eval <file> <fn> [arg1,arg2,...]\n");
+    s.push_str("  hova emit-sir <file>\n");
+    s.push_str("  hova eval-sir <file> <fn> [arg1,arg2,...]\n");
+    s.push_str("  hova emit-mir <file>\n");
+    s.push_str("  hova build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]\n");
+    s.push_str("  hova report <file>\n");
+    s.push_str("  hova check-project <hova.mod> [--sysroot <dir>] [--diagnostic-format json]\n");
+    s.push_str("  hova build-project <hova.mod> [--sysroot <dir>] -o <output> [--diagnostic-format json]\n");
+    s.push_str("  hova check-policies\n");
+    s.push_str("  [LEGACY RESEARCH FIXTURE] hova emit-runnable <out.o> <a> <b>\n");
+    s.push_str("  [LEGACY RESEARCH FIXTURE] hova verify-runnable <exe> <a> <b>\n");
+    s
+}
+
 fn usage() {
-    eprintln!("usage:");
-    eprintln!("  hova check-syntax <file>");
-    eprintln!("  hova ast <file>");
-    eprintln!("  hova fmt <file> [--check]");
-    eprintln!("  hova fmt <file> --profile 0.6 [--check]");
-    eprintln!("  hova explain <CODE>");
-    eprintln!("  hova check <file>");
-    eprintln!("  hova eval <file> <fn> [arg1,arg2,...]");
-    eprintln!("  hova emit-sir <file>");
-    eprintln!("  hova eval-sir <file> <fn> [arg1,arg2,...]");
-    eprintln!("  hova emit-mir <file>");
-    eprintln!("  hova build <file> -o <output> [--fn <name>] [--args a,b,...] [--target baseline64] [--opt none|fold|copy|all] [--no-spill] [--feature <feat>] [--report <path>]");
-    eprintln!("  hova report <file>");
-    eprintln!("  hova check-project <hova.mod> [--sysroot <dir>] [--diagnostic-format json]");
-    eprintln!("  hova build-project <hova.mod> [--sysroot <dir>] -o <output> [--diagnostic-format json]");
-    eprintln!("  hova check-policies");
-    eprintln!("  [LEGACY RESEARCH FIXTURE] hova emit-runnable <out.o> <a> <b>");
-    eprintln!("  [LEGACY RESEARCH FIXTURE] hova verify-runnable <exe> <a> <b>");
+    eprint!("{}", usage_text());
 }
 
 fn run_fmt_v06(args: &[String]) -> ExitCode {
@@ -113,6 +126,21 @@ fn parse_arg_val(ty: ScalarType, s: &str) -> Option<Val> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 {
+        match args[1].as_str() {
+            "--version" | "-V" => {
+                println!("hova {}", VERSION);
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                print!("{}", usage_text());
+                return ExitCode::SUCCESS;
+            }
+            "new" => return alpha::run_new(&args[2..]),
+            "lock" => return alpha::run_lock(&args[2..]),
+            _ => {}
+        }
+    }
     if args.len() >= 2 && args[1] == "build" {
         return driver::run_build(&args[2..]);
     }

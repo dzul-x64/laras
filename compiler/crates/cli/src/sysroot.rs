@@ -83,6 +83,39 @@ pub(crate) fn verify_and_collect_sysroot(
     Ok(files)
 }
 
+/// The one place that decides which Linux sysroot a profile 0.5 command uses.
+///
+/// An explicit `--sysroot DIR` always wins (and is verified by the caller).
+/// Otherwise the sysroot is resolved from the installed executable layout
+/// `<prefix>/bin/hova` -> `<prefix>/share/hova/sysroot/linux`. There is no
+/// search of the current directory, PATH or a source checkout.
+pub(crate) fn resolve_sysroot(explicit: Option<&Path>) -> Result<PathBuf, ProjErr> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| ProjErr::err("SYSROOT", format!("cannot locate the hova executable: {}", e)))?;
+    let exe = fs::canonicalize(&exe)
+        .map_err(|e| ProjErr::err("SYSROOT", format!("cannot resolve {}: {}", exe.display(), e)))?;
+    let bin = exe
+        .parent()
+        .ok_or_else(|| ProjErr::err("SYSROOT", "hova executable has no parent directory"))?;
+    let prefix = bin
+        .parent()
+        .ok_or_else(|| ProjErr::err("SYSROOT", "hova executable has no installation prefix"))?;
+    let candidate = prefix.join("share/hova/sysroot/linux");
+    if candidate.is_dir() {
+        return Ok(candidate);
+    }
+    Err(ProjErr::err(
+        "SYSROOT",
+        format!(
+            "Linux sysroot not found at '{}': pass --sysroot DIR, or install the sysroot at '<prefix>/share/hova/sysroot/linux' next to '<prefix>/bin/hova'",
+            candidate.display()
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

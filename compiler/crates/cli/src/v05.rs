@@ -29,7 +29,7 @@ use crate::project::{
     atomic_publish, find_ld_path, mangle_fn, sha256_hex, write_evidence_copy, CanonicalModId,
     ProjErr, REQUIRED_KEYS,
 };
-use crate::sysroot::verify_and_collect_sysroot;
+use crate::sysroot::{resolve_sysroot, verify_and_collect_sysroot};
 
 pub const CAP_ARGS: u8 = 1 << 0;
 pub const CAP_STDIN: u8 = 1 << 1;
@@ -3236,9 +3236,8 @@ pub fn run_v05_project(
     do_build: bool,
 ) -> Result<(), ProjErr> {
     let manifest = parse_v05_manifest(manifest_text)?;
-    let sysroot = sysroot_opt
-        .ok_or_else(|| ProjErr::err("CLI", "profile 0.5 requires --sysroot DIR"))?;
-    let sysroot_files = verify_and_collect_sysroot(sysroot)?;
+    let sysroot = resolve_sysroot(sysroot_opt)?;
+    let sysroot_files = verify_and_collect_sysroot(&sysroot)?;
 
     let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     crate::project::collect_snapshot(manifest_dir, manifest_dir, &mut snapshot)?;

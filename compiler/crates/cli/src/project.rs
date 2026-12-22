@@ -413,6 +413,26 @@ pub(crate) fn collect_snapshot(
     Ok(())
 }
 
+pub(crate) fn computed_lock(
+    snapshot: &BTreeMap<String, Vec<u8>>,
+) -> Result<(BTreeMap<String, String>, PathBuf), ProjErr> {
+    let compiler_exe = env::current_exe()
+        .map_err(|e| ProjErr::err("LOCK", format!("cannot get compiler exe: {}", e)))?;
+    let compiler_bytes = fs::read(&compiler_exe)
+        .map_err(|e| ProjErr::err("LOCK", format!("cannot read compiler exe: {}", e)))?;
+    let ld_path = find_ld_path()?;
+    let ld_bytes = fs::read(&ld_path)
+        .map_err(|e| ProjErr::err("LOCK", format!("cannot read ld binary: {}", e)))?;
+
+    let mut actual: BTreeMap<String, String> = BTreeMap::new();
+    actual.insert("compiler".to_string(), sha256_hex(&compiler_bytes));
+    actual.insert("ld".to_string(), sha256_hex(&ld_bytes));
+    for (k, bytes) in snapshot {
+        actual.insert(k.clone(), sha256_hex(bytes));
+    }
+    Ok((actual, ld_path))
+}
+
 pub(crate) fn verify_lock(
     manifest_dir: &Path,
     snapshot: &BTreeMap<String, Vec<u8>>,
@@ -441,29 +461,30 @@ pub(crate) fn verify_lock(
         }
     }
 
-    let compiler_exe = env::current_exe()
-        .map_err(|e| ProjErr::err("LOCK", format!("cannot get compiler exe: {}", e)))?;
-    let compiler_bytes = fs::read(&compiler_exe)
-        .map_err(|e| ProjErr::err("LOCK", format!("cannot read compiler exe: {}", e)))?;
-    let ld_path = find_ld_path()?;
-    let ld_bytes = fs::read(&ld_path)
-        .map_err(|e| ProjErr::err("LOCK", format!("cannot read ld binary: {}", e)))?;
-
-    let mut actual: BTreeMap<String, String> = BTreeMap::new();
-    actual.insert("compiler".to_string(), sha256_hex(&compiler_bytes));
-    actual.insert("ld".to_string(), sha256_hex(&ld_bytes));
-    for (k, bytes) in snapshot {
-        actual.insert(k.clone(), sha256_hex(bytes));
-    }
+    let (actual, ld_path) = computed_lock(snapshot)?;
 
     if actual.len() != expected.len() {
-        return Err(ProjErr::err("LOCK", "hova.lock file set mismatch"));
+        let unlocked: Vec<&String> = actual.keys().filter(|k| !expected.contains_key(*k)).collect();
+        let stale: Vec<&String> = expected.keys().filter(|k| !actual.contains_key(*k)).collect();
+        return Err(ProjErr::err(
+            "LOCK",
+            format!(
+                "hova.lock file set mismatch (unlocked: {:?}, stale: {:?}); review the change, then run 'hova lock hova.mod'",
+                unlocked, stale
+            ),
+        ));
     }
     for (k, av) in &actual {
         match expected.get(k) {
             Some(ev) if ev == av => {}
             Some(_) => {
-                return Err(ProjErr::err("LOCK", format!("hash mismatch for '{}'", k)));
+                return Err(ProjErr::err(
+                    "LOCK",
+                    format!(
+                        "hash mismatch for '{}'; review the change, then run 'hova lock hova.mod'",
+                        k
+                    ),
+                ));
             }
             None => {
                 return Err(ProjErr::err("LOCK", format!("missing lock entry for '{}'", k)));
