@@ -36,6 +36,9 @@ writing or running anything, `build` writes the executable, `run` writes it and
 executes it. The self-hosted driver does not write a `laras.lock`: it takes the
 sysroot explicitly and compiles the source it is given.
 
+`tools/package-selfhosted.sh <driver> <prefix>` assembles a product prefix
+with `<prefix>/bin/laras` and `<prefix>/share/laras/sysroot/linux`.
+
 The product chain needs no Rust once the seed exists: the seed builds L1,
 L1 builds L2 and L2 builds L3 from the same source. `L2 == L3` is the
 deterministic check and `L2 <sysroot> hello.laras out` builds and runs a
