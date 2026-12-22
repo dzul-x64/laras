@@ -2622,10 +2622,23 @@ fn read_source(src: slice<mut u8>, mem: slice<mut u8>, n: u64) -> u64:
     ms(mem, M_SRCLEN, done)
     return rc
 
+# 1 = run, 2 = build, 3 = check, 0 = no command word.
+fn cmd_is(mem: slice<u8>, base: u64, n: u64) -> u64:
+    if n == 3:
+        if mem[base] == 114 and mem[base + 1] == 117 and mem[base + 2] == 110:
+            return 1
+    if n == 5:
+        if mem[base] == 99 and mem[base + 1] == 104 and mem[base + 2] == 101 and mem[base + 3] == 99 and mem[base + 4] == 107:
+            return 3
+        if mem[base] == 98 and mem[base + 1] == 117 and mem[base + 2] == 105 and mem[base + 3] == 108 and mem[base + 4] == 100:
+            return 2
+    return 0
+
 pub fn main() -> u64:
     mut rc: u64 := 0
     mut mode: u64 := 0
     mut child: u64 := 0
+    mut ck: u64 := 0
     match linux.alloc(SRC_CAP + LIB_CAP):
         ok(hs):
             src := linux.bytes(hs)
@@ -2643,20 +2656,32 @@ pub fn main() -> u64:
                             else:
                                 ms(mem, M_LIBLEN, libn)
                                 if linux.argc() >= 4:
-                                    mode = 1
-                                    sn := copy_arg(mem, 2, P_SRCPB)
-                                    on := copy_arg(mem, 3, P_OUTPB)
-                                    if sn == 0 or on == 0:
+                                    cn := copy_arg(mem, 2, P_PATHB)
+                                    ck = cmd_is(mem, P_PATHB, cn)
+                                    mut si: u64 := 2
+                                    mut oi: u64 := 3
+                                    if ck != 0:
+                                        si = 3
+                                        oi = 4
+                                    if ck == 3:
+                                        mode = 2
+                                    else:
+                                        mode = 1
+                                    sn := copy_arg(mem, si, P_SRCPB)
+                                    mut on: u64 := 0
+                                    if ck != 3:
+                                        on = copy_arg(mem, oi, P_OUTPB)
+                                        ms(mem, M_OUTN, on)
+                                    if sn == 0 or (ck != 3 and on == 0):
                                         ms(mem, M_ERR, 46)
                                         rc = 1
                                     else:
-                                        ms(mem, M_OUTN, on)
                                         rc = read_source(src, mem, sn)
                                 else:
                                     rc = read_stdin(src, mem)
                             if rc == 0:
                                 rc = compile(src, out, mem)
-                            if rc == 0:
+                            if rc == 0 and mode != 2:
                                 if mode == 1:
                                     match linux.create_exec(slice(mem, P_OUTPB, mg(mem, M_OUTN))):
                                         ok(f):
@@ -2670,12 +2695,13 @@ pub fn main() -> u64:
                                                 ok(z):
                                                     if wrc == 0:
                                                         on2 := mg(mem, M_OUTN)
-                                                        match linux.run(mem, P_OUTPB, on2):
-                                                            ok(code):
-                                                                child = code
-                                                            err(e):
-                                                                ms(mem, M_ERR, 42)
-                                                                rc = 99
+                                                        if ck != 2:
+                                                            match linux.run(mem, P_OUTPB, on2):
+                                                                ok(code):
+                                                                    child = code
+                                                                err(e):
+                                                                    ms(mem, M_ERR, 42)
+                                                                    rc = 99
                                                     else:
                                                         ms(mem, M_ERR, 42)
                                                         rc = 95
