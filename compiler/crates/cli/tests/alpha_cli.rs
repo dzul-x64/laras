@@ -216,6 +216,27 @@ fn missing_ld_is_reported() {
 }
 
 #[test]
+fn compound_assignment_advances_loop_variables() {
+    let dir = scratch("compound");
+    let project = new_project(&dir, "loops");
+    let src = project.join("src/app/main.laras");
+    fs::write(
+        &src,
+        "pub fn main() -> u64:\n    mut i: u64 := 0\n    while i < 5:\n        if i > 100:\n            return 99\n        i += 1\n    return i\n",
+    )
+    .unwrap();
+    ok(&laras_in(&project, &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()]));
+    ok(&laras_in(&project, &["build-project", "laras.mod", "--sysroot", sysroot().to_str().unwrap(), "-o", "loops"]));
+    let run = Command::new(project.join("loops")).output().unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(5),
+        "i += 1 must advance the loop variable"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn broken_source_keeps_the_lock_and_diagnoses() {
     let dir = scratch("broken");
     let project = new_project(&dir, "hello");

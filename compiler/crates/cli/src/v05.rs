@@ -2759,8 +2759,31 @@ impl<'a> V5Lower<'a> {
                     let stored = self.materialize_binding(v, &vty)?;
                     self.vars.insert(name.clone(), (stored, vty));
                 }
-                Stmt::Assign { name, val, .. } => {
-                    let v = self.lower_expr(val)?;
+                Stmt::Assign { name, op, val } => {
+                    let v = match op {
+                        AssignOp::Assign => self.lower_expr(val)?,
+                        other => {
+                            let bop = match other {
+                                AssignOp::AddAssign => BinOp::Add,
+                                AssignOp::SubAssign => BinOp::Sub,
+                                AssignOp::MulAssign => BinOp::Mul,
+                                AssignOp::DivAssign => BinOp::Div,
+                                AssignOp::RemAssign => BinOp::Rem,
+                                AssignOp::BitAndAssign => BinOp::BitAnd,
+                                AssignOp::BitOrAssign => BinOp::BitOr,
+                                AssignOp::BitXorAssign => BinOp::BitXor,
+                                AssignOp::ShlAssign => BinOp::Shl,
+                                AssignOp::ShrAssign => BinOp::Shr,
+                                AssignOp::Assign => unreachable!(),
+                            };
+                            let compound = Expr::BinOp(
+                                bop,
+                                Box::new(Expr::Var(name.clone())),
+                                Box::new(val.clone()),
+                            );
+                            self.lower_expr(&compound)?
+                        }
+                    };
                     let (slot_val, _vty) = self
                         .vars
                         .get(name)
