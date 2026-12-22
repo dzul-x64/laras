@@ -27,6 +27,12 @@ writes the executable and runs it:
 <out>/c2 compiler/sysroot/linux hello.laras target/hello
 ```
 
+The product chain needs no Rust once the seed exists: the seed builds L1,
+L1 builds L2 and L2 builds L3 from the same source. `L2 == L3` is the
+deterministic check and `L2 <sysroot> hello.laras out` builds and runs a
+program. This was executed with `env -i PATH=/usr/bin:/bin` (no cargo or
+rustc reachable) and produced three identical binaries.
+
 ## Implemented
 
 - `import`, typed `const` (64-bit payload, resolved after locals), `fn`/`pub fn`,
@@ -191,3 +197,18 @@ ISA or Linux signal delivery. The ISA semantics of `ADD`/`JNC`/`UD2`, the
 `put` bounds check emitted by E1 itself, and the seed compiler remain in the
 trusted computing base. The product observation (C2 == C3 and a running
 starter) is evidence of build stability, not of this rule.
+
+**Checked operations used by the product (v0.12).** E1 performs no
+optimisation that could remove a guard, so every checked operation keeps its
+guard on every emission path. The emitted sequences and the invariant each
+one maintains:
+
+| Op | Bytes | Guard | Invariant |
+|---|---|---|---|
+| `+` | `add rax, rcx` | `jnc +2; ud2` | CF = 1 iff the sum exceeded 64 bits |
+| `-` | `sub rcx, rax` | `jnc +2; ud2` | CF = 1 iff `left < right`; result copied after the guard |
+| `*` | `mul rcx` | `test rdx, rdx; je +2; ud2` | the high half is non-zero iff the product exceeded 64 bits |
+| `/`, `%` | `xchg rax, rcx; test rcx, rcx; jne +2; ud2; xor rdx, rdx; div rcx` | divisor test | the divisor is non-zero before `div`; the quotient/remainder are exact |
+
+Machine-checked status for all four is `Unknown` for the same reason as the
+addition rule: `vcgen.rs` does not model the E1 emitter or the x86-64 ISA.
