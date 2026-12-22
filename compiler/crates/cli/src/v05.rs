@@ -3273,11 +3273,16 @@ pub fn run_v05_project(
     let (mods, order) = load_v5_graph(&manifest, &snapshot)?;
     check_capabilities_v05(&manifest, &mods)?;
 
+    // Naming shape (08): new laras.toml projects must follow the canonical
+    // convention; legacy laras.mod trees get a targeted warning instead of a
+    // mass rename.
+    let strict_names = manifest_dir.join("laras.toml").is_file();
     for mod_id in &order {
         let m = &mods[mod_id];
         if m.is_sysroot {
             continue;
         }
+        check_v5_module_names(m, strict_names)?;
         for fd in m.fns.values() {
             check_v5_fn(&mods, mod_id, fd)?;
         }
@@ -3372,9 +3377,159 @@ pub fn run_v05_project(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Naming shape (08)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum NameShape {
+    Value,
+    Const,
+    Type,
+}
+
+fn is_snake(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut prev_us = false;
+    for &c in b {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+            return false;
+        }
+        if c == b'_' && prev_us {
+            return false;
+        }
+        prev_us = c == b'_';
+    }
+    !prev_us
+}
+
+fn is_screaming(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_uppercase() {
+        return false;
+    }
+    let mut prev_us = false;
+    for &c in b {
+        if !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
+            return false;
+        }
+        if c == b'_' && prev_us {
+            return false;
+        }
+        prev_us = c == b'_';
+    }
+    !prev_us
+}
+
+fn is_pascal(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn shape_ok(name: &str, shape: NameShape) -> bool {
+    match shape {
+        NameShape::Value => is_snake(name),
+        NameShape::Const => is_screaming(name),
+        NameShape::Type => is_pascal(name),
+    }
+}
+
+fn shape_label(shape: NameShape) -> &'static str {
+    match shape {
+        NameShape::Value => "snake_case",
+        NameShape::Const => "SCREAMING_SNAKE_CASE",
+        NameShape::Type => "PascalCase",
+    }
+}
+
+fn collect_body_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Decl { name, .. } => out.push(name.clone()),
+            Stmt::Unsafe(body) => collect_body_names(body, out),
+            Stmt::Match {
+                ok_arm,
+                err_arm,
+                ..
+            } => {
+                if let Some((n, body)) = ok_arm {
+                    out.push(n.clone());
+                    collect_body_names(body, out);
+                }
+                if let Some((n, body)) = err_arm {
+                    out.push(n.clone());
+                    collect_body_names(body, out);
+                }
+            }
+            Stmt::If {
+                branches, else_body, ..
+            } => {
+                for (_, body) in branches {
+                    collect_body_names(body, out);
+                }
+                if let Some(body) = else_body {
+                    collect_body_names(body, out);
+                }
+            }
+            Stmt::While { body, .. } => collect_body_names(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn check_v5_module_names(m: &V5Mod, strict: bool) -> Result<(), ProjErr> {
+    let mut names: Vec<(String, NameShape)> = Vec::new();
+    for c in m.consts.keys() {
+        names.push((c.clone(), NameShape::Const));
+    }
+    for (fname, fd) in &m.fns {
+        names.push((fname.clone(), NameShape::Value));
+        for p in &fd.params {
+            names.push((p.name.clone(), NameShape::Value));
+        }
+        let mut locals = Vec::new();
+        collect_body_names(&fd.body, &mut locals);
+        for l in locals {
+            names.push((l, NameShape::Value));
+        }
+    }
+    for (name, shape) in names {
+        if shape_ok(&name, shape) {
+            continue;
+        }
+        let msg = format!(
+            "declaration '{}' does not follow {}",
+            name,
+            shape_label(shape)
+        );
+        if strict {
+            return Err(ProjErr::err("NAME", msg));
+        }
+        eprintln!("WARN NAME: {} (legacy project; not renamed)", msg);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f08_name_shape_rules() {
+        assert!(is_snake("main"));
+        assert!(is_snake("p_add"));
+        assert!(is_snake("x"));
+        assert!(!is_snake("Main"));
+        assert!(!is_snake("main__x"));
+        assert!(!is_snake("main_"));
+        assert!(is_screaming("MAX_LBL"));
+        assert!(!is_screaming("MaxLbl"));
+        assert!(is_pascal("OwnedReadFile"));
+        assert!(!is_pascal("owned_file"));
+    }
 
     fn check_app_main(src: &str) -> Result<(), ProjErr> {
         let sysroot_src = include_bytes!("../../../sysroot/linux/linux.laras").to_vec();
