@@ -15,7 +15,8 @@ use laras_frontend::ast::{
 };
 use laras_frontend::parse_source;
 use laras_link::validate_elf64_exec_multi;
-use laras_mir::{lower_sir_module_to_mir, validate_mir_module, BASELINE64};
+use laras_cgen::{emit_c_module, COptions};
+use laras_mir::{lower_sir_module_to_mir, validate_mir_module, MirModule, BASELINE64};
 use laras_regalloc::linear::{alloc_fn, validate_alloc, AllocConfig, ValidatedAlloc};
 use laras_semantic::borrow::{
     check_borrow_cfg, BorrowCfg, BorrowCfgNode, CallArgLoan, EscapeRef, Loan, LoanCopy,
@@ -3379,6 +3380,199 @@ pub fn run_v05_project(
 
     atomic_publish(out_opt.unwrap(), &exe_bytes, true)?;
     let _ = fs::remove_dir_all(&stage);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// C snapshot generation (v0.13)
+// ---------------------------------------------------------------------------
+
+fn parse_emit_c_args(
+    args: &[String],
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf, Option<PathBuf>, Option<String>), ProjErr> {
+    let mut manifest: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut meta: Option<PathBuf> = None;
+    let mut revision: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sysroot" => {
+                let v = args.get(i + 1).ok_or_else(|| ProjErr::err("CLI", "--sysroot needs a value"))?;
+                sysroot = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "-o" | "--output" => {
+                let v = args.get(i + 1).ok_or_else(|| ProjErr::err("CLI", "-o needs a value"))?;
+                out = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--meta" => {
+                let v = args.get(i + 1).ok_or_else(|| ProjErr::err("CLI", "--meta needs a value"))?;
+                meta = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--revision" => {
+                let v = args.get(i + 1).ok_or_else(|| ProjErr::err("CLI", "--revision needs a value"))?;
+                revision = Some(v.clone());
+                i += 2;
+            }
+            a if !a.starts_with('-') && manifest.is_none() => {
+                manifest = Some(PathBuf::from(a));
+                i += 1;
+            }
+            a => return Err(ProjErr::err("CLI", format!("unexpected argument '{}'", a))),
+        }
+    }
+    let manifest = manifest.ok_or_else(|| ProjErr::err("CLI", "emit-c needs a manifest path"))?;
+    let out = out.ok_or_else(|| ProjErr::err("CLI", "emit-c needs -o <file.c>"))?;
+    Ok((manifest, sysroot, out, meta, revision))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+fn entry_symbol(mods: &BTreeMap<String, V5Mod>, entry: &str) -> Result<Option<String>, ProjErr> {
+    let e = entry.strip_prefix("raw:").unwrap_or(entry);
+    let (m, f) = e
+        .rsplit_once('.')
+        .ok_or_else(|| ProjErr::err("ENTRY", "invalid entry"))?;
+    let module = mods
+        .get(m)
+        .ok_or_else(|| ProjErr::err("ENTRY", format!("entry module '{}' not found", m)))?;
+    Ok(Some(mangle_fn(&module.canon_id, f)))
+}
+
+pub fn run_emit_c(args: &[String]) -> std::process::ExitCode {
+    match emit_c_inner(args) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            crate::project::report_proj_err(&e, false);
+            std::process::ExitCode::from(e.rc)
+        }
+    }
+}
+
+fn emit_c_inner(args: &[String]) -> Result<(), ProjErr> {
+    let (manifest_path, sysroot_opt, out_path, meta_path, revision) = parse_emit_c_args(args)?;
+    let manifest_abs = fs::canonicalize(&manifest_path)
+        .map_err(|e| ProjErr::err("MANIFEST", format!("cannot open manifest: {}", e)))?;
+    let manifest_dir = manifest_abs
+        .parent()
+        .ok_or_else(|| ProjErr::err("MANIFEST", "manifest has no parent dir"))?;
+    let unified = crate::manifest::parse_path(&manifest_abs)?;
+    if unified.profile != "0.5" {
+        return Err(ProjErr::err(
+            "SNAPSHOT",
+            format!("emit-c supports profile=0.5, got '{}'", unified.profile),
+        ));
+    }
+    let manifest_text = unified.to_legacy_text();
+    let manifest = parse_v05_manifest(&manifest_text)?;
+    let sysroot = resolve_sysroot(sysroot_opt.as_deref())?;
+    let sysroot_files = verify_and_collect_sysroot(&sysroot)?;
+
+    let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    crate::project::collect_snapshot(manifest_dir, manifest_dir, &mut snapshot)?;
+    for (k, v) in sysroot_files {
+        snapshot.insert(k, v);
+    }
+    let (mods, order) = load_v5_graph(&manifest, &snapshot)?;
+    check_capabilities_v05(&manifest, &mods)?;
+
+    let mut fns = Vec::new();
+    for mod_id in &order {
+        let (sir, _metas) = lower_v5_mod(&mods, mod_id)?;
+        validate_sir_module(&sir).map_err(|e| ProjErr::err("SIR", format!("{:?}", e)))?;
+        let mir =
+            lower_sir_module_to_mir(&sir).map_err(|e| ProjErr::err("MIR", format!("{}", e)))?;
+        fns.extend(mir.fns);
+    }
+    let entry = if unified.kind == "exe" {
+        entry_symbol(&mods, &manifest.entry)?
+    } else {
+        None
+    };
+
+    let mut identity = String::new();
+    let mut input_rows: Vec<(String, String)> = Vec::new();
+    for (k, v) in &snapshot {
+        let h = sha256_hex(v);
+        identity.push_str(k);
+        identity.push('\0');
+        identity.push_str(&h);
+        identity.push('\n');
+        input_rows.push((k.clone(), h));
+    }
+    let input_digest = sha256_hex(identity.as_bytes());
+    let revision = revision.unwrap_or_else(|| String::from("unknown"));
+
+    let opts = COptions {
+        entry: entry.clone(),
+        source_revision: revision.clone(),
+        input_digest: input_digest.clone(),
+        generator: String::from("laras emit-c v0.13"),
+    };
+    let c = emit_c_module(&MirModule { fns }, &opts)
+        .map_err(|e| ProjErr::err("CGEN", e.message))?;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ProjErr::err("IO", format!("create {}: {}", parent.display(), e)))?;
+        }
+    }
+    fs::write(&out_path, c.as_bytes())
+        .map_err(|e| ProjErr::err("IO", format!("write {}: {}", out_path.display(), e)))?;
+
+    if let Some(mp) = meta_path {
+        let mut rows = String::new();
+        for (i, (k, h)) in input_rows.iter().enumerate() {
+            if i > 0 {
+                rows.push_str(",\n");
+            }
+            rows.push_str(&format!(
+                "    {{\"path\": \"{}\", \"sha256\": \"{}\"}}",
+                json_escape(k),
+                h
+            ));
+        }
+        let entry_json = match &entry {
+            Some(e) => format!("\"{}\"", json_escape(e)),
+            None => String::from("null"),
+        };
+        let meta = format!(
+            "{{\n  \"schema\": \"laras-c-snapshot/1\",\n  \"generator\": \"laras emit-c v0.13\",\n  \"source_revision\": \"{}\",\n  \"entry\": {},\n  \"profile\": \"0.5\",\n  \"target\": \"{}\",\n  \"os\": \"linux\",\n  \"abi\": \"sysv64\",\n  \"input_digest\": \"{}\",\n  \"inputs\": [\n{}\n  ],\n  \"c_assumptions\": {{\n    \"standard\": \"gnu11\",\n    \"compilers\": \"GCC 14 or Clang 21 on Linux x86-64\",\n    \"int_bits\": 32,\n    \"long_bits\": 64,\n    \"pointer_bits\": 64,\n    \"endianness\": \"little\",\n    \"int128\": \"required (unsigned __int128 for overflow checks)\",\n    \"inline_asm\": \"Linux x86-64 syscall ABI\"\n  }}\n}}\n",
+            json_escape(&revision),
+            entry_json,
+            json_escape(&manifest.target),
+            input_digest,
+            rows
+        );
+        if let Some(parent) = mp.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| ProjErr::err("IO", format!("create {}: {}", parent.display(), e)))?;
+            }
+        }
+        fs::write(&mp, meta.as_bytes())
+            .map_err(|e| ProjErr::err("IO", format!("write {}: {}", mp.display(), e)))?;
+    }
+
+    println!("SNAPSHOT {}", out_path.display());
+    println!("INPUT_DIGEST {}", input_digest);
     Ok(())
 }
 

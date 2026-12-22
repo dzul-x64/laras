@@ -173,6 +173,9 @@ fn main() -> ExitCode {
     if args.len() >= 2 && args[1] == "build-project" {
         return project::run_build_project(&args[2..]);
     }
+    if args.len() >= 2 && args[1] == "emit-c" {
+        return v05::run_emit_c(&args[2..]);
+    }
     if args.len() >= 2 && args[1] == "export-correspondence" {
         return driver::run_export_correspondence(&args[2..]);
     }

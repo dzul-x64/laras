@@ -4260,7 +4260,7 @@ fn wants_json_diagnostics(args: &[String]) -> bool {
         .any(|w| w[0] == "--diagnostic-format" && w[1] == "json")
 }
 
-fn report_proj_err(e: &ProjErr, json: bool) {
+pub(crate) fn report_proj_err(e: &ProjErr, json: bool) {
     if let Some(d) = &e.diag {
         if json {
             eprintln!("{}", crate::diag::render_json(d.code, d.span, &d.cause));
