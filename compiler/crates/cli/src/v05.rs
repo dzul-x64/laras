@@ -85,6 +85,7 @@ fn linux_fn_cap(name: &str) -> u8 {
         "stdout" => CAP_STDOUT,
         "stderr" => CAP_STDERR,
         "open_read" => CAP_FS_READ,
+        "open_path" => CAP_FS_READ,
         "create_new" => CAP_FS_CREATE,
         "alloc" => CAP_HEAP,
         _ => 0,

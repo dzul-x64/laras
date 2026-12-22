@@ -16,6 +16,7 @@ const ERR_EINVAL: u64 = 22
 const ERRNO_MIN_RAW: u64 = 18446744073709547521
 const MAX_MMAP_LEN: u64 = 9223372036854771712
 const DIR_FD_SANDBOX: u64 = 3
+const AT_FDCWD: u64 = 18446744073709551516
 const O_OPEN_READ_FLAGS: u64 = 655360
 const O_CREATE_NEW_FLAGS: u64 = 655553
 const CREATE_MODE_0600: u64 = 384
@@ -81,7 +82,7 @@ pub fn write_all(h: WriteHandle, buf: slice<u8>) -> Result<u64, u64>:
         rem = rem - raw
     return machine.ok(sent)
 
-pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
+fn open_at(dirfd: u64, name: slice<u8>, allow_slash: u64) -> Result<OwnedReadFile, u64>:
     len := machine.slice_len(name)
     if len == 0 or len > 255:
         return machine.err(ERR_EINVAL)
@@ -93,15 +94,26 @@ pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
     mut i: u64 := 0
     while i < len:
         c := name[i]
-        if c == 0 or c == 47 or c > 127:
+        if c == 0 or c > 127:
+            return machine.err(ERR_EINVAL)
+        if allow_slash == 0 and c == 47:
             return machine.err(ERR_EINVAL)
         buf[i] = c
         i = i + 1
     buf[len] = 0
-    raw := machine.syscall(SYS_OPENAT, DIR_FD_SANDBOX, machine.addr_of(buf), O_OPEN_READ_FLAGS, 0, 0, 0)
+    raw := machine.syscall(SYS_OPENAT, dirfd, machine.addr_of(buf), O_OPEN_READ_FLAGS, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(machine.wrap_fd_read(raw))
+
+pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
+    return open_at(DIR_FD_SANDBOX, name, 0)
+
+pub fn open_path(name: slice<u8>) -> Result<OwnedReadFile, u64>:
+    return open_at(AT_FDCWD, name, 1)
+
+pub fn len(s: slice<u8>) -> u64:
+    return machine.slice_len(s)
 
 pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     len := machine.slice_len(name)

@@ -10,4 +10,4 @@ entry=app.main
 policy=experimental
 dep=
 native=
-caps=stdin,stdout,stderr,fs_read,heap
+caps=args,stdin,stdout,stderr,fs_read,heap

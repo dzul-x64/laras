@@ -3,17 +3,22 @@
 Status: **PARTIAL** for the full language. S is a compiler written in LARAS
 (profile 0.5) that reads LARAS source on stdin and writes a static Linux
 x86-64 ELF to stdout. For its own subset it now reaches a local self-hosting
-fixed point: with the trusted linux library on fd 3, C1(S) and C2(S) both
+fixed point: with the sysroot directory as argv[1], C1(S) and C2(S) both
 succeed and C2 == C3.
 
-## Build (seed Rust driver)
+## Build and run (seed Rust driver)
 
 ```
 cargo build --locked --release --manifest-path compiler/Cargo.toml -p laras-cli --bin laras
 laras build-project bootstrap/E1/laras.mod --sysroot compiler/sysroot/linux -o <out>/c1
+<out>/c1 compiler/sysroot/linux < bootstrap/E1/src/app/main.laras > <out>/c2
+<out>/c2 compiler/sysroot/linux < bootstrap/E1/src/app/main.laras > <out>/c3
+cmp <out>/c2 <out>/c3
 ```
 
-`laras.lock` is per-environment (compiler/ld hashes) and is not committed.
+The compiler opens `<sysroot>/linux.laras` itself (via `linux.open_path`); no
+pre-opened fd 3 is needed. `laras.lock` is per-environment (compiler/ld
+hashes) and is not committed.
 
 ## Implemented
 
@@ -52,10 +57,10 @@ allocation does not disturb existing owners.
 
 ## One Linux authority (F08-05)
 
-The compiler reads the trusted library `linux.laras` from the directory open as
-fd 3 (fixed name, read-only) into the upper half of its source arena and
-compiles it with the same lexer, parser, resolver, type checks and emitter as
-the application source. Module identity follows the source region, so `linux`
+The compiler reads the trusted library `<sysroot>/linux.laras` from the
+sysroot directory passed as argv[1] (`linux.open_path`, AT_FDCWD, read-only)
+into the upper half of its source arena and compiles it with the same lexer,
+parser, resolver, type checks and emitter as the application source. Module identity follows the source region, so `linux`
 definitions and application definitions with the same spelling stay distinct;
 `machine.*` calls are accepted only while lowering the trusted module. The
 name-dispatched `p_linux` bridge and its `linux_returns_result` helper are
@@ -66,9 +71,9 @@ backend-specific code is the authorized `machine` primitive set (syscall with
 six Linux arguments, argc/argv, byte loads, slices, handles, Result
 constructors, heap pairs and wrapping subtraction).
 
-The loader declares `fs_read` in `laras.mod`, rejects a missing, unreadable or
-truncated library before any ELF byte is written, probes one byte past the
-exact capacity limit, and closes the file exactly once on every path.
+The loader declares `fs_read` and `args` in `laras.mod`, rejects a missing,
+unreadable or truncated library before any ELF byte is written, probes one byte
+past the exact capacity limit, and closes the file exactly once on every path.
 `trace.map`/`fs_create` is not needed by this compiler and is not requested.
 
 ## Evidence (C1 built by the seed)
@@ -84,7 +89,7 @@ exact capacity limit, and closes the file exactly once on every path.
   The owners syscall trace pairs mmap 8193 -> munmap 8193 and mmap 4097 ->
   munmap 4097, each exactly once with rc 0; a three-owner probe frees out of
   LIFO order; a failed second allocation still releases the first owner.
-- F08-05 variants (same compiler, fd 3 pointed at a scratch copy): legal_arg
+- F08-05 variants (historical, before the sysroot argument; fd 3 pointed at a scratch copy): legal_arg
   exits 2 with the original library, 37 with `arg` returning
   `machine.err(37)`, and 2 with the `write_all` variant; echo exits 3, 3 and
   4 while writing 002aff in all three. C2 discriminates identically.

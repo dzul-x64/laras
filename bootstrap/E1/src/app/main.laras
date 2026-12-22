@@ -89,6 +89,8 @@ const M_DPAY: u64 = 21571
 const M_ERESW: u64 = 21572
 const M_RETW: u64 = 21573
 const M_CALMOD: u64 = 21574
+# Byte region at the end of the word arena, used to assemble the sysroot path.
+const P_PATHB: u64 = 88000
 
 # regions of the word array
 const A_FIXB: u64 = 64
@@ -2465,11 +2467,34 @@ fn err_out(mem: slice<mut u8>) -> u64:
         err(e):
             return 0
 
-fn load_lib(src: slice<mut u8>) -> u64:
-    mut name: [u8; 11] := [108, 105, 110, 117, 120, 46, 108, 97, 114, 97, 115]
+fn load_lib(src: slice<mut u8>, mem: slice<mut u8>) -> u64:
     mut got: u64 := 0
     mut bad: u64 := 0
-    match linux.open_read(slice(name, 0, 11)):
+    mut dlen: u64 := 0
+    match linux.arg(1):
+        ok(d):
+            dlen = linux.len(d)
+            if dlen == 0 or dlen > 200:
+                return 0
+            mut i: u64 := 0
+            while i < dlen:
+                mem[P_PATHB + i] = d[i]
+                i = i + 1
+        err(e):
+            return 0
+    mem[P_PATHB + dlen] = 47
+    mem[P_PATHB + dlen + 1] = 108
+    mem[P_PATHB + dlen + 2] = 105
+    mem[P_PATHB + dlen + 3] = 110
+    mem[P_PATHB + dlen + 4] = 117
+    mem[P_PATHB + dlen + 5] = 120
+    mem[P_PATHB + dlen + 6] = 46
+    mem[P_PATHB + dlen + 7] = 108
+    mem[P_PATHB + dlen + 8] = 97
+    mem[P_PATHB + dlen + 9] = 114
+    mem[P_PATHB + dlen + 10] = 97
+    mem[P_PATHB + dlen + 11] = 115
+    match linux.open_path(slice(mem, P_PATHB, dlen + 12)):
         ok(f):
             mut more: u64 := 1
             while more == 1:
@@ -2539,7 +2564,7 @@ pub fn main() -> u64:
                         ok(hm):
                             mem := linux.bytes(hm)
                             if rc == 0:
-                                libn := load_lib(src)
+                                libn := load_lib(src, mem)
                                 if libn == 0:
                                     ms(mem, M_POS, done)
                                     ms(mem, M_ERR, 45)
