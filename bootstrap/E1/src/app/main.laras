@@ -58,6 +58,9 @@ const M_TVAL: u64 = 7
 const M_INDN: u64 = 8
 const M_INDB: u64 = 9
 const M_LBL: u64 = 25
+# Branch labels grow downward from MAXLBL so a lazy function registration can
+# never collide with a branch label.
+const M_LBL2: u64 = 42
 const M_SPILL: u64 = 26
 const M_OPOS: u64 = 27
 const M_NLOC: u64 = 28
@@ -89,8 +92,13 @@ const M_DPAY: u64 = 21571
 const M_ERESW: u64 = 21572
 const M_RETW: u64 = 21573
 const M_CALMOD: u64 = 21574
-# Byte region at the end of the word arena, used to assemble the sysroot path.
+# Byte regions at the end of the word arena: sysroot, source, output paths
+# and the argv/envp scratch used before exec.
 const P_PATHB: u64 = 88000
+const P_SRCPB: u64 = 88256
+const P_OUTPB: u64 = 88512
+# Driver state words (not used by the compiler proper).
+const M_OUTN: u64 = 46
 
 # regions of the word array
 const A_FIXB: u64 = 64
@@ -591,11 +599,12 @@ fn sym_idx(src: slice<u8>, mem: slice<mut u8>, key: u64, mod_id: u64) -> u64:
     return MAXSYM
 
 fn new_label(mem: slice<mut u8>) -> u64:
-    l := mg(mem, M_LBL)
-    if l >= MAXLBL:
+    mut l := mg(mem, M_LBL2)
+    if l == 0 or l <= mg(mem, M_LBL):
         ms(mem, M_ERR, 9)
         return 0
-    ms(mem, M_LBL, l + 1)
+    l = l - 1
+    ms(mem, M_LBL2, l)
     return l
 
 fn add_fix(mem: slice<mut u8>, site: u64, lbl: u64) -> u64:
@@ -1160,6 +1169,9 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 
 fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     key := mg(mem, M_TMP)
+    # Arguments may contain nested calls that overwrite M_CALMOD; keep the
+    # callee's module for the lookup below.
+    cm := mg(mem, M_CALMOD)
     adv(src, mem)
     mut na := 0
     if mg(mem, M_TOK) != T_RP:
@@ -1180,7 +1192,7 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if na > 6:
         ms(mem, M_ERR, 9)
         return 1
-    fid := sym_idx(src, mem, key, mg(mem, M_CALMOD))
+    fid := sym_idx(src, mem, key, cm)
     if fid == MAXSYM:
         ms(mem, M_CODE, 1)
         return 1
@@ -2363,6 +2375,7 @@ fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_INDN, 0)
     ms(mem, M_INDB, 0)
     ms(mem, M_LBL, 0)
+    ms(mem, M_LBL2, MAXLBL)
     ms(mem, M_SPILL, 0)
     ms(mem, M_OPOS, 0)
     ms(mem, M_NLOC, 0)
@@ -2529,57 +2542,156 @@ fn load_lib(src: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 0
     return 0
 
-pub fn main() -> u64:
+# Copy argv[i] into the mem region at `base`; returns the copied length.
+fn copy_arg(mem: slice<mut u8>, i: u64, base: u64) -> u64:
+    mut n: u64 := 0
+    match linux.arg(i):
+        ok(d):
+            n = linux.len(d)
+            if n == 0 or n > 200:
+                return 0
+            mut k: u64 := 0
+            while k < n:
+                mem[base + k] = d[k]
+                k = k + 1
+        err(e):
+            return 0
+    return n
+
+fn read_stdin(src: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut done: u64 := 0
     mut rc: u64 := 0
-    match linux.alloc(SRC_CAP + LIB_CAP):
-        ok(hs):
-            src := linux.bytes(hs)
-            mut done: u64 := 0
+    mut more: u64 := 1
+    while more == 1:
+        if done >= SRC_CAP:
+            more = 0
+        else:
+            match linux.read(linux.stdin(), slice(src, done, SRC_CAP - done)):
+                ok(k):
+                    if k == 0:
+                        more = 0
+                    done = done + k
+                err(e):
+                    more = 0
+                    rc = 96
+    if done >= SRC_CAP and rc == 0:
+        # A zero-length read is not EOF proof when the buffer is full.
+        mut probe: [u8; 1] := [0]
+        match linux.read(linux.stdin(), slice(probe, 0, 1)):
+            ok(k):
+                if k != 0:
+                    rc = 97
+            err(e):
+                rc = 96
+    ms(mem, M_SRCLEN, done)
+    return rc
+
+fn read_source(src: slice<mut u8>, mem: slice<mut u8>, n: u64) -> u64:
+    mut done: u64 := 0
+    mut rc: u64 := 0
+    match linux.open_path(slice(mem, P_SRCPB, n)):
+        ok(f):
             mut more: u64 := 1
             while more == 1:
                 if done >= SRC_CAP:
                     more = 0
                 else:
-                    match linux.read(linux.stdin(), slice(src, done, SRC_CAP - done)):
+                    match linux.read(f, slice(src, done, SRC_CAP - done)):
                         ok(k):
                             if k == 0:
                                 more = 0
                             done = done + k
                         err(e):
                             more = 0
-                            rc = 96
+                            rc = 43
             if done >= SRC_CAP and rc == 0:
-                # A zero-length read is not EOF proof when the buffer is full.
                 mut probe: [u8; 1] := [0]
-                match linux.read(linux.stdin(), slice(probe, 0, 1)):
+                match linux.read(f, slice(probe, 0, 1)):
                     ok(k):
                         if k != 0:
-                            rc = 97
+                            rc = 44
                     err(e):
-                        rc = 96
+                        rc = 43
+            match linux.close(f):
+                ok(z):
+                    rc = rc
+                err(e):
+                    rc = 43
+        err(e):
+            rc = 43
+    ms(mem, M_SRCLEN, done)
+    return rc
+
+pub fn main() -> u64:
+    mut rc: u64 := 0
+    mut mode: u64 := 0
+    mut child: u64 := 0
+    match linux.alloc(SRC_CAP + LIB_CAP):
+        ok(hs):
+            src := linux.bytes(hs)
             match linux.alloc(OUT_CAP):
                 ok(ho):
                     out := linux.bytes(ho)
                     match linux.alloc(MEM_CAP):
                         ok(hm):
                             mem := linux.bytes(hm)
-                            if rc == 0:
-                                libn := load_lib(src, mem)
-                                if libn == 0:
-                                    ms(mem, M_POS, done)
-                                    ms(mem, M_ERR, 45)
-                                    rc = 98
+                            libn := load_lib(src, mem)
+                            if libn == 0:
+                                ms(mem, M_POS, 0)
+                                ms(mem, M_ERR, 45)
+                                rc = 98
+                            else:
+                                ms(mem, M_LIBLEN, libn)
+                                if linux.argc() >= 4:
+                                    mode = 1
+                                    sn := copy_arg(mem, 2, P_SRCPB)
+                                    on := copy_arg(mem, 3, P_OUTPB)
+                                    if sn == 0 or on == 0:
+                                        ms(mem, M_ERR, 46)
+                                        rc = 1
+                                    else:
+                                        ms(mem, M_OUTN, on)
+                                        rc = read_source(src, mem, sn)
                                 else:
-                                    ms(mem, M_LIBLEN, libn)
-                                    ms(mem, M_SRCLEN, done)
-                                    rc = compile(src, out, mem)
+                                    rc = read_stdin(src, mem)
                             if rc == 0:
-                                wl := mg(mem, M_OPOS)
-                                match linux.write_all(linux.stdout(), slice(out, 0, wl)):
-                                    ok(w):
-                                        rc = 0
-                                    err(e):
-                                        rc = 95
+                                rc = compile(src, out, mem)
+                            if rc == 0:
+                                if mode == 1:
+                                    match linux.create_exec(slice(mem, P_OUTPB, mg(mem, M_OUTN))):
+                                        ok(f):
+                                            mut wrc: u64 := 0
+                                            match linux.write_all(f, slice(out, 0, mg(mem, M_OPOS))):
+                                                ok(w):
+                                                    wrc = 0
+                                                err(e):
+                                                    wrc = 1
+                                            match linux.close(f):
+                                                ok(z):
+                                                    if wrc == 0:
+                                                        on2 := mg(mem, M_OUTN)
+                                                        match linux.run(mem, P_OUTPB, on2):
+                                                            ok(code):
+                                                                child = code
+                                                            err(e):
+                                                                ms(mem, M_ERR, 42)
+                                                                rc = 99
+                                                    else:
+                                                        ms(mem, M_ERR, 42)
+                                                        rc = 95
+                                                err(e):
+                                                    ms(mem, M_ERR, 42)
+                                                    rc = 94
+                                        err(e):
+                                            ms(mem, M_ERR, 42)
+                                            rc = 94
+                                else:
+                                    wl := mg(mem, M_OPOS)
+                                    match linux.write_all(linux.stdout(), slice(out, 0, wl)):
+                                        ok(w):
+                                            rc = 0
+                                        err(e):
+                                            rc = 95
                             if rc != 0:
                                 err_out(mem)
                             match linux.free(hm):
@@ -2603,4 +2715,6 @@ pub fn main() -> u64:
                     rc = 89
         err(e):
             rc = 88
+    if mode == 1 and rc == 0:
+        return child
     return rc

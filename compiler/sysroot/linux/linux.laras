@@ -6,6 +6,10 @@ const SYS_CLOSE: u64 = 3
 const SYS_MMAP: u64 = 9
 const SYS_MUNMAP: u64 = 11
 const SYS_OPENAT: u64 = 257
+const SYS_FORK: u64 = 57
+const SYS_EXECVE: u64 = 59
+const SYS_EXIT: u64 = 60
+const SYS_WAIT4: u64 = 61
 
 const ERR_ENOENT: u64 = 2
 const ERR_EINTR: u64 = 4
@@ -115,7 +119,7 @@ pub fn open_path(name: slice<u8>) -> Result<OwnedReadFile, u64>:
 pub fn len(s: slice<u8>) -> u64:
     return machine.slice_len(s)
 
-pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
+fn create_at(dirfd: u64, name: slice<u8>, allow_slash: u64, mode: u64) -> Result<OwnedWriteFile, u64>:
     len := machine.slice_len(name)
     if len == 0 or len > 255:
         return machine.err(ERR_EINVAL)
@@ -127,15 +131,80 @@ pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     mut i: u64 := 0
     while i < len:
         c := name[i]
-        if c == 0 or c == 47 or c > 127:
+        if c == 0 or c > 127:
+            return machine.err(ERR_EINVAL)
+        if allow_slash == 0 and c == 47:
             return machine.err(ERR_EINVAL)
         buf[i] = c
         i = i + 1
     buf[len] = 0
-    raw := machine.syscall(SYS_OPENAT, DIR_FD_SANDBOX, machine.addr_of(buf), O_CREATE_NEW_FLAGS, CREATE_MODE_0600, 0, 0)
+    raw := machine.syscall(SYS_OPENAT, dirfd, machine.addr_of(buf), O_CREATE_NEW_FLAGS, mode, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(machine.wrap_fd_write(raw))
+
+pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
+    return create_at(DIR_FD_SANDBOX, name, 0, CREATE_MODE_0600)
+
+pub fn create_exec(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
+    return create_at(AT_FDCWD, name, 1, 493)
+
+pub fn argc() -> u64:
+    return machine.argc()
+
+# Fork, execute the path stored at buf[path_off .. path_off+path_len] with no
+# arguments and an empty environment, then return the child's exit code
+# (128 + signal when it was killed). The scratch area
+# buf[scratch_off .. scratch_off+scratch_len] holds the NUL-terminated path,
+# the argv vector and the envp vector and must be at least path_len + 32
+# bytes. Offsets are checked against the buffer before any access.
+pub fn run(buf: slice<mut u8>, path_off: u64, path_len: u64) -> Result<u64, u64>:
+    blen := machine.slice_len(buf)
+    if path_len == 0 or path_len > 255:
+        return machine.err(ERR_EINVAL)
+    if path_off > blen or path_len > blen - path_off:
+        return machine.err(ERR_EINVAL)
+    scratch_off := path_off + path_len
+    if scratch_off > blen:
+        return machine.err(ERR_EINVAL)
+    scratch_len := blen - scratch_off
+    if scratch_len < path_len + 32:
+        return machine.err(ERR_EINVAL)
+    mut i: u64 := 0
+    while i < path_len:
+        c := buf[path_off + i]
+        if c == 0 or c > 127:
+            return machine.err(ERR_EINVAL)
+        buf[scratch_off + i] = c
+        i = i + 1
+    sp := machine.slice_ptr(buf) + scratch_off
+    buf[scratch_off + path_len] = 0
+    mut k: u64 := 0
+    while k < 8:
+        buf[scratch_off + path_len + 8 + k] = ((sp >> (k * 8)) % 256) as u8
+        k = k + 1
+    k = 0
+    while k < 16:
+        buf[scratch_off + path_len + 16 + k] = 0
+        k = k + 1
+    aa := sp + path_len + 8
+    ea := sp + path_len + 24
+    raw := machine.syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    if raw == 0:
+        machine.syscall(SYS_EXECVE, sp, aa, ea, 0, 0, 0)
+        machine.syscall(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+        return machine.err(ERR_EIO)
+    mut st: [u8; 8] := [0, 0, 0, 0, 0, 0, 0, 0]
+    raw2 := machine.syscall(SYS_WAIT4, raw, machine.addr_of(st), 0, 0, 0, 0)
+    if raw2 >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw2))
+    b0 := st[0] as u64
+    sig := b0 % 128
+    if sig != 0:
+        return machine.ok(128 + sig)
+    return machine.ok(st[1] as u64)
 
 pub fn close(f: OwnedFile) -> Result<u64, u64>:
     fd := machine.unwrap_fd(f)

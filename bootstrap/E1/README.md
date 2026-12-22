@@ -20,6 +20,13 @@ The compiler opens `<sysroot>/linux.laras` itself (via `linux.open_path`); no
 pre-opened fd 3 is needed. `laras.lock` is per-environment (compiler/ld
 hashes) and is not committed.
 
+With two more arguments the same binary is a driver: it reads the source file,
+writes the executable and runs it:
+
+```
+<out>/c2 compiler/sysroot/linux hello.laras target/hello
+```
+
 ## Implemented
 
 - `import`, typed `const` (64-bit payload, resolved after locals), `fn`/`pub fn`,
@@ -33,6 +40,10 @@ hashes) and is not committed.
   write, zero-extension; slices (pointer/length pair), re-slicing with
   `start <= len` and `count <= len - start`, slice indexing and mutation
 - decimal/hex/binary/octal literals with a range cutoff and two-word payload
+- function labels grow upward from 0 while branch labels grow downward from
+  `MAXLBL`, so a lazily registered function cannot collide with a branch
+  label; `p_call` keeps the callee module while lowering argument expressions
+  that contain nested calls
 - one RX segment plus one zero-filled RW page for the process argc/argv
   globals used by the trusted linux module
 - semantic stderr `PROJECT_ERR NAME|WRITE|TYPE|RESULT: ...`
@@ -95,6 +106,38 @@ past the exact capacity limit, and closes the file exactly once on every path.
   4 while writing 002aff in all three. C2 discriminates identically.
 - self chain: C1(S) and C2(S) both produce a complete ELF and cmp C2 C3 is
   equal (local fixed point, not an official replay).
+
+## Driver mode (v0.11)
+
+`main` has two modes. With `argc < 4` it compiles stdin to stdout (the fixed
+point procedure above). With `argc >= 4` it is a driver:
+`argv[1]` is the sysroot, `argv[2]` the source file and `argv[3]` the output
+executable. It reads the source, compiles it, writes the executable and runs
+it through `linux.run` (fork, execve with an empty environment, wait4),
+returning the child's exit code (128 + signal when it was killed).
+
+Every privileged operation stays inside the trusted module: the app uses
+`linux.open_path`, `linux.create_exec`, `linux.run`, `linux.arg` and
+`linux.len`; `machine.*` is never reachable from app code.
+
+**Buffer obligations** (driver reads and writes):
+
+- Read loops keep `done <= SRC_CAP` as their invariant and slice
+  `src[done .. done + (SRC_CAP - done)]`; Linux `read` returns at most the
+  requested count, so the length stays `<= capacity - offset`.
+- Path regions start at `P_PATHB = 88000`, `P_SRCPB = 88256` and
+  `P_OUTPB = 88512` in the 90112-byte word arena; paths are capped at 200
+  bytes, so the largest write is `88000 + 200 + 12 < 90112`.
+- `linux.run` checks `path_off <= len`, `path_len <= len - path_off`, then
+  `scratch_len = len - scratch_off >= path_len + 32` before every access,
+  and copies bytes one at a time.
+- `put` writes each output byte through a bounds-checked index and only then
+  advances `M_OPOS`, so `M_OPOS` never exceeds the output capacity.
+
+**Ownership.** Every heap owner is freed on every exit path, and every opened
+file is closed exactly once - including the path where writing the executable
+fails. The child process inherits nothing linear: `run` waits for it and
+decodes only its wait status.
 
 ## Remaining closure
 
