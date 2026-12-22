@@ -92,3 +92,8 @@ byte array is data, stdout receives it, and the exit code is `0` on success.
 - No package manager, registry, LSP, optimizer or telemetry in this alpha.
 - The compiler is not independently qualified. Prefer trusted sources and
   keep your own backups.
+
+## License
+
+Apache License 2.0. Copyright 2026 Dzulkifli Anwar. See `LICENSE` and `NOTICE`.
+

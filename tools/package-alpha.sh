@@ -51,6 +51,9 @@ evaluation only; redistribution terms must be set by the copyright owner
 before any public release.
 EOF
 fi
+if [[ -f $root/NOTICE ]]; then
+  cp "$root/NOTICE" "$dest/NOTICE"
+fi
 
 tar -C "$stage" -czf "$out/$pkg.tar.gz" "$pkg"
 ( cd "$out" && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256" )

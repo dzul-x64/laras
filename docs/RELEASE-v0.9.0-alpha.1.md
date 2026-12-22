@@ -50,3 +50,7 @@ Expected output: `Hello, HOVA!` and exit code 0.
 - No package manager, registry, LSP, optimizer, telemetry or auto-update.
 
 The checksum verifies download integrity. It is not an independent signature.
+
+## License
+
+Apache License 2.0. Copyright 2026 Dzulkifli Anwar.
