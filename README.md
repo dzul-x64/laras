@@ -18,7 +18,7 @@ its `bin` on `PATH` for the current shell.
 ```bash
 set -eu
 pkg=laras-0.9.0-alpha.1-linux-x86_64
-url=https://github.com/dzul-x64/programming-language/releases/download/v0.9.0-alpha.1
+url=https://github.com/dzul-x64/laras/releases/download/v0.9.0-alpha.1
 curl -fL "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
 curl -fL "$url/$pkg.tar.gz.sha256" -o "$pkg.tar.gz.sha256"
 sha256sum -c "$pkg.tar.gz.sha256"
