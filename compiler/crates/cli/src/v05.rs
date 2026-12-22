@@ -88,6 +88,8 @@ fn linux_fn_cap(name: &str) -> u8 {
         "open_path" => CAP_FS_READ,
         "create_new" => CAP_FS_CREATE,
         "create_exec" => CAP_FS_CREATE,
+        "create_file" => CAP_FS_CREATE,
+        "make_dir" => CAP_FS_CREATE,
         "argc" => CAP_ARGS,
         "alloc" => CAP_HEAP,
         _ => 0,

@@ -23,16 +23,18 @@ hashes) and is not committed.
 With more arguments the same binary is a driver:
 
 ```
+<out>/c2 compiler/sysroot/linux new   myapp
 <out>/c2 compiler/sysroot/linux check hello.laras
 <out>/c2 compiler/sysroot/linux build hello.laras target/hello
 <out>/c2 compiler/sysroot/linux run   hello.laras target/hello
 <out>/c2 compiler/sysroot/linux hello.laras target/hello   # legacy: run
 ```
 
-`check` compiles without writing or running anything, `build` writes the
-executable, `run` writes it and executes it. `new` (creating a project
-directory) still needs a mkdir primitive and is provided by the Rust CLI
-only.
+`new` creates `myapp/laras.mod`, `myapp/src/app/main.laras` (a starter that
+prints `Hello, LARAS!`) and the `src/app` directories; `check` compiles without
+writing or running anything, `build` writes the executable, `run` writes it and
+executes it. The self-hosted driver does not write a `laras.lock`: it takes the
+sysroot explicitly and compiles the source it is given.
 
 The product chain needs no Rust once the seed exists: the seed builds L1,
 L1 builds L2 and L2 builds L3 from the same source. `L2 == L3` is the

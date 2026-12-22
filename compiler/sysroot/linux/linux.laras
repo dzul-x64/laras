@@ -6,6 +6,9 @@ const SYS_CLOSE: u64 = 3
 const SYS_MMAP: u64 = 9
 const SYS_MUNMAP: u64 = 11
 const SYS_OPENAT: u64 = 257
+const SYS_MKDIRAT: u64 = 258
+const DIR_MODE_0755: u64 = 493
+const FILE_MODE_0644: u64 = 420
 const SYS_FORK: u64 = 57
 const SYS_EXECVE: u64 = 59
 const SYS_EXIT: u64 = 60
@@ -148,6 +151,27 @@ pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
 
 pub fn create_exec(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     return create_at(AT_FDCWD, name, 1, 493)
+
+pub fn create_file(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
+    return create_at(AT_FDCWD, name, 1, FILE_MODE_0644)
+
+# Create a directory. `path` must be NUL-terminated: the last byte is 0 and no
+# earlier byte is 0, so the caller's buffer is the syscall argument directly.
+pub fn make_dir(path: slice<u8>) -> Result<u64, u64>:
+    n := machine.slice_len(path)
+    if n < 2 or n > 4096:
+        return machine.err(ERR_EINVAL)
+    if path[n - 1] != 0:
+        return machine.err(ERR_EINVAL)
+    mut i: u64 := 0
+    while i < n - 1:
+        if path[i] == 0:
+            return machine.err(ERR_EINVAL)
+        i = i + 1
+    raw := machine.syscall(SYS_MKDIRAT, AT_FDCWD, machine.slice_ptr(path), DIR_MODE_0755, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(0)
 
 pub fn argc() -> u64:
     return machine.argc()

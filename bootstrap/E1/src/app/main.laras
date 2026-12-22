@@ -2622,17 +2622,117 @@ fn read_source(src: slice<mut u8>, mem: slice<mut u8>, n: u64) -> u64:
     ms(mem, M_SRCLEN, done)
     return rc
 
-# 1 = run, 2 = build, 3 = check, 0 = no command word.
+# 1 = run, 2 = build, 3 = check, 4 = new, 0 = no command word.
 fn cmd_is(mem: slice<u8>, base: u64, n: u64) -> u64:
     if n == 3:
         if mem[base] == 114 and mem[base + 1] == 117 and mem[base + 2] == 110:
             return 1
+        if mem[base] == 110 and mem[base + 1] == 101 and mem[base + 2] == 119:
+            return 4
     if n == 5:
         if mem[base] == 99 and mem[base + 1] == 104 and mem[base + 2] == 101 and mem[base + 3] == 99 and mem[base + 4] == 107:
             return 3
         if mem[base] == 98 and mem[base + 1] == 117 and mem[base + 2] == 105 and mem[base + 3] == 108 and mem[base + 4] == 100:
             return 2
     return 0
+
+# Append a fixed suffix: 1 = /src, 2 = /app, 3 = /laras.mod, 4 = /main.laras.
+fn put_suffix(mem: slice<mut u8>, base: u64, n: u64, kind: u64) -> u64:
+    mem[base + n] = 47
+    if kind == 1:
+        mem[base + n + 1] = 115
+        mem[base + n + 2] = 114
+        mem[base + n + 3] = 99
+        return n + 4
+    if kind == 2:
+        mem[base + n + 1] = 97
+        mem[base + n + 2] = 112
+        mem[base + n + 3] = 112
+        return n + 4
+    if kind == 3:
+        mem[base + n + 1] = 108
+        mem[base + n + 2] = 97
+        mem[base + n + 3] = 114
+        mem[base + n + 4] = 97
+        mem[base + n + 5] = 115
+        mem[base + n + 6] = 46
+        mem[base + n + 7] = 109
+        mem[base + n + 8] = 111
+        mem[base + n + 9] = 100
+        return n + 10
+    mem[base + n + 1] = 109
+    mem[base + n + 2] = 97
+    mem[base + n + 3] = 105
+    mem[base + n + 4] = 110
+    mem[base + n + 5] = 46
+    mem[base + n + 6] = 108
+    mem[base + n + 7] = 97
+    mem[base + n + 8] = 114
+    mem[base + n + 9] = 97
+    mem[base + n + 10] = 115
+    return n + 11
+
+fn write_file(mem: slice<mut u8>, n: u64, data: slice<u8>) -> u64:
+    match linux.create_file(slice(mem, P_OUTPB, n)):
+        ok(f):
+            mut wrc: u64 := 0
+            match linux.write_all(f, data):
+                ok(w):
+                    wrc = 0
+                err(e):
+                    wrc = 1
+            match linux.close(f):
+                ok(z):
+                    if wrc != 0:
+                        ms(mem, M_ERR, 42)
+                err(e):
+                    ms(mem, M_ERR, 42)
+        err(e):
+            ms(mem, M_ERR, 42)
+    return 0
+
+fn write_new_files(mem: slice<mut u8>, dn: u64) -> u64:
+    mut i: u64 := 0
+    while i < dn:
+        mem[P_OUTPB + i] = mem[P_SRCPB + i]
+        i = i + 1
+    mut mf: [u8; 147] := [112, 114, 111, 102, 105, 108, 101, 61, 48, 46, 53, 10, 116, 97, 114, 103, 101, 116, 61, 98, 97, 115, 101, 108, 105, 110, 101, 54, 52, 10, 111, 115, 61, 108, 105, 110, 117, 120, 10, 97, 98, 105, 61, 115, 121, 115, 118, 54, 52, 10, 102, 101, 97, 116, 117, 114, 101, 115, 61, 10, 111, 112, 116, 61, 110, 111, 110, 101, 10, 114, 111, 111, 116, 61, 115, 114, 99, 10, 107, 105, 110, 100, 61, 101, 120, 101, 10, 101, 110, 116, 114, 121, 61, 97, 112, 112, 46, 109, 97, 105, 110, 10, 112, 111, 108, 105, 99, 121, 61, 101, 120, 112, 101, 114, 105, 109, 101, 110, 116, 97, 108, 10, 100, 101, 112, 61, 10, 110, 97, 116, 105, 118, 101, 61, 10, 99, 97, 112, 115, 61, 115, 116, 100, 111, 117, 116, 10]
+    n := put_suffix(mem, P_OUTPB, dn, 3)
+    write_file(mem, n, slice(mf, 0, 147))
+    n2 := put_suffix(mem, P_OUTPB, dn, 1)
+    n3 := put_suffix(mem, P_OUTPB, n2, 2)
+    n4 := put_suffix(mem, P_OUTPB, n3, 4)
+    mut sf: [u8; 252] := [105, 109, 112, 111, 114, 116, 32, 108, 105, 110, 117, 120, 10, 112, 117, 98, 32, 102, 110, 32, 109, 97, 105, 110, 40, 41, 32, 45, 62, 32, 117, 54, 52, 58, 10, 32, 32, 32, 32, 109, 117, 116, 32, 98, 58, 32, 91, 117, 56, 59, 32, 49, 52, 93, 32, 58, 61, 32, 91, 55, 50, 44, 32, 49, 48, 49, 44, 32, 49, 48, 56, 44, 32, 49, 48, 56, 44, 32, 49, 49, 49, 44, 32, 52, 52, 44, 32, 51, 50, 44, 32, 55, 54, 44, 32, 54, 53, 44, 32, 56, 50, 44, 32, 54, 53, 44, 32, 56, 51, 44, 32, 51, 51, 44, 32, 49, 48, 93, 10, 32, 32, 32, 32, 109, 97, 116, 99, 104, 32, 108, 105, 110, 117, 120, 46, 119, 114, 105, 116, 101, 95, 97, 108, 108, 40, 108, 105, 110, 117, 120, 46, 115, 116, 100, 111, 117, 116, 40, 41, 44, 32, 115, 108, 105, 99, 101, 40, 98, 44, 32, 48, 44, 32, 49, 52, 41, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 111, 107, 40, 110, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 48, 10, 32, 32, 32, 32, 32, 32, 32, 32, 101, 114, 114, 40, 101, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 49, 10]
+    write_file(mem, n4, slice(sf, 0, 252))
+    return 0
+
+fn new_project(mem: slice<mut u8>) -> u64:
+    dn := copy_arg(mem, 3, P_SRCPB)
+    if dn == 0:
+        ms(mem, M_ERR, 46)
+        return 1
+    mem[P_SRCPB + dn] = 0
+    match linux.make_dir(slice(mem, P_SRCPB, dn + 1)):
+        ok(z):
+            n2 := put_suffix(mem, P_SRCPB, dn, 1)
+            mem[P_SRCPB + n2] = 0
+            match linux.make_dir(slice(mem, P_SRCPB, n2 + 1)):
+                ok(z2):
+                    n3 := put_suffix(mem, P_SRCPB, n2, 2)
+                    mem[P_SRCPB + n3] = 0
+                    match linux.make_dir(slice(mem, P_SRCPB, n3 + 1)):
+                        ok(z3):
+                            made := write_new_files(mem, dn)
+                            return made
+                        err(e):
+                            ms(mem, M_ERR, 42)
+                            return 94
+                err(e):
+                    ms(mem, M_ERR, 42)
+                    return 94
+        err(e):
+            ms(mem, M_ERR, 42)
+            return 94
 
 pub fn main() -> u64:
     mut rc: u64 := 0
@@ -2663,23 +2763,28 @@ pub fn main() -> u64:
                                     if ck != 0:
                                         si = 3
                                         oi = 4
-                                    if ck == 3:
+                                    if ck == 3 or ck == 4:
                                         mode = 2
                                     else:
                                         mode = 1
-                                    sn := copy_arg(mem, si, P_SRCPB)
-                                    mut on: u64 := 0
-                                    if ck != 3:
-                                        on = copy_arg(mem, oi, P_OUTPB)
-                                        ms(mem, M_OUTN, on)
-                                    if sn == 0 or (ck != 3 and on == 0):
-                                        ms(mem, M_ERR, 46)
-                                        rc = 1
+                                    if ck == 4:
+                                        rc = new_project(mem)
+                                        if mg(mem, M_ERR) != 0:
+                                            rc = 94
                                     else:
-                                        rc = read_source(src, mem, sn)
+                                        sn := copy_arg(mem, si, P_SRCPB)
+                                        mut on: u64 := 0
+                                        if ck != 3:
+                                            on = copy_arg(mem, oi, P_OUTPB)
+                                            ms(mem, M_OUTN, on)
+                                        if sn == 0 or (ck != 3 and on == 0):
+                                            ms(mem, M_ERR, 46)
+                                            rc = 1
+                                        else:
+                                            rc = read_source(src, mem, sn)
                                 else:
                                     rc = read_stdin(src, mem)
-                            if rc == 0:
+                            if rc == 0 and ck != 4:
                                 rc = compile(src, out, mem)
                             if rc == 0 and mode != 2:
                                 if mode == 1:
