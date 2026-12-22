@@ -271,6 +271,60 @@ fn broken_source_keeps_the_lock_and_diagnoses() {
 }
 
 #[test]
+fn division_keeps_the_divisor_when_it_lives_in_rax() {
+    // The rhs of `/` was allocated to rax here; the encoder used to write the
+    // dividend into rax before reading the rhs, so 45 / 10 became 45 / 45.
+    let dir = scratch("divisor");
+    let project = new_project(&dir, "digits");
+    let src = project.join("src/app/main.laras");
+    fs::write(
+        &src,
+        "import linux\n\
+         pub fn main() -> u64:\n\
+         \x20   ec: u64 := 45\n\
+         \x20   ps: u64 := 40\n\
+         \x20   mut b: [u8; 6] := [0, 0, 0, 0, 0, 10]\n\
+         \x20   b[0] = (48 + ec / 10) as u8\n\
+         \x20   b[1] = (48 + ec % 10) as u8\n\
+         \x20   b[2] = (48 + ps / 10000 % 10) as u8\n\
+         \x20   b[3] = (48 + ps / 1000 % 10) as u8\n\
+         \x20   b[4] = (48 + ps / 10 % 10) as u8\n\
+         \x20   match linux.write_all(linux.stdout(), slice(b, 0, 6)):\n\
+         \x20       ok(n):\n\
+         \x20           return 0\n\
+         \x20       err(e):\n\
+         \x20           return 1\n",
+    )
+    .unwrap();
+    ok(&laras_in(
+        &project,
+        &["lock", "laras.toml", "--sysroot", sysroot().to_str().unwrap()],
+    ));
+    let out_name = "digits";
+    ok(&laras_in(
+        &project,
+        &[
+            "build-project",
+            "laras.toml",
+            "--sysroot",
+            sysroot().to_str().unwrap(),
+            "-o",
+            out_name,
+        ],
+    ));
+    let run = Command::new(project.join(out_name))
+        .output()
+        .expect("run digits");
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "45004\n",
+        "division and remainder must use their own operands"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_single_file_forwards_exit_code() {
     let dir = scratch("runfile");
     let src = dir.join("prog.laras");

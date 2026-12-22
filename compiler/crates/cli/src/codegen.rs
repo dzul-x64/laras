@@ -559,10 +559,15 @@ fn emit_mir_instr(
                 src: 2,
                 disp: save_rdx_disp,
             }));
-            emit_load_vreg(items, assigns, *lhs, 0)?;
+            // Both operands go to scratch first: the rhs may itself be
+            // allocated to rax, and writing the dividend into rax before
+            // reading the rhs would silently replace the divisor.
+            emit_load_vreg(items, assigns, *lhs, SCRATCH_A)?;
+            emit_load_vreg(items, assigns, *rhs, SCRATCH_B)?;
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_A }));
             emit_extend_rax(items, *w, *is_signed);
             items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_A, src: 0 }));
-            emit_load_vreg(items, assigns, *rhs, 0)?;
+            items.push(Item::Instr(X64Instr::Mov64RR { dst: 0, src: SCRATCH_B }));
             emit_extend_rax(items, *w, *is_signed);
             items.push(Item::Instr(X64Instr::Mov64RR { dst: SCRATCH_B, src: 0 }));
 
