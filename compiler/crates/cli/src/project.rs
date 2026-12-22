@@ -433,9 +433,53 @@ pub(crate) fn computed_lock(
     Ok((actual, ld_path))
 }
 
+/// The inputs a lock approves: the manifest itself, dependency trees, declared
+/// native objects and the trusted sysroot. Local sources under `root` are not
+/// approved content: editing them invalidates build results, not trust.
+pub(crate) fn approval_inputs(
+    snapshot: &BTreeMap<String, Vec<u8>>,
+    deps: &[(String, String)],
+    native: &[String],
+) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in snapshot {
+        let is_manifest = k == "laras.mod" || k == "laras.toml";
+        let is_sysroot = k.starts_with("@linux/");
+        let is_native = native.iter().any(|n| n == k);
+        let is_dep = deps.iter().any(|(_, p)| {
+            let p = p.replace('\\', "/");
+            k == &p || k.starts_with(&format!("{}/", p))
+        });
+        if is_manifest || is_sysroot || is_native || is_dep {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Content fingerprint of the local source tree under `root`. It keys build
+/// results; it never grants or revokes trust.
+pub(crate) fn source_fingerprint(
+    snapshot: &BTreeMap<String, Vec<u8>>,
+    root: &str,
+) -> String {
+    let prefix = format!("{}/", root);
+    let mut data: Vec<u8> = Vec::new();
+    for (k, v) in snapshot {
+        if k.starts_with(&prefix) {
+            data.extend_from_slice(k.as_bytes());
+            data.push(0);
+            data.extend_from_slice(&sha256_bytes(v));
+        }
+    }
+    sha256_hex(&data)
+}
+
 pub(crate) fn verify_lock(
     manifest_dir: &Path,
     snapshot: &BTreeMap<String, Vec<u8>>,
+    deps: &[(String, String)],
+    native: &[String],
 ) -> Result<PathBuf, ProjErr> {
     let lock_path = manifest_dir.join("laras.lock");
     let lock_meta = fs::symlink_metadata(&lock_path)
@@ -461,7 +505,13 @@ pub(crate) fn verify_lock(
         }
     }
 
-    let (actual, ld_path) = computed_lock(snapshot)?;
+    let manifest_name = if expected.contains_key("laras.toml") {
+        "laras.toml"
+    } else {
+        "laras.mod"
+    };
+    let approved = approval_inputs(snapshot, deps, native);
+    let (actual, ld_path) = computed_lock(&approved)?;
 
     if actual.len() != expected.len() {
         let unlocked: Vec<&String> = actual.keys().filter(|k| !expected.contains_key(*k)).collect();
@@ -469,8 +519,8 @@ pub(crate) fn verify_lock(
         return Err(ProjErr::err(
             "LOCK",
             format!(
-                "laras.lock file set mismatch (unlocked: {:?}, stale: {:?}); review the change, then run 'laras lock laras.mod'",
-                unlocked, stale
+                "laras.lock file set mismatch (unlocked: {:?}, stale: {:?}); review the change, then run 'laras lock {}'",
+                unlocked, stale, manifest_name
             ),
         ));
     }
@@ -481,8 +531,8 @@ pub(crate) fn verify_lock(
                 return Err(ProjErr::err(
                     "LOCK",
                     format!(
-                        "hash mismatch for '{}'; review the change, then run 'laras lock laras.mod'",
-                        k
+                        "hash mismatch for '{}'; review the change, then run 'laras lock {}'",
+                        k, manifest_name
                     ),
                 ));
             }
@@ -3957,16 +4007,11 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     let manifest_dir = manifest_abs
         .parent()
         .ok_or_else(|| ProjErr::err("MANIFEST", "manifest has no parent dir"))?;
-    let manifest_bytes = fs::read(&manifest_abs)
-        .map_err(|e| ProjErr::err("MANIFEST", format!("cannot read manifest: {}", e)))?;
-    let manifest_text = String::from_utf8(manifest_bytes)
-        .map_err(|_| ProjErr::err("MANIFEST", "laras.mod is not valid UTF-8"))?;
+    let unified = crate::manifest::parse_path(&manifest_abs)?;
+    let manifest_text = unified.to_legacy_text();
 
     // Dispatch profile=0.5 projects to the v0.5 pipeline; keep v0.4 untouched.
-    let is_v05 = manifest_text
-        .lines()
-        .any(|l| l == "profile=0.5");
-    if is_v05 {
+    if unified.profile == "0.5" {
         return crate::v05::run_v05_project(
             manifest_dir,
             &manifest_text,
@@ -3976,10 +4021,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
         );
     }
     // Dispatch profile=0.6 projects to the v0.6 pipeline; keep v0.4/v0.5 untouched.
-    let is_v06 = manifest_text
-        .lines()
-        .any(|l| l == "profile=0.6");
-    if is_v06 {
+    if unified.profile == "0.6" {
         return crate::v06::run_v06_project(
             manifest_dir,
             &manifest_text,
@@ -4001,7 +4043,7 @@ fn run_project_inner(args: &[String], do_build: bool) -> Result<(), ProjErr> {
     // 2. Snapshot project directory & verify laras.lock (all subsequent reads use snapshot).
     let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_snapshot(manifest_dir, manifest_dir, &mut snapshot)?;
-    let ld_path = verify_lock(manifest_dir, &snapshot)?;
+    let ld_path = verify_lock(manifest_dir, &snapshot, &manifest.deps, &manifest.native)?;
 
     // 3. Determine entry module and load module graph.
     let (entry_mod, raw_entry_mod, raw_entry_fn) = if manifest.kind == "lib" {
@@ -4255,6 +4297,43 @@ pub fn run_build_project(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_excludes_local_sources_and_outputs() {
+        let mut snap: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        snap.insert(String::from("laras.toml"), b"manifest".to_vec());
+        snap.insert(String::from("src/app/main.laras"), b"source".to_vec());
+        snap.insert(String::from("target/app"), b"artifact".to_vec());
+        snap.insert(String::from("@linux/linux.laras"), b"sysroot".to_vec());
+        snap.insert(String::from("vendor/math/lib.laras"), b"dep".to_vec());
+        snap.insert(String::from("native/code.o"), b"native".to_vec());
+        let deps = vec![(String::from("math"), String::from("vendor/math"))];
+        let native = vec![String::from("native/code.o")];
+        let approved = approval_inputs(&snap, &deps, &native);
+        assert!(approved.contains_key("laras.toml"));
+        assert!(approved.contains_key("@linux/linux.laras"));
+        assert!(approved.contains_key("vendor/math/lib.laras"));
+        assert!(approved.contains_key("native/code.o"));
+        assert!(!approved.contains_key("src/app/main.laras"));
+        assert!(!approved.contains_key("target/app"));
+    }
+
+    #[test]
+    fn source_fingerprint_tracks_edits_but_lock_does_not() {
+        let mut snap: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        snap.insert(String::from("laras.toml"), b"manifest".to_vec());
+        snap.insert(String::from("src/app/main.laras"), b"v1".to_vec());
+        let f1 = source_fingerprint(&snap, "src");
+        let approved1 = approval_inputs(&snap, &[], &[]);
+        snap.insert(String::from("src/app/main.laras"), b"v2".to_vec());
+        let f2 = source_fingerprint(&snap, "src");
+        let approved2 = approval_inputs(&snap, &[], &[]);
+        assert_ne!(f1, f2, "a source edit changes the fingerprint");
+        assert_eq!(approved1, approved2, "a source edit keeps the approval set");
+        snap.insert(String::from("laras.toml"), b"changed".to_vec());
+        let approved3 = approval_inputs(&snap, &[], &[]);
+        assert_ne!(approved2, approved3, "a manifest edit changes the approval set");
+    }
 
     #[test]
     fn sha256_known_vectors() {

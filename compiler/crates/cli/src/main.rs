@@ -2,7 +2,9 @@ mod alpha;
 mod codegen;
 mod diag;
 mod driver;
+mod manifest;
 mod project;
+mod runner;
 mod sysroot;
 mod v05;
 mod v06;
@@ -25,8 +27,10 @@ fn usage_text() -> String {
     s.push_str("usage:\n");
     s.push_str("  laras --version\n");
     s.push_str("  laras --help\n");
-    s.push_str("  laras new <dir> [--sysroot <dir>]\n");
-    s.push_str("  laras lock <laras.mod> [--sysroot <dir>]\n");
+    s.push_str("  laras new <dir> [--sysroot <dir>]        create a project (laras.toml)\n");
+    s.push_str("  laras run [<file.laras>|<dir>|<manifest>] [--sysroot <dir>] [-- <args>]\n");
+    s.push_str("  laras build [<dir>|<manifest>] [-o <output>] [--sysroot <dir>]\n");
+    s.push_str("  laras lock [<laras.mod|laras.toml>] [--sysroot <dir>]\n");
     s.push_str("  laras check-syntax <file>\n");
     s.push_str("  laras ast <file>\n");
     s.push_str("  laras fmt <file> [--check]\n");
@@ -138,11 +142,30 @@ fn main() -> ExitCode {
             }
             "new" => return alpha::run_new(&args[2..]),
             "lock" => return alpha::run_lock(&args[2..]),
+            "run" => return runner::run_run(&args[2..]),
             _ => {}
         }
     }
     if args.len() >= 2 && args[1] == "build" {
-        return driver::run_build(&args[2..]);
+        // Keep the old single-file research surface when it is addressed with
+        // its own flags; otherwise `build` is the project flow.
+        let old_surface = args.get(2).map_or(false, |a| a.ends_with(".laras"))
+            && args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-o" | "--fn"
+                        | "--args"
+                        | "--opt"
+                        | "--target"
+                        | "--feature"
+                        | "--report"
+                        | "--no-spill"
+                )
+            });
+        if old_surface {
+            return driver::run_build(&args[2..]);
+        }
+        return runner::run_build(&args[2..]);
     }
     if args.len() >= 2 && args[1] == "check-project" {
         return project::run_check_project(&args[2..]);

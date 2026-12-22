@@ -3267,7 +3267,7 @@ pub fn run_v05_project(
     for (k, v) in sysroot_files {
         snapshot.insert(k, v);
     }
-    let ld_path = crate::project::verify_lock(manifest_dir, &snapshot)?;
+    let ld_path = crate::project::verify_lock(manifest_dir, &snapshot, &[], &[])?;
     let _ = find_ld_path;
 
     let (mods, order) = load_v5_graph(&manifest, &snapshot)?;

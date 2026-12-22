@@ -11,24 +11,26 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::project::{collect_snapshot, computed_lock, ProjErr};
+use crate::manifest::{self, Manifest};
+use crate::project::{approval_inputs, collect_snapshot, computed_lock, ProjErr};
 use crate::sysroot::{resolve_sysroot, verify_and_collect_sysroot};
 use crate::v05::parse_v05_manifest;
 
 const ALPHA_MANIFEST: &str = "\
-profile=0.5
-target=baseline64
-os=linux
-abi=sysv64
-features=
-opt=none
-root=src
-kind=exe
-entry=app.main
-policy=experimental
-dep=
-native=
-caps=stdout
+# Laras project manifest.
+profile = \"0.5\"
+target = \"baseline64\"
+os = \"linux\"
+abi = \"sysv64\"
+features = \"\"
+opt = \"none\"
+root = \"src\"
+kind = \"exe\"
+entry = \"app.main\"
+policy = \"experimental\"
+dep = []
+native = []
+caps = [\"stdout\"]
 ";
 
 const ALPHA_MAIN: &str = "\
@@ -132,7 +134,11 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProjErr> {
     result
 }
 
-fn write_lock(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
+pub(crate) fn write_lock(
+    dir: &Path,
+    sysroot_opt: Option<&Path>,
+    manifest: &Manifest,
+) -> Result<(), ProjErr> {
     let sysroot = resolve_sysroot(sysroot_opt)?;
     let sysroot_files = verify_and_collect_sysroot(&sysroot)?;
     let mut snapshot: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -140,7 +146,8 @@ fn write_lock(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
     for (k, v) in sysroot_files {
         snapshot.insert(k, v);
     }
-    let (actual, _ld) = computed_lock(&snapshot)?;
+    let approved = approval_inputs(&snapshot, &manifest.dep, &manifest.native);
+    let (actual, _ld) = computed_lock(&approved)?;
     let mut text = String::new();
     for (k, v) in &actual {
         text.push_str(k);
@@ -154,9 +161,10 @@ fn write_lock(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
 fn populate(dir: &Path, sysroot_opt: Option<&Path>) -> Result<(), ProjErr> {
     fs::create_dir_all(dir.join("src/app"))
         .map_err(|e| ProjErr::err("IO", format!("cannot create project dirs: {}", e)))?;
-    write_new(&dir.join("laras.mod"), ALPHA_MANIFEST.as_bytes())?;
+    write_new(&dir.join("laras.toml"), ALPHA_MANIFEST.as_bytes())?;
     write_new(&dir.join("src/app/main.laras"), ALPHA_MAIN.as_bytes())?;
-    write_lock(dir, sysroot_opt)
+    let m = manifest::parse_text(ALPHA_MANIFEST, manifest::ManifestFormat::Toml)?;
+    write_lock(dir, sysroot_opt, &m)
 }
 
 fn new_inner(args: &[String]) -> Result<(), ProjErr> {
@@ -191,7 +199,7 @@ fn new_inner(args: &[String]) -> Result<(), ProjErr> {
     if let Err(e) = populate(&dir, sysroot_opt.as_deref()) {
         let _ = fs::remove_file(dir.join("laras.lock"));
         let _ = fs::remove_file(dir.join("src/app/main.laras"));
-        let _ = fs::remove_file(dir.join("laras.mod"));
+        let _ = fs::remove_file(dir.join("laras.toml"));
         let _ = fs::remove_dir(dir.join("src/app"));
         let _ = fs::remove_dir(dir.join("src"));
         let _ = fs::remove_dir(&dir);
@@ -202,23 +210,45 @@ fn new_inner(args: &[String]) -> Result<(), ProjErr> {
 }
 
 fn lock_inner(args: &[String]) -> Result<(), ProjErr> {
-    let (manifest, sysroot_opt) =
-        parse_args(args, "usage: laras lock <laras.mod> [--sysroot <dir>]")?;
-    let manifest_abs = fs::canonicalize(&manifest)
+    let mut target: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--sysroot" && i + 1 < args.len() {
+            sysroot = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if target.is_none() {
+            target = Some(PathBuf::from(&args[i]));
+            i += 1;
+        } else {
+            return Err(ProjErr::err(
+                "CLI",
+                format!("unexpected argument '{}'", args[i]),
+            ));
+        }
+    }
+    let (manifest, manifest_path) = match target {
+        None => manifest::discover(Path::new("."))?,
+        Some(p) if p.is_dir() => manifest::discover(&p)?,
+        Some(p) => (manifest::parse_path(&p)?, p),
+    };
+    let manifest_abs = fs::canonicalize(&manifest_path)
         .map_err(|e| ProjErr::err("MANIFEST", format!("cannot open manifest: {}", e)))?;
     let dir = manifest_abs
         .parent()
         .ok_or_else(|| ProjErr::err("MANIFEST", "manifest has no parent dir"))?;
-    let text = fs::read_to_string(&manifest_abs)
-        .map_err(|_| ProjErr::err("MANIFEST", "laras.mod is not valid UTF-8"))?;
-    if !text.lines().any(|l| l == "profile=0.5") {
+    let legacy = manifest.to_legacy_text();
+    if manifest.profile == "0.5" {
+        parse_v05_manifest(&legacy)?;
+    } else if manifest.profile == "0.6" {
+        crate::v06::parse_v06_manifest(&legacy)?;
+    } else {
         return Err(ProjErr::err(
             "MANIFEST",
-            "laras lock supports profile=0.5 projects only",
+            format!("unsupported profile '{}'", manifest.profile),
         ));
     }
-    parse_v05_manifest(&text)?;
-    write_lock(dir, sysroot_opt.as_deref())?;
+    write_lock(dir, sysroot.as_deref(), &manifest)?;
     println!("LOCK_OK {}", dir.join("laras.lock").display());
     Ok(())
 }

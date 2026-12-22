@@ -65,7 +65,7 @@ fn check_build_run(project: &Path, out_name: &str, want: &str) {
         project,
         &[
             "check-project",
-            "laras.mod",
+            "laras.toml",
             "--sysroot",
             sysroot().to_str().unwrap(),
         ],
@@ -74,7 +74,7 @@ fn check_build_run(project: &Path, out_name: &str, want: &str) {
         project,
         &[
             "build-project",
-            "laras.mod",
+            "laras.toml",
             "--sysroot",
             sysroot().to_str().unwrap(),
             "-o",
@@ -107,41 +107,19 @@ fn version_and_help_are_public() {
 }
 
 #[test]
-fn new_edit_relock_and_rebuild() {
+fn new_edit_rebuilds_without_relock() {
     let dir = scratch("flow");
     let project = new_project(&dir, "hello");
-    assert!(project.join("laras.mod").is_file());
+    assert!(project.join("laras.toml").is_file());
     assert!(project.join("src/app/main.laras").is_file());
     assert!(project.join("laras.lock").is_file());
     check_build_run(&project, "hello", "Hello, LARAS!\n");
 
+    // A local source edit invalidates the build result, not the lock: the
+    // lock approves trusted inputs, never the source tree.
     let src = project.join("src/app/main.laras");
     let text = fs::read_to_string(&src).unwrap();
     fs::write(&src, text.replace("33, 10", "63, 10")).unwrap();
-    let stale = laras_in(
-        &project,
-        &[
-            "build-project",
-            "laras.mod",
-            "--sysroot",
-            sysroot().to_str().unwrap(),
-            "-o",
-            "stale",
-        ],
-    );
-    assert!(!stale.status.success());
-    let diag = format!(
-        "{}{}",
-        String::from_utf8_lossy(&stale.stdout),
-        String::from_utf8_lossy(&stale.stderr)
-    );
-    assert!(diag.to_lowercase().contains("lock"), "{}", diag);
-    assert!(!project.join("stale").exists());
-
-    ok(&laras_in(
-        &project,
-        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
-    ));
     check_build_run(&project, "changed", "Hello, LARAS?\n");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -206,7 +184,7 @@ fn missing_ld_is_reported() {
     let out = Command::new(env!("CARGO_BIN_EXE_laras"))
         .current_dir(&project)
         .env("PATH", &empty)
-        .args(["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()])
+        .args(["lock", "laras.toml", "--sysroot", sysroot().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -225,8 +203,8 @@ fn compound_assignment_advances_loop_variables() {
         "pub fn main() -> u64:\n    mut i: u64 := 0\n    while i < 5:\n        if i > 100:\n            return 99\n        i += 1\n    return i\n",
     )
     .unwrap();
-    ok(&laras_in(&project, &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()]));
-    ok(&laras_in(&project, &["build-project", "laras.mod", "--sysroot", sysroot().to_str().unwrap(), "-o", "loops"]));
+    ok(&laras_in(&project, &["lock", "laras.toml", "--sysroot", sysroot().to_str().unwrap()]));
+    ok(&laras_in(&project, &["build-project", "laras.toml", "--sysroot", sysroot().to_str().unwrap(), "-o", "loops"]));
     let run = Command::new(project.join("loops")).output().unwrap();
     assert_eq!(
         run.status.code(),
@@ -249,19 +227,23 @@ fn broken_source_keeps_the_lock_and_diagnoses() {
     text.push_str("\n???\n");
     fs::write(&src, text).unwrap();
 
-    let relock = laras_in(
+    // The lock approves trusted inputs only; a broken source neither
+    // invalidates nor changes it.
+    ok(&laras_in(
         &project,
-        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
+        &["lock", "laras.toml", "--sysroot", sysroot().to_str().unwrap()],
+    ));
+    assert_eq!(
+        fs::read(&lock).unwrap(),
+        before,
+        "source edits must not change the lock"
     );
-    if !relock.status.success() {
-        assert_eq!(fs::read(&lock).unwrap(), before, "lock must not be damaged");
-    }
 
     let build = laras_in(
         &project,
         &[
             "build-project",
-            "laras.mod",
+            "laras.toml",
             "--sysroot",
             sysroot().to_str().unwrap(),
             "-o",
@@ -282,12 +264,86 @@ fn broken_source_keeps_the_lock_and_diagnoses() {
     );
     assert!(!project.join("broken").exists());
 
-    // Recovery: restore the source, refresh the lock, build and run again.
+    // Recovery: restore the source and build again without relocking.
     fs::write(&src, &saved).unwrap();
+    check_build_run(&project, "restored", "Hello, LARAS!\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_single_file_forwards_exit_code() {
+    let dir = scratch("runfile");
+    let src = dir.join("prog.laras");
+    fs::write(&src, "pub fn main() -> u64:\n    return 40 + 2\n").unwrap();
+    let out = laras(&[
+        "run",
+        src.to_str().unwrap(),
+        "--sysroot",
+        sysroot().to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(42));
+    assert!(out.stdout.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_in_project_reflects_local_edit_without_relock() {
+    let dir = scratch("runproj");
+    let project = new_project(&dir, "hello");
+    let first = laras_in(&project, &["run", "--sysroot", sysroot().to_str().unwrap()]);
+    ok(&first);
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "Hello, LARAS!\n");
+
+    let src = project.join("src/app/main.laras");
+    let text = fs::read_to_string(&src).unwrap();
+    fs::write(&src, text.replace("33, 10", "63, 10")).unwrap();
+    let second = laras_in(&project, &["run", "--sysroot", sysroot().to_str().unwrap()]);
+    ok(&second);
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "Hello, LARAS?\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unapproved_trusted_input_change_blocks_run() {
+    let dir = scratch("trust");
+    let project = new_project(&dir, "hello");
+    let m = project.join("laras.toml");
+    let text = fs::read_to_string(&m).unwrap();
+    fs::write(
+        &m,
+        text.replace("caps = [\"stdout\"]", "caps = [\"stdout\", \"heap\"]"),
+    )
+    .unwrap();
+    let out = laras_in(&project, &["run", "--sysroot", sysroot().to_str().unwrap()]);
+    assert!(!out.status.success());
+    let diag = String::from_utf8_lossy(&out.stderr);
+    assert!(diag.contains("LOCK"), "{}", diag);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_writes_target_executable() {
+    let dir = scratch("buildproj");
+    let project = new_project(&dir, "hello");
     ok(&laras_in(
         &project,
-        &["lock", "laras.mod", "--sysroot", sysroot().to_str().unwrap()],
+        &["build", "--sysroot", sysroot().to_str().unwrap()],
     ));
-    check_build_run(&project, "restored", "Hello, LARAS!\n");
+    let exe = project.join("target").join("hello");
+    assert!(exe.is_file());
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Hello, LARAS!\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn both_manifests_are_a_conflict() {
+    let dir = scratch("conflict");
+    let project = new_project(&dir, "hello");
+    fs::write(project.join("laras.mod"), "profile=0.5\n").unwrap();
+    let out = laras_in(&project, &["run", "--sysroot", sysroot().to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("both laras.toml and laras.mod"));
     let _ = fs::remove_dir_all(&dir);
 }

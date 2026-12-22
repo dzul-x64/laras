@@ -207,7 +207,7 @@ mod tests {
         // A project lock can never establish sysroot trust; it is checked after
         // the compiler-trusted sysroot set and against the compiler and ld.
         fs::write(dir.join("laras.lock"), "compiler=deadbeef\nld=deadbeef\n").unwrap();
-        let err = verify_lock(&dir, &snapshot).unwrap_err();
+        let err = verify_lock(&dir, &snapshot, &[], &[]).unwrap_err();
         assert_eq!(err.rc, 1);
         assert!(err.msg.contains("LOCK"), "got: {}", err.msg);
         let _ = fs::remove_dir_all(&dir);

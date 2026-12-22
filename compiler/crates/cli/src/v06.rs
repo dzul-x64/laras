@@ -3863,7 +3863,7 @@ pub fn run_v06_project(
             ));
         }
     }
-    let ld_path = verify_lock(manifest_dir, &snapshot)?;
+    let ld_path = verify_lock(manifest_dir, &snapshot, &[], &[])?;
 
     let (mods, order) = load_v6_graph(&manifest, &snapshot)?;
     if !mods.get("app").map_or(false, |m| m.fns.contains_key("main")) {

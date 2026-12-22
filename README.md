@@ -52,31 +52,28 @@ Fish users: `set -gx PATH "$prefix/bin" $PATH` for the active session.
 laras --version
 laras new hello
 cd hello
-laras check-project laras.mod
-laras build-project laras.mod -o hello
-./hello
+laras run
 ```
 
-`laras new` writes `laras.mod`, `src/app/main.laras` and `laras.lock` into a new
-directory. The starter program writes `Hello, LARAS!` and one LF to stdout and
-exits 0.
+`laras new` writes `laras.toml`, `src/app/main.laras` and `laras.lock` into a
+new directory. The starter program writes `Hello, LARAS!` and one LF to stdout
+and exits 0.
 
-Edit `src/app/main.laras`. The byte array controls the message; for example
-changing `33, 10` to `63, 10` changes `!` to `?`. Review the change, refresh the
-lock, then check and build again:
+Edit `src/app/main.laras` and run again. A local source edit never needs a
+relock: the byte array controls the message, so changing `33, 10` to `63, 10`
+changes `!` to `?` on the next `laras run`. `laras run hello.laras` runs a
+single file without a project. `laras build` writes the executable to
+`target/<project directory name>`; pass `-o PATH` to override it.
 
-```bash
-laras lock laras.mod
-laras check-project laras.mod
-laras build-project laras.mod -o hello
-./hello
-```
+`laras.lock` approves the *trusted inputs*: the manifest, dependencies, the
+sysroot, the compiler executable and `ld`. It never approves your source tree.
+When a trusted input changes, review it and run `laras lock` (optionally with
+the manifest path) before building or running again; `run`, `build`,
+`check-project` and `build-project` never relock silently.
 
-A stale lock is rejected on purpose: `laras.lock` records the manifest, the
-sources, the trusted sysroot, the compiler executable and `ld` that were
-current when it was written. It approves *local* inputs; inspect what changed
-before running `laras lock`. `check-project` and `build-project` never relock
-silently.
+Projects that still have `laras.mod` keep working. A directory holding both
+`laras.mod` and `laras.toml` is rejected as a conflict. `check-project` and
+`build-project` accept either manifest file.
 
 `laras build-project` produces an ordinary static ELF you run directly. The
 byte array is data, stdout receives it, and the exit code is `0` on success.
