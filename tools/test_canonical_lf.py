@@ -9,12 +9,36 @@ file contains CRLF bytes.
 
 Run: py tools/test_canonical_lf.py   (exit 0 = pass)
 """
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-GIT = r"C:\Program Files\Git\bin\git.exe"
+
+
+def resolve_git():
+    """Executable resolution without developer-machine paths (F05):
+    LARAS_GIT override (validated), then PATH, then the standard
+    Program Files install location (validated). None -> caller fails
+    with a diagnosis (a missing required tool is not a skip)."""
+    candidates = []
+    override = os.environ.get("LARAS_GIT")
+    if override:
+        candidates.append(override)
+    on_path = shutil.which("git")
+    if on_path:
+        candidates.append(on_path)
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidates.append(str(pathlib.Path(program_files) / "Git" / "bin" / "git.exe"))
+    for cand in candidates:
+        if cand and pathlib.Path(cand).is_file():
+            return cand
+    return None
+
+
+GIT = resolve_git()
 
 CANONICAL = [
     "bootstrap/E1/src/app/main.laras",
@@ -40,6 +64,12 @@ def check_attr(path, attr):
 def main():
     failures = []
 
+    if GIT is None:
+        print("FAIL canonical LF:")
+        print("  - git executable not found (set LARAS_GIT, or install Git); "
+              "attribute checks cannot run in this checkout")
+        return 1
+
     if not (ROOT / ".gitattributes").is_file():
         failures.append(".gitattributes missing at repo root")
 
@@ -55,6 +85,23 @@ def main():
     frozen = ".github/laras-v01/frozen/HOVA_v0.1.md"
     if check_attr(frozen, "text") != "unset":
         failures.append(f"{frozen}: frozen corpus must stay -text")
+
+    # CRLF dx formatter fixtures keep verbatim bytes via -text exceptions
+    # (include_str! inputs); guard those exceptions explicitly.
+    dx_inputs = sorted(ROOT.glob("compiler/crates/cli/tests/**/input.laras"))
+    if not dx_inputs:
+        failures.append("no dx formatter input.laras fixtures found")
+    else:
+        rel = dx_inputs[0].relative_to(ROOT).as_posix()
+        if check_attr(rel, "text") != "unset":
+            failures.append(f"{rel}: dx CRLF fixture must stay -text")
+    dx_golds = sorted(ROOT.glob("compiler/crates/cli/tests/**/gold.laras"))
+    if not dx_golds:
+        failures.append("no dx formatter gold.laras fixtures found")
+    else:
+        rel = dx_golds[0].relative_to(ROOT).as_posix()
+        if check_attr(rel, "eol") != "lf":
+            failures.append(f"{rel}: dx gold must stay eol=lf")
 
     for path in CANONICAL:
         data = (ROOT / path).read_bytes()

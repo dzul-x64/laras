@@ -6,14 +6,18 @@
 # v0.14 emit-c work); this launcher never edits snapshot.c and never writes
 # build output into the repo tree.
 #
-# Identical-write guard (PORT.md section 3): the seed is compiled to a
-# temporary sibling and replaces seed.exe only when its bytes differ.
-# An unchanged rerun writes 0 destination seed bytes and keeps the
-# existing file; the scratch temporary is still compiled (and accounted
-# separately as scratch_bytes_written) and then removed. The default
-# workdir is a stable per-user directory so the guard applies across
-# invocations. On compile failure the temporary file is discarded and
-# any previous seed is left untouched and NOT launched.
+# Identical-write guard + input fingerprint (PORT.md F04): before any
+# compiler invocation, every input that can change seed bytes is hashed
+# (snapshot, flags, target, compiler path and version). A valid hit --
+# record matches current inputs AND the installed seed still hashes to
+# the recorded value -- skips compile/link entirely: zero scratch bytes,
+# no temp files, seed untouched. On a miss the seed compiles to a unique
+# per-run temporary sibling (never a fixed seed.tmp.exe, so concurrent
+# runs cannot collide) and replaces seed.exe only when its bytes differ;
+# the fingerprint record is written only after the seed is installed.
+# The default workdir is a stable per-user directory so the guard
+# applies across invocations. On compile failure the temporary file is
+# discarded and any previous seed is left untouched and NOT launched.
 #
 # Usage:
 #   powershell -File bootstrap/C/bootstrap.ps1 [-WorkDir <dir>] [-CC <clang>]
@@ -73,23 +77,60 @@ Write-Host "work=$WorkDir"
 Write-Host "cc=$clang"
 
 $seed = Join-Path $WorkDir 'seed.exe'
-$tmpSeed = Join-Path $WorkDir 'seed.tmp.exe'
-if (Test-Path $tmpSeed) { Remove-Item $tmpSeed -Force }
+$recordPath = Join-Path $WorkDir 'seed-fingerprint.txt'
+$flagArr = @('-std=gnu11', '-O2', '-Wl,--no-insert-timestamp')
+$flags = $flagArr -join ' '
+
+# Fingerprint every input that can change seed bytes BEFORE invoking the
+# compiler. A valid hit skips compile/link entirely (0 scratch bytes).
+$snapHash = (Get-FileHash $snapshot -Algorithm SHA256).Hash.ToLower()
+$clangVersion = (& $clang --version | Select-Object -First 1)
+$fpLines = @(
+    "snapshot_sha256=$snapHash",
+    "flags=$flags",
+    "target=windows-x64",
+    "cc=$clang",
+    "cc_version=$clangVersion"
+)
+$fpText = ($fpLines -join "`n") + "`n"
+$fpHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($fpText))).Replace('-', '').ToLower()
+if ((Test-Path $recordPath) -and (Test-Path $seed)) {
+    $recFp = $null
+    $recSeed = $null
+    foreach ($line in (Get-Content $recordPath -ErrorAction SilentlyContinue)) {
+        if ($line.StartsWith('input_fingerprint=')) { $recFp = $line.Substring(18).Trim() }
+        if ($line.StartsWith('seed_sha256=')) { $recSeed = $line.Substring(12).Trim() }
+    }
+    if ($recFp -eq $fpHash -and $recSeed) {
+        $actual = (Get-FileHash $seed -Algorithm SHA256).Hash.ToLower()
+        if ($actual -eq $recSeed) {
+            Write-Host "SEED_UNCHANGED fingerprint hit (inputs identical, seed verified); seed_bytes_written=0"
+            Write-Host "seed_sha256=$actual"
+            Write-Host "SEED: PASS seed_bytes_written=0 scratch_bytes_written=0 fingerprint_hit=1 input_fingerprint=$fpHash"
+            Write-Host "SEED_KNOWN_LIMIT: built from the shipped snapshot, which predates the uintptr_t template fix; regeneration is pending (v0.14/v0.15) and pointer casts truncate on LLP64 hosts until then"
+            Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
+            exit 0
+        }
+    }
+}
+Write-Host "input_fingerprint=$fpHash (miss: record absent, stale or seed unverified)"
+
+# Unique per-run staging name: concurrent runs never share a temp path.
+$tmpSeed = Join-Path $WorkDir ('seed.' + [Guid]::NewGuid().ToString('N') + '.tmp.exe')
 
 # 1. C seed from the canonical snapshot (compiled beside the destination).
 # --no-insert-timestamp keeps the PE header deterministic, so identical
 # inputs produce identical bytes and the write guard below can trigger.
-& $clang -std=gnu11 -O2 '-Wl,--no-insert-timestamp' -o $tmpSeed $snapshot
+& $clang @flagArr -o $tmpSeed $snapshot
 if ($LASTEXITCODE -ne 0) {
     if (Test-Path $tmpSeed) { Remove-Item $tmpSeed -Force }
     Write-Host "seed compile failed (exit $LASTEXITCODE); previous seed, if any, is kept and not launched"
     exit 1
 }
 
-# Identical-write guard: compare before replacing; stage-then-rename only
-# when the bytes actually changed. Destination bytes and scratch bytes are
-# accounted separately: the temporary compile output is always written
-# beside the destination and then removed or renamed.
+# Identical-write guard (miss path): compare before replacing;
+# stage-then-rename only when the bytes actually changed. Destination
+# bytes and scratch bytes are accounted separately.
 $seedWritten = 0
 $scratchWritten = (Get-Item $tmpSeed).Length
 $tmpHash = (Get-FileHash $tmpSeed -Algorithm SHA256).Hash
@@ -104,7 +145,13 @@ if ((Test-Path $seed) -and ((Get-FileHash $seed -Algorithm SHA256).Hash -eq $tmp
 $seedHash = (Get-FileHash $seed -Algorithm SHA256).Hash.ToLower()
 Write-Host "seed_sha256=$seedHash"
 
-Write-Host "SEED: PASS seed_bytes_written=$seedWritten scratch_bytes_written=$scratchWritten"
+# Record the fingerprint only AFTER the seed is installed (or verified
+# unchanged): a record must never claim success for a missing output.
+$recordTmp = Join-Path $WorkDir ('seed-fingerprint.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+[IO.File]::WriteAllText($recordTmp, "input_fingerprint=$fpHash`nseed_sha256=$seedHash`n")
+Move-Item -Force $recordTmp $recordPath
+
+Write-Host "SEED: PASS seed_bytes_written=$seedWritten scratch_bytes_written=$scratchWritten fingerprint_hit=0 input_fingerprint=$fpHash"
 Write-Host "SEED_KNOWN_LIMIT: built from the shipped snapshot, which predates the uintptr_t template fix; regeneration is pending (v0.14/v0.15) and pointer casts truncate on LLP64 hosts until then"
 Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
 exit 0

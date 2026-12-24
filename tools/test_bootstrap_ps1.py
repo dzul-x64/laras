@@ -9,6 +9,7 @@ path, so the seed cannot yet run on Windows; that is v0.15 work).
 Run: py tools/test_bootstrap_ps1.py   (exit 0 = pass)
 """
 import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -18,7 +19,30 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PS1 = ROOT / "bootstrap/C/bootstrap.ps1"
-POWERSHELL = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def resolve_powershell():
+    """Executable resolution without developer-machine paths (F05):
+    LARAS_POWERSHELL override (validated), then PATH (powershell/pwsh),
+    then the OS-standard Windows PowerShell location under SystemRoot
+    (validated). None -> caller fails with a diagnosis."""
+    candidates = []
+    override = os.environ.get("LARAS_POWERSHELL")
+    if override:
+        candidates.append(override)
+    for name in ("powershell", "pwsh"):
+        on_path = shutil.which(name)
+        if on_path:
+            candidates.append(on_path)
+    system_root = os.environ.get("SystemRoot", r"C:\WINDOWS")
+    candidates.append(str(pathlib.Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"))
+    for cand in candidates:
+        if cand and pathlib.Path(cand).is_file():
+            return cand
+    return None
+
+
+POWERSHELL = resolve_powershell()
 
 
 def run_launcher(work=None):
@@ -31,6 +55,11 @@ def run_launcher(work=None):
 
 def main():
     failures = []
+    if POWERSHELL is None:
+        print("FAIL bootstrap.ps1:")
+        print("  - PowerShell executable not found (set LARAS_POWERSHELL); "
+              "this test is Windows-host-only and cannot run here")
+        return 1
     if not PS1.is_file():
         print("FAIL bootstrap.ps1: bootstrap/C/bootstrap.ps1 missing")
         return 1
@@ -73,6 +102,43 @@ def main():
             failures.append("run2 must flag SEED_KNOWN_LIMIT (shipped snapshot predates uintptr_t fix)")
         if "BLOCKED" not in out2:
             failures.append("run2 output must state the chain is BLOCKED pending v0.15 host separation")
+
+        # F04: fingerprint hit must skip the compiler entirely (0 scratch
+        # bytes, no temp leftovers, seed untouched).
+        mtime2 = seed.stat().st_mtime_ns
+        r3 = run_launcher(work)
+        out3 = (r3.stdout or "") + (r3.stderr or "")
+        if r3.returncode != 0:
+            failures.append(f"run3 (fingerprint hit) exit={r3.returncode}\n{out3[-1200:]}")
+        if "fingerprint_hit=1" not in out3:
+            failures.append("run3 must report fingerprint_hit=1 (compiler skipped)")
+        if "scratch_bytes_written=0" not in out3:
+            failures.append("run3 must report scratch_bytes_written=0 (no compile happened)")
+        if seed.stat().st_mtime_ns != mtime2:
+            failures.append("fingerprint hit rewrote the seed (mtime changed)")
+        leftovers = [p.name for p in work.iterdir()
+                     if p.name not in ("seed.exe", "seed-fingerprint.txt")]
+        if leftovers:
+            failures.append(f"fingerprint hit left scratch files behind: {leftovers}")
+
+        # Corrupt record -> miss -> rebuild path still succeeds and the
+        # deterministic seed bytes are unchanged.
+        (work / "seed-fingerprint.txt").write_text("garbage\n", encoding="utf-8")
+        r4 = run_launcher(work)
+        out4 = (r4.stdout or "") + (r4.stderr or "")
+        if r4.returncode != 0:
+            failures.append(f"run4 (corrupt record) exit={r4.returncode}\n{out4[-1200:]}")
+        if not seed.is_file():
+            failures.append("seed missing after corrupt-record rebuild")
+        elif hashlib.sha256(seed.read_bytes()).hexdigest() != hash1:
+            failures.append("seed bytes changed after corrupt-record rebuild")
+
+        # Missing seed with a valid record -> miss -> seed rebuilt.
+        seed.unlink()
+        r5 = run_launcher(work)
+        out5 = (r5.stdout or "") + (r5.stderr or "")
+        if r5.returncode != 0 or not seed.is_file():
+            failures.append(f"run5 (missing seed) did not rebuild: exit={r5.returncode}\n{out5[-1200:]}")
 
     # Default workdir must be stable across runs so the guard can trigger
     # without an explicit -WorkDir (review I2).

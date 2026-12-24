@@ -39,6 +39,31 @@ undefined behaviour.
 
 ## Regeneration
 
+### With the Laras emit-c (v0.14, no Rust)
+
+The E1 compiler generates its own C snapshot and canonical metadata:
+
+```sh
+laras <sysroot> emit-c bootstrap/E1/src/app/main.laras <out.c> [revision]
+```
+
+writes `<out.c>` and `<out.c>.meta.json` (identical-write guarded).
+The full self-regeneration chain — old seed builds the bridge
+revision, the bridge builds G0 from the frozen sources, G0 writes
+C1/M1, a fresh C compiler builds the seed from C1 alone, the seed
+builds G1, and G1 regenerates C2/M2 with C1=C2 and M1=M2 — needs a
+Linux x86-64 host for the G0 step (the old seed and bridge are Linux
+ELF programs, and the source now exceeds the old seed's `SRC_CAP`).
+On Windows, `bootstrap/C/bootstrap.ps1` prepares the seed with an
+input fingerprint but the chain remains BLOCKED until a portable
+snapshot is published. The shipped `snapshot.c` below is still the
+v0.13 Rust-generated pair; publishing a Laras-generated pair
+requires that Linux run. The emitted prelude is host-conditional
+(Linux syscall or Win32 adaptor selected at C compile time), so one
+snapshot serves both hosts once published.
+
+### Historical transition recipe (Rust emit-c)
+
 From the repository root, with the Rust toolchain available:
 
 ```sh
