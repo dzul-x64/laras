@@ -8,9 +8,12 @@
 #
 # Identical-write guard (PORT.md section 3): the seed is compiled to a
 # temporary sibling and replaces seed.exe only when its bytes differ.
-# An unchanged rerun writes no seed bytes and keeps the existing file.
-# On compile failure the temporary file is discarded and any previous seed
-# is left untouched and NOT launched.
+# An unchanged rerun writes 0 destination seed bytes and keeps the
+# existing file; the scratch temporary is still compiled (and accounted
+# separately as scratch_bytes_written) and then removed. The default
+# workdir is a stable per-user directory so the guard applies across
+# invocations. On compile failure the temporary file is discarded and
+# any previous seed is left untouched and NOT launched.
 #
 # Usage:
 #   powershell -File bootstrap/C/bootstrap.ps1 [-WorkDir <dir>] [-CC <clang>]
@@ -44,7 +47,7 @@ if (-not (Test-Path $sysroot)) {
 }
 
 if (-not $WorkDir) {
-    $WorkDir = Join-Path $env:TEMP "laras-bootstrap-$PID"
+    $WorkDir = Join-Path $env:TEMP 'laras-bootstrap'
 }
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $WorkDir = (Resolve-Path $WorkDir).Path
@@ -84,20 +87,24 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Identical-write guard: compare before replacing; stage-then-rename only
-# when the bytes actually changed.
-$written = 0
+# when the bytes actually changed. Destination bytes and scratch bytes are
+# accounted separately: the temporary compile output is always written
+# beside the destination and then removed or renamed.
+$seedWritten = 0
+$scratchWritten = (Get-Item $tmpSeed).Length
 $tmpHash = (Get-FileHash $tmpSeed -Algorithm SHA256).Hash
 if ((Test-Path $seed) -and ((Get-FileHash $seed -Algorithm SHA256).Hash -eq $tmpHash)) {
     Remove-Item $tmpSeed -Force
-    Write-Host "SEED_UNCHANGED seed is byte-identical; 0 bytes written"
+    Write-Host "SEED_UNCHANGED seed is byte-identical; seed_bytes_written=0"
 } else {
     Move-Item -Force $tmpSeed $seed
-    $written = (Get-Item $seed).Length
+    $seedWritten = (Get-Item $seed).Length
     Write-Host "SEED_WRITTEN seed replaced"
 }
 $seedHash = (Get-FileHash $seed -Algorithm SHA256).Hash.ToLower()
 Write-Host "seed_sha256=$seedHash"
 
-Write-Host "SEED: PASS bytes_written=$written"
+Write-Host "SEED: PASS seed_bytes_written=$seedWritten scratch_bytes_written=$scratchWritten"
+Write-Host "SEED_KNOWN_LIMIT: built from the shipped snapshot, which predates the uintptr_t template fix; regeneration is pending (v0.14/v0.15) and pointer casts truncate on LLP64 hosts until then"
 Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
 exit 0
