@@ -120,6 +120,16 @@ const A_RPB: u64 = 20608
 const A_FPARB: u64 = 20800
 const A_FKB: u64 = 21056
 const A_FRWB: u64 = 21312
+# C-emitter state. Word slots 10..24 are the lexer indent stack and must
+# stay untouched; use the free driver slots and the tail region instead.
+const M_EMITC: u64 = 43
+const M_CTMP: u64 = 44
+const M_CVAL: u64 = 45
+const M_CSP: u64 = 48
+const M_CLEFT: u64 = 49
+const A_FPKB: u64 = 21575
+const CSTKB: u64 = 21832
+const CSTGA: u64 = 21900
 const MAXCONS: u64 = 192
 
 const SENTINEL: u64 = 4294967295
@@ -654,10 +664,20 @@ fn e_trap_jnc(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 
 fn e_push(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) + 1)
+    if mg(mem, M_EMITC) == 1:
+        cidx := mg(mem, M_CSP)
+        ms(mem, CSTKB + cidx, mg(mem, M_CVAL) * 16 + mg(mem, M_ETYPE))
+        ms(mem, M_CSP, cidx + 1)
+        return 0
     return ep(out, mem, 0x50, 1)
 
 fn e_pop_rcx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
+    if mg(mem, M_EMITC) == 1:
+        cidx := mg(mem, M_CSP) - 1
+        ms(mem, M_CSP, cidx)
+        ms(mem, M_CLEFT, mg(mem, CSTKB + cidx) / 16)
+        return 0
     return ep(out, mem, 0x59, 1)
 
 fn e_pop_reg(out: slice<mut u8>, mem: slice<mut u8>, reg: u64) -> u64:
@@ -719,13 +739,104 @@ fn e_mov_rax64(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     p = ep(out, mem, mg(mem, M_TVAL), 4)
     return ep(out, mem, mg(mem, M_TVAL_HI), 4)
 
+fn czero_res(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cputc(out, mem, 123)
+    cputc(out, mem, 48)
+    cputc(out, mem, 44)
+    cputc(out, mem, 48)
+    cputc(out, mem, 44)
+    cputc(out, mem, 48)
+    cputc(out, mem, 44)
+    cputc(out, mem, 123)
+    cputc(out, mem, 48)
+    cputc(out, mem, 44)
+    cputc(out, mem, 48)
+    cputc(out, mem, 125)
+    cputc(out, mem, 125)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    return 0
+
+fn cuweak_cast(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cp_packed(out, mem, 31075950044017960, 7)
+    cp_packed(out, mem, 32195248312575077, 7)
+    return 0
+
+fn cuchar_cast(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cp_packed(out, mem, 31075950044017960, 7)
+    cp_packed(out, mem, 2986556603867620453, 8)
+    return 0
+
+fn ctrap_stmt(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cputc(out, mem, 95)
+    cputc(out, mem, 95)
+    cputc(out, mem, 98)
+    cputc(out, mem, 117)
+    cputc(out, mem, 105)
+    cputc(out, mem, 108)
+    cputc(out, mem, 116)
+    cputc(out, mem, 105)
+    cputc(out, mem, 110)
+    cputc(out, mem, 95)
+    cputc(out, mem, 116)
+    cputc(out, mem, 114)
+    cputc(out, mem, 97)
+    cputc(out, mem, 112)
+    cputc(out, mem, 40)
+    cputc(out, mem, 41)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    return 0
+
+fn cint_emit(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cnewtemp(out, mem, 0)
+    cnum(out, mem, mg(mem, M_TVAL))
+    cputc(out, mem, 32)
+    cputc(out, mem, 124)
+    cputc(out, mem, 32)
+    cputc(out, mem, 40)
+    cputc(out, mem, 40)
+    cp_packed(out, mem, 8385478439673424245, 8)
+    cputc(out, mem, 41)
+    cnum(out, mem, mg(mem, M_TVAL_HI))
+    cputc(out, mem, 32)
+    cputc(out, mem, 60)
+    cputc(out, mem, 60)
+    cputc(out, mem, 32)
+    cputc(out, mem, 51)
+    cputc(out, mem, 50)
+    cputc(out, mem, 41)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    return 0
+
+fn cbinop(out: slice<mut u8>, mem: slice<mut u8>, helper: u64) -> u64:
+    left := mg(mem, M_CLEFT)
+    right := mg(mem, M_CVAL)
+    cnewtemp(out, mem, 0)
+    cp_packed(out, mem, helper, 6)
+    cputc(out, mem, 40)
+    ctempname(out, mem, 0, left)
+    cputc(out, mem, 44)
+    cputc(out, mem, 32)
+    ctempname(out, mem, 0, right)
+    cp_packed(out, mem, 41, 1)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    ms(mem, M_ETYPE, 0)
+    return 0
+
 fn e_add(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbinop(out, mem, 109282831982444)
     mut p := ep(out, mem, 0xC80148, 3)
     p = e_trap_jnc(out, mem)
     ms(mem, M_ETYPE, 0)
     return p
 
 fn e_sub(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbinop(out, mem, 109274528440172)
     mut p := ep(out, mem, 0xC12948, 3)
     p = e_trap_jnc(out, mem)
     p = ep(out, mem, 0xC88948, 3)
@@ -733,6 +844,8 @@ fn e_sub(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return p
 
 fn e_mul(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbinop(out, mem, 109317477719916)
     mut p := ep(out, mem, 0xE1F748, 3)
     p = ep(out, mem, 0xD28548, 3)
     p = ep(out, mem, 0x74, 1)
@@ -742,6 +855,10 @@ fn e_mul(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return p
 
 fn e_div(out: slice<mut u8>, mem: slice<mut u8>, modulo: u64) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        if modulo == 1:
+            return cbinop(out, mem, 109283017318252)
+        return cbinop(out, mem, 109360225476460)
     mut p := ep(out, mem, 0x9148, 2)
     p = ep(out, mem, 0xC98548, 3)
     p = ep(out, mem, 0x75, 1)
@@ -755,9 +872,41 @@ fn e_div(out: slice<mut u8>, mem: slice<mut u8>, modulo: u64) -> u64:
     return p
 
 fn e_cmp(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return 0
     return ep(out, mem, 0xC13948, 3)
 
 fn e_setcc(out: slice<mut u8>, mem: slice<mut u8>, cc: u64) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        left := mg(mem, M_CLEFT)
+        right := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 1)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, left)
+        cputc(out, mem, 32)
+        if cc == 2:
+            cputc(out, mem, 60)
+        if cc == 6:
+            cputc(out, mem, 60)
+            cputc(out, mem, 61)
+        if cc == 7:
+            cputc(out, mem, 62)
+        if cc == 3:
+            cputc(out, mem, 62)
+            cputc(out, mem, 61)
+        if cc == 4:
+            cputc(out, mem, 61)
+            cputc(out, mem, 61)
+        if cc == 5:
+            cputc(out, mem, 33)
+            cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        ctempname(out, mem, 0, right)
+        cputc(out, mem, 41)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 1)
+        return 0
     mut p := ep(out, mem, 0x0F, 1)
     p = ep(out, mem, 0x90 + cc, 1)
     p = ep(out, mem, 0xC0, 1)
@@ -765,22 +914,54 @@ fn e_setcc(out: slice<mut u8>, mem: slice<mut u8>, cc: u64) -> u64:
     ms(mem, M_ETYPE, 1)
     return p
 
+fn cbitop(out: slice<mut u8>, mem: slice<mut u8>, op: u64) -> u64:
+    left := mg(mem, M_CLEFT)
+    right := mg(mem, M_CVAL)
+    cnewtemp(out, mem, 0)
+    ctempname(out, mem, 0, left)
+    cputc(out, mem, 32)
+    cputc(out, mem, op)
+    cputc(out, mem, 32)
+    ctempname(out, mem, 0, right)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    ms(mem, M_ETYPE, 0)
+    return 0
+
 fn e_and(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbitop(out, mem, 38)
     mut p := ep(out, mem, 0xC82148, 3)
     ms(mem, M_ETYPE, 0)
     return p
 
 fn e_or(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbitop(out, mem, 124)
     mut p := ep(out, mem, 0xC80948, 3)
     ms(mem, M_ETYPE, 0)
     return p
 
 fn e_xor(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        return cbitop(out, mem, 94)
     mut p := ep(out, mem, 0xC83148, 3)
     ms(mem, M_ETYPE, 0)
     return p
 
 fn e_shl(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        left := mg(mem, M_CLEFT)
+        right := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 0)
+        ctempname(out, mem, 0, left)
+        cp_packed(out, mem, 172339510304, 5)
+        ctempname(out, mem, 0, right)
+        cp_packed(out, mem, 45299928147488, 6)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 0)
+        return 0
     mut p := ep(out, mem, 0xC28948, 3)
     p = ep(out, mem, 0xC88948, 3)
     p = ep(out, mem, 0xD18948, 3)
@@ -789,6 +970,18 @@ fn e_shl(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return p
 
 fn e_shr(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        left := mg(mem, M_CLEFT)
+        right := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 0)
+        ctempname(out, mem, 0, left)
+        cp_packed(out, mem, 172339641888, 5)
+        ctempname(out, mem, 0, right)
+        cp_packed(out, mem, 45299928147488, 6)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 0)
+        return 0
     mut p := ep(out, mem, 0xC28948, 3)
     p = ep(out, mem, 0xC88948, 3)
     p = ep(out, mem, 0xD18948, 3)
@@ -797,11 +990,33 @@ fn e_shr(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return p
 
 fn e_neg(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        cur := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 0)
+        cputc(out, mem, 48)
+        cputc(out, mem, 32)
+        cputc(out, mem, 45)
+        cputc(out, mem, 32)
+        ctempname(out, mem, 0, cur)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 0)
+        return 0
     mut p := ep(out, mem, 0xD8F748, 3)
     ms(mem, M_ETYPE, 0)
     return p
 
 fn e_not(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        cur := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 1)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, cur)
+        cp_packed(out, mem, 45286676053280, 6)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 1)
+        return 0
     mut p := ep(out, mem, 0x48, 1)
     p = ep(out, mem, 0x83, 1)
     p = ep(out, mem, 0xF8, 1)
@@ -817,6 +1032,15 @@ fn e_test_rax(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return ep(out, mem, 0xC08548, 3)
 
 fn e_normalize_bool(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    if mg(mem, M_EMITC) == 1:
+        cur := mg(mem, M_CVAL)
+        cnewtemp(out, mem, 1)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, cur)
+        cp_packed(out, mem, 206699307296, 5)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        return 0
     mut p := ep(out, mem, 0x48, 1)
     p = ep(out, mem, 0x83, 1)
     p = ep(out, mem, 0xF8, 1)
@@ -866,10 +1090,14 @@ fn e_param_store_len(out: slice<mut u8>, mem: slice<mut u8>, off: u64, reg: u64)
 
 fn e_push_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) + 1)
+    if mg(mem, M_EMITC) == 1:
+        return 0
     return ep(out, mem, 0x52, 1)
 
 fn e_pop_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
+    if mg(mem, M_EMITC) == 1:
+        return 0
     return ep(out, mem, 0x5A, 1)
 
 fn e_load_byte_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
@@ -1035,6 +1263,104 @@ fn e_load_global(out: slice<mut u8>, mem: slice<mut u8>, addr: u64) -> u64:
     p = ep(out, mem, 0, 4)
     return ep(out, mem, 0x008B49, 3)
 
+# ---------------------------------------------------------------------------
+# C emission helpers (emit-c mode). Every expression value materializes
+# into a fresh temporary: t<id> for scalars/handles, s<id> for slices,
+# r<id> for Results. M_CVAL holds the current value id, M_ETYPE its kind
+# (0/1/6 scalar, 2 slice, 3 Result). Binary operands pass through the C
+# stack (cpush/cpop) exactly like the x64 spill stack, with M_CLEFT
+# holding the popped left operand. Helpers take only scalar arguments
+# plus the output/state slices, matching the patterns that already work
+# on the native backend.
+# ---------------------------------------------------------------------------
+
+fn cputc(out: slice<mut u8>, mem: slice<mut u8>, ch: u64) -> u64:
+    if mg(mem, M_OPOS) >= OUT_CAP - 256:
+        ms(mem, M_ERR, 39)
+        return 1
+    return ep(out, mem, ch, 1)
+
+fn cp_packed(out: slice<mut u8>, mem: slice<mut u8>, packed: u64, len: u64) -> u64:
+    mut i := 0
+    while i < len:
+        cputc(out, mem, (packed >> (8 * i)) % 256)
+        i = i + 1
+    return 0
+
+fn cnum(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
+    mut buf: [u8; 20] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut n := 0
+    mut x := v
+    if x == 0:
+        return cputc(out, mem, 48)
+    while x > 0:
+        buf[n] = (48 + x % 10) as u8
+        n = n + 1
+        x = x / 10
+    mut i := n
+    while i > 0:
+        i = i - 1
+        cputc(out, mem, buf[i] as u64)
+    return 0
+
+fn ctempname(out: slice<mut u8>, mem: slice<mut u8>, kind: u64, id: u64) -> u64:
+    if kind == 2:
+        cputc(out, mem, 115)
+    else:
+        if kind == 3:
+            cputc(out, mem, 114)
+        else:
+            cputc(out, mem, 116)
+    return cnum(out, mem, id)
+
+fn ctype_text(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
+    if kind == 2:
+        return cp_packed(out, mem, 111477644882796, 6)
+    if kind == 3:
+        return cp_packed(out, mem, 1936028268, 4)
+    return cp_packed(out, mem, 8385478439673424245, 8)
+
+fn cnewtemp(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
+    id := mg(mem, M_CTMP)
+    ms(mem, M_CTMP, id + 1)
+    ms(mem, M_CVAL, id)
+    if kind == 2:
+        cp_packed(out, mem, 111477644882796, 6)
+        cputc(out, mem, 32)
+    else:
+        if kind == 3:
+            cp_packed(out, mem, 1936028268, 4)
+            cputc(out, mem, 32)
+        else:
+            cp_packed(out, mem, 8385478439673424245, 8)
+            cputc(out, mem, 32)
+    ctempname(out, mem, kind, id)
+    cputc(out, mem, 61)
+    cputc(out, mem, 32)
+    return id
+
+fn cdecltemp(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
+    id := mg(mem, M_CTMP)
+    ms(mem, M_CTMP, id + 1)
+    ms(mem, M_CVAL, id)
+    ctype_text(out, mem, kind)
+    cputc(out, mem, 32)
+    ctempname(out, mem, kind, id)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    return id
+
+fn cpush(mem: slice<mut u8>, packed: u64) -> u64:
+    idx := mg(mem, M_CSP)
+    ms(mem, CSTKB + idx, packed)
+    ms(mem, M_CSP, idx + 1)
+    return 0
+
+fn cpop(mem: slice<mut u8>) -> u64:
+    idx := mg(mem, M_CSP) - 1
+    ms(mem, M_CSP, idx)
+    return mg(mem, CSTKB + idx)
+
 
 # ELF header
 # ---------------------------------------------------------------------------
@@ -1080,16 +1406,37 @@ fn emit_elf_header(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 
 fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if mg(mem, M_TOK) == T_INT:
+        if mg(mem, M_EMITC) == 1:
+            cint_emit(out, mem)
+            ms(mem, M_ETYPE, 0)
+            adv(src, mem)
+            return 0
         e_mov_rax64(out, mem)
         ms(mem, M_ETYPE, 0)
         adv(src, mem)
         return 0
     if is_kw(src, mem, 1702195828, 4) == 1:
+        if mg(mem, M_EMITC) == 1:
+            cnewtemp(out, mem, 1)
+            cputc(out, mem, 49)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 1)
+            adv(src, mem)
+            return 0
         e_mov_rax(out, mem, 1)
         ms(mem, M_ETYPE, 1)
         adv(src, mem)
         return 0
     if is_kw(src, mem, 435728179558, 5) == 1:
+        if mg(mem, M_EMITC) == 1:
+            cnewtemp(out, mem, 1)
+            cputc(out, mem, 48)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 1)
+            adv(src, mem)
+            return 0
         e_mov_rax(out, mem, 0)
         ms(mem, M_ETYPE, 1)
         adv(src, mem)
@@ -1135,6 +1482,31 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         slot := find_local(src, mem, key)
         if slot != 255:
             ms(mem, M_ETYPE, mg(mem, A_TYPB + slot))
+            if mg(mem, M_EMITC) == 1:
+                if mg(mem, A_TYPB + slot) == 3:
+                    if mg(mem, A_RPB + slot) == 0:
+                        ms(mem, M_CODE, 4)
+                        return 1
+                    ms(mem, A_RPB + slot, 0)
+                    if mg(mem, A_SIZB + slot) == 24:
+                        ms(mem, M_ERESW, 2)
+                    else:
+                        ms(mem, M_ERESW, 1)
+                    cnewtemp(out, mem, 3)
+                    cputc(out, mem, 118)
+                    cnum(out, mem, slot)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
+                    return 0
+                if mg(mem, A_TYPB + slot) == 5:
+                    ms(mem, M_ERR, 41)
+                    return 1
+                cnewtemp(out, mem, mg(mem, A_TYPB + slot))
+                cputc(out, mem, 118)
+                cnum(out, mem, slot)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                return 0
             if mg(mem, A_TYPB + slot) == 2:
                 e_load_local(out, mem, mg(mem, A_OFFB + slot) - 8)
                 ep(out, mem, 0xC28948, 3)
@@ -1161,6 +1533,10 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if ci != 255:
             ms(mem, M_TVAL, mg(mem, A_CONB + 3 * ci + 1))
             ms(mem, M_TVAL_HI, mg(mem, A_CONB + 3 * ci + 2))
+            if mg(mem, M_EMITC) == 1:
+                cint_emit(out, mem)
+                ms(mem, M_ETYPE, 0)
+                return 0
             e_mov_rax64(out, mem)
             ms(mem, M_ETYPE, 0)
             return 0
@@ -1176,12 +1552,14 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     cm := mg(mem, M_CALMOD)
     adv(src, mem)
     mut na := 0
+    mut narg: u64 := 0
     if mg(mem, M_TOK) != T_RP:
         while true:
             if p_expr(src, out, mem) != 0:
                 return 1
             e_push(out, mem)
             na = na + 1
+            narg = narg + 1
             if mg(mem, M_ETYPE) == 2:
                 e_push_rdx(out, mem)
                 na = na + 1
@@ -1204,6 +1582,35 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if na != mg(mem, A_FPARB + fid):
         ms(mem, M_ERR, 9)
         return 1
+    if mg(mem, M_EMITC) == 1:
+        if mg(mem, A_FNTB + fid) == 5:
+            ms(mem, M_ERR, 41)
+            return 1
+        mut j := narg
+        while j > 0:
+            j = j - 1
+            cidx := mg(mem, M_CSP) - 1
+            ms(mem, M_CSP, cidx)
+            ms(mem, CSTGA + j, mg(mem, CSTKB + cidx))
+        ms(mem, M_SPILL, mg(mem, M_SPILL) - na)
+        ms(mem, M_ETYPE, mg(mem, A_FNTB + fid))
+        ms(mem, M_ERESW, mg(mem, A_FRWB + fid))
+        cnewtemp(out, mem, mg(mem, A_FNTB + fid))
+        cp_packed(out, mem, 28262, 2)
+        cnum(out, mem, fid)
+        cputc(out, mem, 40)
+        mut k := 0
+        while k < narg:
+            if k > 0:
+                cputc(out, mem, 44)
+                cputc(out, mem, 32)
+            pk2 := mg(mem, CSTGA + k)
+            ctempname(out, mem, pk2 % 16, pk2 / 16)
+            k = k + 1
+        cputc(out, mem, 41)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        return 0
     mut i := na
     while i > 0:
         i = i - 1
@@ -1266,6 +1673,30 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                         return 1
             if expect(src, mem, T_RP) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                mut j := 7
+                while j > 0:
+                    j = j - 1
+                    cidx := mg(mem, M_CSP) - 1
+                    ms(mem, M_CSP, cidx)
+                    ms(mem, CSTGA + j, mg(mem, CSTKB + cidx))
+                ms(mem, M_SPILL, mg(mem, M_SPILL) - 7)
+                cnewtemp(out, mem, 0)
+                cp_packed(out, mem, 7809632576447143788, 8)
+                cputc(out, mem, 108)
+                cputc(out, mem, 40)
+                mut k := 0
+                while k < 7:
+                    if k > 0:
+                        cputc(out, mem, 44)
+                        cputc(out, mem, 32)
+                    ctempname(out, mem, 0, mg(mem, CSTGA + k) / 16)
+                    k = k + 1
+                cputc(out, mem, 41)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ETYPE, 0)
+                return 0
             e_pop_sys(out, mem, 6)
             e_pop_sys(out, mem, 5)
             e_pop_sys(out, mem, 4)
@@ -1279,12 +1710,40 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if name_head(src, s, l, 1667723873, 4) == 1:
         if expect(src, mem, T_RP) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            cnewtemp(out, mem, 0)
+            cp_packed(out, mem, 6877948199813537631, 8)
+            cp_packed(out, mem, 27979763651933298, 7)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_load_global(out, mem, ARGC_GLOBAL)
         ms(mem, M_ETYPE, 0)
         return 0
     if name_head(src, s, l, 8247340372932915809, 8) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            arg := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 0)
+            cputc(out, mem, 40)
+            cputc(out, mem, 40)
+            cp_packed(out, mem, 14696572485465384, 7)
+            cp_packed(out, mem, 176800429151, 5)
+            cp_packed(out, mem, 32774742669358376, 7)
+            cp_packed(out, mem, 695492466, 4)
+            cp_packed(out, mem, 6877948199813537631, 8)
+            cp_packed(out, mem, 33327788209435762, 7)
+            cp_packed(out, mem, 41, 1)
+            cputc(out, mem, 41)
+            cputc(out, mem, 91)
+            ctempname(out, mem, 0, arg)
+            cputc(out, mem, 93)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_push(out, mem)
         e_load_global(out, mem, ARGV_GLOBAL)
         e_pop_rcx(out, mem)
@@ -1294,12 +1753,38 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if name_head(src, s, l, 15891651262246764, 7) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            arg := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 0)
+            cputc(out, mem, 42)
+            cuweak_cast(out, mem)
+            cp_packed(out, mem, 2697760, 3)
+            cp_packed(out, mem, 32774742669358376, 7)
+            cp_packed(out, mem, 695492466, 4)
+            ctempname(out, mem, 0, arg)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_load_byte_rax(out, mem)
         ms(mem, M_ETYPE, 0)
         return 0
     if name_head(src, s, l, 7094703641736606327, 8) == 1:
         if p_two(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            left := mg(mem, M_CLEFT)
+            right := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 0)
+            ctempname(out, mem, 0, left)
+            cputc(out, mem, 32)
+            cputc(out, mem, 45)
+            cputc(out, mem, 32)
+            ctempname(out, mem, 0, right)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_sub_rcx_rax(out, mem)
         e_mov_rax_rcx(out, mem)
         ms(mem, M_ETYPE, 0)
@@ -1319,6 +1804,22 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         adv(src, mem)
         if expect(src, mem, T_RP) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            cnewtemp(out, mem, 0)
+            cp_packed(out, mem, 14696572485465384, 7)
+            cp_packed(out, mem, 2716767, 3)
+            cp_packed(out, mem, 32774742669358376, 7)
+            cp_packed(out, mem, 695492466, 4)
+            cputc(out, mem, 38)
+            cputc(out, mem, 118)
+            cnum(out, mem, aslot)
+            cputc(out, mem, 91)
+            cputc(out, mem, 48)
+            cputc(out, mem, 93)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_lea_rax_off(out, mem, mg(mem, A_OFFB + aslot))
         ms(mem, M_ETYPE, 0)
         return 0
@@ -1326,23 +1827,71 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if name_tail(src, s, l, 114) == 1:
             if p_one(src, out, mem) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                if mg(mem, M_ETYPE) == 2:
+                    arg := mg(mem, M_CVAL)
+                    cnewtemp(out, mem, 0)
+                    cp_packed(out, mem, 14696572485465384, 7)
+                    cp_packed(out, mem, 2716767, 3)
+                    cp_packed(out, mem, 32774742669358376, 7)
+                    cp_packed(out, mem, 695492466, 4)
+                    ctempname(out, mem, 2, arg)
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 112)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
             ms(mem, M_ETYPE, 0)
             return 0
     if name_head(src, s, l, 7308321184379661427, 9) == 1:
         if name_tail(src, s, l, 110) == 1:
             if p_one(src, out, mem) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                if mg(mem, M_ETYPE) == 2:
+                    arg := mg(mem, M_CVAL)
+                    cnewtemp(out, mem, 0)
+                    ctempname(out, mem, 2, arg)
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 110)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
+                ms(mem, M_ETYPE, 0)
+                return 0
             e_mov_rax_rdx(out, mem)
             ms(mem, M_ETYPE, 0)
             return 0
     if name_head(src, s, l, 8247340372831855976, 8) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            if mg(mem, M_ETYPE) == 2:
+                arg := mg(mem, M_CVAL)
+                cnewtemp(out, mem, 0)
+                cp_packed(out, mem, 14696572485465384, 7)
+                cp_packed(out, mem, 2716767, 3)
+                cp_packed(out, mem, 32774742669358376, 7)
+                cp_packed(out, mem, 695492466, 4)
+                ctempname(out, mem, 2, arg)
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
         ms(mem, M_ETYPE, 0)
         return 0
     if name_head(src, s, l, 7954883473982973288, 8) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            if mg(mem, M_ETYPE) == 2:
+                arg := mg(mem, M_CVAL)
+                cnewtemp(out, mem, 0)
+                ctempname(out, mem, 2, arg)
+                cputc(out, mem, 46)
+                cputc(out, mem, 110)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+            ms(mem, M_ETYPE, 0)
+            return 0
         e_mov_rax_rdx(out, mem)
         ms(mem, M_ETYPE, 0)
         return 0
@@ -1350,6 +1899,35 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if name_tail(src, s, l, 25955) == 1:
             if p_two(src, out, mem) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                left := mg(mem, M_CLEFT)
+                right := mg(mem, M_CVAL)
+                cdecltemp(out, mem, 2)
+                sn := mg(mem, M_CVAL)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                cuweak_cast(out, mem)
+                cp_packed(out, mem, 2697760, 3)
+                cp_packed(out, mem, 32774742669358376, 7)
+                cp_packed(out, mem, 695492466, 4)
+                ctempname(out, mem, 0, left)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 110)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, 0, right)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ETYPE, 2)
+                return 0
             e_mov_rdx_rax(out, mem)
             e_mov_rax_rcx(out, mem)
             ms(mem, M_ETYPE, 2)
@@ -1358,6 +1936,35 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if name_tail(src, s, l, 111477644882783) == 1:
             if p_two(src, out, mem) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                left := mg(mem, M_CLEFT)
+                right := mg(mem, M_CVAL)
+                cdecltemp(out, mem, 2)
+                sn := mg(mem, M_CVAL)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                cuweak_cast(out, mem)
+                cp_packed(out, mem, 2697760, 3)
+                cp_packed(out, mem, 32774742669358376, 7)
+                cp_packed(out, mem, 695492466, 4)
+                ctempname(out, mem, 0, left)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 110)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, 0, right)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ETYPE, 2)
+                return 0
             e_mov_rdx_rax(out, mem)
             e_mov_rax_rcx(out, mem)
             ms(mem, M_ETYPE, 2)
@@ -1366,6 +1973,35 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if name_tail(src, s, l, 112) == 1:
             if p_two(src, out, mem) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                left := mg(mem, M_CLEFT)
+                right := mg(mem, M_CVAL)
+                cdecltemp(out, mem, 2)
+                sn := mg(mem, M_CVAL)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                cuweak_cast(out, mem)
+                cp_packed(out, mem, 2697760, 3)
+                cp_packed(out, mem, 32774742669358376, 7)
+                cp_packed(out, mem, 695492466, 4)
+                ctempname(out, mem, 0, left)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ctempname(out, mem, 2, sn)
+                cputc(out, mem, 46)
+                cputc(out, mem, 110)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, 0, right)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ETYPE, 2)
+                return 0
             e_mov_rdx_rax(out, mem)
             e_mov_rax_rcx(out, mem)
             ms(mem, M_ETYPE, 2)
@@ -1415,6 +2051,37 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if kw_eq(src, s, l, 27503, 2) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            if mg(mem, M_ETYPE) == 2:
+                arg := mg(mem, M_CVAL)
+                cnewtemp(out, mem, 3)
+                czero_res(out, mem)
+                ctempname(out, mem, 3, mg(mem, M_CVAL))
+                cputc(out, mem, 46)
+                cputc(out, mem, 115)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, 2, arg)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ERESW, 2)
+            else:
+                arg := mg(mem, M_CVAL)
+                cnewtemp(out, mem, 3)
+                czero_res(out, mem)
+                ctempname(out, mem, 3, mg(mem, M_CVAL))
+                cputc(out, mem, 46)
+                cputc(out, mem, 118)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, 0, arg)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                ms(mem, M_ERESW, 1)
+            ms(mem, M_ETYPE, 3)
+            return 0
         if mg(mem, M_ETYPE) == 2:
             e_mov_rcx_rdx(out, mem)
             e_mov_rdx_rax(out, mem)
@@ -1429,6 +2096,33 @@ fn p_machine(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if kw_eq(src, s, l, 7500389, 3) == 1:
         if p_one(src, out, mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            arg := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 3)
+            czero_res(out, mem)
+            ctempname(out, mem, 3, mg(mem, M_CVAL))
+            cputc(out, mem, 46)
+            cputc(out, mem, 101)
+            cputc(out, mem, 114)
+            cputc(out, mem, 114)
+            cputc(out, mem, 32)
+            cputc(out, mem, 61)
+            cputc(out, mem, 32)
+            cputc(out, mem, 49)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ctempname(out, mem, 3, mg(mem, M_CVAL))
+            cputc(out, mem, 46)
+            cputc(out, mem, 101)
+            cputc(out, mem, 32)
+            cputc(out, mem, 61)
+            cputc(out, mem, 32)
+            ctempname(out, mem, 0, arg)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            ms(mem, M_ERESW, 1)
+            ms(mem, M_ETYPE, 3)
+            return 0
         e_mov_rdx_rax(out, mem)
         e_mov_rax(out, mem, 1)
         ms(mem, M_ERESW, 1)
@@ -1451,6 +2145,46 @@ fn p_index(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     if expect(src, mem, T_RB) != 0:
         return 1
+    if mg(mem, M_EMITC) == 1:
+        idx := mg(mem, M_CVAL)
+        cdecltemp(out, mem, 0)
+        cputc(out, mem, 105)
+        cputc(out, mem, 102)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, idx)
+        cputc(out, mem, 32)
+        cputc(out, mem, 62)
+        cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        if mg(mem, A_TYPB + slot) == 5:
+            cnum(out, mem, mg(mem, A_SIZB + slot))
+        else:
+            cputc(out, mem, 118)
+            cnum(out, mem, slot)
+            cputc(out, mem, 46)
+            cputc(out, mem, 110)
+        cputc(out, mem, 41)
+        ctrap_stmt(out, mem)
+        ctempname(out, mem, 0, mg(mem, M_CVAL))
+        cputc(out, mem, 32)
+        cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        cuchar_cast(out, mem)
+        if mg(mem, A_TYPB + slot) == 5:
+            cputc(out, mem, 118)
+            cnum(out, mem, slot)
+        else:
+            cputc(out, mem, 118)
+            cnum(out, mem, slot)
+            cputc(out, mem, 46)
+            cputc(out, mem, 112)
+        cputc(out, mem, 91)
+        ctempname(out, mem, 0, idx)
+        cputc(out, mem, 93)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 0)
+        return 0
     e_index_addr(out, mem, slot)
     e_load_byte_rdx(out, mem)
     ms(mem, M_ETYPE, 0)
@@ -1481,6 +2215,81 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     if expect(src, mem, T_RP) != 0:
         return 1
+    if mg(mem, M_EMITC) == 1:
+        endt := mg(mem, M_CVAL)
+        startt := cpop(mem) / 16
+        ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
+        cdecltemp(out, mem, 2)
+        sn := mg(mem, M_CVAL)
+        cputc(out, mem, 105)
+        cputc(out, mem, 102)
+        cputc(out, mem, 40)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, startt)
+        cputc(out, mem, 32)
+        cputc(out, mem, 62)
+        cputc(out, mem, 32)
+        if mg(mem, A_TYPB + bslot) == 5:
+            cnum(out, mem, mg(mem, A_SIZB + bslot))
+        else:
+            cputc(out, mem, 118)
+            cnum(out, mem, bslot)
+            cputc(out, mem, 46)
+            cputc(out, mem, 110)
+        cputc(out, mem, 41)
+        cputc(out, mem, 124)
+        cputc(out, mem, 124)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 0, endt)
+        cputc(out, mem, 32)
+        cputc(out, mem, 62)
+        cputc(out, mem, 32)
+        cputc(out, mem, 40)
+        if mg(mem, A_TYPB + bslot) == 5:
+            cnum(out, mem, mg(mem, A_SIZB + bslot))
+        else:
+            cputc(out, mem, 118)
+            cnum(out, mem, bslot)
+            cputc(out, mem, 46)
+            cputc(out, mem, 110)
+        cputc(out, mem, 32)
+        cputc(out, mem, 45)
+        ctempname(out, mem, 0, startt)
+        cputc(out, mem, 41)
+        cputc(out, mem, 41)
+        cputc(out, mem, 41)
+        ctrap_stmt(out, mem)
+        ctempname(out, mem, 2, sn)
+        cputc(out, mem, 46)
+        cputc(out, mem, 112)
+        cputc(out, mem, 32)
+        cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        if mg(mem, A_TYPB + bslot) == 5:
+            cputc(out, mem, 118)
+            cnum(out, mem, bslot)
+        else:
+            cputc(out, mem, 118)
+            cnum(out, mem, bslot)
+            cputc(out, mem, 46)
+            cputc(out, mem, 112)
+        cputc(out, mem, 32)
+        cputc(out, mem, 43)
+        cputc(out, mem, 32)
+        ctempname(out, mem, 0, startt)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ctempname(out, mem, 2, sn)
+        cputc(out, mem, 46)
+        cputc(out, mem, 110)
+        cputc(out, mem, 32)
+        cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        ctempname(out, mem, 0, endt)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        ms(mem, M_ETYPE, 2)
+        return 0
     e_push(out, mem)
     e_pop_rcx(out, mem)
     e_pop_rdx(out, mem)
@@ -1532,11 +2341,23 @@ fn p_cast(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             e_normalize_bool(out, mem)
         else:
             if mg(mem, M_DSIZE) == 1:
-                mut p := ep(out, mem, 0x3D48, 2)
-                p = ep(out, mem, 255, 4)
-                p = ep(out, mem, 0x76, 1)
-                p = ep(out, mem, 2, 1)
-                ep(out, mem, 0x0B0F, 2)
+                if mg(mem, M_EMITC) == 1:
+                    cputc(out, mem, 105)
+                    cputc(out, mem, 102)
+                    cputc(out, mem, 40)
+                    ctempname(out, mem, 0, mg(mem, M_CVAL))
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 62)
+                    cputc(out, mem, 32)
+                    cnum(out, mem, 255)
+                    cputc(out, mem, 41)
+                    ctrap_stmt(out, mem)
+                else:
+                    mut p := ep(out, mem, 0x3D48, 2)
+                    p = ep(out, mem, 255, 4)
+                    p = ep(out, mem, 0x76, 1)
+                    p = ep(out, mem, 2, 1)
+                    ep(out, mem, 0x0B0F, 2)
         ms(mem, M_ETYPE, mg(mem, M_DTY))
     return 0
 
@@ -1673,12 +2494,42 @@ fn p_and(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 1
         adv(src, mem)
         lbl := new_label(mem)
-        e_test_rax(out, mem)
-        e_jz(out, mem, lbl)
+        mut rtemp: u64 := 0
+        if mg(mem, M_EMITC) == 1:
+            ltemp := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 1)
+            rtemp = mg(mem, M_CVAL)
+            ctempname(out, mem, 1, ltemp)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            cputc(out, mem, 105)
+            cputc(out, mem, 102)
+            cputc(out, mem, 40)
+            ctempname(out, mem, 1, rtemp)
+            cputc(out, mem, 41)
+            cputc(out, mem, 123)
+            cputc(out, mem, 10)
+        else:
+            e_test_rax(out, mem)
+            e_jz(out, mem, lbl)
         if p_bitor(src, out, mem) != 0:
             return 1
         if require_bool(mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            ctempname(out, mem, 1, rtemp)
+            cputc(out, mem, 32)
+            cputc(out, mem, 61)
+            cputc(out, mem, 32)
+            cputc(out, mem, 40)
+            ctempname(out, mem, 1, mg(mem, M_CVAL))
+            cp_packed(out, mem, 206699307296, 5)
+            cputc(out, mem, 41)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            cputc(out, mem, 125)
+            cputc(out, mem, 10)
+            ms(mem, M_CVAL, rtemp)
         ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
         ms(mem, M_ETYPE, 1)
     return 0
@@ -1691,12 +2542,43 @@ fn p_or(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             return 1
         adv(src, mem)
         lbl := new_label(mem)
-        e_test_rax(out, mem)
-        e_jnz(out, mem, lbl)
+        mut rtemp: u64 := 0
+        if mg(mem, M_EMITC) == 1:
+            ltemp := mg(mem, M_CVAL)
+            cnewtemp(out, mem, 1)
+            rtemp = mg(mem, M_CVAL)
+            ctempname(out, mem, 1, ltemp)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            cputc(out, mem, 105)
+            cputc(out, mem, 102)
+            cputc(out, mem, 40)
+            cputc(out, mem, 33)
+            ctempname(out, mem, 1, rtemp)
+            cputc(out, mem, 41)
+            cputc(out, mem, 123)
+            cputc(out, mem, 10)
+        else:
+            e_test_rax(out, mem)
+            e_jnz(out, mem, lbl)
         if p_and(src, out, mem) != 0:
             return 1
         if require_bool(mem) != 0:
             return 1
+        if mg(mem, M_EMITC) == 1:
+            ctempname(out, mem, 1, rtemp)
+            cputc(out, mem, 32)
+            cputc(out, mem, 61)
+            cputc(out, mem, 32)
+            cputc(out, mem, 40)
+            ctempname(out, mem, 1, mg(mem, M_CVAL))
+            cp_packed(out, mem, 206699307296, 5)
+            cputc(out, mem, 41)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            cputc(out, mem, 125)
+            cputc(out, mem, 10)
+            ms(mem, M_CVAL, rtemp)
         ms(mem, A_LBLB + lbl, mg(mem, M_OPOS))
         ms(mem, M_ETYPE, 1)
     return 0
@@ -1713,6 +2595,9 @@ fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     if expect(src, mem, T_INDENT) != 0:
         return 1
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 123)
+        cputc(out, mem, 10)
     sn := mg(mem, M_NLOC)
     sf := mg(mem, M_FRAMEOFF)
     while mg(mem, M_TOK) != T_DEDENT:
@@ -1732,6 +2617,9 @@ fn parse_block(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         j = j + 1
     ms(mem, M_NLOC, sn)
     ms(mem, M_FRAMEOFF, sf)
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 125)
+        cputc(out, mem, 10)
     adv(src, mem)
     return 0
 
@@ -1751,11 +2639,19 @@ fn parse_if(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     el := new_label(mem)
     en := new_label(mem)
-    e_test_rax(out, mem)
-    e_jz(out, mem, el)
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 105)
+        cputc(out, mem, 102)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 1, mg(mem, M_CVAL))
+        cputc(out, mem, 41)
+    else:
+        e_test_rax(out, mem)
+        e_jz(out, mem, el)
     if parse_block(src, out, mem) != 0:
         return 1
-    e_jmp(out, mem, en)
+    if mg(mem, M_EMITC) == 0:
+        e_jmp(out, mem, en)
     ms(mem, A_LBLB + el, mg(mem, M_OPOS))
     while is_kw(src, mem, 1702063205, 4) == 1:
         adv(src, mem)
@@ -1768,15 +2664,33 @@ fn parse_if(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if require_bool(mem) != 0:
                 return 1
             el2 := new_label(mem)
-            e_test_rax(out, mem)
-            e_jz(out, mem, el2)
+            if mg(mem, M_EMITC) == 1:
+                cputc(out, mem, 101)
+                cputc(out, mem, 108)
+                cputc(out, mem, 115)
+                cputc(out, mem, 101)
+                cputc(out, mem, 32)
+                cputc(out, mem, 105)
+                cputc(out, mem, 102)
+                cputc(out, mem, 40)
+                ctempname(out, mem, 1, mg(mem, M_CVAL))
+                cputc(out, mem, 41)
+            else:
+                e_test_rax(out, mem)
+                e_jz(out, mem, el2)
             if parse_block(src, out, mem) != 0:
                 return 1
-            e_jmp(out, mem, en)
+            if mg(mem, M_EMITC) == 0:
+                e_jmp(out, mem, en)
             ms(mem, A_LBLB + el2, mg(mem, M_OPOS))
         else:
             if expect(src, mem, T_COLON) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                cputc(out, mem, 101)
+                cputc(out, mem, 108)
+                cputc(out, mem, 115)
+                cputc(out, mem, 101)
             if parse_block(src, out, mem) != 0:
                 return 1
             break
@@ -1788,14 +2702,39 @@ fn parse_while(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     st := new_label(mem)
     en := new_label(mem)
     ms(mem, A_LBLB + st, mg(mem, M_OPOS))
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 119)
+        cputc(out, mem, 104)
+        cputc(out, mem, 105)
+        cputc(out, mem, 108)
+        cputc(out, mem, 101)
+        cputc(out, mem, 40)
+        cputc(out, mem, 49)
+        cputc(out, mem, 41)
+        cputc(out, mem, 123)
+        cputc(out, mem, 10)
     if p_expr(src, out, mem) != 0:
         return 1
     if require_bool(mem) != 0:
         return 1
     if expect(src, mem, T_COLON) != 0:
         return 1
-    e_test_rax(out, mem)
-    e_jz(out, mem, en)
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 105)
+        cputc(out, mem, 102)
+        cputc(out, mem, 40)
+        ctempname(out, mem, 1, mg(mem, M_CVAL))
+        cp_packed(out, mem, 45286676053280, 6)
+        cputc(out, mem, 98)
+        cputc(out, mem, 114)
+        cputc(out, mem, 101)
+        cputc(out, mem, 97)
+        cputc(out, mem, 107)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+    else:
+        e_test_rax(out, mem)
+        e_jz(out, mem, en)
     d := mg(mem, M_LOOPD)
     ms(mem, M_LOOPB + 2 * d, st)
     ms(mem, M_LOOPB + 2 * d + 1, en)
@@ -1803,7 +2742,11 @@ fn parse_while(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if parse_block(src, out, mem) != 0:
         return 1
     ms(mem, M_LOOPD, d)
-    e_jmp(out, mem, st)
+    if mg(mem, M_EMITC) == 1:
+        cputc(out, mem, 125)
+        cputc(out, mem, 10)
+    else:
+        e_jmp(out, mem, st)
     ms(mem, A_LBLB + en, mg(mem, M_OPOS))
     return 0
 
@@ -1815,6 +2758,18 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
         return 1
     off := mg(mem, A_OFFB + slot)
     cnt := mg(mem, A_SIZB + slot)
+    if mg(mem, M_EMITC) == 1:
+        cp_packed(out, mem, 7234309766870429301, 8)
+        cputc(out, mem, 32)
+        cp_packed(out, mem, 1918986339, 4)
+        cputc(out, mem, 32)
+        cputc(out, mem, 118)
+        cnum(out, mem, slot)
+        cputc(out, mem, 91)
+        cnum(out, mem, cnt)
+        cputc(out, mem, 93)
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
     if expect(src, mem, T_LB) != 0:
         return 1
     mut i := 0
@@ -1826,7 +2781,31 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
                 return 1
             if p_expr(src, out, mem) != 0:
                 return 1
-            e_store_byte_arr(out, mem, off, i)
+            if mg(mem, M_EMITC) == 1:
+                cputc(out, mem, 105)
+                cputc(out, mem, 102)
+                cputc(out, mem, 40)
+                ctempname(out, mem, 0, mg(mem, M_CVAL))
+                cputc(out, mem, 32)
+                cputc(out, mem, 62)
+                cputc(out, mem, 32)
+                cnum(out, mem, 255)
+                cputc(out, mem, 41)
+                ctrap_stmt(out, mem)
+                cputc(out, mem, 118)
+                cnum(out, mem, slot)
+                cputc(out, mem, 91)
+                cnum(out, mem, i)
+                cputc(out, mem, 93)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                cuchar_cast(out, mem)
+                ctempname(out, mem, 0, mg(mem, M_CVAL))
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+            else:
+                e_store_byte_arr(out, mem, off, i)
             i = i + 1
             if mg(mem, M_TOK) == T_COMMA:
                 adv(src, mem)
@@ -1871,6 +2850,20 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
     if mg(mem, M_ERR) != 0:
         return 1
     off := mg(mem, A_OFFB + slot)
+    if mg(mem, M_EMITC) == 1:
+        ctype_text(out, mem, ty)
+        cputc(out, mem, 32)
+        cputc(out, mem, 118)
+        cnum(out, mem, slot)
+        cputc(out, mem, 32)
+        cputc(out, mem, 61)
+        cputc(out, mem, 32)
+        ctempname(out, mem, ty, mg(mem, M_CVAL))
+        cputc(out, mem, 59)
+        cputc(out, mem, 10)
+        if ty == 3:
+            ms(mem, A_RPB + slot, 1)
+        return 0
     e_store_local(out, mem, off)
     if ty == 2 or ty == 3:
         ep(out, mem, 0xD08948, 3)
@@ -1885,7 +2878,9 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
 fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if is_kw(src, mem, 121437875889522, 6) == 1:
         adv(src, mem)
+        mut hasexpr: u64 := 0
         if mg(mem, M_TOK) != T_NL and mg(mem, M_TOK) != T_DEDENT:
+            hasexpr = 1
             if p_expr(src, out, mem) != 0:
                 return 1
             if mg(mem, M_ETYPE) != mg(mem, M_RETTY):
@@ -1895,6 +2890,41 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 if mg(mem, M_ERESW) > mg(mem, M_RETW):
                     ms(mem, M_CODE, 3)
                     return 1
+        if mg(mem, M_EMITC) == 1:
+            cp_packed(out, mem, 9128637130630514, 7)
+            if mg(mem, M_RETTY) == 2:
+                if hasexpr == 1:
+                    ctempname(out, mem, 2, mg(mem, M_CVAL))
+                else:
+                    cputc(out, mem, 40)
+                    cp_packed(out, mem, 111477644882796, 6)
+                    cputc(out, mem, 41)
+                    cputc(out, mem, 123)
+                    cputc(out, mem, 48)
+                    cputc(out, mem, 44)
+                    cputc(out, mem, 48)
+                    cputc(out, mem, 125)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+            else:
+                if mg(mem, M_RETTY) == 3:
+                    if hasexpr == 1:
+                        ctempname(out, mem, 3, mg(mem, M_CVAL))
+                        cputc(out, mem, 59)
+                        cputc(out, mem, 10)
+                    else:
+                        cputc(out, mem, 40)
+                        cp_packed(out, mem, 1936028268, 4)
+                        cputc(out, mem, 41)
+                        czero_res(out, mem)
+                else:
+                    if hasexpr == 1:
+                        ctempname(out, mem, mg(mem, M_RETTY), mg(mem, M_CVAL))
+                    else:
+                        cputc(out, mem, 48)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
+            return 0
         if mg(mem, M_ISMAIN) == 1:
             e_exit(out, mem)
         else:
@@ -1910,6 +2940,15 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if d == 0:
             ms(mem, M_ERR, 12)
             return 1
+        if mg(mem, M_EMITC) == 1:
+            cputc(out, mem, 98)
+            cputc(out, mem, 114)
+            cputc(out, mem, 101)
+            cputc(out, mem, 97)
+            cputc(out, mem, 107)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            return 0
         return e_jmp(out, mem, mg(mem, M_LOOPB + 2 * (d - 1) + 1))
     if is_kw(src, mem, 7310870969309884259, 8) == 1:
         adv(src, mem)
@@ -1917,6 +2956,18 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if d == 0:
             ms(mem, M_ERR, 13)
             return 1
+        if mg(mem, M_EMITC) == 1:
+            cputc(out, mem, 99)
+            cputc(out, mem, 111)
+            cputc(out, mem, 110)
+            cputc(out, mem, 116)
+            cputc(out, mem, 105)
+            cputc(out, mem, 110)
+            cputc(out, mem, 117)
+            cputc(out, mem, 101)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+            return 0
         return e_jmp(out, mem, mg(mem, M_LOOPB + 2 * (d - 1)))
     if is_kw(src, mem, 7632237, 3) == 1:
         adv(src, mem)
@@ -1944,12 +2995,15 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         if mg(mem, M_ERR) != 0:
             return 1
         payw := mg(mem, M_ERESW)
-        e_store_local(out, mem, mg(mem, A_OFFB + htag))
-        e_mov_rax_rdx(out, mem)
-        e_store_local(out, mem, mg(mem, A_OFFB + hpay))
-        if payw == 2:
-            e_mov_rax_rcx(out, mem)
-            e_store_local(out, mem, mg(mem, A_OFFB + hpay2))
+        rtemp := mg(mem, M_CVAL)
+        mut armno: u64 := 0
+        if mg(mem, M_EMITC) == 0:
+            e_store_local(out, mem, mg(mem, A_OFFB + htag))
+            e_mov_rax_rdx(out, mem)
+            e_store_local(out, mem, mg(mem, A_OFFB + hpay))
+            if payw == 2:
+                e_mov_rax_rcx(out, mem)
+                e_store_local(out, mem, mg(mem, A_OFFB + hpay2))
         endlbl := new_label(mem)
         mut nok := 0
         mut nerr := 0
@@ -1985,10 +3039,35 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if expect(src, mem, T_COLON) != 0:
                 return 1
             sklbl := new_label(mem)
-            e_load_local(out, mem, mg(mem, A_OFFB + htag))
-            e_mov_rcx_imm(out, mem, armk)
-            e_cmp_rax_rcx(out, mem)
-            e_jnz(out, mem, sklbl)
+            if mg(mem, M_EMITC) == 1:
+                if armno == 0:
+                    cputc(out, mem, 105)
+                    cputc(out, mem, 102)
+                    cputc(out, mem, 40)
+                    ctempname(out, mem, 3, rtemp)
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 101)
+                    cputc(out, mem, 114)
+                    cputc(out, mem, 114)
+                    cputc(out, mem, 61)
+                    cputc(out, mem, 61)
+                    cnum(out, mem, armk)
+                    cputc(out, mem, 41)
+                    cputc(out, mem, 123)
+                    cputc(out, mem, 10)
+                else:
+                    cputc(out, mem, 101)
+                    cputc(out, mem, 108)
+                    cputc(out, mem, 115)
+                    cputc(out, mem, 101)
+                    cputc(out, mem, 123)
+                    cputc(out, mem, 10)
+                armno = armno + 1
+            else:
+                e_load_local(out, mem, mg(mem, A_OFFB + htag))
+                e_mov_rcx_imm(out, mem, armk)
+                e_cmp_rax_rcx(out, mem)
+                e_jnz(out, mem, sklbl)
             mut bslot := 0
             if armk == 0 and payw == 2:
                 bslot = add_local(mem, bkey, 0, 2, 16)
@@ -1996,14 +3075,49 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 bslot = add_local(mem, bkey, 0, 0, 8)
             if mg(mem, M_ERR) != 0:
                 return 1
-            e_load_local(out, mem, mg(mem, A_OFFB + hpay))
-            e_store_local(out, mem, mg(mem, A_OFFB + bslot))
-            if armk == 0 and payw == 2:
-                e_load_local(out, mem, mg(mem, A_OFFB + hpay2))
-                e_store_local(out, mem, mg(mem, A_OFFB + bslot) - 8)
+            if mg(mem, M_EMITC) == 1:
+                if armk == 0 and payw == 2:
+                    ctype_text(out, mem, 2)
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 118)
+                    cnum(out, mem, bslot)
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 61)
+                    cputc(out, mem, 32)
+                    ctempname(out, mem, 3, rtemp)
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 115)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
+                else:
+                    ctype_text(out, mem, 0)
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 118)
+                    cnum(out, mem, bslot)
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 61)
+                    cputc(out, mem, 32)
+                    ctempname(out, mem, 3, rtemp)
+                    cputc(out, mem, 46)
+                    if armk == 0:
+                        cputc(out, mem, 118)
+                    else:
+                        cputc(out, mem, 101)
+                    cputc(out, mem, 59)
+                    cputc(out, mem, 10)
+            else:
+                e_load_local(out, mem, mg(mem, A_OFFB + hpay))
+                e_store_local(out, mem, mg(mem, A_OFFB + bslot))
+                if armk == 0 and payw == 2:
+                    e_load_local(out, mem, mg(mem, A_OFFB + hpay2))
+                    e_store_local(out, mem, mg(mem, A_OFFB + bslot) - 8)
             if parse_block(src, out, mem) != 0:
                 return 1
-            e_jmp(out, mem, endlbl)
+            if mg(mem, M_EMITC) == 1:
+                cputc(out, mem, 125)
+                cputc(out, mem, 10)
+            else:
+                e_jmp(out, mem, endlbl)
             ms(mem, A_LBLB + sklbl, mg(mem, M_OPOS))
         adv(src, mem)
         ms(mem, A_LBLB + endlbl, mg(mem, M_OPOS))
@@ -2029,6 +3143,18 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if mg(mem, A_MUTB + slot) == 0:
                 ms(mem, M_CODE, 2)
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                cputc(out, mem, 118)
+                cnum(out, mem, slot)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                ctempname(out, mem, mg(mem, A_TYPB + slot), mg(mem, M_CVAL))
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                if mg(mem, A_TYPB + slot) == 3:
+                    ms(mem, A_RPB + slot, 1)
+                return 0
             e_store_local(out, mem, mg(mem, A_OFFB + slot))
             return 0
         if mg(mem, M_TOK) == T_LB:
@@ -2044,6 +3170,51 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 return 1
             if expect(src, mem, T_RB) != 0:
                 return 1
+            if mg(mem, M_EMITC) == 1:
+                cpush(mem, mg(mem, M_CVAL) * 16)
+                if expect(src, mem, T_EQ) != 0:
+                    return 1
+                if p_expr(src, out, mem) != 0:
+                    return 1
+                valign := mg(mem, M_CVAL)
+                idx := cpop(mem) / 16
+                cputc(out, mem, 105)
+                cputc(out, mem, 102)
+                cputc(out, mem, 40)
+                ctempname(out, mem, 0, idx)
+                cputc(out, mem, 32)
+                cputc(out, mem, 62)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                if mg(mem, A_TYPB + slot) == 5:
+                    cnum(out, mem, mg(mem, A_SIZB + slot))
+                else:
+                    cputc(out, mem, 118)
+                    cnum(out, mem, slot)
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 110)
+                cputc(out, mem, 41)
+                ctrap_stmt(out, mem)
+                cputc(out, mem, 118)
+                cnum(out, mem, slot)
+                if mg(mem, A_TYPB + slot) == 5:
+                    cputc(out, mem, 91)
+                    ctempname(out, mem, 0, idx)
+                    cputc(out, mem, 93)
+                else:
+                    cputc(out, mem, 46)
+                    cputc(out, mem, 112)
+                    cputc(out, mem, 91)
+                    ctempname(out, mem, 0, idx)
+                    cputc(out, mem, 93)
+                cputc(out, mem, 32)
+                cputc(out, mem, 61)
+                cputc(out, mem, 32)
+                cuchar_cast(out, mem)
+                ctempname(out, mem, 0, valign)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+                return 0
             e_index_addr(out, mem, slot)
             e_push_rdx(out, mem)
             if expect(src, mem, T_EQ) != 0:
@@ -2091,6 +3262,133 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 # ---------------------------------------------------------------------------
 # Functions and program
 # ---------------------------------------------------------------------------
+
+fn cprotos(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut fid := 0
+    while fid < mg(mem, M_FNN):
+        if mg(mem, A_FKB + fid) == 1:
+            if mg(mem, A_FNTB + fid) == 5:
+                ms(mem, M_ERR, 41)
+                return 1
+            ctype_text(out, mem, mg(mem, A_FNTB + fid))
+            cputc(out, mem, 32)
+            cputc(out, mem, 102)
+            cputc(out, mem, 110)
+            cnum(out, mem, fid)
+            cputc(out, mem, 40)
+            pk := mg(mem, A_FPKB + fid)
+            mut words: u64 := mg(mem, A_FPARB + fid)
+            mut pi: u64 := 0
+            mut first: u64 := 1
+            while words > 0:
+                kind := (pk >> (3 * pi)) % 8
+                if kind == 5:
+                    ms(mem, M_ERR, 41)
+                    return 1
+                if first == 0:
+                    cputc(out, mem, 44)
+                    cputc(out, mem, 32)
+                first = 0
+                ctype_text(out, mem, kind)
+                cputc(out, mem, 32)
+                cputc(out, mem, 118)
+                cnum(out, mem, pi)
+                if kind == 2:
+                    words = words - 2
+                else:
+                    words = words - 1
+                pi = pi + 1
+            cputc(out, mem, 41)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+        fid = fid + 1
+    return 0
+
+fn cwrapper(out: slice<mut u8>, mem: slice<mut u8>, fid: u64) -> u64:
+    cputc(out, mem, 10)
+    cp_packed(out, mem, 7955997338050522729, 8)
+    cp_packed(out, mem, 7454127125271832872, 8)
+    cp_packed(out, mem, 2338038257526254691, 8)
+    cp_packed(out, mem, 2317513669931510314, 8)
+    cputc(out, mem, 123)
+    cputc(out, mem, 10)
+    cp_packed(out, mem, 6877948199813537631, 8)
+    cp_packed(out, mem, 27979763651933298, 7)
+    cputc(out, mem, 32)
+    cputc(out, mem, 61)
+    cputc(out, mem, 32)
+    cp_packed(out, mem, 14696572485465384, 7)
+    cp_packed(out, mem, 2716767, 3)
+    cp_packed(out, mem, 255070794337, 5)
+    cputc(out, mem, 10)
+    cp_packed(out, mem, 6877948199813537631, 8)
+    cp_packed(out, mem, 33327788209435762, 7)
+    cputc(out, mem, 32)
+    cputc(out, mem, 61)
+    cputc(out, mem, 32)
+    cp_packed(out, mem, 14696572485465384, 7)
+    cp_packed(out, mem, 2716767, 3)
+    cp_packed(out, mem, 32774742669358376, 7)
+    cp_packed(out, mem, 695492466, 4)
+    cp_packed(out, mem, 255389561441, 5)
+    cputc(out, mem, 10)
+    cp_packed(out, mem, 2891432398647747954, 8)
+    cp_packed(out, mem, 121385061215849, 6)
+    cnum(out, mem, fid)
+    cp_packed(out, mem, 10536, 2)
+    cputc(out, mem, 59)
+    cputc(out, mem, 10)
+    cputc(out, mem, 125)
+    cputc(out, mem, 10)
+    return 0
+
+fn cprelude_1(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut a: [u8; 1000] := [47, 42, 32, 71, 101, 110, 101, 114, 97, 116, 101, 100, 32, 98, 121, 32, 69, 49, 32, 101, 109, 105, 116, 45, 99, 46, 32, 68, 111, 32, 110, 111, 116, 32, 101, 100, 105, 116, 32, 116, 104, 105, 115, 32, 102, 105, 108, 101, 32, 98, 121, 32, 104, 97, 110, 100, 46, 32, 42, 47, 10, 47, 42, 32, 103, 101, 110, 101, 114, 97, 116, 111, 114, 58, 32, 108, 97, 114, 97, 115, 32, 101, 109, 105, 116, 45, 99, 32, 40, 69, 49, 32, 115, 101, 108, 102, 45, 114, 101, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 32, 112, 97, 116, 104, 41, 32, 42, 47, 10, 47, 42, 32, 116, 97, 114, 103, 101, 116, 58, 32, 104, 111, 115, 116, 45, 99, 111, 110, 100, 105, 116, 105, 111, 110, 97, 108, 59, 32, 76, 105, 110, 117, 120, 32, 120, 56, 54, 45, 54, 52, 32, 115, 121, 115, 99, 97, 108, 108, 32, 111, 114, 32, 87, 105, 110, 100, 111, 119, 115, 32, 87, 105, 110, 51, 50, 32, 97, 100, 97, 112, 116, 111, 114, 32, 115, 101, 108, 101, 99, 116, 101, 100, 32, 97, 116, 32, 99, 111, 109, 112, 105, 108, 101, 32, 116, 105, 109, 101, 46, 32, 42, 47, 10, 35, 105, 110, 99, 108, 117, 100, 101, 32, 60, 115, 116, 100, 105, 110, 116, 46, 104, 62, 10, 35, 105, 110, 99, 108, 117, 100, 101, 32, 60, 115, 116, 100, 100, 101, 102, 46, 104, 62, 10, 35, 105, 110, 99, 108, 117, 100, 101, 32, 60, 115, 116, 114, 105, 110, 103, 46, 104, 62, 10, 116, 121, 112, 101, 100, 101, 102, 32, 115, 116, 114, 117, 99, 116, 32, 123, 32, 117, 110, 115, 105, 103, 110, 101, 100, 32, 99, 104, 97, 114, 32, 42, 112, 59, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 110, 59, 32, 125, 32, 108, 115, 108, 105, 99, 101, 59, 10, 116, 121, 112, 101, 100, 101, 102, 32, 115, 116, 114, 117, 99, 116, 32, 123, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 101, 114, 114, 59, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 118, 59, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 101, 59, 32, 108, 115, 108, 105, 99, 101, 32, 115, 59, 32, 125, 32, 108, 114, 101, 115, 59, 10, 117, 105, 110, 116, 54, 52, 95, 116, 32, 95, 95, 108, 97, 114, 97, 115, 95, 114, 116, 95, 97, 114, 103, 99, 59, 10, 117, 105, 110, 116, 54, 52, 95, 116, 32, 95, 95, 108, 97, 114, 97, 115, 95, 114, 116, 95, 97, 114, 103, 118, 59, 10, 95, 83, 116, 97, 116, 105, 99, 95, 97, 115, 115, 101, 114, 116, 40, 115, 105, 122, 101, 111, 102, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 32, 61, 61, 32, 56, 44, 32, 34, 117, 105, 110, 116, 54, 52, 95, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 54, 52, 32, 98, 105, 116, 115, 34, 41, 59, 10, 95, 83, 116, 97, 116, 105, 99, 95, 97, 115, 115, 101, 114, 116, 40, 115, 105, 122, 101, 111, 102, 40, 118, 111, 105, 100, 32, 42, 41, 32, 61, 61, 32, 56, 44, 32, 34, 112, 111, 105, 110, 116, 101, 114, 115, 32, 109, 117, 115, 116, 32, 98, 101, 32, 54, 52, 32, 98, 105, 116, 115, 34, 41, 59, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 97, 100, 100, 99, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 98, 41, 32, 123, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 59, 32, 105, 102, 32, 40, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 97, 100, 100, 95, 111, 118, 101, 114, 102, 108, 111, 119, 40, 97, 44, 32, 98, 44, 32, 38, 114, 41, 41, 32, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 116, 114, 97, 112, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 114, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 115, 117, 98, 99, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 98, 41, 32, 123, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 59, 32, 105, 102, 32, 40, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 115, 117, 98, 95, 111, 118, 101, 114, 102, 108, 111, 119, 40, 97, 44, 32, 98, 44, 32, 38, 114, 41, 41, 32, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 116, 114, 97, 112, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 114, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 109, 117, 108, 99, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 98, 41, 32, 123, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 59, 32, 105, 102, 32, 40, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 109, 117, 108, 95, 111, 118, 101, 114, 102, 108, 111, 119, 40, 97, 44, 32, 98, 44, 32, 38, 114, 41, 41, 32, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 116, 114, 97, 112, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32]
+    mut i := 0
+    while i < 1000:
+        cputc(out, mem, a[i] as u64)
+        i = i + 1
+    return 0
+
+fn cprelude_2(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut a: [u8; 1000] := [114, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 100, 105, 118, 99, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 98, 41, 32, 123, 32, 105, 102, 32, 40, 98, 32, 61, 61, 32, 48, 41, 32, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 116, 114, 97, 112, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 97, 32, 47, 32, 98, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 109, 111, 100, 99, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 98, 41, 32, 123, 32, 105, 102, 32, 40, 98, 32, 61, 61, 32, 48, 41, 32, 95, 95, 98, 117, 105, 108, 116, 105, 110, 95, 116, 114, 97, 112, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 97, 32, 37, 32, 98, 59, 32, 125, 10, 35, 105, 102, 32, 100, 101, 102, 105, 110, 101, 100, 40, 95, 87, 73, 78, 51, 50, 41, 10, 35, 100, 101, 102, 105, 110, 101, 32, 87, 73, 78, 51, 50, 95, 76, 69, 65, 78, 95, 65, 78, 68, 95, 77, 69, 65, 78, 10, 35, 105, 110, 99, 108, 117, 100, 101, 32, 60, 119, 105, 110, 100, 111, 119, 115, 46, 104, 62, 10, 115, 116, 97, 116, 105, 99, 32, 72, 65, 78, 68, 76, 69, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 49, 48, 50, 52, 93, 59, 10, 115, 116, 97, 116, 105, 99, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111, 40, 118, 111, 105, 100, 41, 32, 123, 32, 68, 87, 79, 82, 68, 32, 101, 32, 61, 32, 71, 101, 116, 76, 97, 115, 116, 69, 114, 114, 111, 114, 40, 41, 59, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 109, 32, 61, 32, 53, 59, 32, 105, 102, 32, 40, 101, 32, 61, 61, 32, 50, 32, 124, 124, 32, 101, 32, 61, 61, 32, 51, 41, 32, 109, 32, 61, 32, 50, 59, 32, 101, 108, 115, 101, 32, 105, 102, 32, 40, 101, 32, 61, 61, 32, 56, 48, 32, 124, 124, 32, 101, 32, 61, 61, 32, 49, 56, 51, 41, 32, 109, 32, 61, 32, 49, 55, 59, 32, 101, 108, 115, 101, 32, 105, 102, 32, 40, 101, 32, 61, 61, 32, 53, 41, 32, 109, 32, 61, 32, 49, 51, 59, 32, 101, 108, 115, 101, 32, 105, 102, 32, 40, 101, 32, 61, 61, 32, 56, 55, 41, 32, 109, 32, 61, 32, 50, 50, 59, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 109, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 72, 65, 78, 68, 76, 69, 32, 108, 95, 104, 97, 110, 100, 108, 101, 95, 111, 102, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 102, 100, 41, 32, 123, 32, 105, 102, 32, 40, 102, 100, 32, 61, 61, 32, 48, 41, 32, 114, 101, 116, 117, 114, 110, 32, 71, 101, 116, 83, 116, 100, 72, 97, 110, 100, 108, 101, 40, 83, 84, 68, 95, 73, 78, 80, 85, 84, 95, 72, 65, 78, 68, 76, 69, 41, 59, 32, 105, 102, 32, 40, 102, 100, 32, 61, 61, 32, 49, 41, 32, 114, 101, 116, 117, 114, 110, 32, 71, 101, 116, 83, 116, 100, 72, 97, 110, 100, 108, 101, 40, 83, 84, 68, 95, 79, 85, 84, 80, 85, 84, 95, 72, 65, 78, 68, 76, 69, 41, 59, 32, 105, 102, 32, 40, 102, 100, 32, 61, 61, 32, 50, 41, 32, 114, 101, 116, 117, 114, 110, 32, 71, 101, 116, 83, 116, 100, 72, 97, 110, 100, 108, 101, 40, 83, 84, 68, 95, 69, 82, 82, 79, 82, 95, 72, 65, 78, 68, 76, 69, 41, 59, 32, 105, 102, 32, 40, 102, 100, 32, 60, 32, 49, 48, 50, 52, 41, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 102, 100, 93, 59, 32, 114, 101, 116, 117, 114, 110, 32, 73, 78, 86, 65, 76, 73, 68, 95, 72, 65, 78, 68, 76, 69, 95, 86, 65, 76, 85, 69, 59, 32, 125, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 115, 121, 115, 99, 97, 108, 108, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 110, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 49, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 50, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 51, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 52, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 53, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 54, 41, 32, 123, 10, 32, 32, 32, 32, 40, 118, 111, 105, 100, 41, 97, 52, 59, 32, 40, 118, 111, 105, 100, 41, 97, 53, 59, 32, 40, 118, 111, 105, 100, 41, 97, 54, 59, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 48, 41, 32, 123, 32, 72, 65, 78, 68, 76, 69, 32, 104, 32, 61, 32, 108, 95, 104, 97, 110, 100, 108, 101, 95, 111, 102, 40, 97, 49, 41]
+    mut i := 0
+    while i < 1000:
+        cputc(out, mem, a[i] as u64)
+        i = i + 1
+    return 0
+
+fn cprelude_3(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut a: [u8; 1000] := [59, 32, 105, 102, 32, 40, 104, 32, 61, 61, 32, 73, 78, 86, 65, 76, 73, 68, 95, 72, 65, 78, 68, 76, 69, 95, 86, 65, 76, 85, 69, 32, 124, 124, 32, 104, 32, 61, 61, 32, 78, 85, 76, 76, 41, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 57, 59, 32, 68, 87, 79, 82, 68, 32, 103, 111, 116, 32, 61, 32, 48, 59, 32, 105, 102, 32, 40, 33, 82, 101, 97, 100, 70, 105, 108, 101, 40, 104, 44, 32, 40, 118, 111, 105, 100, 32, 42, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 97, 50, 44, 32, 40, 68, 87, 79, 82, 68, 41, 97, 51, 44, 32, 38, 103, 111, 116, 44, 32, 78, 85, 76, 76, 41, 41, 32, 123, 32, 105, 102, 32, 40, 103, 111, 116, 32, 61, 61, 32, 48, 32, 38, 38, 32, 71, 101, 116, 76, 97, 115, 116, 69, 114, 114, 111, 114, 40, 41, 32, 61, 61, 32, 69, 82, 82, 79, 82, 95, 66, 82, 79, 75, 69, 78, 95, 80, 73, 80, 69, 41, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111, 40, 41, 59, 32, 125, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 103, 111, 116, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 49, 41, 32, 123, 32, 72, 65, 78, 68, 76, 69, 32, 104, 32, 61, 32, 108, 95, 104, 97, 110, 100, 108, 101, 95, 111, 102, 40, 97, 49, 41, 59, 32, 105, 102, 32, 40, 104, 32, 61, 61, 32, 73, 78, 86, 65, 76, 73, 68, 95, 72, 65, 78, 68, 76, 69, 95, 86, 65, 76, 85, 69, 32, 124, 124, 32, 104, 32, 61, 61, 32, 78, 85, 76, 76, 41, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 57, 59, 32, 68, 87, 79, 82, 68, 32, 100, 111, 110, 101, 32, 61, 32, 48, 59, 32, 105, 102, 32, 40, 33, 87, 114, 105, 116, 101, 70, 105, 108, 101, 40, 104, 44, 32, 40, 99, 111, 110, 115, 116, 32, 118, 111, 105, 100, 32, 42, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 97, 50, 44, 32, 40, 68, 87, 79, 82, 68, 41, 97, 51, 44, 32, 38, 100, 111, 110, 101, 44, 32, 78, 85, 76, 76, 41, 41, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111, 40, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 100, 111, 110, 101, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 51, 41, 32, 123, 32, 105, 102, 32, 40, 97, 49, 32, 60, 32, 51, 41, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 105, 102, 32, 40, 97, 49, 32, 60, 32, 49, 48, 50, 52, 32, 38, 38, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 97, 49, 93, 32, 33, 61, 32, 78, 85, 76, 76, 32, 38, 38, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 97, 49, 93, 32, 33, 61, 32, 73, 78, 86, 65, 76, 73, 68, 95, 72, 65, 78, 68, 76, 69, 95, 86, 65, 76, 85, 69, 41, 32, 123, 32, 67, 108, 111, 115, 101, 72, 97, 110, 100, 108, 101, 40, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 97, 49, 93, 41, 59, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 97, 49, 93, 32, 61, 32, 78, 85, 76, 76, 59, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 125, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 57, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 57, 41, 32, 123, 32, 118, 111, 105, 100, 32, 42, 112, 32, 61, 32, 86, 105, 114, 116, 117, 97, 108, 65, 108, 108, 111, 99, 40, 78, 85, 76, 76, 44, 32, 40, 83, 73, 90, 69, 95, 84, 41, 97, 50, 44, 32, 77, 69, 77, 95, 67, 79, 77, 77, 73, 84, 32, 124, 32, 77, 69, 77, 95, 82, 69, 83, 69, 82, 86, 69, 44, 32, 80, 65, 71, 69, 95, 82, 69, 65, 68, 87, 82, 73, 84, 69, 41, 59, 32, 105, 102, 32, 40, 112, 32, 61, 61, 32, 78, 85, 76, 76, 41, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 49, 50, 59, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 112, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 49, 49, 41, 32, 123, 32, 105, 102, 32, 40, 86, 105, 114, 116, 117, 97, 108, 70, 114, 101, 101, 40, 40, 118, 111, 105, 100, 32, 42, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 97, 49, 44, 32, 48, 44, 32, 77, 69, 77, 95, 82, 69, 76, 69, 65, 83, 69, 41, 41, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111]
+    mut i := 0
+    while i < 1000:
+        cputc(out, mem, a[i] as u64)
+        i = i + 1
+    return 0
+
+fn cprelude_4(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut a: [u8; 1000] := [40, 41, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 54, 48, 41, 32, 123, 32, 69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115, 40, 40, 85, 73, 78, 84, 41, 97, 49, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 50, 53, 55, 41, 32, 123, 32, 99, 111, 110, 115, 116, 32, 99, 104, 97, 114, 32, 42, 112, 97, 116, 104, 32, 61, 32, 40, 99, 111, 110, 115, 116, 32, 99, 104, 97, 114, 32, 42, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 97, 50, 59, 32, 68, 87, 79, 82, 68, 32, 97, 99, 99, 101, 115, 115, 32, 61, 32, 40, 97, 51, 32, 38, 32, 51, 41, 32, 61, 61, 32, 48, 32, 63, 32, 71, 69, 78, 69, 82, 73, 67, 95, 82, 69, 65, 68, 32, 58, 32, 40, 40, 97, 51, 32, 38, 32, 51, 41, 32, 61, 61, 32, 49, 32, 63, 32, 71, 69, 78, 69, 82, 73, 67, 95, 87, 82, 73, 84, 69, 32, 58, 32, 40, 71, 69, 78, 69, 82, 73, 67, 95, 82, 69, 65, 68, 32, 124, 32, 71, 69, 78, 69, 82, 73, 67, 95, 87, 82, 73, 84, 69, 41, 41, 59, 32, 68, 87, 79, 82, 68, 32, 100, 105, 115, 112, 59, 32, 105, 102, 32, 40, 40, 97, 51, 32, 38, 32, 54, 52, 41, 32, 33, 61, 32, 48, 41, 32, 100, 105, 115, 112, 32, 61, 32, 40, 97, 51, 32, 38, 32, 49, 50, 56, 41, 32, 33, 61, 32, 48, 32, 63, 32, 67, 82, 69, 65, 84, 69, 95, 78, 69, 87, 32, 58, 32, 40, 40, 97, 51, 32, 38, 32, 53, 49, 50, 41, 32, 33, 61, 32, 48, 32, 63, 32, 67, 82, 69, 65, 84, 69, 95, 65, 76, 87, 65, 89, 83, 32, 58, 32, 79, 80, 69, 78, 95, 65, 76, 87, 65, 89, 83, 41, 59, 32, 101, 108, 115, 101, 32, 100, 105, 115, 112, 32, 61, 32, 79, 80, 69, 78, 95, 69, 88, 73, 83, 84, 73, 78, 71, 59, 32, 72, 65, 78, 68, 76, 69, 32, 104, 32, 61, 32, 67, 114, 101, 97, 116, 101, 70, 105, 108, 101, 65, 40, 112, 97, 116, 104, 44, 32, 97, 99, 99, 101, 115, 115, 44, 32, 70, 73, 76, 69, 95, 83, 72, 65, 82, 69, 95, 82, 69, 65, 68, 32, 124, 32, 70, 73, 76, 69, 95, 83, 72, 65, 82, 69, 95, 87, 82, 73, 84, 69, 44, 32, 78, 85, 76, 76, 44, 32, 100, 105, 115, 112, 44, 32, 70, 73, 76, 69, 95, 65, 84, 84, 82, 73, 66, 85, 84, 69, 95, 78, 79, 82, 77, 65, 76, 44, 32, 78, 85, 76, 76, 41, 59, 32, 105, 102, 32, 40, 104, 32, 61, 61, 32, 73, 78, 86, 65, 76, 73, 68, 95, 72, 65, 78, 68, 76, 69, 95, 86, 65, 76, 85, 69, 41, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111, 40, 41, 59, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 102, 100, 32, 61, 32, 51, 59, 32, 119, 104, 105, 108, 101, 32, 40, 102, 100, 32, 60, 32, 49, 48, 50, 52, 32, 38, 38, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 102, 100, 93, 32, 33, 61, 32, 78, 85, 76, 76, 41, 32, 102, 100, 43, 43, 59, 32, 105, 102, 32, 40, 102, 100, 32, 62, 61, 32, 49, 48, 50, 52, 41, 32, 123, 32, 67, 108, 111, 115, 101, 72, 97, 110, 100, 108, 101, 40, 104, 41, 59, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 50, 52, 59, 32, 125, 32, 108, 95, 104, 97, 110, 100, 108, 101, 115, 91, 102, 100, 93, 32, 61, 32, 104, 59, 32, 114, 101, 116, 117, 114, 110, 32, 102, 100, 59, 32, 125, 10, 32, 32, 32, 32, 105, 102, 32, 40, 110, 32, 61, 61, 32, 50, 53, 56, 41, 32, 123, 32, 105, 102, 32, 40, 67, 114, 101, 97, 116, 101, 68, 105, 114, 101, 99, 116, 111, 114, 121, 65, 40, 40, 99, 111, 110, 115, 116, 32, 99, 104, 97, 114, 32, 42, 41, 40, 117, 105, 110, 116, 112, 116, 114, 95, 116, 41, 97, 50, 44, 32, 78, 85, 76, 76, 41, 41, 32, 114, 101, 116, 117, 114, 110, 32, 48, 59, 32, 114, 101, 116, 117, 114, 110, 32, 108, 95, 109, 97, 112, 95, 101, 114, 114, 110, 111, 40, 41, 59, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 40, 117, 105, 110, 116, 54, 52, 95, 116, 41, 48, 32, 45, 32, 51, 56, 59, 10, 125, 10, 35, 101, 108, 115, 101, 10, 115, 116, 97, 116, 105, 99, 32, 105, 110, 108, 105, 110, 101, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 108, 95, 115, 121, 115, 99, 97, 108, 108, 40, 117, 105, 110, 116, 54, 52, 95, 116, 32, 110, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 49, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 50, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 51, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 52, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 53, 44, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 97, 54, 41, 32, 123, 10, 32, 32, 32, 32, 114, 101, 103, 105, 115, 116, 101, 114, 32, 117]
+    mut i := 0
+    while i < 1000:
+        cputc(out, mem, a[i] as u64)
+        i = i + 1
+    return 0
+
+fn cprelude_5(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    mut a: [u8; 304] := [105, 110, 116, 54, 52, 95, 116, 32, 114, 49, 48, 32, 95, 95, 97, 115, 109, 95, 95, 40, 34, 114, 49, 48, 34, 41, 32, 61, 32, 97, 52, 59, 10, 32, 32, 32, 32, 114, 101, 103, 105, 115, 116, 101, 114, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 56, 32, 95, 95, 97, 115, 109, 95, 95, 40, 34, 114, 56, 34, 41, 32, 61, 32, 97, 53, 59, 10, 32, 32, 32, 32, 114, 101, 103, 105, 115, 116, 101, 114, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 57, 32, 95, 95, 97, 115, 109, 95, 95, 40, 34, 114, 57, 34, 41, 32, 61, 32, 97, 54, 59, 10, 32, 32, 32, 32, 117, 105, 110, 116, 54, 52, 95, 116, 32, 114, 101, 116, 59, 10, 32, 32, 32, 32, 95, 95, 97, 115, 109, 95, 95, 32, 95, 95, 118, 111, 108, 97, 116, 105, 108, 101, 95, 95, 40, 34, 115, 121, 115, 99, 97, 108, 108, 34, 32, 58, 32, 34, 61, 97, 34, 40, 114, 101, 116, 41, 32, 58, 32, 34, 97, 34, 40, 110, 41, 44, 32, 34, 68, 34, 40, 97, 49, 41, 44, 32, 34, 83, 34, 40, 97, 50, 41, 44, 32, 34, 100, 34, 40, 97, 51, 41, 44, 32, 34, 114, 34, 40, 114, 49, 48, 41, 44, 32, 34, 114, 34, 40, 114, 56, 41, 44, 32, 34, 114, 34, 40, 114, 57, 41, 32, 58, 32, 34, 114, 99, 120, 34, 44, 32, 34, 114, 49, 49, 34, 44, 32, 34, 109, 101, 109, 111, 114, 121, 34, 41, 59, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 114, 101, 116, 59, 10, 125, 10, 35, 101, 110, 100, 105, 102, 10]
+    mut i := 0
+    while i < 304:
+        cputc(out, mem, a[i] as u64)
+        i = i + 1
+    return 0
+
+fn cprelude(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    cprelude_1(out, mem)
+    cprelude_2(out, mem)
+    cprelude_3(out, mem)
+    cprelude_4(out, mem)
+    cprelude_5(out, mem)
+    return 0
 
 fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if mg(mem, M_TOK) != T_ID:
@@ -2163,24 +3461,54 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     ms(mem, A_FNTB + fid, mg(mem, M_RETTY))
     ms(mem, A_FRWB + fid, mg(mem, M_RETW))
-    e_prologue(out, mem)
-    if mg(mem, M_ISMAIN) == 1:
-        ep(out, mem, 0x8B48, 2)
-        ep(out, mem, 0x85, 1)
-        ep(out, mem, 8, 4)
-        e_store_global(out, mem, ARGC_GLOBAL)
-        ep(out, mem, 0x8D48, 2)
-        ep(out, mem, 0x85, 1)
-        ep(out, mem, 16, 4)
-        e_store_global(out, mem, ARGV_GLOBAL)
-    mut i := 0
-    while i < mg(mem, M_PARAMN):
-        w := mg(mem, A_PWORDB + i)
-        off := mg(mem, A_OFFB + i)
-        e_param_store(out, mem, off, w)
-        if mg(mem, A_TYPB + i) == 2:
-            e_param_store_len(out, mem, off, w + 1)
-        i = i + 1
+    if mg(mem, M_EMITC) == 1:
+        if mg(mem, M_RETTY) == 5:
+            ms(mem, M_ERR, 41)
+            return 1
+        ms(mem, M_CTMP, 0)
+        ms(mem, M_CSP, 0)
+        ctype_text(out, mem, mg(mem, M_RETTY))
+        cputc(out, mem, 32)
+        cputc(out, mem, 102)
+        cputc(out, mem, 110)
+        cnum(out, mem, fid)
+        cputc(out, mem, 40)
+        mut pi2 := 0
+        while pi2 < mg(mem, M_PARAMN):
+            if pi2 > 0:
+                cputc(out, mem, 44)
+                cputc(out, mem, 32)
+            if mg(mem, A_TYPB + pi2) == 5:
+                ms(mem, M_ERR, 41)
+                return 1
+            ctype_text(out, mem, mg(mem, A_TYPB + pi2))
+            cputc(out, mem, 32)
+            cputc(out, mem, 118)
+            cnum(out, mem, pi2)
+            pi2 = pi2 + 1
+        cputc(out, mem, 41)
+        cputc(out, mem, 32)
+        cputc(out, mem, 123)
+        cputc(out, mem, 10)
+    else:
+        e_prologue(out, mem)
+        if mg(mem, M_ISMAIN) == 1:
+            ep(out, mem, 0x8B48, 2)
+            ep(out, mem, 0x85, 1)
+            ep(out, mem, 8, 4)
+            e_store_global(out, mem, ARGC_GLOBAL)
+            ep(out, mem, 0x8D48, 2)
+            ep(out, mem, 0x85, 1)
+            ep(out, mem, 16, 4)
+            e_store_global(out, mem, ARGV_GLOBAL)
+        mut i := 0
+        while i < mg(mem, M_PARAMN):
+            w := mg(mem, A_PWORDB + i)
+            off := mg(mem, A_OFFB + i)
+            e_param_store(out, mem, off, w)
+            if mg(mem, A_TYPB + i) == 2:
+                e_param_store_len(out, mem, off, w + 1)
+            i = i + 1
     if parse_block(src, out, mem) != 0:
         return 1
     mut j := 0
@@ -2189,6 +3517,32 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             ms(mem, M_CODE, 4)
             return 1
         j = j + 1
+    if mg(mem, M_EMITC) == 1:
+        cp_packed(out, mem, 9128637130630514, 7)
+        if mg(mem, M_RETTY) == 2:
+            cputc(out, mem, 40)
+            cp_packed(out, mem, 111477644882796, 6)
+            cputc(out, mem, 41)
+            cputc(out, mem, 123)
+            cputc(out, mem, 48)
+            cputc(out, mem, 44)
+            cputc(out, mem, 48)
+            cputc(out, mem, 125)
+            cputc(out, mem, 59)
+            cputc(out, mem, 10)
+        else:
+            if mg(mem, M_RETTY) == 3:
+                cputc(out, mem, 40)
+                cp_packed(out, mem, 1936028268, 4)
+                cputc(out, mem, 41)
+                czero_res(out, mem)
+            else:
+                cputc(out, mem, 48)
+                cputc(out, mem, 59)
+                cputc(out, mem, 10)
+        cputc(out, mem, 125)
+        cputc(out, mem, 10)
+        return 0
     return e_fn_end(out, mem)
 
 # Signature pre-pass: every function is registered before any body is
@@ -2212,6 +3566,8 @@ fn scan_fn(src: slice<u8>, mem: slice<mut u8>) -> u64:
     if expect(src, mem, T_LP) != 0:
         return 1
     mut words := 0
+    mut pk: u64 := 0
+    mut pi: u64 := 0
     if mg(mem, M_TOK) != T_RP:
         while true:
             if mg(mem, M_TOK) != T_ID:
@@ -2222,6 +3578,8 @@ fn scan_fn(src: slice<u8>, mem: slice<mut u8>) -> u64:
                 return 1
             if parse_type(src, mem) != 0:
                 return 1
+            pk = pk | (mg(mem, M_DTY) << (3 * pi))
+            pi = pi + 1
             if mg(mem, M_DTY) == 2:
                 words = words + 2
             else:
@@ -2246,6 +3604,7 @@ fn scan_fn(src: slice<u8>, mem: slice<mut u8>) -> u64:
     ms(mem, A_FNTB + idx, retty)
     ms(mem, A_FRWB + idx, retw)
     ms(mem, A_FPARB + idx, words)
+    ms(mem, A_FPKB + idx, pk)
     ms(mem, A_FKB + idx, 1)
     return 0
 
@@ -2408,7 +3767,13 @@ fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if scan_program(src, mem) != 0:
         return 1
     reset_lex(mem, 0)
-    emit_elf_header(out, mem)
+    if mg(mem, M_EMITC) == 1:
+        if cprelude(out, mem) != 0:
+            return 1
+        if cprotos(out, mem) != 0:
+            return 1
+    else:
+        emit_elf_header(out, mem)
     if n_lib > 0:
         ms(mem, M_SRCLEN, SRC_CAP + n_lib)
         ms(mem, M_CURMOD, 1)
@@ -2422,6 +3787,11 @@ fn compile(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         return 1
     if mg(mem, M_ERR) != 0:
         return 1
+    if mg(mem, M_EMITC) == 1:
+        if mg(mem, M_MAINLBL) >= MAXLBL:
+            return 1
+        cwrapper(out, mem, mg(mem, M_MAINLBL))
+        return 0
     if patch_all(out, mem) != 0:
         return 1
     if mg(mem, M_MAINLBL) >= MAXLBL:
@@ -2636,6 +4006,9 @@ fn cmd_is(mem: slice<u8>, base: u64, n: u64) -> u64:
             return 3
         if mem[base] == 98 and mem[base + 1] == 117 and mem[base + 2] == 105 and mem[base + 3] == 108 and mem[base + 4] == 100:
             return 2
+    if n == 6:
+        if mem[base] == 101 and mem[base + 1] == 109 and mem[base + 2] == 105 and mem[base + 3] == 116 and mem[base + 4] == 45 and mem[base + 5] == 99:
+            return 5
     return 0
 
 # Append a fixed suffix: 1 = /src, 2 = /app, 3 = /laras.mod, 4 = /main.laras.
@@ -2929,12 +4302,19 @@ pub fn main() -> u64:
                                 else:
                                     rc = read_stdin(src, mem)
                             if rc == 0 and ck != 4:
+                                if ck == 5:
+                                    ms(mem, M_EMITC, 1)
                                 rc = compile(src, out, mem)
                             if rc == 0 and mode != 2:
                                 if mode == 1:
-                                    write_or_run(mem, slice(out, 0, mg(mem, M_OPOS)), ck)
-                                    rc = mg(mem, M_RC2)
-                                    child = mg(mem, M_CHILD2)
+                                    if ck == 5:
+                                        write_file(mem, mg(mem, M_OUTN), slice(out, 0, mg(mem, M_OPOS)), mg(mem, M_OPOS))
+                                        if mg(mem, M_ERR) != 0:
+                                            rc = 94
+                                    else:
+                                        write_or_run(mem, slice(out, 0, mg(mem, M_OPOS)), ck)
+                                        rc = mg(mem, M_RC2)
+                                        child = mg(mem, M_CHILD2)
                                 else:
                                     wl := mg(mem, M_OPOS)
                                     match linux.write_all(linux.stdout(), slice(out, 0, wl)):
