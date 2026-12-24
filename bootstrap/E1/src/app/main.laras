@@ -99,6 +99,8 @@ const P_SRCPB: u64 = 88256
 const P_OUTPB: u64 = 88512
 # Driver state words (not used by the compiler proper).
 const M_OUTN: u64 = 46
+const M_RC2: u64 = 40
+const M_CHILD2: u64 = 41
 
 # regions of the word array
 const A_FIXB: u64 = 64
@@ -2672,7 +2674,149 @@ fn put_suffix(mem: slice<mut u8>, base: u64, n: u64, kind: u64) -> u64:
     mem[base + n + 10] = 115
     return n + 11
 
-fn write_file(mem: slice<mut u8>, n: u64, data: slice<u8>) -> u64:
+# The identical-write compare is inlined in write_or_run and write_file
+# below (see the note there); there is deliberately no shared helper.
+
+# Write+run for build mode, factored out of main to bound indentation
+# depth (the lexer indent stack shares the state arena, so nesting one
+# level deeper in main would overwrite live state words). The
+# identical-write compare is inlined in this frame on purpose: passing
+# the data slice through a second helper call loses length bytes on
+# the native backend, so the length comes from M_OPOS and the bytes
+# are compared here. An identical existing output is not rewritten
+# (0 bytes written) but is still executed for the run command; a
+# different existing file keeps the create-exclusive failure (the
+# machine operations have no unlink/truncate). Results land in
+# M_RC2 (0 ok, 94/95/99 errors) and M_CHILD2.
+fn write_or_run(mem: slice<mut u8>, data: slice<u8>, ck: u64) -> u64:
+    ms(mem, M_RC2, 0)
+    ms(mem, M_CHILD2, 0)
+    mut same: u64 := 0
+    dlen := mg(mem, M_OPOS)
+    match linux.alloc(dlen + 1):
+        ok(h):
+            buf := linux.bytes(h)
+            mut got: u64 := 0
+            mut bad: u64 := 0
+            match linux.open_path(slice(mem, P_OUTPB, mg(mem, M_OUTN))):
+                ok(f):
+                    mut more: u64 := 1
+                    while more == 1:
+                        if got >= dlen + 1:
+                            more = 0
+                        else:
+                            match linux.read(f, slice(buf, got, dlen + 1 - got)):
+                                ok(k):
+                                    if k == 0:
+                                        more = 0
+                                    got = got + k
+                                err(e):
+                                    more = 0
+                                    bad = 1
+                    match linux.close(f):
+                        ok(z):
+                            bad = bad
+                        err(e):
+                            bad = 1
+                err(e):
+                    bad = 1
+            if bad == 0 and got == dlen:
+                mut i: u64 := 0
+                same = 1
+                while i < dlen:
+                    if buf[i] != data[i]:
+                        same = 0
+                    i = i + 1
+            match linux.free(h):
+                ok(z):
+                    same = same
+                err(e):
+                    same = 0
+        err(e):
+            same = 0
+    if same == 1:
+        if ck != 2:
+            match linux.run(mem, P_OUTPB, mg(mem, M_OUTN)):
+                ok(code):
+                    ms(mem, M_CHILD2, code)
+                err(e):
+                    ms(mem, M_ERR, 42)
+                    ms(mem, M_RC2, 99)
+    else:
+        match linux.create_exec(slice(mem, P_OUTPB, mg(mem, M_OUTN))):
+            ok(f):
+                mut wrc: u64 := 0
+                match linux.write_all(f, data):
+                    ok(w):
+                        wrc = 0
+                    err(e):
+                        wrc = 1
+                match linux.close(f):
+                    ok(z):
+                        if wrc == 0:
+                            if ck != 2:
+                                match linux.run(mem, P_OUTPB, mg(mem, M_OUTN)):
+                                    ok(code):
+                                        ms(mem, M_CHILD2, code)
+                                    err(e):
+                                        ms(mem, M_ERR, 42)
+                                        ms(mem, M_RC2, 99)
+                        else:
+                            ms(mem, M_ERR, 42)
+                            ms(mem, M_RC2, 95)
+                    err(e):
+                        ms(mem, M_ERR, 42)
+                        ms(mem, M_RC2, 94)
+            err(e):
+                ms(mem, M_ERR, 42)
+                ms(mem, M_RC2, 94)
+    return 0
+
+fn write_file(mem: slice<mut u8>, n: u64, data: slice<u8>, dlen: u64) -> u64:
+    mut same: u64 := 0
+    match linux.alloc(dlen + 1):
+        ok(h):
+            buf := linux.bytes(h)
+            mut got: u64 := 0
+            mut bad: u64 := 0
+            match linux.open_path(slice(mem, P_OUTPB, n)):
+                ok(f):
+                    mut more: u64 := 1
+                    while more == 1:
+                        if got >= dlen + 1:
+                            more = 0
+                        else:
+                            match linux.read(f, slice(buf, got, dlen + 1 - got)):
+                                ok(k):
+                                    if k == 0:
+                                        more = 0
+                                    got = got + k
+                                err(e):
+                                    more = 0
+                                    bad = 1
+                    match linux.close(f):
+                        ok(z):
+                            bad = bad
+                        err(e):
+                            bad = 1
+                err(e):
+                    bad = 1
+            if bad == 0 and got == dlen:
+                mut i: u64 := 0
+                same = 1
+                while i < dlen:
+                    if buf[i] != data[i]:
+                        same = 0
+                    i = i + 1
+            match linux.free(h):
+                ok(z):
+                    same = same
+                err(e):
+                    same = 0
+        err(e):
+            same = 0
+    if same == 1:
+        return 0
     match linux.create_file(slice(mem, P_OUTPB, n)):
         ok(f):
             mut wrc: u64 := 0
@@ -2698,12 +2842,12 @@ fn write_new_files(mem: slice<mut u8>, dn: u64) -> u64:
         i = i + 1
     mut mf: [u8; 147] := [112, 114, 111, 102, 105, 108, 101, 61, 48, 46, 53, 10, 116, 97, 114, 103, 101, 116, 61, 98, 97, 115, 101, 108, 105, 110, 101, 54, 52, 10, 111, 115, 61, 108, 105, 110, 117, 120, 10, 97, 98, 105, 61, 115, 121, 115, 118, 54, 52, 10, 102, 101, 97, 116, 117, 114, 101, 115, 61, 10, 111, 112, 116, 61, 110, 111, 110, 101, 10, 114, 111, 111, 116, 61, 115, 114, 99, 10, 107, 105, 110, 100, 61, 101, 120, 101, 10, 101, 110, 116, 114, 121, 61, 97, 112, 112, 46, 109, 97, 105, 110, 10, 112, 111, 108, 105, 99, 121, 61, 101, 120, 112, 101, 114, 105, 109, 101, 110, 116, 97, 108, 10, 100, 101, 112, 61, 10, 110, 97, 116, 105, 118, 101, 61, 10, 99, 97, 112, 115, 61, 115, 116, 100, 111, 117, 116, 10]
     n := put_suffix(mem, P_OUTPB, dn, 3)
-    write_file(mem, n, slice(mf, 0, 147))
+    write_file(mem, n, slice(mf, 0, 147), 147)
     n2 := put_suffix(mem, P_OUTPB, dn, 1)
     n3 := put_suffix(mem, P_OUTPB, n2, 2)
     n4 := put_suffix(mem, P_OUTPB, n3, 4)
     mut sf: [u8; 252] := [105, 109, 112, 111, 114, 116, 32, 108, 105, 110, 117, 120, 10, 112, 117, 98, 32, 102, 110, 32, 109, 97, 105, 110, 40, 41, 32, 45, 62, 32, 117, 54, 52, 58, 10, 32, 32, 32, 32, 109, 117, 116, 32, 98, 58, 32, 91, 117, 56, 59, 32, 49, 52, 93, 32, 58, 61, 32, 91, 55, 50, 44, 32, 49, 48, 49, 44, 32, 49, 48, 56, 44, 32, 49, 48, 56, 44, 32, 49, 49, 49, 44, 32, 52, 52, 44, 32, 51, 50, 44, 32, 55, 54, 44, 32, 54, 53, 44, 32, 56, 50, 44, 32, 54, 53, 44, 32, 56, 51, 44, 32, 51, 51, 44, 32, 49, 48, 93, 10, 32, 32, 32, 32, 109, 97, 116, 99, 104, 32, 108, 105, 110, 117, 120, 46, 119, 114, 105, 116, 101, 95, 97, 108, 108, 40, 108, 105, 110, 117, 120, 46, 115, 116, 100, 111, 117, 116, 40, 41, 44, 32, 115, 108, 105, 99, 101, 40, 98, 44, 32, 48, 44, 32, 49, 52, 41, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 111, 107, 40, 110, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 48, 10, 32, 32, 32, 32, 32, 32, 32, 32, 101, 114, 114, 40, 101, 41, 58, 10, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 49, 10]
-    write_file(mem, n4, slice(sf, 0, 252))
+    write_file(mem, n4, slice(sf, 0, 252), 252)
     return 0
 
 fn new_project(mem: slice<mut u8>) -> u64:
@@ -2788,34 +2932,9 @@ pub fn main() -> u64:
                                 rc = compile(src, out, mem)
                             if rc == 0 and mode != 2:
                                 if mode == 1:
-                                    match linux.create_exec(slice(mem, P_OUTPB, mg(mem, M_OUTN))):
-                                        ok(f):
-                                            mut wrc: u64 := 0
-                                            match linux.write_all(f, slice(out, 0, mg(mem, M_OPOS))):
-                                                ok(w):
-                                                    wrc = 0
-                                                err(e):
-                                                    wrc = 1
-                                            match linux.close(f):
-                                                ok(z):
-                                                    if wrc == 0:
-                                                        on2 := mg(mem, M_OUTN)
-                                                        if ck != 2:
-                                                            match linux.run(mem, P_OUTPB, on2):
-                                                                ok(code):
-                                                                    child = code
-                                                                err(e):
-                                                                    ms(mem, M_ERR, 42)
-                                                                    rc = 99
-                                                    else:
-                                                        ms(mem, M_ERR, 42)
-                                                        rc = 95
-                                                err(e):
-                                                    ms(mem, M_ERR, 42)
-                                                    rc = 94
-                                        err(e):
-                                            ms(mem, M_ERR, 42)
-                                            rc = 94
+                                    write_or_run(mem, slice(out, 0, mg(mem, M_OPOS)), ck)
+                                    rc = mg(mem, M_RC2)
+                                    child = mg(mem, M_CHILD2)
                                 else:
                                     wl := mg(mem, M_OPOS)
                                     match linux.write_all(linux.stdout(), slice(out, 0, wl)):
