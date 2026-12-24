@@ -1,0 +1,103 @@
+# Laras C bootstrap seed launcher for Windows (PowerShell).
+#
+# Prepares the seed only: compiles snapshot.c with clang into a scratch
+# workdir outside the repository, then reports status. Generator and
+# metadata logic belong to Laras itself (see bootstrap.sh on POSIX and the
+# v0.14 emit-c work); this launcher never edits snapshot.c and never writes
+# build output into the repo tree.
+#
+# Identical-write guard (PORT.md section 3): the seed is compiled to a
+# temporary sibling and replaces seed.exe only when its bytes differ.
+# An unchanged rerun writes no seed bytes and keeps the existing file.
+# On compile failure the temporary file is discarded and any previous seed
+# is left untouched and NOT launched.
+#
+# Usage:
+#   powershell -File bootstrap/C/bootstrap.ps1 [-WorkDir <dir>] [-CC <clang>]
+#
+# Exit code 0 means: seed prepared (SEED: PASS). The full bootstrap chain
+# additionally requires the seed to run on this host, which needs the
+# v0.15 host/target separation (the current snapshot embeds the Linux
+# syscall path); until then the script prints CHAIN: BLOCKED.
+param(
+    [string]$WorkDir,
+    [string]$CC
+)
+
+$ErrorActionPreference = 'Stop'
+
+$here = Split-Path -Parent $PSCommandPath
+$root = (Resolve-Path (Join-Path $here '..\..')).Path
+$snapshot = Join-Path $here 'snapshot.c'
+$sysroot = Join-Path $root 'compiler\sysroot\linux'
+$sourceFile = Join-Path $root 'bootstrap\E1\src\app\main.laras'
+
+foreach ($required in @($snapshot, $sourceFile)) {
+    if (-not (Test-Path $required)) {
+        Write-Host "missing $required"
+        exit 1
+    }
+}
+if (-not (Test-Path $sysroot)) {
+    Write-Host "missing $sysroot"
+    exit 1
+}
+
+if (-not $WorkDir) {
+    $WorkDir = Join-Path $env:TEMP "laras-bootstrap-$PID"
+}
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+$WorkDir = (Resolve-Path $WorkDir).Path
+
+# Find clang: explicit -CC, then PATH, then the winget LLVM-MinGW UCRT tree.
+$clang = $null
+if ($CC) {
+    $clang = $CC
+} elseif (Get-Command clang -ErrorAction SilentlyContinue) {
+    $clang = (Get-Command clang).Source
+} else {
+    $candidates = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT_*\*\bin\clang.exe" -ErrorAction SilentlyContinue
+    if ($candidates) {
+        $clang = $candidates[0].FullName
+    }
+}
+if (-not $clang) {
+    Write-Host "clang not found: install LLVM-MinGW UCRT x64 (winget install MartinStorsjo.LLVM-MinGW.UCRT) or pass -CC <path-to-clang>"
+    exit 127
+}
+
+Write-Host "work=$WorkDir"
+Write-Host "cc=$clang"
+
+$seed = Join-Path $WorkDir 'seed.exe'
+$tmpSeed = Join-Path $WorkDir 'seed.tmp.exe'
+if (Test-Path $tmpSeed) { Remove-Item $tmpSeed -Force }
+
+# 1. C seed from the canonical snapshot (compiled beside the destination).
+# --no-insert-timestamp keeps the PE header deterministic, so identical
+# inputs produce identical bytes and the write guard below can trigger.
+& $clang -std=gnu11 -O2 '-Wl,--no-insert-timestamp' -o $tmpSeed $snapshot
+if ($LASTEXITCODE -ne 0) {
+    if (Test-Path $tmpSeed) { Remove-Item $tmpSeed -Force }
+    Write-Host "seed compile failed (exit $LASTEXITCODE); previous seed, if any, is kept and not launched"
+    exit 1
+}
+
+# Identical-write guard: compare before replacing; stage-then-rename only
+# when the bytes actually changed.
+$written = 0
+$tmpHash = (Get-FileHash $tmpSeed -Algorithm SHA256).Hash
+if ((Test-Path $seed) -and ((Get-FileHash $seed -Algorithm SHA256).Hash -eq $tmpHash)) {
+    Remove-Item $tmpSeed -Force
+    Write-Host "SEED_UNCHANGED seed is byte-identical; 0 bytes written"
+} else {
+    Move-Item -Force $tmpSeed $seed
+    $written = (Get-Item $seed).Length
+    Write-Host "SEED_WRITTEN seed replaced"
+}
+$seedHash = (Get-FileHash $seed -Algorithm SHA256).Hash.ToLower()
+Write-Host "seed_sha256=$seedHash"
+
+Write-Host "SEED: PASS bytes_written=$written"
+Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
+exit 0
