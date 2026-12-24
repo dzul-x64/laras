@@ -1287,6 +1287,19 @@ fn cp_packed(out: slice<mut u8>, mem: slice<mut u8>, packed: u64, len: u64) -> u
         i = i + 1
     return 0
 
+fn chex2(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
+    hi := v / 16
+    lo := v % 16
+    if hi < 10:
+        cputc(out, mem, 48 + hi)
+    else:
+        cputc(out, mem, 87 + hi)
+    if lo < 10:
+        cputc(out, mem, 48 + lo)
+    else:
+        cputc(out, mem, 87 + lo)
+    return 0
+
 fn cnum(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
     mut buf: [u8; 20] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut n := 0
@@ -3263,6 +3276,87 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 # Functions and program
 # ---------------------------------------------------------------------------
 
+fn rotr32(x: u64, n: u64) -> u64:
+    return ((x >> n) | (x << (32 - n))) & 4294967295
+
+fn shr32(x: u64, n: u64) -> u64:
+    return (x >> n) & 4294967295
+
+fn sha_byte(data: slice<u8>, dlen: u64, total: u64, bitlen: u64, pos: u64) -> u64:
+    if pos < dlen:
+        return data[pos] as u64
+    if pos == dlen:
+        return 128
+    if pos >= total - 8:
+        shift := (total - 1 - pos) * 8
+        return (bitlen >> shift) % 256
+    return 0
+
+fn sha256_raw(mem: slice<mut u8>, data: slice<u8>, dlen: u64) -> u64:
+    ms(mem, 1000, 1779033703)
+    ms(mem, 1001, 3144134277)
+    ms(mem, 1002, 1013904242)
+    ms(mem, 1003, 2773480762)
+    ms(mem, 1004, 1359893119)
+    ms(mem, 1005, 2600822924)
+    ms(mem, 1006, 528734635)
+    ms(mem, 1007, 1541459225)
+    mut karr: [u8; 256] := [66, 138, 47, 152, 113, 55, 68, 145, 181, 192, 251, 207, 233, 181, 219, 165, 57, 86, 194, 91, 89, 241, 17, 241, 146, 63, 130, 164, 171, 28, 94, 213, 216, 7, 170, 152, 18, 131, 91, 1, 36, 49, 133, 190, 85, 12, 125, 195, 114, 190, 93, 116, 128, 222, 177, 254, 155, 220, 6, 167, 193, 155, 241, 116, 228, 155, 105, 193, 239, 190, 71, 134, 15, 193, 157, 198, 36, 12, 161, 204, 45, 233, 44, 111, 74, 116, 132, 170, 92, 176, 169, 220, 118, 249, 136, 218, 152, 62, 81, 82, 168, 49, 198, 109, 176, 3, 39, 200, 191, 89, 127, 199, 198, 224, 11, 243, 213, 167, 145, 71, 6, 202, 99, 81, 20, 41, 41, 103, 39, 183, 10, 133, 46, 27, 33, 56, 77, 44, 109, 252, 83, 56, 13, 19, 101, 10, 115, 84, 118, 106, 10, 187, 129, 194, 201, 46, 146, 114, 44, 133, 162, 191, 232, 161, 168, 26, 102, 75, 194, 75, 139, 112, 199, 108, 81, 163, 209, 146, 232, 25, 214, 153, 6, 36, 244, 14, 53, 133, 16, 106, 160, 112, 25, 164, 193, 22, 30, 55, 108, 8, 39, 72, 119, 76, 52, 176, 188, 181, 57, 28, 12, 179, 78, 216, 170, 74, 91, 156, 202, 79, 104, 46, 111, 243, 116, 143, 130, 238, 120, 165, 99, 111, 132, 200, 120, 20, 140, 199, 2, 8, 144, 190, 255, 250, 164, 80, 108, 235, 190, 249, 163, 247, 198, 113, 120, 242]
+    bitlen := dlen * 8
+    total := ((dlen + 72) / 64) * 64
+    mut blk: u64 := 0
+    while blk < total:
+        mut i: u64 := 0
+        while i < 16:
+            pos := blk + i * 4
+            b0 := sha_byte(data, dlen, total, bitlen, pos)
+            b1 := sha_byte(data, dlen, total, bitlen, pos + 1)
+            b2 := sha_byte(data, dlen, total, bitlen, pos + 2)
+            b3 := sha_byte(data, dlen, total, bitlen, pos + 3)
+            ms(mem, 1008 + i, (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 4294967295))
+            i = i + 1
+        while i < 64:
+            s0 := rotr32(mg(mem, 1008 + i - 15), 7) ^ rotr32(mg(mem, 1008 + i - 15), 18) ^ shr32(mg(mem, 1008 + i - 15), 3)
+            s1 := rotr32(mg(mem, 1008 + i - 2), 17) ^ rotr32(mg(mem, 1008 + i - 2), 19) ^ shr32(mg(mem, 1008 + i - 2), 10)
+            ms(mem, 1008 + i, (mg(mem, 1008 + i - 16) + s0 + mg(mem, 1008 + i - 7) + s1) & 4294967295)
+            i = i + 1
+        mut a: u64 := mg(mem, 1000)
+        mut b: u64 := mg(mem, 1001)
+        mut c: u64 := mg(mem, 1002)
+        mut d: u64 := mg(mem, 1003)
+        mut e: u64 := mg(mem, 1004)
+        mut f: u64 := mg(mem, 1005)
+        mut g: u64 := mg(mem, 1006)
+        mut hh: u64 := mg(mem, 1007)
+        mut t: u64 := 0
+        while t < 64:
+            s1 := rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            ch := (e & f) ^ ((4294967295 ^ e) & g)
+            kval := (((karr[t * 4] as u64) << 24) | ((karr[t * 4 + 1] as u64) << 16) | ((karr[t * 4 + 2] as u64) << 8) | (karr[t * 4 + 3] as u64))
+            t1 := (hh + s1 + ch + kval + mg(mem, 1008 + t)) & 4294967295
+            s0 := rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            maj := (a & b) ^ (a & c) ^ (b & c)
+            t2 := (s0 + maj) & 4294967295
+            hh = g
+            g = f
+            f = e
+            e = (d + t1) & 4294967295
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & 4294967295
+            t = t + 1
+        ms(mem, 1000, (mg(mem, 1000) + a) & 4294967295)
+        ms(mem, 1001, (mg(mem, 1001) + b) & 4294967295)
+        ms(mem, 1002, (mg(mem, 1002) + c) & 4294967295)
+        ms(mem, 1003, (mg(mem, 1003) + d) & 4294967295)
+        ms(mem, 1004, (mg(mem, 1004) + e) & 4294967295)
+        ms(mem, 1005, (mg(mem, 1005) + f) & 4294967295)
+        ms(mem, 1006, (mg(mem, 1006) + g) & 4294967295)
+        ms(mem, 1007, (mg(mem, 1007) + hh) & 4294967295)
+        blk = blk + 64
+    return 0
+
 fn cprotos(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     mut fid := 0
     while fid < mg(mem, M_FNN):
@@ -3390,6 +3484,144 @@ fn cprelude(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     cprelude_5(out, mem)
     return 0
 
+fn write_meta(mem: slice<mut u8>, src: slice<mut u8>, out: slice<mut u8>) -> u64:
+    liblen := mg(mem, M_LIBLEN)
+    applen := mg(mem, M_SRCLEN)
+    outlen := mg(mem, M_OPOS)
+    on := mg(mem, M_OUTN)
+    mut revlen: u64 := copy_arg(mem, 5, P_PATHB)
+    if revlen == 0:
+        mut unk: [u8; 7] := [117, 110, 107, 110, 111, 119, 110]
+        mut ui: u64 := 0
+        while ui < 7:
+            mem[P_PATHB + ui] = unk[ui]
+            ui = ui + 1
+        revlen = 7
+    sha256_raw(mem, slice(src, mg(mem, M_LBASE), liblen), liblen)
+    mut sv: u64 := 0
+    while sv < 8:
+        ms(mem, 1300 + sv, mg(mem, 1000 + sv))
+        sv = sv + 1
+    mut rc: u64 := 0
+    match linux.alloc(64 + revlen):
+        ok(h):
+            buf := linux.bytes(h)
+            mut i: u64 := 0
+            while i < 32:
+                buf[i] = ((mg(mem, 1000 + i / 4) >> (24 - 8 * (i % 4))) % 256) as u8
+                i = i + 1
+            sha256_raw(mem, slice(src, 0, applen), applen)
+            sv = 0
+            while sv < 8:
+                ms(mem, 1400 + sv, mg(mem, 1000 + sv))
+                sv = sv + 1
+            i = 0
+            while i < 32:
+                buf[32 + i] = ((mg(mem, 1000 + i / 4) >> (24 - 8 * (i % 4))) % 256) as u8
+                i = i + 1
+            mut j: u64 := 0
+            while j < revlen:
+                buf[64 + j] = mem[P_PATHB + j]
+                j = j + 1
+            sha256_raw(mem, slice(buf, 0, 64 + revlen), 64 + revlen)
+            i = 0
+            while i < 8:
+                ms(mem, 1100 + i, mg(mem, 1000 + i))
+                i = i + 1
+            sha256_raw(mem, slice(out, 0, outlen), outlen)
+            i = 0
+            while i < 8:
+                ms(mem, 1200 + i, mg(mem, 1000 + i))
+                i = i + 1
+            match linux.free(h):
+                ok(z):
+                    rc = rc
+                err(e):
+                    rc = 1
+        err(e):
+            rc = 1
+    if rc != 0:
+        return 1
+    ms(mem, M_OPOS, 0)
+    cp_packed(out, mem, 8386104319403238011, 8)
+    cp_packed(out, mem, 8314052149854222882, 8)
+    cp_packed(out, mem, 8027793262296068909, 8)
+    cp_packed(out, mem, 3544158584309624180, 8)
+    cp_packed(out, mem, 8243116074772605986, 8)
+    cp_packed(out, mem, 7791854224927585377, 8)
+    cp_packed(out, mem, 7596839392327594593, 8)
+    cp_packed(out, mem, 3180158597499923828, 8)
+    cp_packed(out, mem, 6874009749498589986, 8)
+    cp_packed(out, mem, 7957695010998478194, 8)
+    cp_packed(out, mem, 2243106, 3)
+    mut rj: u64 := 0
+    while rj < revlen:
+        rc2 := mem[P_PATHB + rj] as u64
+        if rc2 != 34:
+            if rc2 != 92:
+                cputc(out, mem, rc2)
+        rj = rj + 1
+    cp_packed(out, mem, 7306934683317709858, 8)
+    cp_packed(out, mem, 8391173023762883188, 8)
+    cp_packed(out, mem, 7598814351351309101, 8)
+    cp_packed(out, mem, 7956009159074344559, 8)
+    cp_packed(out, mem, 8026661835131156597, 8)
+    cp_packed(out, mem, 3903836068162401143, 8)
+    cp_packed(out, mem, 8462385097653101108, 8)
+    cp_packed(out, mem, 8080156313203667828, 8)
+    cp_packed(out, mem, 7596484304547902561, 8)
+    cp_packed(out, mem, 7021781886288033134, 8)
+    cp_packed(out, mem, 3630297618341175923, 8)
+    cp_packed(out, mem, 147004208693, 5)
+    mut di: u64 := 0
+    while di < 32:
+        chex2(out, mem, (mg(mem, 1300 + di / 4) >> (24 - 8 * (di % 4))) % 256)
+        di = di + 1
+    cp_packed(out, mem, 8386107274538286370, 8)
+    cp_packed(out, mem, 7955997338080256616, 8)
+    cp_packed(out, mem, 3180231149245000750, 8)
+    cp_packed(out, mem, 2465216336530797346, 8)
+    cp_packed(out, mem, 8762, 2)
+    di = 0
+    while di < 32:
+        chex2(out, mem, (mg(mem, 1400 + di / 4) >> (24 - 8 * (di % 4))) % 256)
+        di = di + 1
+    cp_packed(out, mem, 8101528375180229922, 8)
+    cp_packed(out, mem, 8315165989362693237, 8)
+    cp_packed(out, mem, 574235252, 4)
+    di = 0
+    while di < 32:
+        chex2(out, mem, (mg(mem, 1100 + di / 4) >> (24 - 8 * (di % 4))) % 256)
+        di = di + 1
+    cp_packed(out, mem, 8462391747553668130, 8)
+    cp_packed(out, mem, 8386107274539180660, 8)
+    cp_packed(out, mem, 574235240, 4)
+    cp_packed(out, mem, 8390039475830484595, 8)
+    cp_packed(out, mem, 25390, 2)
+    cp_packed(out, mem, 3833233334081825826, 8)
+    cp_packed(out, mem, 574235190, 4)
+    di = 0
+    while di < 32:
+        chex2(out, mem, (mg(mem, 1200 + di / 4) >> (24 - 8 * (di % 4))) % 256)
+        di = di + 1
+    cp_packed(out, mem, 8315180351695760418, 8)
+    cp_packed(out, mem, 14882, 2)
+    cnum(out, mem, outlen)
+    cp_packed(out, mem, 687485, 3)
+    mem[P_OUTPB + on] = 46
+    mem[P_OUTPB + on + 1] = 109
+    mem[P_OUTPB + on + 2] = 101
+    mem[P_OUTPB + on + 3] = 116
+    mem[P_OUTPB + on + 4] = 97
+    mem[P_OUTPB + on + 5] = 46
+    mem[P_OUTPB + on + 6] = 106
+    mem[P_OUTPB + on + 7] = 115
+    mem[P_OUTPB + on + 8] = 111
+    mem[P_OUTPB + on + 9] = 110
+    write_file(mem, on + 10, slice(out, 0, mg(mem, M_OPOS)), mg(mem, M_OPOS))
+    if mg(mem, M_ERR) != 0:
+        return 1
+    return 0
 fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if mg(mem, M_TOK) != T_ID:
         ms(mem, M_ERR, 20)
@@ -4311,6 +4543,9 @@ pub fn main() -> u64:
                                         write_file(mem, mg(mem, M_OUTN), slice(out, 0, mg(mem, M_OPOS)), mg(mem, M_OPOS))
                                         if mg(mem, M_ERR) != 0:
                                             rc = 94
+                                        if mg(mem, M_ERR) == 0:
+                                            if write_meta(mem, src, out) != 0:
+                                                rc = 94
                                     else:
                                         write_or_run(mem, slice(out, 0, mg(mem, M_OPOS)), ck)
                                         rc = mg(mem, M_RC2)
