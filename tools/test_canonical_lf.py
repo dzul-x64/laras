@@ -26,7 +26,9 @@ def resolve_git():
     candidates = []
     override = os.environ.get("LARAS_GIT")
     if override:
-        candidates.append(override)
+        # An explicit override that does not validate is a hard error,
+        # not a silent fall-through to some other git.
+        return override if pathlib.Path(override).is_file() else None
     on_path = shutil.which("git")
     if on_path:
         candidates.append(on_path)

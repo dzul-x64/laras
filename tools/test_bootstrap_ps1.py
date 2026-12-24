@@ -29,7 +29,9 @@ def resolve_powershell():
     candidates = []
     override = os.environ.get("LARAS_POWERSHELL")
     if override:
-        candidates.append(override)
+        # An explicit override that does not validate is a hard error,
+        # not a silent fall-through to some other PowerShell.
+        return override if pathlib.Path(override).is_file() else None
     for name in ("powershell", "pwsh"):
         on_path = shutil.which(name)
         if on_path:

@@ -666,6 +666,9 @@ fn e_push(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) + 1)
     if mg(mem, M_EMITC) == 1:
         cidx := mg(mem, M_CSP)
+        if cidx >= 68:
+            ms(mem, M_ERR, 41)
+            return 0
         ms(mem, CSTKB + cidx, mg(mem, M_CVAL) * 16 + mg(mem, M_ETYPE))
         ms(mem, M_CSP, cidx + 1)
         return 0
@@ -674,6 +677,9 @@ fn e_push(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 fn e_pop_rcx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_SPILL, mg(mem, M_SPILL) - 1)
     if mg(mem, M_EMITC) == 1:
+        if mg(mem, M_CSP) == 0:
+            ms(mem, M_ERR, 41)
+            return 0
         cidx := mg(mem, M_CSP) - 1
         ms(mem, M_CSP, cidx)
         ms(mem, M_CLEFT, mg(mem, CSTKB + cidx) / 16)
@@ -1038,6 +1044,7 @@ fn e_normalize_bool(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         cputc(out, mem, 40)
         ctempname(out, mem, 0, cur)
         cp_packed(out, mem, 206699307296, 5)
+        cputc(out, mem, 41)
         cputc(out, mem, 59)
         cputc(out, mem, 10)
         return 0
@@ -1365,11 +1372,17 @@ fn cdecltemp(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
 
 fn cpush(mem: slice<mut u8>, packed: u64) -> u64:
     idx := mg(mem, M_CSP)
+    if idx >= 68:
+        ms(mem, M_ERR, 41)
+        return 0
     ms(mem, CSTKB + idx, packed)
     ms(mem, M_CSP, idx + 1)
     return 0
 
 fn cpop(mem: slice<mut u8>) -> u64:
+    if mg(mem, M_CSP) == 0:
+        ms(mem, M_ERR, 41)
+        return 0
     idx := mg(mem, M_CSP) - 1
     ms(mem, M_CSP, idx)
     return mg(mem, CSTKB + idx)
@@ -3497,6 +3510,17 @@ fn write_meta(mem: slice<mut u8>, src: slice<mut u8>, out: slice<mut u8>) -> u64
             mem[P_PATHB + ui] = unk[ui]
             ui = ui + 1
         revlen = 7
+    mut cq: u64 := 0
+    mut cq2: u64 := 0
+    while cq < revlen:
+        rc3 := mem[P_PATHB + cq] as u64
+        if rc3 != 34:
+            if rc3 != 92:
+                if rc3 >= 32:
+                    mem[P_PATHB + cq2] = rc3 as u8
+                    cq2 = cq2 + 1
+        cq = cq + 1
+    revlen = cq2
     sha256_raw(mem, slice(src, mg(mem, M_LBASE), liblen), liblen)
     mut sv: u64 := 0
     while sv < 8:

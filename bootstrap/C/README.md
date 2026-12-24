@@ -9,6 +9,15 @@ assumptions.
 
 ## Offline bootstrap
 
+> **Transition caveat (v0.14):** the shipped `snapshot.c` is still the
+> v0.13 Rust-generated pair whose seed has `SRC_CAP=131072` baked in,
+> and the current `main.laras` exceeds that. Until a Laras-generated
+> snapshot is published (Linux run, see Regeneration below), step 2
+> needs the bridge compiler first: build the bridge revision's
+> `main.laras` with the shipped seed, then use the bridge binary as
+> the builder. `bootstrap.sh` detects the oversize source and names
+> this instead of failing inside the seed.
+
 ```sh
 bootstrap/C/bootstrap.sh [workdir]
 ```
@@ -47,7 +56,10 @@ The E1 compiler generates its own C snapshot and canonical metadata:
 laras <sysroot> emit-c bootstrap/E1/src/app/main.laras <out.c> [revision]
 ```
 
-writes `<out.c>` and `<out.c>.meta.json` (identical-write guarded).
+writes `<out.c>` and `<out.c>.meta.json` (identical-write guarded;
+the pair is not yet published atomically — a changed existing meta
+fails create-exclusive rather than replacing, recorded as the F02
+pair-staging follow-up).
 The full self-regeneration chain — old seed builds the bridge
 revision, the bridge builds G0 from the frozen sources, G0 writes
 C1/M1, a fresh C compiler builds the seed from C1 alone, the seed

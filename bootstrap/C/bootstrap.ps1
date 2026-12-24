@@ -59,6 +59,10 @@ $WorkDir = (Resolve-Path $WorkDir).Path
 # Find clang: explicit -CC, then PATH, then the winget LLVM-MinGW UCRT tree.
 $clang = $null
 if ($CC) {
+    if (-not (Test-Path $CC)) {
+        Write-Host "invalid -CC '$CC': file not found (pass a validated clang path or omit -CC)"
+        exit 127
+    }
     $clang = $CC
 } elseif (Get-Command clang -ErrorAction SilentlyContinue) {
     $clang = (Get-Command clang).Source
