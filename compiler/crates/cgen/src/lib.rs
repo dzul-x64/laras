@@ -9,7 +9,8 @@
 //!
 //! Target assumptions are recorded in the generated header and in the
 //! snapshot README: Linux x86-64, System V AMD64, little-endian, GCC/Clang
-//! with `__int128`, `uint64_t` exactly 64 bits, and inline `syscall` asm.
+//! with `__int128`, `uint64_t`/`uintptr_t` exactly 64 bits, and inline
+//! `syscall` asm.
 
 #![no_std]
 
@@ -131,7 +132,7 @@ impl Emitter<'_> {
         }
         self.line("/* target: Linux x86-64, System V AMD64, little-endian. */");
         self.line(
-            "/* assumptions: GCC/Clang, uint64_t is 64 bits, __int128 supported, inline syscall asm. */",
+            "/* assumptions: GCC/Clang, uint64_t and uintptr_t are 64 bits, __int128 supported, inline syscall asm (Linux x86-64). */",
         );
         self.line("");
     }
@@ -343,13 +344,13 @@ impl Emitter<'_> {
             }
             MirInstr::AddrOfLocal { dst, obj_id, .. } => {
                 self.line(&format!(
-                    "    v{} = (u64)(unsigned long)&o{};",
+                    "    v{} = (u64)(uintptr_t)&o{};",
                     dst, obj_id
                 ));
             }
             MirInstr::AddrOfGlobal { dst, sym, .. } => {
                 self.line(&format!(
-                    "    v{} = (u64)(unsigned long)&{};",
+                    "    v{} = (u64)(uintptr_t)&{};",
                     dst, sym
                 ));
             }
@@ -415,7 +416,7 @@ impl Emitter<'_> {
     fn entry_wrapper(&mut self, entry: &str) {
         self.line("int main(int argc, char **argv) {");
         self.line("    __laras_rt_argc = (u64)argc;");
-        self.line("    __laras_rt_argv = (u64)(unsigned long)argv;");
+        self.line("    __laras_rt_argv = (u64)(uintptr_t)argv;");
         self.line(&format!("    u64 rc = {}();", entry));
         self.line("    return (int)(rc & 0xff);");
         self.line("}");
@@ -576,6 +577,9 @@ const C_PRELUDE: &str = r#"#include <stdint.h>
 typedef uint64_t u64;
 typedef __int128 i128;
 typedef unsigned __int128 u128;
+
+_Static_assert(sizeof(u64) == 8, "laras u64 must be 64 bits");
+_Static_assert(sizeof(uintptr_t) == 8, "laras pointer casts require 64-bit uintptr_t");
 
 typedef struct { u64 cf, of, zf, sf; } l_flags;
 
@@ -747,7 +751,7 @@ static inline l_flags l_test(u64 a) {
 /* Little-endian unaligned access without strict-aliasing or alignment UB. */
 static inline u64 l_load(u64 addr, unsigned bytes, unsigned s) {
     u64 x = 0;
-    memcpy(&x, (void *)(unsigned long)addr, bytes);
+    memcpy(&x, (void *)(uintptr_t)addr, bytes);
     if (s) {
         u64 sign = (u64)1 << (bytes * 8 - 1);
         return (x ^ sign) - sign;
@@ -756,7 +760,7 @@ static inline u64 l_load(u64 addr, unsigned bytes, unsigned s) {
 }
 
 static inline void l_store(u64 addr, u64 val, unsigned bytes) {
-    memcpy((void *)(unsigned long)addr, &val, bytes);
+    memcpy((void *)(uintptr_t)addr, &val, bytes);
 }
 
 static inline u64 l_syscall(u64 n, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6) {

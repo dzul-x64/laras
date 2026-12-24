@@ -3554,7 +3554,7 @@ fn emit_c_inner(args: &[String]) -> Result<(), ProjErr> {
             None => String::from("null"),
         };
         let meta = format!(
-            "{{\n  \"schema\": \"laras-c-snapshot/1\",\n  \"generator\": \"laras emit-c v0.13\",\n  \"source_revision\": \"{}\",\n  \"entry\": {},\n  \"profile\": \"0.5\",\n  \"target\": \"{}\",\n  \"os\": \"linux\",\n  \"abi\": \"sysv64\",\n  \"input_digest\": \"{}\",\n  \"inputs\": [\n{}\n  ],\n  \"c_assumptions\": {{\n    \"standard\": \"gnu11\",\n    \"compilers\": \"GCC 14 or Clang 21 on Linux x86-64\",\n    \"int_bits\": 32,\n    \"long_bits\": 64,\n    \"pointer_bits\": 64,\n    \"endianness\": \"little\",\n    \"int128\": \"required (unsigned __int128 for overflow checks)\",\n    \"inline_asm\": \"Linux x86-64 syscall ABI\"\n  }}\n}}\n",
+            "{{\n  \"schema\": \"laras-c-snapshot/1\",\n  \"generator\": \"laras emit-c v0.13\",\n  \"source_revision\": \"{}\",\n  \"entry\": {},\n  \"profile\": \"0.5\",\n  \"target\": \"{}\",\n  \"os\": \"linux\",\n  \"abi\": \"sysv64\",\n  \"input_digest\": \"{}\",\n  \"inputs\": [\n{}\n  ],\n  \"c_assumptions\": {{\n    \"standard\": \"gnu11\",\n    \"compilers\": \"GCC 14 or Clang 21 on Linux x86-64\",\n    \"int_bits\": 32,\n    \"pointer_bits\": 64,\n    \"endianness\": \"little\",\n    \"int128\": \"required (unsigned __int128 for overflow checks)\",\n    \"inline_asm\": \"Linux x86-64 syscall ABI\"\n  }}\n}}\n",
             json_escape(&revision),
             entry_json,
             json_escape(&manifest.target),
