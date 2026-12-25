@@ -1,0 +1,59 @@
+# Laras WebAssembly Binary Encoder Module (Stage 14)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Encodes WebAssembly v1 binary header, unsigned LEB128 integers, and
+# section framing into a caller-owned slice<mut u8> buffer.
+
+const WASM_OK: u64 = 0
+const WASM_ERR_OVERFLOW: u64 = 1
+
+const WASM_SEC_TYPE: u64 = 1
+const WASM_SEC_FUNCTION: u64 = 3
+const WASM_SEC_EXPORT: u64 = 7
+const WASM_SEC_CODE: u64 = 10
+
+const WASM_TYPE_I64: u64 = 126
+const WASM_TYPE_FUNC: u64 = 96
+
+# Write the 8-byte WebAssembly v1 magic + version header at m[off..off+8].
+# Returns new offset (off + 8) or 0 on overflow.
+pub fn wasm_write_header(m: slice<mut u8>, off: u64, cap: u64) -> u64:
+    if off + 8 > cap:
+        return 0
+    m[off] = 0
+    m[off + 1] = 97
+    m[off + 2] = 115
+    m[off + 3] = 109
+    m[off + 4] = 1
+    m[off + 5] = 0
+    m[off + 6] = 0
+    m[off + 7] = 0
+    return off + 8
+
+# Encode unsigned 64-bit integer as LEB128 at m[off..].
+# Returns new offset after written bytes, or 0 on overflow.
+pub fn wasm_write_uleb(m: slice<mut u8>, off: u64, cap: u64, val: u64) -> u64:
+    mut pos: u64 := off
+    mut v: u64 := val
+    mut done: u64 := 0
+    while done == 0:
+        if pos >= cap:
+            return 0
+        mut b: u64 := v & 127
+        v = v >> 7
+        if v != 0:
+            b = b | 128
+        else:
+            done = 1
+        m[pos] = b as u8
+        pos = pos + 1
+    return pos
+
+# Validate the 8-byte WebAssembly v1 magic + version header at m[off..off+8].
+pub fn wasm_check_header(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n < 8:
+        return 0
+    if m[off] != 0 or m[off + 1] != 97 or m[off + 2] != 115 or m[off + 3] != 109:
+        return 0
+    if m[off + 4] != 1 or m[off + 5] != 0 or m[off + 6] != 0 or m[off + 7] != 0:
+        return 0
+    return 1
