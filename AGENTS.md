@@ -7,16 +7,17 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Last reviewed baseline: `8de87b8` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **29/29 PASS** on native Windows x64), 2026-12-25. Production remains **HOLD**.
-- **S0 core hardening (`e9dcead`, verified)**: `bootstrap/C/bootstrap.ps1` now reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. Verified `PAIR: PASS`, `G1_PE == G2_PE == seed == 8ab1d992...`, `G1_ELF == G2_ELF == 85ec0af4...`, `REGEN_IDENTICAL=PASS`, `HELLO_PE_RUN=PASS`, `BOOT_PS1_RC=0`. `product.py` Windows native & Linux target both `rc=0` (all 5 aliases `MATCH`, `native-exit-42 MATCH`, `stable artifact MATCH`, `unknown flag MATCH`, `pipe`/`state`/`short-and`/`short-or MATCH`). Git ref inventory recorded outside repo (`laras-independent`, `main` worktree, `stash@{0}` preserved, no tags).
-- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `8de87b8`, compiled by E1 + clang, zero Python/Rust)**: `tools/verify_e2.py` reports **`E2_VERIFY: PASS (passed=29 failed=0)`** on native Windows x64:
-  - **15 / 21 frozen programs PASS**: `p00`–`p10`, `p16`, `p18`–`p20` (UTF-8 `"Halo, 雪"`, arrays, named+default args, `struct`, `enum` + exhaustive `match`, `requires`/`ensures` contracts, `slice`).
+- Last reviewed baseline: `f93b444` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS** on native Windows x64, cross-host **10/10 PASS** on Linux x64 and Linux AArch64 via `qemu-aarch64` in WSL Debian), 2026-12-25. Production remains **HOLD**.
+- **S0 core hardening (`e9dcead`, verified)**: `bootstrap/C/bootstrap.ps1` reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. Verified `PAIR: PASS`, `G1_PE == G2_PE == seed == 8ab1d992...`, `G1_ELF == G2_ELF == 85ec0af4...`, `REGEN_IDENTICAL=PASS`, `HELLO_PE_RUN=PASS`, `BOOT_PS1_RC=0`. `product.py` Windows native & Linux target both `rc=0`. Git ref inventory recorded outside repo (`laras-independent`, `main` worktree, `stash@{0}` preserved, no tags).
+- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, compiled by E1 + clang, zero Python/Rust)**: `tools/verify_e2.py` reports **`E2_VERIFY: PASS (passed=38 failed=0)`** on native Windows x64:
+  - **22 / 22 frozen positive programs PASS**: `p00`–`p20` + `imports/main` (UTF-8 `"Halo, 雪"`, arrays, named+default args, `struct`, `enum` + exhaustive `match`, `imports/main` with `pub` check, generic `identity<T>`, `List<u64>`/`List<string>`/`List<Product>`, `Set<u64>`, `Map<u64, u64>`, `for..in`, `Option` `println`, closures `fn[cap](x) => ...` with `.filter().map().sum()`, `requires`/`ensures` contracts, `std.fs.read_text`, `slice`).
   - **Deterministic DIV_ZERO trap**: flipped `p03` and `p18` lower to `l_div`/`l_mod` and exit `136` (`TRAP flip_p03: PASS`, `TRAP flip_p18: PASS`).
-  - **12 / 14 frozen negatives PASS** (all non-zero with exact `line:col` span and no emitted artifact): `n01`–`n05`, `n07`–`n10`, `n12`–`n14`.
-  - Variations verified: `p00` (`48`), `p01` (`22`), `p02` (`28`), `p04` (`43`), `p05` (`"Halo, 雨"->1`), `p06` (`'B'->1`), `p07` (`12`), `p08` (`total(price=14)->14`), `p09` (`id=4->56`), `p10` (`Pending->0`), `p19` (`1`), `n14` (`ensures 1==1 -> 0`).
-- **WSL Debian (Linux x64 / ARM64 QEMU)**: `WAIT` (`wsl.exe` returned `Wsl/Service/E_UNEXPECTED`).
-- **Remaining open**: `imports/main` (E2.06), `p11` (E2.08 generics), `p12`/`p13`/`n06` (`List<T>`), `p14` (`Set`/`Map`), `p15`/`n11` (closures/iterators), `p17` (`std.fs`), E2 self-host G1->G2 (E2.12), and remaining Stage 00–16 solid-rectangle items per `ORDER.tsv`.
-- **Next exact action**: Implement `imports/main` (E2.06 real module import + `pub` check) and `p11` (E2.08 generic `identity<T>`), then E2 G1 collections (`p12`–`p14`, `n06`), closures (`p15`, `n11`), and `p17` (`std.fs`).
+  - **14 / 14 frozen negatives PASS** (all non-zero with exact `line:col` span and no emitted artifact): `n01`–`n14` (incl. `n06` `List<u64>` type mismatch `E2_ERR 50` and `n11` missing closure capture `E2_ERR 51`).
+- **Cross-host verification in WSL Debian (2026-12-25)**: `p00`, `p05`, `p09`, `p10`, `p11`, `p12`, `p13`, `p14`, `p15`, `p17` compiled and executed identically on:
+  - Linux x64 ELF64 (`gcc -std=c11 -O2`): **10 / 10 PASS**
+  - Linux AArch64 ELF64 (`aarch64-linux-gnu-gcc -std=c11 -O2 -static` + `/usr/local/bin/qemu-aarch64`): **10 / 10 PASS**
+- **Remaining open**: E2 self-host G1->G2 (`E2.12`), combined Stage 00–16 solid-rectangle integration items per `ORDER.tsv` (`C04`, `CLI`, `REPL`, `STD`, `IO`, `SHIP`, `JSON`, `LSP`, `ZED`, `DATA`, `PKG`, `NET`, `DB`, `TASK`, `DX`, `ARM`, `SPEC`, `FINAL`).
+- **Next exact action**: Begin `E2.12` (readable E2 self-host G1->G2 and canonical seed) and audit remaining `ORDER.tsv` Stage 00–16 deliverables.
 <!-- progress:end -->
 
 ## Delivery sequence
