@@ -104,11 +104,12 @@ static uint8_t *read_file(const char *path, size_t *len) {
     uint8_t *b = (uint8_t *)malloc(cap);
     if (!b) { fclose(f); return NULL; }
     for (;;) {
-        if (n == cap) { cap *= 2; uint8_t *nb = (uint8_t *)realloc(b, cap); if (!nb) { free(b); fclose(f); return NULL; } b = nb; }
-        size_t k = fread(b + n, 1, cap - n, f);
+        if (n + 1 >= cap) { cap *= 2; uint8_t *nb = (uint8_t *)realloc(b, cap); if (!nb) { free(b); fclose(f); return NULL; } b = nb; }
+        size_t k = fread(b + n, 1, cap - n - 1, f);
         n += k;
         if (k == 0) break;
     }
+    b[n] = 0;
     fclose(f);
     *len = n;
     return b;

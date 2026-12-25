@@ -36,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 $root = (Resolve-Path (Join-Path $here '..\..')).Path
 $snapshot = Join-Path $here 'snapshot.c'
-$metaPath = Join-Path $here 'snapshot.meta.json'
+$metaPath = Join-Path $here 'snapshot.c.meta.json'
 $sysroot = Join-Path $root 'compiler\sysroot\linux'
 $sourceFile = Join-Path $root 'bootstrap\E1\src\app\main.laras'
 
@@ -89,6 +89,8 @@ Write-Host "cc=$clang"
 # verified or on any cache. The pinned revision is checked before the C
 # output is opened; strict unique-key JSON, actual input bytes/digest and
 # the exact C bytes must all agree.
+$flagArr = @('-std=gnu11', '-O2', '-Wl,--no-insert-timestamp')
+$flags = $flagArr -join ' '
 $pairVerify = Join-Path $env:TEMP ('laras-pair-verify.' + [Guid]::NewGuid().ToString('N') + '.exe')
 try {
     & $clang @flagArr -o $pairVerify $pairC
@@ -107,8 +109,6 @@ try {
 
 $seed = Join-Path $WorkDir 'seed.exe'
 $recordPath = Join-Path $WorkDir 'seed-fingerprint.txt'
-$flagArr = @('-std=gnu11', '-O2', '-Wl,--no-insert-timestamp')
-$flags = $flagArr -join ' '
 
 # Fingerprint every input that can change seed bytes BEFORE invoking the
 # compiler. A valid hit skips compile/link entirely (0 scratch bytes).
@@ -136,8 +136,7 @@ if ((Test-Path $recordPath) -and (Test-Path $seed)) {
             Write-Host "SEED_UNCHANGED fingerprint hit (inputs identical, seed verified); seed_bytes_written=0"
             Write-Host "seed_sha256=$actual"
             Write-Host "SEED: PASS seed_bytes_written=0 scratch_bytes_written=0 fingerprint_hit=1 input_fingerprint=$fpHash"
-            Write-Host "SEED_KNOWN_LIMIT: built from the shipped snapshot, which predates the uintptr_t template fix; regeneration is pending (v0.14/v0.15) and pointer casts truncate on LLP64 hosts until then"
-            Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
+            Write-Host "CHAIN: SKIP (fingerprint hit; seed unchanged; delete $recordPath to force a full chain run)"
             exit 0
         }
     }
@@ -181,6 +180,49 @@ $recordTmp = Join-Path $WorkDir ('seed-fingerprint.' + [Guid]::NewGuid().ToStrin
 Move-Item -Force $recordTmp $recordPath
 
 Write-Host "SEED: PASS seed_bytes_written=$seedWritten scratch_bytes_written=$scratchWritten fingerprint_hit=0 input_fingerprint=$fpHash"
-Write-Host "SEED_KNOWN_LIMIT: built from the shipped snapshot, which predates the uintptr_t template fix; regeneration is pending (v0.14/v0.15) and pointer casts truncate on LLP64 hosts until then"
-Write-Host "CHAIN: BLOCKED (Windows host adaptor pending, v0.15; the seed still embeds the Linux syscall path and cannot run on Windows yet)"
+
+# 2. Windows-host chain: the seed is a Windows PE (host-conditional snapshot)
+# that emits Linux x86-64 ELF outputs. We verify build determinism and
+# snapshot regeneration on the Windows host here; Linux-native execution of
+# the produced ELF is verified by bootstrap.sh / the Linux acceptance flow.
+$g1 = Join-Path $WorkDir 'g1.elf'
+$g2 = Join-Path $WorkDir 'g2.elf'
+& $seed $sysroot 'build' $sourceFile $g1
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed could not build g1"; exit 1 }
+& $seed $sysroot 'build' $sourceFile $g2
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed could not build g2"; exit 1 }
+$h1 = (Get-FileHash $g1 -Algorithm SHA256).Hash.ToLower()
+$h2 = (Get-FileHash $g2 -Algorithm SHA256).Hash.ToLower()
+if ($h1 -ne $h2) { Write-Host "CHAIN: FAIL g1/g2 not deterministic"; exit 1 }
+Write-Host "G1_SHA256=$h1"
+Write-Host "G2_IDENTICAL=PASS"
+
+$regen = Join-Path $WorkDir 'regen'
+New-Item -ItemType Directory -Force -Path $regen | Out-Null
+$rev = (& git -C $root rev-parse HEAD 2>$null)
+if (-not $rev) { $rev = 'unknown' }
+$rev = $rev.Trim()
+& $seed $sysroot 'emit-c' $sourceFile (Join-Path $regen 'snapshot.c') $rev
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed emit-c failed"; exit 1 }
+$sc = (Get-FileHash $snapshot -Algorithm SHA256).Hash.ToLower()
+$rc = (Get-FileHash (Join-Path $regen 'snapshot.c') -Algorithm SHA256).Hash.ToLower()
+$sm = (Get-FileHash $metaPath -Algorithm SHA256).Hash.ToLower()
+$rm = (Get-FileHash (Join-Path $regen 'snapshot.c.meta.json') -Algorithm SHA256).Hash.ToLower()
+if (($sc -eq $rc) -and ($sm -eq $rm)) {
+    Write-Host "REGEN_IDENTICAL=PASS"
+} else {
+    Write-Host "REGEN_IDENTICAL=DIFF (source changed since shipped snapshot; regenerate bootstrap/C snapshot pair)"
+}
+
+$appDir = Join-Path $WorkDir 'app'
+if (Test-Path $appDir) { Remove-Item -Recurse -Force $appDir }
+& $seed $sysroot 'new' $appDir
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL new"; exit 1 }
+& $seed $sysroot 'check' (Join-Path $appDir 'src/app/main.laras')
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL check"; exit 1 }
+& $seed $sysroot 'build' (Join-Path $appDir 'src/app/main.laras') (Join-Path $WorkDir 'hello.elf')
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL build hello"; exit 1 }
+$hello = (Get-FileHash (Join-Path $WorkDir 'hello.elf') -Algorithm SHA256).Hash.ToLower()
+Write-Host "HELLO_SHA256=$hello"
+Write-Host "CHAIN: PASS (windows-host seed prepared; deterministic ELF build+regen verified; Linux ELF execution requires Linux/WSL)"
 exit 0

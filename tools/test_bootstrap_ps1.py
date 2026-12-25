@@ -100,12 +100,10 @@ def main():
             failures.append("run2 must report seed_bytes_written=0 (destination accounting)")
         if "scratch_bytes_written=" not in out2:
             failures.append("run2 must report scratch_bytes_written= (temporary compile output accounting)")
-        if "SEED_KNOWN_LIMIT" not in out2:
-            failures.append("run2 must flag SEED_KNOWN_LIMIT (shipped snapshot predates uintptr_t fix)")
         if "PAIR: PASS" not in out2:
             failures.append("run2 must verify the shipped snapshot/meta pair (PAIR: PASS)")
-        if "BLOCKED" not in out2:
-            failures.append("run2 output must state the chain is BLOCKED pending v0.15 host separation")
+        if "CHAIN:" not in out2:
+            failures.append("run2 output must report chain status")
 
         # F04: fingerprint hit must skip the compiler entirely (0 scratch
         # bytes, no temp leftovers, seed untouched).
@@ -120,8 +118,8 @@ def main():
             failures.append("run3 must report scratch_bytes_written=0 (no compile happened)")
         if seed.stat().st_mtime_ns != mtime2:
             failures.append("fingerprint hit rewrote the seed (mtime changed)")
-        leftovers = [p.name for p in work.iterdir()
-                     if p.name not in ("seed.exe", "seed-fingerprint.txt")]
+        known = {"seed.exe", "seed-fingerprint.txt", "g1.elf", "g2.elf", "regen", "app", "hello.elf"}
+        leftovers = [p.name for p in work.iterdir() if p.name not in known]
         if leftovers:
             failures.append(f"fingerprint hit left scratch files behind: {leftovers}")
 
@@ -155,11 +153,12 @@ def main():
         shutil.copy(ROOT / "bootstrap/C/snapshot.c", stage / "bootstrap/C/snapshot.c")
         shutil.copy(ROOT / "bootstrap/C/pair_verify.c", stage / "bootstrap/C/pair_verify.c")
         shutil.copy(ROOT / "bootstrap/C/pair_pin.txt", stage / "bootstrap/C/pair_pin.txt")
-        meta_text = (ROOT / "bootstrap/C/snapshot.meta.json").read_text(encoding="utf-8")
-        tampered = meta_text.replace('"source_revision": "', '"source_revision": "tampered-', 1)
+        shutil.copy(ROOT / "bootstrap/C/snapshot.c.meta.json", stage / "bootstrap/C/snapshot.c.meta.json")
+        meta_text = (ROOT / "bootstrap/C/snapshot.c.meta.json").read_text(encoding="utf-8")
+        tampered = meta_text.replace('"source_revision":"', '"source_revision":"tampered-', 1)
         if tampered == meta_text:
-            tampered = meta_text.replace('"source_revision": "', '"source_revision": "0', 1)
-        (stage / "bootstrap/C/snapshot.meta.json").write_text(tampered, encoding="utf-8")
+            tampered = meta_text.replace('"source_revision": "', '"source_revision": "tampered-', 1)
+        (stage / "bootstrap/C/snapshot.c.meta.json").write_text(tampered, encoding="utf-8")
         shutil.copy(ROOT / "compiler/sysroot/linux/linux.laras",
                     stage / "compiler/sysroot/linux/linux.laras")
         shutil.copy(ROOT / "bootstrap/E1/src/app/main.laras",
@@ -213,7 +212,7 @@ def main():
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("PASS bootstrap.ps1: seed prepared, identical rerun writes 0 seed bytes, chain BLOCKED reported")
+    print("PASS bootstrap.ps1: seed prepared, identical rerun writes 0 seed bytes, chain status reported")
     return 0
 
 

@@ -3,7 +3,7 @@
 `snapshot.c` is the canonical C snapshot of the E1 compiler plus the Linux
 sysroot, generated from the compiler's own validated MIR by `laras emit-c`.
 It is bootstrap material, not part of the daily compiler tree, and **must never
-be edited by hand**. `snapshot.meta.json` records the source revision, the
+be edited by hand**. `snapshot.c.meta.json` records the source revision, the
 SHA-256 of every generator input, their combined input digest, and the C/ABI
 assumptions. `pair_pin.txt` and `pair_verify.c` validate the pair strictly
 before any seed compilation; do not edit these by hand.
@@ -101,7 +101,7 @@ rev=$(git rev-parse HEAD)
 compiler/target/release/laras emit-c bootstrap/E1/laras.mod \
     --sysroot compiler/sysroot/linux \
     -o bootstrap/C/snapshot.c \
-    --meta bootstrap/C/snapshot.meta.json \
+    --meta bootstrap/C/snapshot.c.meta.json \
     --revision "$rev"
 sha256sum bootstrap/C/snapshot.c
 ```

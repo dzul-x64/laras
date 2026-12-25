@@ -28,7 +28,7 @@ work="$(cd "$work" && pwd)"
 sysroot="$root/compiler/sysroot/linux"
 source_file="$root/bootstrap/E1/src/app/main.laras"
 snapshot="$here/snapshot.c"
-meta="$here/snapshot.meta.json"
+meta="$here/snapshot.c.meta.json"
 
 pair_c="$here/pair_verify.c"
 pin="$here/pair_pin.txt"
