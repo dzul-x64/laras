@@ -65,7 +65,7 @@ static void l_biz_sigterm(int sig) {
     g_biz_stop = 1;
 }
 
-static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
+uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (n == 401) return (uint64_t)GetCurrentProcessId();
     if (n == 402) { signal(SIGTERM, l_biz_sigterm); signal(SIGINT, l_biz_sigterm); return 0; }
     if (n == 403) return (uint64_t)g_biz_stop;
@@ -172,7 +172,7 @@ static void l_biz_sigterm(int sig) {
     g_biz_stop = 1;
 }
 
-static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
+uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (n == 401) { /* getpid() */
         return (uint64_t)getpid();
     }
