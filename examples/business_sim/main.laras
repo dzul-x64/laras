@@ -1,0 +1,133 @@
+# Laras Business Simulator (Stage 16 pure reference executable)
+# Zero OS imports, zero heap allocation, zero binary float.
+# Verifies:
+#   1. Baseline O1: stock=3, price=15000 IDR, qty=3 -> total=45000, stock=0, sales=1, debit==credit==45000
+#   2. Shipping O1 transitions ORD_PAID -> ORD_SHIPPED without double-decrementing stock
+#   3. Shipping before payment rejected (BIZ_ERR_ILLEGAL_STATE)
+#   4. Idempotency K1: same payload replay -> OK (no extra posting); conflicting payload -> rejected
+#   5. Payment failure rollback (separate snapshot): stock stays 3, sales=0, debit=credit=0
+#   6. Competing requests (separate snapshot, stock=1): 1 commits, 1 rejected
+
+const BIZ_OK: u64 = 0
+const BIZ_ERR_INVALID_QTY: u64 = 1
+const BIZ_ERR_NO_STOCK: u64 = 2
+const BIZ_ERR_PAYMENT_FAILED: u64 = 3
+const BIZ_ERR_IDEM_CONFLICT: u64 = 4
+const BIZ_ERR_ILLEGAL_STATE: u64 = 5
+
+const ORD_NONE: u64 = 0
+const ORD_PAID: u64 = 1
+const ORD_SHIPPED: u64 = 2
+
+fn biz_get(s: slice<u8>, slot: u64) -> u64:
+    off := slot * 8
+    return (s[off] as u64) + ((s[off + 1] as u64) << 8) + ((s[off + 2] as u64) << 16) + ((s[off + 3] as u64) << 24) + ((s[off + 4] as u64) << 32) + ((s[off + 5] as u64) << 40) + ((s[off + 6] as u64) << 48) + ((s[off + 7] as u64) << 56)
+
+fn biz_set(s: slice<mut u8>, slot: u64, v: u64) -> u64:
+    off := slot * 8
+    s[off] = (v & 255) as u8
+    s[off + 1] = ((v >> 8) & 255) as u8
+    s[off + 2] = ((v >> 16) & 255) as u8
+    s[off + 3] = ((v >> 24) & 255) as u8
+    s[off + 4] = ((v >> 32) & 255) as u8
+    s[off + 5] = ((v >> 40) & 255) as u8
+    s[off + 6] = ((v >> 48) & 255) as u8
+    s[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+fn biz_init(s: slice<mut u8>, init_stock: u64, unit_price_idr: u64) -> u64:
+    mut i: u64 := 0
+    while i < 12:
+        biz_set(s, i, 0)
+        i = i + 1
+    biz_set(s, 0, init_stock)
+    biz_set(s, 1, unit_price_idr)
+    return BIZ_OK
+
+fn biz_place_and_pay(s: slice<mut u8>, req_key: u64, qty: u64, fail_payment: u64) -> u64:
+    if qty == 0:
+        return BIZ_ERR_INVALID_QTY
+    if biz_get(s, 9) == 1 and biz_get(s, 10) == req_key:
+        if biz_get(s, 11) == qty:
+            return BIZ_OK
+        return BIZ_ERR_IDEM_CONFLICT
+    stock_before := biz_get(s, 0)
+    if stock_before < qty:
+        return BIZ_ERR_NO_STOCK
+    biz_set(s, 0, stock_before - qty)
+    if fail_payment == 1:
+        biz_set(s, 0, stock_before)
+        return BIZ_ERR_PAYMENT_FAILED
+    amount := qty * biz_get(s, 1)
+    biz_set(s, 2, biz_get(s, 2) + 1)
+    biz_set(s, 3, biz_get(s, 3) + amount)
+    biz_set(s, 4, biz_get(s, 4) + amount)
+    biz_set(s, 5, biz_get(s, 5) + amount)
+    biz_set(s, 6, ORD_PAID)
+    biz_set(s, 7, qty)
+    biz_set(s, 8, amount)
+    biz_set(s, 9, 1)
+    biz_set(s, 10, req_key)
+    biz_set(s, 11, qty)
+    return BIZ_OK
+
+fn biz_ship(s: slice<mut u8>) -> u64:
+    if biz_get(s, 6) != ORD_PAID:
+        return BIZ_ERR_ILLEGAL_STATE
+    biz_set(s, 6, ORD_SHIPPED)
+    return BIZ_OK
+
+pub fn main() -> u64:
+    # 96-byte state buffer (12 x u64 LE slots)
+    mut s: [u8; 96] := [0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0]
+
+    # Scenario 1: Main baseline (stock=3, price=15000 IDR, order O1 qty=3, key K1=101)
+    biz_init(slice(s, 0, 96), 3, 15000)
+    if biz_ship(slice(s, 0, 96)) != BIZ_ERR_ILLEGAL_STATE:
+        return 1
+    if biz_place_and_pay(slice(s, 0, 96), 101, 0, 0) != BIZ_ERR_INVALID_QTY:
+        return 2
+    if biz_place_and_pay(slice(s, 0, 96), 101, 3, 0) != BIZ_OK:
+        return 3
+    if biz_get(slice(s, 0, 96), 0) != 0:
+        return 4
+    if biz_get(slice(s, 0, 96), 2) != 1:
+        return 5
+    if biz_get(slice(s, 0, 96), 3) != 45000:
+        return 6
+    if biz_get(slice(s, 0, 96), 4) != 45000 or biz_get(slice(s, 0, 96), 5) != 45000:
+        return 7
+
+    # Scenario 2: Idempotency replay K1 (same payload OK, conflict rejected)
+    if biz_place_and_pay(slice(s, 0, 96), 101, 3, 0) != BIZ_OK:
+        return 8
+    if biz_get(slice(s, 0, 96), 2) != 1 or biz_get(slice(s, 0, 96), 3) != 45000:
+        return 9
+    if biz_place_and_pay(slice(s, 0, 96), 101, 2, 0) != BIZ_ERR_IDEM_CONFLICT:
+        return 10
+
+    # Scenario 3: Ship without double-decrementing stock
+    if biz_ship(slice(s, 0, 96)) != BIZ_OK:
+        return 11
+    if biz_get(slice(s, 0, 96), 6) != ORD_SHIPPED or biz_get(slice(s, 0, 96), 0) != 0:
+        return 12
+    if biz_ship(slice(s, 0, 96)) != BIZ_ERR_ILLEGAL_STATE:
+        return 13
+
+    # Scenario 4: Payment failure rollback on isolated snapshot (stock stays 3)
+    biz_init(slice(s, 0, 96), 3, 15000)
+    if biz_place_and_pay(slice(s, 0, 96), 201, 3, 1) != BIZ_ERR_PAYMENT_FAILED:
+        return 14
+    if biz_get(slice(s, 0, 96), 0) != 3 or biz_get(slice(s, 0, 96), 2) != 0 or biz_get(slice(s, 0, 96), 4) != 0 or biz_get(slice(s, 0, 96), 5) != 0:
+        return 15
+
+    # Scenario 5: Competing orders on isolated snapshot (stock=1)
+    biz_init(slice(s, 0, 96), 1, 15000)
+    if biz_place_and_pay(slice(s, 0, 96), 301, 1, 0) != BIZ_OK:
+        return 16
+    if biz_place_and_pay(slice(s, 0, 96), 302, 1, 0) != BIZ_ERR_NO_STOCK:
+        return 17
+    if biz_get(slice(s, 0, 96), 0) != 0 or biz_get(slice(s, 0, 96), 2) != 1 or biz_get(slice(s, 0, 96), 3) != 15000:
+        return 18
+
+    return 0
