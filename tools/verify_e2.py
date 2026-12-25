@@ -87,8 +87,8 @@ def main() -> int:
     ]
     g1_neg = ["n06", "n11"]
 
-    pos_list = g0_pos + (g1_pos if full else [])
-    neg_list = g0_neg + (g1_neg if full else [])
+    pos_list = g0_pos + g1_pos
+    neg_list = g0_neg + g1_neg
 
     with tempfile.TemporaryDirectory(prefix="laras_e2_verify_") as td:
         work = Path(td)
