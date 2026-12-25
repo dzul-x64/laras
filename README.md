@@ -1,96 +1,111 @@
 # LARAS
 
-LARAS is a small systems language and compiler for Linux x86-64. The 0.9
-public alpha ships the Rust `laras` driver with the Linux sysroot sources.
+LARAS is a small, self-hosted systems language and compiler targeting Linux
+x86-64 (static ELF64) and Windows x86-64 (PE32+ via portable C11 emission).
+There are **no active Rust sources or Cargo dependencies** in the repository.
 
-- Language profile: `0.5` (baseline64, SysV ABI, `opt=none`), experimental.
-- Status: **public alpha**, subset E1, **not independently qualified**.
-- Production status: **HOLD**. Do not treat this alpha as a production
-  compiler.
-- Target: Linux x86-64 only, tested on Ubuntu 24.04 x86-64. Other
-  distributions are not promised.
+- Language profile: `e1` / `0.9.0-alpha.1` (baseline64, `opt=none`), experimental.
+- Status: **public alpha**, **not independently qualified**.
+- Production status: **HOLD**. Do not treat this alpha as a production compiler.
+- Verified hosts/targets (this build):
+  - Linux x86-64 (Debian WSL2, `gcc` 14.2.0, `x86_64-w64-mingw32-gcc` 14.2.0)
+  - Windows x86-64 (Windows 11, LLVM-MinGW UCRT `clang`)
+  - All 4 host-to-target paths (`Linux->Linux`, `Linux->Windows`,
+    `Windows->Windows`, `Windows->Linux`) built and verified.
 
-## Install (no Rust, no checkout)
+## Quickstart (no Rust, no checkout)
 
-The archive is a versioned prefix. Extract it under your own directory and put
-its `bin` on `PATH` for the current shell.
+Extract the release archive for your platform (`laras-0.9.0-alpha.1-linux-x86_64.tar.gz`
+or `laras-0.9.0-alpha.1-windows-x86_64.zip`), add its `bin` directory to `PATH`,
+and verify checksums against the companion `.sha256` file.
 
-```bash
-set -eu
-pkg=laras-0.9.0-alpha.1-linux-x86_64
-url=https://github.com/dzul-x64/laras/releases/download/v0.9.0-alpha.1
-curl -fL "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-curl -fL "$url/$pkg.tar.gz.sha256" -o "$pkg.tar.gz.sha256"
-sha256sum -c "$pkg.tar.gz.sha256"
-mkdir -p "$HOME/.local/opt"
-prefix="$HOME/.local/opt/$pkg"
-mkdir "$prefix"
-tar -xzf "$pkg.tar.gz" --strip-components=1 -C "$prefix"
-export PATH="$prefix/bin:$PATH"
+```text
 laras --version
-```
-
-If the download fails, the pre-release is not published yet or the tag moved;
-stop instead of installing an unverified file.
-
-The checksum proves the download matches the published file. It is not an
-independent signature.
-
-`export` only affects the current shell. To keep it, add
-`export PATH="$prefix/bin:$PATH"` to your shell profile. To remove the
-installation, delete only that version directory after reviewing its contents:
-
-```bash
-rm -rf "$HOME/.local/opt/laras-0.9.0-alpha.1-linux-x86_64"
-```
-
-Fish users: `set -gx PATH "$prefix/bin" $PATH` for the active session.
-
-## Quickstart
-
-```bash
-laras --version
+laras --help
 laras new hello
 cd hello
+laras check
 laras run
+laras build
 ```
 
-`laras new` writes `laras.toml`, `src/app/main.laras` and `laras.lock` into a
-new directory. The starter program writes `Hello, LARAS!` and one LF to stdout
-and exits 0.
+- `laras new <dir>` writes `laras.toml` and `src/main.laras` into a new
+  directory (refuses to overwrite existing paths).
+- `laras check`, `laras run`, and `laras build` auto-resolve the sysroot from
+  `<prefix>/share/laras/sysroot/linux` (override with `--sysroot <dir>` or
+  `LARAS_SYSROOT`).
+- Legacy `laras.mod` projects continue to parse into the same internal model.
+  A directory containing both `laras.toml` and `laras.mod` is rejected as a
+  `MANIFEST_CONFLICT`.
+- `laras run` compiles to a temporary path outside the project, executes it,
+  propagates the exit code, and cleans up the temporary executable.
+- `laras build [dir|file] [out] --target linux-x64|windows-x64` supports both
+  native ELF64 and PE32+ output on both hosts (PE32+ uses `clang` on Windows or
+  `x86_64-w64-mingw32-gcc` on Linux).
+- `laras lock [dir]` computes a portable `laras.lock` digest without absolute
+  machine paths.
+- `laras fmt [--check] <file>` formats Laras source canonically.
+- `laras vcgen <file>` checks `requires`, `ensures`, `invariant`, and
+  `decreases` verification obligations.
+- `laras explain <code>` explains diagnostic codes; `--json` emits structured
+  JSON errors.
 
-Edit `src/app/main.laras` and run again. A local source edit never needs a
-relock: the byte array controls the message, so changing `33, 10` to `63, 10`
-changes `!` to `?` on the next `laras run`. `laras run hello.laras` runs a
-single file without a project. `laras build` writes the executable to
-`target/<project directory name>`; pass `-o PATH` to override it.
+## Interactive REPL
 
-`laras.lock` approves the *trusted inputs*: the manifest, dependencies, the
-sysroot, the compiler executable and `ld`. It never approves your source tree.
-When a trusted input changes, review it and run `laras lock` (optionally with
-the manifest path) before building or running again; `run`, `build`,
-`check-project` and `build-project` never relock silently.
+Start a stateful in-memory session with:
 
-Projects that still have `laras.mod` keep working. A directory holding both
-`laras.mod` and `laras.toml` is rejected as a conflict. `check-project` and
-`build-project` accept either manifest file.
+```text
+laras repl
+```
 
-`laras build-project` produces an ordinary static ELF you run directly. The
-byte array is data, stdout receives it, and the exit code is `0` on success.
+- On a TTY, prompts are `>>> ` (main) and `... ` (continuation). On a pipe,
+  there are no banners, prompts, ANSI codes, or echoes.
+- Supports expressions, `mut`/immutable/const bindings, compound assignments,
+  multiline `fn` definitions (closed with a blank line), `print`/`println`,
+  checked arithmetic traps, and borrow/mutability diagnostics.
+- Session commands: `:help`, `:reset`, `:quit`.
+- Recoverable errors (syntax, type, immutable assignment, borrow conflict,
+  division by zero) preserve previous valid bindings. On a pipe, execution
+  continues and exits non-zero if any error occurred.
+- Ctrl+C cancels the pending unit and returns to the prompt.
+- Zero per-unit disk writes and no persistent history file by default.
+
+## Offline Bootstrap (Maintainers)
+
+No Rust, Git, or cache is required to rebuild the compiler from the sealed
+snapshot pair in `bootstrap/C/`:
+
+- Linux x86-64: `bash bootstrap/C/bootstrap.sh <workdir>`
+- Windows x86-64: `powershell -File bootstrap/C/bootstrap.ps1 -WorkDir <workdir>`
+
+Both scripts verify `bootstrap/C/pair_verify.c` strictly against
+`bootstrap/C/pair_pin.txt`, `snapshot.c`, and `snapshot.c.meta.json` before
+compiling the seed.
+
+To build the unified product CLI & REPL from `compiler/laras_cli/laras.laras`
+using the bootstrapped E1 compiler:
+
+```text
+python3 compiler/laras_cli/build_cli.py \
+  --e1 <path-to-seed> \
+  --sysroot compiler/sysroot/linux \
+  --src compiler/laras_cli/laras.laras \
+  --out <output-laras-binary> \
+  --cc <gcc-or-clang> \
+  --work <scratch-dir>
+```
 
 ## Limits
 
-- Profile 0.5 only: one executable module tree rooted at `src`, entry
-  `app.main`, no dependencies, no native objects.
-- `laras.lock` is local-machine evidence, not a portable signature.
-- `ld` (GNU binutils) must be in `PATH` when linking.
-- The sysroot is resolved from the installed prefix
-  (`<prefix>/share/laras/sysroot/linux`) or an explicit `--sysroot DIR`.
-- No package manager, registry, LSP, optimizer or telemetry in this alpha.
-- The compiler is not independently qualified. Prefer trusted sources and
-  keep your own backups.
+- Alpha compiler: not independently qualified; production status is **HOLD**.
+- Single-path operations in the E1 sysroot currently cap path lengths at 255
+  UTF-8 bytes (`copy_arg` cap in E1 is 240 bytes; `emit-c` output path cap is
+  211 bytes to leave room for `.meta.json` staging).
+- Cross-target PE32+ emission requires a host C compiler (`clang` on Windows,
+  `x86_64-w64-mingw32-gcc` on Linux).
+- No package registry, LSP, optimizer, or telemetry in this alpha.
+- The REPL runs user code with the current process permissions (no sandbox).
 
 ## License
 
 Apache License 2.0. Copyright 2026 Dzulkifli Anwar. See `LICENSE` and `NOTICE`.
-

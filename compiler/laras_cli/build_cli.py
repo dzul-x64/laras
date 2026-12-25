@@ -19,7 +19,7 @@ def inject_host_shim(c_path: str, host_h_path: str) -> None:
     idx = src.find(marker)
     if idx < 0:
         raise RuntimeError("Could not locate l_syscall in generated C")
-    include_line = f'#include "{host_h_path.replace(os.sep, "/")}"\n'
+    include_line = f'\n#include "{host_h_path.replace(os.sep, "/")}"\n'
     # Replace both Windows and Linux l_syscall entries so 401..409 dispatch to l_host_op.
     win_anchor = "if(n==400){return l_run_cmd_w((const char*)(uintptr_t)a1);}"
     lin_anchor = "if(n==400){uint64_t pid="
