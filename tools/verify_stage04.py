@@ -38,6 +38,25 @@ fn main() -> u64:
     return 42
 """
 
+POS_RESULT_SRC = """\
+import linux
+
+fn main() -> u64:
+    match linux.alloc(64):
+        ok(hm):
+            b := linux.bytes(hm)
+            b[0] = 42
+            val := b[0] as u64
+            match linux.free(hm):
+                ok(z):
+                    return val
+                err(e):
+                    return 2
+        err(e):
+            return 1
+    return 3
+"""
+
 NEG_ARR_I64 = """\
 fn main() -> u64:
     a: [i64; 4] := [1, 2, 3, 4]
@@ -76,6 +95,16 @@ def main() -> int:
         r = subprocess.run([str(out)], capture_output=True)
         assert r.returncode == 42, f"pos_u64 expected rc=42 got {r.returncode}"
         print("STAGE04_POS_U64_SEQ: PASS (rc=42)")
+
+        # 1b. Positive Result<u64, u64> + match ok/err
+        pres = work / "pos_result.laras"
+        pres.write_text(POS_RESULT_SRC, encoding="utf-8")
+        out_res = work / f"pos_result{ext}"
+        br = subprocess.run([laras, "build", str(pres), str(out_res), "--target", target], env=env, capture_output=True, text=True)
+        assert br.returncode == 0, f"pos_result build failed: {br.stderr}"
+        rr = subprocess.run([str(out_res)], capture_output=True)
+        assert rr.returncode == 42, f"pos_result expected rc=42 got {rr.returncode}"
+        print("STAGE04_POS_RESULT_MATCH: PASS (rc=42)")
 
         # 2. Negative [i64; 4] -> E1 24
         n1 = work / "neg_arr_i64.laras"
