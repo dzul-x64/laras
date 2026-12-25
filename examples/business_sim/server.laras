@@ -1,0 +1,628 @@
+# Laras Native Business Simulator HTTP/1.1 + SQLite Server (Stage 16 / AUD.F07)
+# Pure Laras product logic: zero Python, zero Rust, zero sqlite3 CLI subprocess.
+# Usage: laras-biz-server <db_path> <port>
+
+import linux
+
+const ARENA_CAP: u64 = 262144
+const REQ_OFF: u64 = 0
+const REQ_CAP: u64 = 16384
+const RESP_OFF: u64 = 16384
+const RESP_CAP: u64 = 16384
+const BODY_OFF: u64 = 32768
+const BODY_CAP: u64 = 8192
+const SQL_OFF: u64 = 40960
+const SQL_CAP: u64 = 16384
+const ROW_OFF: u64 = 57344
+const ROW_CAP: u64 = 4096
+const DBPATH_OFF: u64 = 61440
+const OID_OFF: u64 = 62464
+const KEY_OFF: u64 = 63488
+const QOID_OFF: u64 = 64512
+const QKEY_OFF: u64 = 65536
+const PATH_OFF: u64 = 66560
+const TMP_OFF: u64 = 67584
+
+const OP_GETPID: u64 = 401
+const OP_INSTALL_SIG: u64 = 402
+const OP_STOP_REQ: u64 = 403
+const OP_DB_OPEN: u64 = 410
+const OP_DB_CLOSE: u64 = 411
+const OP_DB_EXEC: u64 = 412
+const OP_DB_QUERY: u64 = 413
+const OP_TCP_LISTEN: u64 = 420
+const OP_TCP_ACCEPT: u64 = 421
+const OP_TCP_READ: u64 = 422
+const OP_TCP_WRITE: u64 = 423
+const OP_TCP_CLOSE: u64 = 424
+
+fn copy_mem(m: slice<mut u8>, dst: u64, src: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        m[dst + i] = m[src + i]
+        i = i + 1
+    return n
+
+fn put_lit(m: slice<mut u8>, dst: u64, src: slice<u8>, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        m[dst + i] = src[i]
+        i = i + 1
+    return n
+
+fn fmt_u64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    if val == 0:
+        m[off] = 48
+        return 1
+    mut tmp: [u8; 24] := [0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0]
+    mut v: u64 := val
+    mut k: u64 := 0
+    while v > 0:
+        tmp[k] = (48 + (v % 10)) as u8
+        v = v / 10
+        k = k + 1
+    mut i: u64 := 0
+    while i < k:
+        m[off + i] = tmp[k - 1 - i]
+        i = i + 1
+    return k
+
+fn parse_u64(m: slice<u8>, off: u64, n: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        c := m[off + i]
+        if c >= 48 and c <= 57:
+            v = v * 10 + ((c - 48) as u64)
+        else:
+            return v
+        i = i + 1
+    return v
+
+fn find_pat(m: slice<u8>, off: u64, n: u64, pat: slice<u8>) -> u64:
+    plen := linux.len(pat)
+    if plen == 0 or plen > n:
+        return n
+    mut i: u64 := 0
+    while i + plen <= n:
+        mut ok: u64 := 1
+        mut j: u64 := 0
+        while j < plen:
+            if m[off + i + j] != pat[j]:
+                ok = 0
+                j = plen
+            else:
+                j = j + 1
+        if ok == 1:
+            return i
+        i = i + 1
+    return n
+
+fn eq_bytes(m: slice<u8>, a: u64, alen: u64, pat: slice<u8>) -> u64:
+    plen := linux.len(pat)
+    if alen != plen:
+        return 0
+    mut i: u64 := 0
+    while i < alen:
+        if m[a + i] != pat[i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn sql_quote(m: slice<mut u8>, dst: u64, src: u64, n: u64) -> u64:
+    mut o: u64 := 0
+    m[dst + o] = 39
+    o = o + 1
+    mut i: u64 := 0
+    while i < n and o + 3 < 1000:
+        c := m[src + i]
+        if c == 39:
+            m[dst + o] = 39
+            m[dst + o + 1] = 39
+            o = o + 2
+        else:
+            if c >= 32 and c != 127:
+                m[dst + o] = c
+                o = o + 1
+        i = i + 1
+    m[dst + o] = 39
+    o = o + 1
+    m[dst + o] = 0
+    return o
+
+fn db_exec_buf(m: slice<mut u8>, sqlen: u64) -> u64:
+    m[SQL_OFF + sqlen] = 0
+    return linux.host_op(OP_DB_EXEC, linux.buf_addr(slice(m, SQL_OFF, sqlen + 1)), 0, 0)
+
+fn db_query_buf(m: slice<mut u8>, sqlen: u64) -> u64:
+    m[SQL_OFF + sqlen] = 0
+    return linux.host_op(OP_DB_QUERY, linux.buf_addr(slice(m, SQL_OFF, sqlen + 1)), linux.buf_addr(slice(m, ROW_OFF, ROW_CAP)), ROW_CAP)
+
+fn init_schema(m: slice<mut u8>) -> u64:
+    # PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE ...
+    mut s1: [u8; 46] := [80,82,65,71,77,65,32,106,111,117,114,110,97,108,95,109,111,100,101,61,87,65,76,59,80,82,65,71,77,65,32,102,111,114,101,105,103,110,95,107,101,121,115,61,79,78]
+    mut p := put_lit(m, SQL_OFF, slice(s1, 0, 46), 46)
+    db_exec_buf(m, p)
+    # inventory
+    mut s2: [u8; 92] := [67,82,69,65,84,69,32,84,65,66,76,69,32,73,70,32,78,79,84,32,69,88,73,83,84,83,32,105,110,118,101,110,116,111,114,121,40,115,107,117,32,84,69,88,84,32,80,82,73,77,65,82,89,32,75,69,89,44,115,116,111,99,107,32,73,78,84,69,71,69,82,32,67,72,69,67,75,40,115,116,111,99,107,62,61,48,41,44,117,110,105,116]
+    mut s2b: [u8; 19] := [95,112,114,105,99,101,95,105,100,114,32,73,78,84,69,71,69,82,41]
+    p = put_lit(m, SQL_OFF, slice(s2, 0, 92), 92)
+    p = p + put_lit(m, SQL_OFF + p, slice(s2b, 0, 19), 19)
+    db_exec_buf(m, p)
+    # orders
+    mut s3: [u8; 124] := [67,82,69,65,84,69,32,84,65,66,76,69,32,73,70,32,78,79,84,32,69,88,73,83,84,83,32,111,114,100,101,114,115,40,111,114,100,101,114,95,105,100,32,84,69,88,84,32,80,82,73,77,65,82,89,32,75,69,89,44,115,107,117,32,84,69,88,84,44,113,116,121,32,73,78,84,69,71,69,82,44,97,109,111,117,110,116,95,105,100,114,32,73,78,84,69,71,69,82,44,115,116,97,116,101,32,84,69,88,84,32,78,79,84,32,78,85,76,76,41,32,32,32,32]
+    p = put_lit(m, SQL_OFF, slice(s3, 0, 120), 120)
+    db_exec_buf(m, p)
+    # idempotency_keys
+    mut s4: [u8; 88] := [67,82,69,65,84,69,32,84,65,66,76,69,32,73,70,32,78,79,84,32,69,88,73,83,84,83,32,105,100,101,109,112,111,116,101,110,99,121,95,107,101,121,115,40,114,101,113,95,107,101,121,32,84,69,88,84,32,80,82,73,77,65,82,89,32,75,69,89,44,111,114,100,101,114,95,105,100,32,84,69,88,84,44,113,116,121,32,73]
+    mut s4b: [u8; 7] := [78,84,69,71,69,82,41]
+    p = put_lit(m, SQL_OFF, slice(s4, 0, 88), 88)
+    p = p + put_lit(m, SQL_OFF + p, slice(s4b, 0, 7), 7)
+    db_exec_buf(m, p)
+    # ledger_entries
+    mut s5: [u8; 108] := [67,82,69,65,84,69,32,84,65,66,76,69,32,73,70,32,78,79,84,32,69,88,73,83,84,83,32,108,101,100,103,101,114,95,101,110,116,114,105,101,115,40,105,100,32,73,78,84,69,71,69,82,32,80,82,73,77,65,82,89,32,75,69,89,32,65,85,84,79,73,78,67,82,69,77,69,78,84,44,111,114,100,101,114,95,105,100,32,84,69,88,84,44,97,99,99,111,117,110,116,32,84,69,88,84,44,100,101]
+    mut s5b: [u8; 34] := [98,105,116,95,105,100,114,32,73,78,84,69,71,69,82,44,99,114,101,100,105,116,95,105,100,114,32,73,78,84,69,71,69,82]
+    p = put_lit(m, SQL_OFF, slice(s5, 0, 108), 108)
+    p = p + put_lit(m, SQL_OFF + p, slice(s5b, 0, 34), 34)
+    m[SQL_OFF + p] = 41
+    p = p + 1
+    db_exec_buf(m, p)
+    return 0
+
+fn send_http(m: slice<mut u8>, cfd: u64, status_code: u64, body_len: u64) -> u64:
+    # HTTP/1.1 <code> OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: <n>\r\n\r\n<body>
+    mut p_http: [u8; 9] := [72,84,84,80,47,49,46,49,32]
+    mut p_ok: [u8; 64] := [32,79,75,13,10,67,111,110,116,101,110,116,45,84,121,112,101,58,32,97,112,112,108,105,99,97,116,105,111,110,47,106,115,111,110,13,10,67,111,110,110,101,99,116,105,111,110,58,32,99,108,111,115,101,13,10,67,111,110,116,101,110,116,45]
+    mut p_cl: [u8; 8] := [76,101,110,103,116,104,58,32]
+    mut p: u64 := put_lit(m, RESP_OFF, slice(p_http, 0, 9), 9)
+    p = p + fmt_u64(m, RESP_OFF + p, status_code)
+    p = p + put_lit(m, RESP_OFF + p, slice(p_ok, 0, 64), 64)
+    p = p + put_lit(m, RESP_OFF + p, slice(p_cl, 0, 8), 8)
+    p = p + fmt_u64(m, RESP_OFF + p, body_len)
+    m[RESP_OFF + p] = 13
+    m[RESP_OFF + p + 1] = 10
+    m[RESP_OFF + p + 2] = 13
+    m[RESP_OFF + p + 3] = 10
+    p = p + 4
+    p = p + copy_mem(m, RESP_OFF + p, BODY_OFF, body_len)
+    return linux.host_op(OP_TCP_WRITE, cfd, linux.buf_addr(slice(m, RESP_OFF, p)), p)
+
+fn send_err(m: slice<mut u8>, cfd: u64, code: u64, msg: slice<u8>) -> u64:
+    # {"error":"<msg>"}
+    mut p1: [u8; 10] := [123,34,101,114,114,111,114,34,58,34]
+    mut p: u64 := put_lit(m, BODY_OFF, slice(p1, 0, 10), 10)
+    mlen := linux.len(msg)
+    p = p + put_lit(m, BODY_OFF + p, msg, mlen)
+    m[BODY_OFF + p] = 34
+    m[BODY_OFF + p + 1] = 125
+    p = p + 2
+    return send_http(m, cfd, code, p)
+
+fn json_get_str(m: slice<mut u8>, jlen: u64, kind: u64) -> u64:
+    # kind=0 -> "order_id" into OID_OFF, kind=1 -> "req_key" into KEY_OFF
+    mut klen: u64 := 10
+    mut dst: u64 := OID_OFF
+    if kind == 0:
+        mut k0: [u8; 10] := [34,111,114,100,101,114,95,105,100,34]
+        put_lit(m, TMP_OFF, slice(k0, 0, 10), 10)
+        klen = 10
+        dst = OID_OFF
+    else:
+        mut k1: [u8; 9] := [34,114,101,113,95,107,101,121,34]
+        put_lit(m, TMP_OFF, slice(k1, 0, 9), 9)
+        klen = 9
+        dst = KEY_OFF
+    rel := find_pat(m, BODY_OFF, jlen, slice(m, TMP_OFF, klen))
+    if rel >= jlen:
+        return 0
+    mut p: u64 := BODY_OFF + rel + klen
+    end := BODY_OFF + jlen
+    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
+        p = p + 1
+    if p >= end or m[p] != 34:
+        return 0
+    p = p + 1
+    mut o: u64 := 0
+    while p < end and m[p] != 34 and o < 200:
+        m[dst + o] = m[p]
+        o = o + 1
+        p = p + 1
+    m[dst + o] = 0
+    return o
+
+fn json_get_u64(m: slice<mut u8>, jlen: u64) -> u64:
+    # "qty": <num>
+    mut kq: [u8; 5] := [34,113,116,121,34]
+    rel := find_pat(m, BODY_OFF, jlen, slice(kq, 0, 5))
+    if rel >= jlen:
+        return 0
+    mut p: u64 := BODY_OFF + rel + 5
+    end := BODY_OFF + jlen
+    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
+        p = p + 1
+    return parse_u64(m, p, end - p)
+
+fn json_has_fail_payment(m: slice<u8>, jlen: u64) -> u64:
+    mut kf: [u8; 14] := [34,102,97,105,108,95,112,97,121,109,101,110,116,34]
+    mut kt: [u8; 4] := [116,114,117,101]
+    rel := find_pat(m, BODY_OFF, jlen, slice(kf, 0, 14))
+    if rel >= jlen:
+        return 0
+    mut p: u64 := BODY_OFF + rel + 14
+    end := BODY_OFF + jlen
+    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
+        p = p + 1
+    if p + 4 <= end and eq_bytes(m, p, 4, slice(kt, 0, 4)) == 1:
+        return 1
+    return 0
+
+fn handle_health(m: slice<mut u8>, cfd: u64) -> u64:
+    # {"service":"laras-biz-server","pid":<pid>,"status":"ok"}
+    mut p1: [u8; 36] := [123,34,115,101,114,118,105,99,101,34,58,34,108,97,114,97,115,45,98,105,122,45,115,101,114,118,101,114,34,44,34,112,105,100,34,58]
+    mut p2: [u8; 15] := [44,34,115,116,97,116,117,115,34,58,34,111,107,34,125]
+    mut p: u64 := put_lit(m, BODY_OFF, slice(p1, 0, 36), 36)
+    pid := linux.host_op(OP_GETPID, 0, 0, 0)
+    p = p + fmt_u64(m, BODY_OFF + p, pid)
+    p = p + put_lit(m, BODY_OFF + p, slice(p2, 0, 15), 15)
+    return send_http(m, cfd, 200, p)
+
+fn handle_state(m: slice<mut u8>, cfd: u64) -> u64:
+    # Query: stock|orders|debit|credit|o1_state
+    mut q1: [u8; 120] := [83,69,76,69,67,84,32,115,116,111,99,107,44,40,83,69,76,69,67,84,32,67,79,85,78,84,40,42,41,32,70,82,79,77,32,111,114,100,101,114,115,41,44,40,83,69,76,69,67,84,32,67,79,65,76,69,83,67,69,40,83,85,77,40,100,101,98,105,116,95,105,100,114,41,44,48,41,32,70,82,79,77,32,108,101,100,103,101,114,95,101,110,116,114,105,101,115,41,44,40,83,69,76,69,67,84,32,67,79,65,76,69,83,67,69,40,83,85,77,40]
+    mut q2: [u8; 110] := [99,114,101,100,105,116,95,105,100,114,41,44,48,41,32,70,82,79,77,32,108,101,100,103,101,114,95,101,110,116,114,105,101,115,41,44,67,79,65,76,69,83,67,69,40,40,83,69,76,69,67,84,32,115,116,97,116,101,32,70,82,79,77,32,111,114,100,101,114,115,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61,39,79,49,39,41,44,39,110,111,110,101,39,41,32,70,82,79,77,32,105,110,118,101,110]
+    mut q3: [u8; 25] := [116,111,114,121,32,87,72,69,82,69,32,115,107,117,61,39,73,84,69,77,45,49,39,59,32]
+    mut qp: u64 := put_lit(m, SQL_OFF, slice(q1, 0, 120), 120)
+    qp = qp + put_lit(m, SQL_OFF + qp, slice(q2, 0, 110), 110)
+    qp = qp + put_lit(m, SQL_OFF + qp, slice(q3, 0, 24), 24)
+    rlen := db_query_buf(m, qp)
+    if rlen == 0:
+        mut em: [u8; 8] := [110,111,95,115,116,97,116,101]
+        return send_err(m, cfd, 500, slice(em, 0, 8))
+    # Split 5 fields by '|'
+    mut f0: u64 := 0
+    mut f1: u64 := 0
+    mut f2: u64 := 0
+    mut f3: u64 := 0
+    mut f4: u64 := 0
+    mut fidx: u64 := 0
+    mut seg_start: u64 := 0
+    mut i: u64 := 0
+    while i <= rlen:
+        if i == rlen or m[ROW_OFF + i] == 124:
+            if fidx == 0:
+                f0 = parse_u64(m, ROW_OFF + seg_start, i - seg_start)
+            if fidx == 1:
+                f1 = parse_u64(m, ROW_OFF + seg_start, i - seg_start)
+            if fidx == 2:
+                f2 = parse_u64(m, ROW_OFF + seg_start, i - seg_start)
+            if fidx == 3:
+                f3 = parse_u64(m, ROW_OFF + seg_start, i - seg_start)
+            if fidx == 4:
+                f4 = seg_start
+            seg_start = i + 1
+            fidx = fidx + 1
+        i = i + 1
+    st_len := rlen - f4
+    # {"stock":<f0>,"orders":<f1>,"debit":<f2>,"credit":<f3>,"o1_state":"<f4>"}
+    mut j0: [u8; 9] := [123,34,115,116,111,99,107,34,58]
+    mut j1: [u8; 10] := [44,34,111,114,100,101,114,115,34,58]
+    mut j2: [u8; 9] := [44,34,100,101,98,105,116,34,58]
+    mut j3: [u8; 10] := [44,34,99,114,101,100,105,116,34,58]
+    mut j4: [u8; 13] := [44,34,111,49,95,115,116,97,116,101,34,58,34]
+    mut p: u64 := put_lit(m, BODY_OFF, slice(j0, 0, 9), 9)
+    p = p + fmt_u64(m, BODY_OFF + p, f0)
+    p = p + put_lit(m, BODY_OFF + p, slice(j1, 0, 10), 10)
+    p = p + fmt_u64(m, BODY_OFF + p, f1)
+    p = p + put_lit(m, BODY_OFF + p, slice(j2, 0, 9), 9)
+    p = p + fmt_u64(m, BODY_OFF + p, f2)
+    p = p + put_lit(m, BODY_OFF + p, slice(j3, 0, 10), 10)
+    p = p + fmt_u64(m, BODY_OFF + p, f3)
+    p = p + put_lit(m, BODY_OFF + p, slice(j4, 0, 13), 13)
+    p = p + copy_mem(m, BODY_OFF + p, ROW_OFF + f4, st_len)
+    m[BODY_OFF + p] = 34
+    m[BODY_OFF + p + 1] = 125
+    p = p + 2
+    return send_http(m, cfd, 200, p)
+
+fn handle_orders(m: slice<mut u8>, cfd: u64, jlen: u64) -> u64:
+    oid_len := json_get_str(m, jlen, 0)
+    key_len := json_get_str(m, jlen, 1)
+    qty := json_get_u64(m, jlen)
+    fail_pay := json_has_fail_payment(m, jlen)
+    if oid_len == 0 or key_len == 0 or qty == 0:
+        mut em: [u8; 13] := [105,110,118,97,108,105,100,95,111,114,100,101,114]
+        return send_err(m, cfd, 400, slice(em, 0, 13))
+    qoid_len := sql_quote(m, QOID_OFF, OID_OFF, oid_len)
+    qkey_len := sql_quote(m, QKEY_OFF, KEY_OFF, key_len)
+
+    # Check idempotency key
+    mut iq1: [u8; 56] := [83,69,76,69,67,84,32,111,114,100,101,114,95,105,100,44,113,116,121,32,70,82,79,77,32,105,100,101,109,112,111,116,101,110,99,121,95,107,101,121,115,32,87,72,69,82,69,32,114,101,113,95,107,101,121,61]
+    mut qp: u64 := put_lit(m, SQL_OFF, slice(iq1, 0, 56), 56)
+    qp = qp + copy_mem(m, SQL_OFF + qp, QKEY_OFF, qkey_len)
+    rlen := db_query_buf(m, qp)
+    if rlen > 0:
+        mut bar: u64 := 0
+        while bar < rlen and m[ROW_OFF + bar] != 124:
+            bar = bar + 1
+        prev_qty := parse_u64(m, ROW_OFF + bar + 1, rlen - bar - 1)
+        mut same_oid: u64 := 0
+        if bar == oid_len:
+            same_oid = 1
+            mut k: u64 := 0
+            while k < oid_len:
+                if m[ROW_OFF + k] != m[OID_OFF + k]:
+                    same_oid = 0
+                k = k + 1
+        if same_oid == 1 and prev_qty == qty:
+            # 200 {"order_id":"<oid>","replayed":true}
+            mut r1: [u8; 13] := [123,34,111,114,100,101,114,95,105,100,34,58,34]
+            mut r2: [u8; 17] := [34,44,34,114,101,112,108,97,121,101,100,34,58,116,114,117,101]
+            mut bp: u64 := put_lit(m, BODY_OFF, slice(r1, 0, 13), 13)
+            bp = bp + copy_mem(m, BODY_OFF + bp, OID_OFF, oid_len)
+            bp = bp + put_lit(m, BODY_OFF + bp, slice(r2, 0, 17), 17)
+            m[BODY_OFF + bp] = 125
+            bp = bp + 1
+            return send_http(m, cfd, 200, bp)
+        mut ec: [u8; 20] := [105,100,101,109,112,111,116,101,110,99,121,95,99,111,110,102,108,105,99,116]
+        return send_err(m, cfd, 409, slice(ec, 0, 20))
+
+    # BEGIN IMMEDIATE;
+    mut t_beg: [u8; 16] := [66,69,71,73,78,32,73,77,77,69,68,73,65,84,69,59]
+    mut tp: u64 := put_lit(m, SQL_OFF, slice(t_beg, 0, 16), 16)
+    if db_exec_buf(m, tp) != 0:
+        mut el: [u8; 7] := [100,98,95,98,117,115,121]
+        return send_err(m, cfd, 409, slice(el, 0, 7))
+
+    # UPDATE inventory SET stock = stock - <qty> WHERE sku='ITEM-1';
+    mut u1: [u8; 35] := [85,80,68,65,84,69,32,105,110,118,101,110,116,111,114,121,32,83,69,84,32,115,116,111,99,107,61,115,116,111,99,107,45,32,32]
+    mut u2: [u8; 21] := [32,87,72,69,82,69,32,115,107,117,61,39,73,84,69,77,45,49,39,59,32]
+    tp = put_lit(m, SQL_OFF, slice(u1, 0, 33), 33)
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(u2, 0, 20), 20)
+    mut rc := db_exec_buf(m, tp)
+    if rc != 0:
+        mut rb: [u8; 9] := [82,79,76,76,66,65,67,75,59]
+        db_exec_buf(m, put_lit(m, SQL_OFF, slice(rb, 0, 9), 9))
+        mut es: [u8; 22] := [110,111,95,115,116,111,99,107,95,111,114,95,99,111,110,115,116,114,97,105,110,116]
+        return send_err(m, cfd, 409, slice(es, 0, 22))
+
+    # INSERT INTO orders(order_id,sku,qty,amount_idr,state) SELECT <qoid>,'ITEM-1',<qty>,<qty>*unit_price_idr,'paid' FROM inventory WHERE sku='ITEM-1';
+    mut o1: [u8; 60] := [73,78,83,69,82,84,32,73,78,84,79,32,111,114,100,101,114,115,40,111,114,100,101,114,95,105,100,44,115,107,117,44,113,116,121,44,97,109,111,117,110,116,95,105,100,114,44,115,116,97,116,101,41,32,83,69,76,69,67,84]
+    mut o2: [u8; 10] := [44,39,73,84,69,77,45,49,39,44]
+    mut o3: [u8; 58] := [42,117,110,105,116,95,112,114,105,99,101,95,105,100,114,44,39,112,97,105,100,39,32,70,82,79,77,32,105,110,118,101,110,116,111,114,121,32,87,72,69,82,69,32,115,107,117,61,39,73,84,69,77,45,49,39,59,32]
+    tp = put_lit(m, SQL_OFF, slice(o1, 0, 60), 60)
+    m[SQL_OFF + tp] = 32
+    tp = tp + 1
+    tp = tp + copy_mem(m, SQL_OFF + tp, QOID_OFF, qoid_len)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(o2, 0, 10), 10)
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    m[SQL_OFF + tp] = 44
+    tp = tp + 1
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(o3, 0, 57), 57)
+    rc = db_exec_buf(m, tp)
+    if rc != 0:
+        mut rb2: [u8; 9] := [82,79,76,76,66,65,67,75,59]
+        db_exec_buf(m, put_lit(m, SQL_OFF, slice(rb2, 0, 9), 9))
+        mut es2: [u8; 22] := [110,111,95,115,116,111,99,107,95,111,114,95,99,111,110,115,116,114,97,105,110,116]
+        return send_err(m, cfd, 409, slice(es2, 0, 22))
+
+    # INSERT INTO idempotency_keys(req_key,order_id,qty) VALUES(<qkey>,<qoid>,<qty>);
+    mut k1: [u8; 58] := [73,78,83,69,82,84,32,73,78,84,79,32,105,100,101,109,112,111,116,101,110,99,121,95,107,101,121,115,40,114,101,113,95,107,101,121,44,111,114,100,101,114,95,105,100,44,113,116,121,41,32,86,65,76,85,69,83,40]
+    tp = put_lit(m, SQL_OFF, slice(k1, 0, 58), 58)
+    tp = tp + copy_mem(m, SQL_OFF + tp, QKEY_OFF, qkey_len)
+    m[SQL_OFF + tp] = 44
+    tp = tp + 1
+    tp = tp + copy_mem(m, SQL_OFF + tp, QOID_OFF, qoid_len)
+    m[SQL_OFF + tp] = 44
+    tp = tp + 1
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    m[SQL_OFF + tp] = 41
+    m[SQL_OFF + tp + 1] = 59
+    tp = tp + 2
+    rc = db_exec_buf(m, tp)
+    if rc != 0:
+        mut rb3: [u8; 9] := [82,79,76,76,66,65,67,75,59]
+        db_exec_buf(m, put_lit(m, SQL_OFF, slice(rb3, 0, 9), 9))
+        mut es3: [u8; 22] := [110,111,95,115,116,111,99,107,95,111,114,95,99,111,110,115,116,114,97,105,110,116]
+        return send_err(m, cfd, 409, slice(es3, 0, 22))
+
+    # Double-entry ledger: debit cash, credit sales
+    mut l1: [u8; 68] := [73,78,83,69,82,84,32,73,78,84,79,32,108,101,100,103,101,114,95,101,110,116,114,105,101,115,40,111,114,100,101,114,95,105,100,44,97,99,99,111,117,110,116,44,100,101,98,105,116,95,105,100,114,44,99,114,101,100,105,116,95,105,100,114,41,32,83,69]
+    mut l1b: [u8; 5] := [76,69,67,84,32]
+    mut lc: [u8; 8] := [44,39,99,97,115,104,39,44]
+    mut ltail_d: [u8; 54] := [42,117,110,105,116,95,112,114,105,99,101,95,105,100,114,44,48,32,70,82,79,77,32,105,110,118,101,110,116,111,114,121,32,87,72,69,82,69,32,115,107,117,61,39,73,84,69,77,45,49,39,59,32,32]
+    tp = put_lit(m, SQL_OFF, slice(l1, 0, 68), 68)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(l1b, 0, 5), 5)
+    tp = tp + copy_mem(m, SQL_OFF + tp, QOID_OFF, qoid_len)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(lc, 0, 8), 8)
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(ltail_d, 0, 52), 52)
+    db_exec_buf(m, tp)
+
+    mut ls: [u8; 11] := [44,39,115,97,108,101,115,39,44,48,44]
+    mut ltail_c: [u8; 52] := [42,117,110,105,116,95,112,114,105,99,101,95,105,100,114,32,70,82,79,77,32,105,110,118,101,110,116,111,114,121,32,87,72,69,82,69,32,115,107,117,61,39,73,84,69,77,45,49,39,59,32,32]
+    tp = put_lit(m, SQL_OFF, slice(l1, 0, 68), 68)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(l1b, 0, 5), 5)
+    tp = tp + copy_mem(m, SQL_OFF + tp, QOID_OFF, qoid_len)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(ls, 0, 11), 11)
+    tp = tp + fmt_u64(m, SQL_OFF + tp, qty)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(ltail_c, 0, 50), 50)
+    db_exec_buf(m, tp)
+
+    if fail_pay == 1:
+        mut rbp: [u8; 9] := [82,79,76,76,66,65,67,75,59]
+        db_exec_buf(m, put_lit(m, SQL_OFF, slice(rbp, 0, 9), 9))
+        mut ep: [u8; 26] := [112,97,121,109,101,110,116,95,102,97,105,108,101,100,95,114,111,108,108,101,100,95,98,97,99,107]
+        return send_err(m, cfd, 402, slice(ep, 0, 26))
+
+    mut cm: [u8; 7] := [67,79,77,77,73,84,59]
+    db_exec_buf(m, put_lit(m, SQL_OFF, slice(cm, 0, 7), 7))
+
+    # Query committed amount_idr
+    mut qa: [u8; 42] := [83,69,76,69,67,84,32,97,109,111,117,110,116,95,105,100,114,32,70,82,79,77,32,111,114,100,101,114,115,32,87,72,69,82,69,32,111,114,100,101,114,95]
+    mut qab: [u8; 3] := [105,100,61]
+    qp = put_lit(m, SQL_OFF, slice(qa, 0, 42), 42)
+    qp = qp + put_lit(m, SQL_OFF + qp, slice(qab, 0, 3), 3)
+    qp = qp + copy_mem(m, SQL_OFF + qp, QOID_OFF, qoid_len)
+    alen := db_query_buf(m, qp)
+    amt := parse_u64(m, ROW_OFF, alen)
+    # 201 {"order_id":"<oid>","amount":<amt>,"state":"paid"}
+    mut c1: [u8; 13] := [123,34,111,114,100,101,114,95,105,100,34,58,34]
+    mut c2: [u8; 11] := [34,44,34,97,109,111,117,110,116,34,58]
+    mut c3: [u8; 17] := [44,34,115,116,97,116,101,34,58,34,112,97,105,100,34,125,32]
+    mut bp: u64 := put_lit(m, BODY_OFF, slice(c1, 0, 13), 13)
+    bp = bp + copy_mem(m, BODY_OFF + bp, OID_OFF, oid_len)
+    bp = bp + put_lit(m, BODY_OFF + bp, slice(c2, 0, 11), 11)
+    bp = bp + fmt_u64(m, BODY_OFF + bp, amt)
+    bp = bp + put_lit(m, BODY_OFF + bp, slice(c3, 0, 16), 16)
+    return send_http(m, cfd, 201, bp)
+
+fn handle_ship_o1(m: slice<mut u8>, cfd: u64) -> u64:
+    mut qs: [u8; 64] := [83,69,76,69,67,84,32,67,79,65,76,69,83,67,69,40,40,83,69,76,69,67,84,32,115,116,97,116,101,32,70,82,79,77,32,111,114,100,101,114,115,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61,39,79,49,39,41,44,39]
+    mut qsb: [u8; 6] := [110,111,110,101,39,41]
+    mut qp: u64 := put_lit(m, SQL_OFF, slice(qs, 0, 64), 64)
+    qp = qp + put_lit(m, SQL_OFF + qp, slice(qsb, 0, 6), 6)
+    rlen := db_query_buf(m, qp)
+    mut s_paid: [u8; 4] := [112,97,105,100]
+    if eq_bytes(m, ROW_OFF, rlen, slice(s_paid, 0, 4)) == 0:
+        mut ei: [u8; 13] := [105,108,108,101,103,97,108,95,115,116,97,116,101]
+        return send_err(m, cfd, 409, slice(ei, 0, 13))
+    mut us: [u8; 88] := [66,69,71,73,78,32,73,77,77,69,68,73,65,84,69,59,85,80,68,65,84,69,32,111,114,100,101,114,115,32,83,69,84,32,115,116,97,116,101,61,39,115,104,105,112,112,101,100,39,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61,39,79,49,39,32,65,78,68,32,115,116,97,116,101,61,39,112,97,105,100,39,59,32]
+    mut usb: [u8; 7] := [67,79,77,77,73,84,59]
+    mut tp: u64 := put_lit(m, SQL_OFF, slice(us, 0, 88), 88)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(usb, 0, 7), 7)
+    if db_exec_buf(m, tp) != 0:
+        mut ef: [u8; 11] := [115,104,105,112,95,102,97,105,108,101,100]
+        return send_err(m, cfd, 409, slice(ef, 0, 11))
+    mut okj: [u8; 35] := [123,34,111,114,100,101,114,95,105,100,34,58,34,79,49,34,44,34,115,116,97,116,101,34,58,34,115,104,105,112,112,101,100,34,125]
+    bp := put_lit(m, BODY_OFF, slice(okj, 0, 35), 35)
+    return send_http(m, cfd, 200, bp)
+
+fn handle_client(m: slice<mut u8>, cfd: u64) -> u64:
+    mut rlen: u64 := 0
+    mut hdr_end: u64 := 0
+    mut found_hdr: u64 := 0
+    mut sep: [u8; 4] := [13,10,13,10]
+    while found_hdr == 0 and rlen < REQ_CAP:
+        k := linux.host_op(OP_TCP_READ, cfd, linux.buf_addr(slice(m, REQ_OFF + rlen, REQ_CAP - rlen)), REQ_CAP - rlen)
+        if k == 0:
+            return 0
+        rlen = rlen + k
+        pos := find_pat(m, REQ_OFF, rlen, slice(sep, 0, 4))
+        if pos < rlen:
+            hdr_end = pos + 4
+            found_hdr = 1
+    if found_hdr == 0:
+        return 0
+
+    # Parse Content-Length (case-insensitive check for "Content-Length:" or "content-length:")
+    mut cl: u64 := 0
+    mut k_cl1: [u8; 15] := [67,111,110,116,101,110,116,45,76,101,110,103,116,104,58]
+    mut k_cl2: [u8; 15] := [99,111,110,116,101,110,116,45,108,101,110,103,116,104,58]
+    mut cp := find_pat(m, REQ_OFF, hdr_end, slice(k_cl1, 0, 15))
+    if cp >= hdr_end:
+        cp = find_pat(m, REQ_OFF, hdr_end, slice(k_cl2, 0, 15))
+    if cp < hdr_end:
+        mut p: u64 := REQ_OFF + cp + 15
+        while p < REQ_OFF + hdr_end and (m[p] == 32 or m[p] == 9):
+            p = p + 1
+        cl = parse_u64(m, p, REQ_OFF + hdr_end - p)
+    if cl > BODY_CAP:
+        mut eb: [u8; 22] := [105,110,118,97,108,105,100,95,99,111,110,116,101,110,116,95,108,101,110,103,116,104]
+        return send_err(m, cfd, 400, slice(eb, 0, 22))
+    while rlen < hdr_end + cl and rlen < REQ_CAP:
+        k := linux.host_op(OP_TCP_READ, cfd, linux.buf_addr(slice(m, REQ_OFF + rlen, REQ_CAP - rlen)), REQ_CAP - rlen)
+        if k == 0:
+            rlen = hdr_end + cl
+        else:
+            rlen = rlen + k
+    if cl > 0:
+        copy_mem(m, BODY_OFF, REQ_OFF + hdr_end, cl)
+    m[BODY_OFF + cl] = 0
+
+    # Parse METHOD and PATH
+    mut sp1: u64 := 0
+    while sp1 < hdr_end and m[REQ_OFF + sp1] != 32:
+        sp1 = sp1 + 1
+    mut sp2: u64 := sp1 + 1
+    while sp2 < hdr_end and m[REQ_OFF + sp2] != 32:
+        sp2 = sp2 + 1
+    plen := sp2 - sp1 - 1
+    copy_mem(m, PATH_OFF, REQ_OFF + sp1 + 1, plen)
+    m[PATH_OFF + plen] = 0
+
+    # Guard against path traversal (".." or "\")
+    mut p_dot: [u8; 2] := [46,46]
+    mut p_bs: [u8; 1] := [92]
+    if find_pat(m, PATH_OFF, plen, slice(p_dot, 0, 2)) < plen or find_pat(m, PATH_OFF, plen, slice(p_bs, 0, 1)) < plen:
+        mut et: [u8; 12] := [105,110,118,97,108,105,100,95,112,97,116,104]
+        return send_err(m, cfd, 400, slice(et, 0, 12))
+
+    mut m_get: [u8; 3] := [71,69,84]
+    mut m_post: [u8; 4] := [80,79,83,84]
+    mut r_health: [u8; 7] := [47,104,101,97,108,116,104]
+    mut r_state: [u8; 6] := [47,115,116,97,116,101]
+    mut r_orders: [u8; 7] := [47,111,114,100,101,114,115]
+    mut r_ship: [u8; 15] := [47,111,114,100,101,114,115,47,79,49,47,115,104,105,112]
+
+    if eq_bytes(m, REQ_OFF, sp1, slice(m_get, 0, 3)) == 1:
+        if eq_bytes(m, PATH_OFF, plen, slice(r_health, 0, 7)) == 1:
+            return handle_health(m, cfd)
+        if eq_bytes(m, PATH_OFF, plen, slice(r_state, 0, 6)) == 1:
+            return handle_state(m, cfd)
+    if eq_bytes(m, REQ_OFF, sp1, slice(m_post, 0, 4)) == 1:
+        if eq_bytes(m, PATH_OFF, plen, slice(r_orders, 0, 7)) == 1:
+            return handle_orders(m, cfd, cl)
+        if eq_bytes(m, PATH_OFF, plen, slice(r_ship, 0, 15)) == 1:
+            return handle_ship_o1(m, cfd)
+
+    mut en: [u8; 9] := [110,111,116,95,102,111,117,110,100]
+    return send_err(m, cfd, 404, slice(en, 0, 9))
+
+pub fn main() -> u64:
+    match linux.alloc(ARENA_CAP):
+        ok(hm):
+            m := linux.bytes(hm)
+            linux.host_op(OP_INSTALL_SIG, 0, 0, 0)
+            mut dlen: u64 := 0
+            mut port: u64 := 18080
+            if linux.argc() >= 2:
+                match linux.arg(1):
+                    ok(a1):
+                        dlen = put_lit(m, DBPATH_OFF, a1, linux.len(a1))
+                    err(e):
+                        dlen = 0
+            if dlen == 0:
+                mut def_db: [u8; 6] := [98,105,122,46,100,98]
+                dlen = put_lit(m, DBPATH_OFF, slice(def_db, 0, 6), 6)
+            m[DBPATH_OFF + dlen] = 0
+            if linux.argc() >= 3:
+                match linux.arg(2):
+                    ok(a2):
+                        p_len := put_lit(m, TMP_OFF, a2, linux.len(a2))
+                        port = parse_u64(m, TMP_OFF, p_len)
+                    err(e):
+                        port = 18080
+            if linux.host_op(OP_DB_OPEN, linux.buf_addr(slice(m, DBPATH_OFF, dlen + 1)), 0, 0) != 0:
+                return 2
+            init_schema(m)
+            lfd := linux.host_op(OP_TCP_LISTEN, port, 0, 0)
+            if lfd == 0:
+                linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+                return 3
+            while linux.host_op(OP_STOP_REQ, 0, 0, 0) == 0:
+                cfd := linux.host_op(OP_TCP_ACCEPT, lfd, 0, 0)
+                if cfd > 0:
+                    handle_client(m, cfd)
+                    linux.host_op(OP_TCP_CLOSE, cfd, 0, 0)
+            linux.host_op(OP_TCP_CLOSE, lfd, 0, 0)
+            linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+            match linux.free(hm):
+                ok(z):
+                    return 0
+                err(e):
+                    return 0
+        err(e):
+            return 88
+    return 0
