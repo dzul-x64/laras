@@ -478,25 +478,39 @@ fn handle_orders(m: slice<mut u8>, cfd: u64, jlen: u64) -> u64:
     bp = bp + put_lit(m, BODY_OFF + bp, slice(c3, 0, 16), 16)
     return send_http(m, cfd, 201, bp)
 
-fn handle_ship_o1(m: slice<mut u8>, cfd: u64) -> u64:
-    mut qs: [u8; 64] := [83,69,76,69,67,84,32,67,79,65,76,69,83,67,69,40,40,83,69,76,69,67,84,32,115,116,97,116,101,32,70,82,79,77,32,111,114,100,101,114,115,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61,39,79,49,39,41,44,39]
-    mut qsb: [u8; 6] := [110,111,110,101,39,41]
-    mut qp: u64 := put_lit(m, SQL_OFF, slice(qs, 0, 64), 64)
-    qp = qp + put_lit(m, SQL_OFF + qp, slice(qsb, 0, 6), 6)
+fn handle_ship_order(m: slice<mut u8>, cfd: u64, oid_len: u64) -> u64:
+    if oid_len == 0 or oid_len > 200:
+        mut eo: [u8; 16] := [105,110,118,97,108,105,100,95,111,114,100,101,114,95,105,100]
+        return send_err(m, cfd, 400, slice(eo, 0, 16))
+    qoid_len := sql_quote(m, QOID_OFF, OID_OFF, oid_len)
+    # Query current state for the requested order_id (no hardcoded fixture ID)
+    mut qs1: [u8; 57] := [83,69,76,69,67,84,32,67,79,65,76,69,83,67,69,40,40,83,69,76,69,67,84,32,115,116,97,116,101,32,70,82,79,77,32,111,114,100,101,114,115,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61]
+    mut qs2: [u8; 8] := [41,44,39,110,111,110,101,39]
+    mut qp: u64 := put_lit(m, SQL_OFF, slice(qs1, 0, 57), 57)
+    qp = qp + copy_mem(m, SQL_OFF + qp, QOID_OFF, qoid_len)
+    qp = qp + put_lit(m, SQL_OFF + qp, slice(qs2, 0, 8), 8)
+    m[SQL_OFF + qp] = 41
+    qp = qp + 1
     rlen := db_query_buf(m, qp)
     mut s_paid: [u8; 4] := [112,97,105,100]
     if eq_bytes(m, ROW_OFF, rlen, slice(s_paid, 0, 4)) == 0:
         mut ei: [u8; 13] := [105,108,108,101,103,97,108,95,115,116,97,116,101]
         return send_err(m, cfd, 409, slice(ei, 0, 13))
-    mut us: [u8; 88] := [66,69,71,73,78,32,73,77,77,69,68,73,65,84,69,59,85,80,68,65,84,69,32,111,114,100,101,114,115,32,83,69,84,32,115,116,97,116,101,61,39,115,104,105,112,112,101,100,39,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100,61,39,79,49,39,32,65,78,68,32,115,116,97,116,101,61,39,112,97,105,100,39,59,32]
-    mut usb: [u8; 7] := [67,79,77,77,73,84,59]
-    mut tp: u64 := put_lit(m, SQL_OFF, slice(us, 0, 88), 88)
-    tp = tp + put_lit(m, SQL_OFF + tp, slice(usb, 0, 7), 7)
+    mut us1: [u8; 64] := [66,69,71,73,78,32,73,77,77,69,68,73,65,84,69,59,85,80,68,65,84,69,32,111,114,100,101,114,115,32,83,69,84,32,115,116,97,116,101,61,39,115,104,105,112,112,101,100,39,32,87,72,69,82,69,32,111,114,100,101,114,95,105,100]
+    mut us2: [u8; 27] := [32,65,78,68,32,115,116,97,116,101,61,39,112,97,105,100,39,59,32,67,79,77,77,73,84,59,32]
+    mut tp: u64 := put_lit(m, SQL_OFF, slice(us1, 0, 64), 64)
+    m[SQL_OFF + tp] = 61
+    tp = tp + 1
+    tp = tp + copy_mem(m, SQL_OFF + tp, QOID_OFF, qoid_len)
+    tp = tp + put_lit(m, SQL_OFF + tp, slice(us2, 0, 26), 26)
     if db_exec_buf(m, tp) != 0:
         mut ef: [u8; 11] := [115,104,105,112,95,102,97,105,108,101,100]
         return send_err(m, cfd, 409, slice(ef, 0, 11))
-    mut okj: [u8; 35] := [123,34,111,114,100,101,114,95,105,100,34,58,34,79,49,34,44,34,115,116,97,116,101,34,58,34,115,104,105,112,112,101,100,34,125]
-    bp := put_lit(m, BODY_OFF, slice(okj, 0, 35), 35)
+    mut ok1: [u8; 13] := [123,34,111,114,100,101,114,95,105,100,34,58,34]
+    mut ok2: [u8; 20] := [34,44,34,115,116,97,116,101,34,58,34,115,104,105,112,112,101,100,34,125]
+    mut bp: u64 := put_lit(m, BODY_OFF, slice(ok1, 0, 13), 13)
+    bp = bp + copy_mem(m, BODY_OFF + bp, OID_OFF, oid_len)
+    bp = bp + put_lit(m, BODY_OFF + bp, slice(ok2, 0, 20), 20)
     return send_http(m, cfd, 200, bp)
 
 fn handle_client(m: slice<mut u8>, cfd: u64) -> u64:
@@ -564,7 +578,8 @@ fn handle_client(m: slice<mut u8>, cfd: u64) -> u64:
     mut r_health: [u8; 7] := [47,104,101,97,108,116,104]
     mut r_state: [u8; 6] := [47,115,116,97,116,101]
     mut r_orders: [u8; 7] := [47,111,114,100,101,114,115]
-    mut r_ship: [u8; 15] := [47,111,114,100,101,114,115,47,79,49,47,115,104,105,112]
+    mut r_orders_pfx: [u8; 8] := [47,111,114,100,101,114,115,47]
+    mut r_ship_sfx: [u8; 5] := [47,115,104,105,112]
 
     if eq_bytes(m, REQ_OFF, sp1, slice(m_get, 0, 3)) == 1:
         if eq_bytes(m, PATH_OFF, plen, slice(r_health, 0, 7)) == 1:
@@ -574,8 +589,11 @@ fn handle_client(m: slice<mut u8>, cfd: u64) -> u64:
     if eq_bytes(m, REQ_OFF, sp1, slice(m_post, 0, 4)) == 1:
         if eq_bytes(m, PATH_OFF, plen, slice(r_orders, 0, 7)) == 1:
             return handle_orders(m, cfd, cl)
-        if eq_bytes(m, PATH_OFF, plen, slice(r_ship, 0, 15)) == 1:
-            return handle_ship_o1(m, cfd)
+        if plen > 13 and eq_bytes(m, PATH_OFF, 8, slice(r_orders_pfx, 0, 8)) == 1 and eq_bytes(m, PATH_OFF + plen - 5, 5, slice(r_ship_sfx, 0, 5)) == 1:
+            oid_len := plen - 13
+            copy_mem(m, OID_OFF, PATH_OFF + 8, oid_len)
+            m[OID_OFF + oid_len] = 0
+            return handle_ship_order(m, cfd, oid_len)
 
     mut en: [u8; 9] := [110,111,116,95,102,111,117,110,100]
     return send_err(m, cfd, 404, slice(en, 0, 9))
