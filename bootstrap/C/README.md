@@ -56,16 +56,26 @@ The E1 compiler generates its own C snapshot and canonical metadata:
 laras <sysroot> emit-c bootstrap/E1/src/app/main.laras <out.c> [revision]
 ```
 
-writes `<out.c>` and `<out.c>.meta.json` (identical-write guarded;
-the pair is not yet published atomically — a changed existing meta
-fails create-exclusive rather than replacing, recorded as the F02
-pair-staging follow-up).
+writes `<out.c>` and `<out.c>.meta.json`. Identical outputs are not
+rewritten; changed outputs are staged under a unique sibling name,
+fully written and closed, then renamed over the destination, so a
+failed publication leaves the previous pair intact. The two renames
+are not jointly atomic: an interruption between them can leave a
+mixed pair on disk, which consumers must reject —
+`bootstrap.ps1` and `bootstrap.sh` verify the pair (output SHA-256,
+or header revision/digest for the shipped v0.13 pair) before
+compiling the seed.
 The full self-regeneration chain — old seed builds the bridge
 revision, the bridge builds G0 from the frozen sources, G0 writes
 C1/M1, a fresh C compiler builds the seed from C1 alone, the seed
 builds G1, and G1 regenerates C2/M2 with C1=C2 and M1=M2 — needs a
 Linux x86-64 host for the G0 step (the old seed and bridge are Linux
 ELF programs, and the source now exceeds the old seed's `SRC_CAP`).
+Label capacity: the current source needs the raised `MAXLBL=3072`
+layout. The bridge revision (`f83389b`, `MAXLBL=2048`) builds the
+layout-bumped source (identical construct count); that compiler
+then builds the current source. Do not build the current source
+directly with the bridge — it fails with `E1 09` (label capacity).
 On Windows, `bootstrap/C/bootstrap.ps1` prepares the seed with an
 input fingerprint but the chain remains BLOCKED until a portable
 snapshot is published. The shipped `snapshot.c` below is still the

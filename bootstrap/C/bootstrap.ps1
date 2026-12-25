@@ -36,10 +36,11 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 $root = (Resolve-Path (Join-Path $here '..\..')).Path
 $snapshot = Join-Path $here 'snapshot.c'
+$metaPath = Join-Path $here 'snapshot.meta.json'
 $sysroot = Join-Path $root 'compiler\sysroot\linux'
 $sourceFile = Join-Path $root 'bootstrap\E1\src\app\main.laras'
 
-foreach ($required in @($snapshot, $sourceFile)) {
+foreach ($required in @($snapshot, $metaPath, $sourceFile)) {
     if (-not (Test-Path $required)) {
         Write-Host "missing $required"
         exit 1
@@ -49,6 +50,31 @@ if (-not (Test-Path $sysroot)) {
     Write-Host "missing $sysroot"
     exit 1
 }
+
+# Pair consistency (R03): never consume a mixed snapshot/meta pair,
+# even on a fingerprint hit. Newer meta carries output.sha256 (checked
+# against the actual snapshot bytes); the shipped v0.13 pair has no
+# output field, so its header revision/digest are checked vs meta.
+$pairOk = $false
+try {
+    $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
+    if ($meta.output -and $meta.output.sha256) {
+        $actualSnap = (Get-FileHash $snapshot -Algorithm SHA256).Hash.ToLower()
+        $pairOk = ($actualSnap -eq $meta.output.sha256.ToLower())
+    } elseif ($meta.source_revision -and $meta.input_digest) {
+        $headBytes = [IO.File]::ReadAllBytes($snapshot)
+        $headLen = [Math]::Min(4096, $headBytes.Length)
+        $head = [Text.Encoding]::UTF8.GetString($headBytes, 0, $headLen)
+        $pairOk = $head.Contains("source-revision: $($meta.source_revision)") -and $head.Contains("input-digest: sha256:$($meta.input_digest)")
+    }
+} catch {
+    $pairOk = $false
+}
+if (-not $pairOk) {
+    Write-Host "PAIR: FAIL snapshot/meta pair inconsistent (refusing to consume a mixed pair)"
+    exit 1
+}
+Write-Host "PAIR: PASS snapshot/meta consistent"
 
 if (-not $WorkDir) {
     $WorkDir = Join-Path $env:TEMP 'laras-bootstrap'

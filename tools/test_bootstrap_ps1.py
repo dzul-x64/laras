@@ -102,6 +102,8 @@ def main():
             failures.append("run2 must report scratch_bytes_written= (temporary compile output accounting)")
         if "SEED_KNOWN_LIMIT" not in out2:
             failures.append("run2 must flag SEED_KNOWN_LIMIT (shipped snapshot predates uintptr_t fix)")
+        if "PAIR: PASS" not in out2:
+            failures.append("run2 must verify the shipped snapshot/meta pair (PAIR: PASS)")
         if "BLOCKED" not in out2:
             failures.append("run2 output must state the chain is BLOCKED pending v0.15 host separation")
 
@@ -141,6 +143,37 @@ def main():
         out5 = (r5.stdout or "") + (r5.stderr or "")
         if r5.returncode != 0 or not seed.is_file():
             failures.append(f"run5 (missing seed) did not rebuild: exit={r5.returncode}\n{out5[-1200:]}")
+
+    # R03 pair check: a tampered meta in a staged copy must be refused
+    # before any seed compile (no seed.exe produced).
+    with tempfile.TemporaryDirectory(prefix="laras-pair-test-") as td:
+        stage = pathlib.Path(td)
+        (stage / "bootstrap/C").mkdir(parents=True)
+        (stage / "compiler/sysroot/linux").mkdir(parents=True)
+        (stage / "bootstrap/E1/src/app").mkdir(parents=True)
+        shutil.copy(PS1, stage / "bootstrap/C/bootstrap.ps1")
+        shutil.copy(ROOT / "bootstrap/C/snapshot.c", stage / "bootstrap/C/snapshot.c")
+        meta_text = (ROOT / "bootstrap/C/snapshot.meta.json").read_text(encoding="utf-8")
+        tampered = meta_text.replace('"source_revision": "', '"source_revision": "tampered-', 1)
+        if tampered == meta_text:
+            tampered = meta_text.replace('"source_revision": "', '"source_revision": "0', 1)
+        (stage / "bootstrap/C/snapshot.meta.json").write_text(tampered, encoding="utf-8")
+        shutil.copy(ROOT / "compiler/sysroot/linux/linux.laras",
+                    stage / "compiler/sysroot/linux/linux.laras")
+        shutil.copy(ROOT / "bootstrap/E1/src/app/main.laras",
+                    stage / "bootstrap/E1/src/app/main.laras")
+        pair_work = stage / "work"
+        r = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", str(stage / "bootstrap/C/bootstrap.ps1"),
+                            "-WorkDir", str(pair_work)],
+                           capture_output=True, text=True, timeout=300)
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode == 0:
+            failures.append("tampered meta pair must be refused (exit != 0)")
+        if "PAIR: FAIL" not in out:
+            failures.append(f"tampered pair output must say PAIR: FAIL\n{out[-800:]}")
+        if (pair_work / "seed.exe").exists():
+            failures.append("tampered pair must not produce a seed")
 
     # Default workdir must be stable across runs so the guard can trigger
     # without an explicit -WorkDir (review I2).

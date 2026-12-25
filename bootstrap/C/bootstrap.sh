@@ -28,10 +28,36 @@ work="$(cd "$work" && pwd)"
 sysroot="$root/compiler/sysroot/linux"
 source_file="$root/bootstrap/E1/src/app/main.laras"
 snapshot="$here/snapshot.c"
+meta="$here/snapshot.meta.json"
 
 test -f "$snapshot" || { echo "missing $snapshot" >&2; exit 1; }
+test -f "$meta" || { echo "missing $meta" >&2; exit 1; }
 test -d "$sysroot" || { echo "missing $sysroot" >&2; exit 1; }
 test -f "$source_file" || { echo "missing $source_file" >&2; exit 1; }
+
+# Pair consistency (R03): never consume a mixed snapshot/meta pair.
+# Newer meta carries output.sha256 (checked against the actual
+# snapshot bytes); the shipped v0.13 pair has no output field, so
+# its header revision/digest are checked against the meta instead.
+if grep -q '"output"' "$meta"; then
+    want="$(sed -n 's/.*"sha256": *"\([0-9a-f]*\)".*/\1/p' "$meta" | tail -n 1)"
+    have="$(sha256sum "$snapshot" | awk '{print $1}')"
+    if [ -z "$want" ] || [ "$want" != "$have" ]; then
+        echo "PAIR: FAIL snapshot/meta pair mismatch (output sha256)" >&2
+        exit 1
+    fi
+else
+    rev="$(sed -n 's/.*"source_revision": *"\([^"]*\)".*/\1/p' "$meta")"
+    dig="$(sed -n 's/.*"input_digest": *"\([^"]*\)".*/\1/p' "$meta")"
+    pair_ok=1
+    grep -q "source-revision: $rev" "$snapshot" || pair_ok=0
+    grep -q "input-digest: sha256:$dig" "$snapshot" || pair_ok=0
+    if [ "$pair_ok" -ne 1 ]; then
+        echo "PAIR: FAIL snapshot/meta pair mismatch (header vs meta)" >&2
+        exit 1
+    fi
+fi
+echo "PAIR: PASS snapshot/meta consistent"
 
 # The shipped v0.13 seed has SRC_CAP=131072 baked in. The current
 # source exceeds it, so the seed alone cannot build step 2; a bridge
