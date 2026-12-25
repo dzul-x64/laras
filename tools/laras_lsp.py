@@ -88,10 +88,25 @@ def _run_check(laras_bin: str, text: str) -> list[dict[str, Any]]:
             return []
         output = (proc.stderr + "\n" + proc.stdout).strip()
         diags: list[dict[str, Any]] = []
-        m = re.search(r"(E1\s+\d+)\s+(\d+)", output)
-        if m:
-            code = m.group(1)
-            off = int(m.group(2))
+        m2 = re.search(r"(E2_ERR\s+\d+)\s+(\d+):(\d+)", output)
+        m1 = re.search(r"(E1\s+\d+)\s+(\d+)", output)
+        if m2:
+            code = m2.group(1)
+            ln = max(0, int(m2.group(2)) - 1)
+            col = max(0, int(m2.group(3)) - 1)
+            pos = {"line": ln, "character": col}
+            diags.append(
+                {
+                    "range": {"start": pos, "end": {"line": ln, "character": col + 1}},
+                    "severity": 1,
+                    "source": "laras",
+                    "code": code,
+                    "message": output.splitlines()[0],
+                }
+            )
+        elif m1:
+            code = m1.group(1)
+            off = int(m1.group(2))
             pos = _offset_to_pos(text, off)
             diags.append(
                 {
