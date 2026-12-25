@@ -5,7 +5,8 @@ sysroot, generated from the compiler's own validated MIR by `laras emit-c`.
 It is bootstrap material, not part of the daily compiler tree, and **must never
 be edited by hand**. `snapshot.meta.json` records the source revision, the
 SHA-256 of every generator input, their combined input digest, and the C/ABI
-assumptions.
+assumptions. `pair_pin.txt` and `pair_verify.c` validate the pair strictly
+before any seed compilation; do not edit these by hand.
 
 ## Offline bootstrap
 
@@ -56,15 +57,21 @@ The E1 compiler generates its own C snapshot and canonical metadata:
 laras <sysroot> emit-c bootstrap/E1/src/app/main.laras <out.c> [revision]
 ```
 
-writes `<out.c>` and `<out.c>.meta.json`. Identical outputs are not
-rewritten; changed outputs are staged under a unique sibling name,
-fully written and closed, then renamed over the destination, so a
-failed publication leaves the previous pair intact. The two renames
-are not jointly atomic: an interruption between them can leave a
-mixed pair on disk, which consumers must reject —
-`bootstrap.ps1` and `bootstrap.sh` verify the pair (output SHA-256,
-or header revision/digest for the shipped v0.13 pair) before
-compiling the seed.
+writes `<out.c>` and `<out.c>.meta.json` with canonical schema
+`laras-snapshot-meta/2` (pinned revision, profile, target, logical sysroot
+and adaptor, actual input roles/bytes/SHA-256, combined `input_digest`, and
+actual output basename/bytes/SHA-256; host provenance is excluded). Identical
+outputs are not rewritten (0 destination bytes). On change, both C and
+metadata are staged, verified and closed before either destination is touched;
+one pair activation exchanges/noreplaces both members and restores the
+previous valid pair on any activation failure. An interrupted activation can
+only leave a mixed pair on disk, which every consumer rejects: `pair_verify.c`
+is compiled by the host C11 compiler as a strict pre-seed check (unique JSON
+keys/types/schema, expected pinned revision checked before opening the C
+output, actual input bytes/digest, and the exact C bytes to be compiled).
+Neither the shipped v0.13 header nor a cache is trusted as authority.
+`pair_pin.txt` holds the pinned release identity for the active snapshot pair.
+
 The full self-regeneration chain — old seed builds the bridge
 revision, the bridge builds G0 from the frozen sources, G0 writes
 C1/M1, a fresh C compiler builds the seed from C1 alone, the seed

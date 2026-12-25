@@ -40,7 +40,10 @@ $metaPath = Join-Path $here 'snapshot.meta.json'
 $sysroot = Join-Path $root 'compiler\sysroot\linux'
 $sourceFile = Join-Path $root 'bootstrap\E1\src\app\main.laras'
 
-foreach ($required in @($snapshot, $metaPath, $sourceFile)) {
+$pairC = Join-Path $here 'pair_verify.c'
+$pin = Join-Path $here 'pair_pin.txt'
+
+foreach ($required in @($snapshot, $metaPath, $sourceFile, $pairC, $pin)) {
     if (-not (Test-Path $required)) {
         Write-Host "missing $required"
         exit 1
@@ -50,31 +53,6 @@ if (-not (Test-Path $sysroot)) {
     Write-Host "missing $sysroot"
     exit 1
 }
-
-# Pair consistency (R03): never consume a mixed snapshot/meta pair,
-# even on a fingerprint hit. Newer meta carries output.sha256 (checked
-# against the actual snapshot bytes); the shipped v0.13 pair has no
-# output field, so its header revision/digest are checked vs meta.
-$pairOk = $false
-try {
-    $meta = Get-Content $metaPath -Raw | ConvertFrom-Json
-    if ($meta.output -and $meta.output.sha256) {
-        $actualSnap = (Get-FileHash $snapshot -Algorithm SHA256).Hash.ToLower()
-        $pairOk = ($actualSnap -eq $meta.output.sha256.ToLower())
-    } elseif ($meta.source_revision -and $meta.input_digest) {
-        $headBytes = [IO.File]::ReadAllBytes($snapshot)
-        $headLen = [Math]::Min(4096, $headBytes.Length)
-        $head = [Text.Encoding]::UTF8.GetString($headBytes, 0, $headLen)
-        $pairOk = $head.Contains("source-revision: $($meta.source_revision)") -and $head.Contains("input-digest: sha256:$($meta.input_digest)")
-    }
-} catch {
-    $pairOk = $false
-}
-if (-not $pairOk) {
-    Write-Host "PAIR: FAIL snapshot/meta pair inconsistent (refusing to consume a mixed pair)"
-    exit 1
-}
-Write-Host "PAIR: PASS snapshot/meta consistent"
 
 if (-not $WorkDir) {
     $WorkDir = Join-Path $env:TEMP 'laras-bootstrap'
@@ -105,6 +83,27 @@ if (-not $clang) {
 
 Write-Host "work=$WorkDir"
 Write-Host "cc=$clang"
+
+# Strict pre-seed pair check (R03): compile and run a dedicated C11
+# validator with the host compiler, never depending on the seed being
+# verified or on any cache. The pinned revision is checked before the C
+# output is opened; strict unique-key JSON, actual input bytes/digest and
+# the exact C bytes must all agree.
+$pairVerify = Join-Path $env:TEMP ('laras-pair-verify.' + [Guid]::NewGuid().ToString('N') + '.exe')
+try {
+    & $clang @flagArr -o $pairVerify $pairC
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'PAIR: FAIL pre-seed validator compile failed'
+        exit 1
+    }
+    & $pairVerify $pin $snapshot $metaPath (Join-Path $sysroot 'linux.laras') $sourceFile
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'PAIR: FAIL strict pre-seed validation rejected the snapshot/meta pair'
+        exit 1
+    }
+} finally {
+    if (Test-Path $pairVerify) { Remove-Item $pairVerify -Force }
+}
 
 $seed = Join-Path $WorkDir 'seed.exe'
 $recordPath = Join-Path $WorkDir 'seed-fingerprint.txt'

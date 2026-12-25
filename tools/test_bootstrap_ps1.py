@@ -153,6 +153,8 @@ def main():
         (stage / "bootstrap/E1/src/app").mkdir(parents=True)
         shutil.copy(PS1, stage / "bootstrap/C/bootstrap.ps1")
         shutil.copy(ROOT / "bootstrap/C/snapshot.c", stage / "bootstrap/C/snapshot.c")
+        shutil.copy(ROOT / "bootstrap/C/pair_verify.c", stage / "bootstrap/C/pair_verify.c")
+        shutil.copy(ROOT / "bootstrap/C/pair_pin.txt", stage / "bootstrap/C/pair_pin.txt")
         meta_text = (ROOT / "bootstrap/C/snapshot.meta.json").read_text(encoding="utf-8")
         tampered = meta_text.replace('"source_revision": "', '"source_revision": "tampered-', 1)
         if tampered == meta_text:
