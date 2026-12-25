@@ -1974,6 +1974,8 @@ fn parse_mul(m: slice<mut u8>) -> u64:
     lhs_start := g(m, S_OUT_LEN)
     if parse_unary(m) != 0:
         return 1
+    mut acc_c := g(m, S_LAST_CONST)
+    mut acc_v := g(m, S_LAST_VAL)
     while peek(m) == TK_STAR or peek(m) == TK_SLASH or peek(m) == TK_PCT:
         op := adv(m)
         ok := tok_kind(m, op)
@@ -2000,7 +2002,26 @@ fn parse_mul(m: slice<mut u8>) -> u64:
             if parse_unary(m) != 0:
                 return 1
             oe_ch(m, 41)
-        s(m, S_LAST_CONST, 0)
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if ok == TK_STAR:
+                if acc_v != 0 and rv > 18446744073709551615 / acc_v:
+                    acc_c = 0
+                else:
+                    acc_v = acc_v * rv
+            else:
+                if rv == 0:
+                    acc_c = 0
+                else:
+                    if ok == TK_SLASH:
+                        acc_v = acc_v / rv
+                    else:
+                        acc_v = acc_v % rv
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
     if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 29537) == 1:
         # optional `as <type>` suffix (portable C cast via parse_type)
         adv(m)
@@ -2010,15 +2031,34 @@ fn parse_mul(m: slice<mut u8>) -> u64:
 fn parse_add(m: slice<mut u8>) -> u64:
     if parse_mul(m) != 0:
         return 1
+    mut acc_c := g(m, S_LAST_CONST)
+    mut acc_v := g(m, S_LAST_VAL)
     while peek(m) == TK_PLUS or peek(m) == TK_MINUS:
         op := adv(m)
-        if tok_kind(m, op) == TK_PLUS:
+        ok := tok_kind(m, op)
+        if ok == TK_PLUS:
             oe_ch(m, 43)
         else:
             oe_ch(m, 45)
         if parse_mul(m) != 0:
             return 1
-        s(m, S_LAST_CONST, 0)
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if ok == TK_PLUS:
+                if rv > 18446744073709551615 - acc_v:
+                    acc_c = 0
+                else:
+                    acc_v = acc_v + rv
+            else:
+                if rv > acc_v:
+                    acc_v = 18446744073709551615
+                else:
+                    acc_v = acc_v - rv
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
     while peek(m) == 66 or peek(m) == 67 or peek(m) == 64 or peek(m) == 65:
         bop := adv(m)
         bk := tok_kind(m, bop)
@@ -2032,7 +2072,26 @@ fn parse_add(m: slice<mut u8>) -> u64:
             oe_ch(m, 38)
         if parse_mul(m) != 0:
             return 1
-        s(m, S_LAST_CONST, 0)
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if bk == 66 and rv < 64:
+                acc_v = acc_v << rv
+            else:
+                if bk == 67 and rv < 64:
+                    acc_v = acc_v >> rv
+                else:
+                    if bk == 64:
+                        acc_v = acc_v | rv
+                    else:
+                        if bk == 65:
+                            acc_v = acc_v & rv
+                        else:
+                            acc_c = 0
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
     return 0
 
 fn parse_cmp(m: slice<mut u8>) -> u64:
@@ -3014,6 +3073,8 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
             oe_w(m, 2112800, 3)
             if parse_or(m) != 0:
                 return 1
+            if rd32(m, SYM_OFF + si * SYM_STRIDE + 8) == TY_U8 and g(m, S_LAST_CONST) == 1 and g(m, S_LAST_VAL) > 255:
+                return fail_at(m, 40, line, col)
             oe_w(m, 2619, 2)
             return expect_eol(m)
         return fail_at(m, 35, line, col)
@@ -3246,7 +3307,7 @@ fn read_mod_append(m: slice<mut u8>, m_st: u64, m_ln: u64) -> u64:
     m[MOD_PATH_OFF + pl + 5] = 115
     pl = pl + 6
     m[MOD_PATH_OFF + pl] = 0
-    match linux.open_read(slice(m, MOD_PATH_OFF, pl)):
+    match linux.open_path(slice(m, MOD_PATH_OFF, pl)):
         ok(f):
             base := g(m, S_SRC_LEN)
             if base + 1 >= SRC_CAP:
@@ -3360,7 +3421,7 @@ fn compile(m: slice<mut u8>) -> u64:
     return 0
 
 fn read_src(m: slice<mut u8>, path: slice<u8>) -> u64:
-    match linux.open_read(path):
+    match linux.open_path(path):
         ok(f):
             mut total: u64 := 0
             mut rc: u64 := 0
@@ -3373,6 +3434,13 @@ fn read_src(m: slice<mut u8>, path: slice<u8>) -> u64:
                     err(e):
                         rc = 1
                         break
+            if rc == 0 and total == SRC_CAP - 1:
+                match linux.read(f, slice(m, NUM_OFF, 1)):
+                    ok(extra):
+                        if extra > 0:
+                            rc = 2
+                    err(e):
+                        rc = 1
             match linux.close(f):
                 ok(z):
                     s(m, S_SRC_LEN, total)
@@ -3457,6 +3525,10 @@ pub fn main() -> u64:
                 err(e):
                     rrc = 1
             if rrc != 0:
+                if rrc == 2:
+                    fail_at(m, 97, 0, 0)
+                else:
+                    fail_at(m, 95, 0, 0)
                 free_hm(hm)
                 return 3
             if compile(m) != 0:
@@ -3469,6 +3541,8 @@ pub fn main() -> u64:
                         wrc = write_out(m, outp)
                     err(e):
                         wrc = 1
+                if wrc != 0:
+                    fail_at(m, 96, 0, 0)
                 free_hm(hm)
                 if wrc != 0:
                     return 4
