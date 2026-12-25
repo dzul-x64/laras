@@ -360,7 +360,7 @@ fn emit_diag_span(src: string, off: u64, code: u64) -> u64:
 
 fn emit_preamble() -> u64:
     sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
-    sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;\n")
+    sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;static int l_argc=0;static char** l_argv=0;\n")
     sb.str("static int l_fs_read(const char* p){const char* rp=(strcmp(p,\"input.laras\")==0)?l_cli_in:p;FILE* f=fopen(rp,\"rb\");if(!f){fprintf(stderr,\"E2_ERR 95 0:0\\n\");fflush(stderr);return 0;}size_t n=fread(l_fs_buf,1,262143,f);if(n==262143&&fgetc(f)!=EOF){fclose(f);fprintf(stderr,\"E2_ERR 97 0:0\\n\");fflush(stderr);return 0;}l_fs_buf[n]=0;fclose(f);return 1;}\n")
     sb.str("static int l_fs_write(const char* p,const char* s){FILE* f=fopen(p,\"wb\");if(!f)return 0;size_t n=strlen(s);size_t w=fwrite(s,1,n,f);fclose(f);return w==n;}\n")
     sb.str("typedef struct{uint64_t ok,v;}l_opt_u64;\n")
@@ -723,8 +723,19 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             if pos < kinds.len() and kinds.get(pos).or(99) == 10:
                 ims := sts.get(pos).or(0)
                 iml := lens.get(pos).or(0)
-                imp_sts.add(ims)
-                imp_lns.add(iml)
+                if str_eq(src, ims, iml, "linux") == 1:
+                    sb.str("extern uint64_t l_host_op(uint64_t n,uint64_t a1,uint64_t a2,uint64_t a3);\n")
+                    sb.str("static uint64_t l_linux_host_op(uint64_t op,uint64_t a1,uint64_t a2,uint64_t a3){return l_host_op(op,a1,a2,a3);}\n")
+                    sb.str("static uint64_t l_linux_alloc(uint64_t n){return (uint64_t)(uintptr_t)calloc(1,n?n:1);}\n")
+                    sb.str("static uint64_t l_linux_free(uint64_t h){free((void*)(uintptr_t)h);return 0;}\n")
+                    sb.str("static uint8_t* l_linux_bytes(uint64_t h){return (uint8_t*)(uintptr_t)h;}\n")
+                    sb.str("static uint64_t l_linux_buf_addr(const void* p){return (uint64_t)(uintptr_t)p;}\n")
+                    sb.str("static uint64_t l_linux_argc(void){return (uint64_t)l_argc;}\n")
+                    sb.str("static uint64_t l_linux_len(const char* s){return s?(uint64_t)strlen(s):0;}\n")
+                    sb.str("static const char* l_linux_arg(uint64_t i){return (i<(uint64_t)l_argc)?l_argv[i]:0;}\n")
+                else:
+                    imp_sts.add(ims)
+                    imp_lns.add(iml)
             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                 pos = pos + 1
             continue
@@ -1762,6 +1773,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         mem_ln := lens.get(pos + 2).or(0)
                         is_sb := str_eq(src, obj_st, obj_ln, "sb")
                         is_str := str_eq(src, obj_st, obj_ln, "str")
+                        is_linux := str_eq(src, obj_st, obj_ln, "linux")
                         mut is_tok := 0
                         mut ii := 0
                         while ii < imp_sts.len():
@@ -1770,11 +1782,15 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                             if obj_ln == iln and span_eq(src, obj_st, ist, iln) == 1:
                                 is_tok = 1
                             ii = ii + 1
-                        if is_sb == 1:
+                        if is_linux == 1:
+                            sb.str("l_linux_")
+                            _mz := emit_slice(src, mem_st, mem_ln)
+                            pos = pos + 2
+                        if is_sb == 1 and is_linux == 0:
                             sb.str("l_sb_")
                             _mz := emit_slice(src, mem_st, mem_ln)
                             pos = pos + 2
-                        else:
+                        if is_linux == 0 and is_sb == 0:
                             if is_str == 1:
                                 sb.str("l_str_")
                                 _mz := emit_slice(src, mem_st, mem_ln)
@@ -2359,7 +2375,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             depth = depth - 1
 
     if is_main == 1:
-        sb.str("int main(int argc,char** argv){if(argc>=3&&strcmp(argv[1],\"check\")==0){l_cli_in=argv[2];l_cli_check=1;}else if(argc>=4&&strcmp(argv[1],\"emit-c\")==0){if(strcmp(argv[2],argv[3])==0){fprintf(stderr,\"E2_ERR 96 0:0\\n\");return 4;}l_cli_in=argv[2];l_cli_out=argv[3];}else if(argc>=2){l_cli_in=argv[1];}return (int)fn_main();}\n")
+        sb.str("int main(int argc,char** argv){l_argc=argc;l_argv=argv;if(argc>=3&&strcmp(argv[1],\"check\")==0){l_cli_in=argv[2];l_cli_check=1;}else if(argc>=4&&strcmp(argv[1],\"emit-c\")==0){if(strcmp(argv[2],argv[3])==0){fprintf(stderr,\"E2_ERR 96 0:0\\n\");return 4;}l_cli_in=argv[2];l_cli_out=argv[3];}else if(argc>=2){l_cli_in=argv[1];}return (int)fn_main();}\n")
         if sb.write("output.c") == 0:
             return 4
     return 0
@@ -2387,7 +2403,7 @@ pub fn main() -> u64:
                         while me < n and tokens.is_ident_char(str.at(src0, me)) == 1:
                             me = me + 1
                         ml := me - ms
-                        if ml > 0 and str_eq(src0, ms, ml, "std") == 0 and str_eq(src0, ms, ml, "alloc") == 0:
+                        if ml > 0 and str_eq(src0, ms, ml, "std") == 0 and str_eq(src0, ms, ml, "alloc") == 0 and str_eq(src0, ms, ml, "linux") == 0:
                             imp_st.add(ms)
                             imp_ln.add(ml)
                 while i < n and str.at(src0, i) != 10:
