@@ -66,6 +66,7 @@ def main() -> int:
         ("p05", 42, None),
         ("p06", 42, None),
         ("p07", 6, None),
+        ("p08", 42, None),
         ("p18", 42, None),
         ("p19", 42, None),
         ("p20", 42, None),
@@ -73,7 +74,6 @@ def main() -> int:
     g0_neg = ["n01", "n02", "n03", "n04", "n05", "n07", "n12", "n13"]
 
     g1_pos = [
-        ("p08", 42, None),
         ("p09", 42, None),
         ("p10", 42, None),
         ("imports/main", 42, None),
