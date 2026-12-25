@@ -25,11 +25,11 @@ def inject_host_shim(c_path: str, host_h_path: str) -> None:
     lin_anchor = "if(n==400){uint64_t pid="
     src = src.replace(
         win_anchor,
-        win_anchor + "if(n>=401&&n<=409){return l_host_op(n,a1,a2,a3);}",
+        win_anchor + "if(n>=401&&n<=419){return l_host_op(n,a1,a2,a3);}",
     )
     src = src.replace(
         lin_anchor,
-        "if(n>=401&&n<=409){return l_host_op(n,a1,a2,a3);}" + lin_anchor,
+        "if(n>=401&&n<=419){return l_host_op(n,a1,a2,a3);}" + lin_anchor,
     )
     # Include laras_host.h inside BOTH #if defined(_WIN32) and #else branches
     # right before each branch's l_syscall definition.

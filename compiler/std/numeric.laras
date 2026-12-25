@@ -1,0 +1,45 @@
+# Laras Numeric Module (Stage 15 foundation)
+# Pure Laras: zero OS imports, zero heap, explicit dimension checks, 8-byte LE i64/u64 slots.
+
+const NUM_OK: u64 = 0
+const NUM_ERR_DIM: u64 = 1
+const NUM_ERR_OVERFLOW: u64 = 2
+const NUM_U64_MAX: u64 = 18446744073709551615
+
+pub fn num_get(m: slice<u8>, idx: u64) -> u64:
+    off := idx * 8
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn num_set(m: slice<mut u8>, idx: u64, v: u64) -> u64:
+    off := idx * 8
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+# Packed layout for dot product:
+#   buf[0..na] = vector a (u64 LE slots)
+#   buf[na..na+nb] = vector b (u64 LE slots)
+#   buf[na+nb] = output scalar
+pub fn dot_u64_packed(buf: slice<mut u8>, na: u64, nb: u64) -> u64:
+    if na != nb:
+        return NUM_ERR_DIM
+    mut acc: u64 := 0
+    mut i: u64 := 0
+    while i < na:
+        a := num_get(buf, i)
+        b := num_get(buf, na + i)
+        if a != 0 and b > NUM_U64_MAX / a:
+            return NUM_ERR_OVERFLOW
+        prod := a * b
+        if acc > NUM_U64_MAX - prod:
+            return NUM_ERR_OVERFLOW
+        acc = acc + prod
+        i = i + 1
+    num_set(buf, na + nb, acc)
+    return NUM_OK

@@ -1,0 +1,121 @@
+# Laras Core Module (Stage 02)
+# Pure Laras: zero OS imports, zero machine imports, zero heap allocations.
+# Uses explicit 8-byte little-endian encoding (u64_get/u64_set) over slice<mut u8>
+# so full 64-bit values are preserved safely on E1 (which lowers slice<u64> as u8).
+
+const CORE_OK: u64 = 0
+const CORE_ERR_OVERFLOW: u64 = 1
+const CORE_ERR_DIV_ZERO: u64 = 2
+const CORE_ERR_UTF8: u64 = 3
+const CORE_ERR_BOUNDS: u64 = 4
+const CORE_NONE: u64 = 18446744073709551615
+
+const U64_MAX: u64 = 18446744073709551615
+
+pub fn core_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn core_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+# Checked u64 addition: writes full 64-bit result into out[0..8] on CORE_OK.
+pub fn checked_add_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if a > U64_MAX - b:
+        return CORE_ERR_OVERFLOW
+    core_u64_set(out, 0, a + b)
+    return CORE_OK
+
+pub fn checked_sub_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if a < b:
+        return CORE_ERR_OVERFLOW
+    core_u64_set(out, 0, a - b)
+    return CORE_OK
+
+pub fn checked_mul_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if a == 0 or b == 0:
+        core_u64_set(out, 0, 0)
+        return CORE_OK
+    if a > U64_MAX / b:
+        return CORE_ERR_OVERFLOW
+    core_u64_set(out, 0, a * b)
+    return CORE_OK
+
+pub fn checked_div_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if b == 0:
+        return CORE_ERR_DIV_ZERO
+    core_u64_set(out, 0, a / b)
+    return CORE_OK
+
+# Linear search over borrowed slice[0..n]: returns index on match, CORE_NONE when absent.
+pub fn find_u8(buf: slice<u8>, n: u64, target: u8) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        if buf[i] == target:
+            return i
+        i = i + 1
+    return CORE_NONE
+
+pub fn utf8_is_cont(b: u8) -> u64:
+    if (b & 192) == 128:
+        return 1
+    return 0
+
+# Validates borrowed UTF-8 bytes in buf[0..n].
+# Writes full 64-bit codepoint count into out[0..8] and returns CORE_OK,
+# or CORE_ERR_UTF8 on truncated, overlong, or surrogate sequences.
+pub fn utf8_count_codepoints(buf: slice<u8>, n: u64, out: slice<mut u8>) -> u64:
+    mut i: u64 := 0
+    mut count: u64 := 0
+    while i < n:
+        b0 := buf[i]
+        if b0 < 128:
+            i = i + 1
+            count = count + 1
+        else:
+            if b0 >= 194 and b0 <= 223:
+                if i + 1 >= n or utf8_is_cont(buf[i + 1]) == 0:
+                    return CORE_ERR_UTF8
+                i = i + 2
+                count = count + 1
+            else:
+                if b0 >= 224 and b0 <= 239:
+                    if i + 2 >= n or utf8_is_cont(buf[i + 1]) == 0 or utf8_is_cont(buf[i + 2]) == 0:
+                        return CORE_ERR_UTF8
+                    if b0 == 224 and buf[i + 1] < 160:
+                        return CORE_ERR_UTF8
+                    if b0 == 237 and buf[i + 1] >= 160:
+                        return CORE_ERR_UTF8
+                    i = i + 3
+                    count = count + 1
+                else:
+                    if b0 >= 240 and b0 <= 244:
+                        if i + 3 >= n or utf8_is_cont(buf[i + 1]) == 0 or utf8_is_cont(buf[i + 2]) == 0 or utf8_is_cont(buf[i + 3]) == 0:
+                            return CORE_ERR_UTF8
+                        if b0 == 240 and buf[i + 1] < 144:
+                            return CORE_ERR_UTF8
+                        if b0 == 244 and buf[i + 1] >= 144:
+                            return CORE_ERR_UTF8
+                        i = i + 4
+                        count = count + 1
+                    else:
+                        return CORE_ERR_UTF8
+    core_u64_set(out, 0, count)
+    return CORE_OK
+
+pub fn slice_eq(a: slice<u8>, na: u64, b: slice<u8>, nb: u64) -> u64:
+    if na != nb:
+        return 0
+    mut i: u64 := 0
+    while i < na:
+        if a[i] != b[i]:
+            return 0
+        i = i + 1
+    return 1

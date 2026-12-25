@@ -1,0 +1,225 @@
+# Laras Collections Module (Stage 03)
+# Single explicit caller-owned byte buffer (slice<mut u8>) with 8-byte LE u64 slots:
+#   zero global allocator, zero GC, full 64-bit value safety under E1.
+#
+# Layout (each slot is 8 bytes):
+#   List: [len, cap, items[cap]]                        total bytes = (2 + cap) * 8
+#   Set:  [len, cap, states[cap], keys[cap]]            total bytes = (2 + 2*cap) * 8
+#   Map:  [len, cap, states[cap], keys[cap], vals[cap]] total bytes = (2 + 3*cap) * 8
+#
+# States: 0 = empty, 1 = used, 2 = tombstone (supports remove + re-insert + collisions).
+
+const COL_OK: u64 = 0
+const COL_ERR_FULL: u64 = 1
+const COL_ERR_NOT_FOUND: u64 = 2
+const COL_ERR_BOUNDS: u64 = 3
+
+const SLOT_EMPTY: u64 = 0
+const SLOT_USED: u64 = 1
+const SLOT_TOMB: u64 = 2
+
+pub fn col_get(m: slice<u8>, slot: u64) -> u64:
+    off := slot * 8
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn col_set(m: slice<mut u8>, slot: u64, v: u64) -> u64:
+    off := slot * 8
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn col_hash(k: u64) -> u64:
+    # Overflow-free bit-mixing hash (safe under checked u64 arithmetic).
+    mut h := k ^ 1469598103934665603
+    h = h ^ ((h << 13) | (h >> 51))
+    h = h ^ ((h >> 7) | (h << 57))
+    h = h ^ ((h << 17) | (h >> 47))
+    return h
+
+# --- List ---
+pub fn list_init(buf: slice<mut u8>, cap: u64) -> u64:
+    col_set(buf, 0, 0)
+    col_set(buf, 1, cap)
+    return COL_OK
+
+pub fn list_len(buf: slice<u8>) -> u64:
+    return col_get(buf, 0)
+
+pub fn list_push(buf: slice<mut u8>, val: u64) -> u64:
+    n := col_get(buf, 0)
+    cap := col_get(buf, 1)
+    if n >= cap:
+        return COL_ERR_FULL
+    col_set(buf, 2 + n, val)
+    col_set(buf, 0, n + 1)
+    return COL_OK
+
+pub fn list_get(buf: slice<u8>, idx: u64) -> u64:
+    return col_get(buf, 2 + idx)
+
+# --- Set ---
+pub fn set_init(buf: slice<mut u8>, cap: u64) -> u64:
+    col_set(buf, 0, 0)
+    col_set(buf, 1, cap)
+    mut i: u64 := 0
+    while i < cap:
+        col_set(buf, 2 + i, SLOT_EMPTY)
+        i = i + 1
+    return COL_OK
+
+pub fn set_len(buf: slice<u8>) -> u64:
+    return col_get(buf, 0)
+
+pub fn set_contains(buf: slice<u8>, key: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return 0
+    start := col_hash(key) % cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_EMPTY:
+            return 0
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            return 1
+        step = step + 1
+    return 0
+
+pub fn set_insert(buf: slice<mut u8>, key: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return COL_ERR_FULL
+    start := col_hash(key) % cap
+    mut first_tomb: u64 := cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            return COL_OK
+        if st == SLOT_TOMB and first_tomb == cap:
+            first_tomb = idx
+        if st == SLOT_EMPTY:
+            mut dst := idx
+            if first_tomb != cap:
+                dst = first_tomb
+            col_set(buf, 2 + cap + dst, key)
+            col_set(buf, 2 + dst, SLOT_USED)
+            col_set(buf, 0, col_get(buf, 0) + 1)
+            return COL_OK
+        step = step + 1
+    if first_tomb != cap:
+        col_set(buf, 2 + cap + first_tomb, key)
+        col_set(buf, 2 + first_tomb, SLOT_USED)
+        col_set(buf, 0, col_get(buf, 0) + 1)
+        return COL_OK
+    return COL_ERR_FULL
+
+pub fn set_remove(buf: slice<mut u8>, key: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return COL_ERR_NOT_FOUND
+    start := col_hash(key) % cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_EMPTY:
+            return COL_ERR_NOT_FOUND
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            col_set(buf, 2 + idx, SLOT_TOMB)
+            col_set(buf, 0, col_get(buf, 0) - 1)
+            return COL_OK
+        step = step + 1
+    return COL_ERR_NOT_FOUND
+
+# --- Map ---
+pub fn map_init(buf: slice<mut u8>, cap: u64) -> u64:
+    col_set(buf, 0, 0)
+    col_set(buf, 1, cap)
+    mut i: u64 := 0
+    while i < cap:
+        col_set(buf, 2 + i, SLOT_EMPTY)
+        i = i + 1
+    return COL_OK
+
+pub fn map_len(buf: slice<u8>) -> u64:
+    return col_get(buf, 0)
+
+pub fn map_find_slot(buf: slice<u8>, key: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return 0
+    start := col_hash(key) % cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_EMPTY:
+            return cap
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            return idx
+        step = step + 1
+    return cap
+
+pub fn map_val_at(buf: slice<u8>, slot: u64) -> u64:
+    cap := col_get(buf, 1)
+    return col_get(buf, 2 + cap + cap + slot)
+
+pub fn map_put(buf: slice<mut u8>, key: u64, val: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return COL_ERR_FULL
+    start := col_hash(key) % cap
+    mut first_tomb: u64 := cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            col_set(buf, 2 + cap + cap + idx, val)
+            return COL_OK
+        if st == SLOT_TOMB and first_tomb == cap:
+            first_tomb = idx
+        if st == SLOT_EMPTY:
+            mut dst := idx
+            if first_tomb != cap:
+                dst = first_tomb
+            col_set(buf, 2 + cap + dst, key)
+            col_set(buf, 2 + cap + cap + dst, val)
+            col_set(buf, 2 + dst, SLOT_USED)
+            col_set(buf, 0, col_get(buf, 0) + 1)
+            return COL_OK
+        step = step + 1
+    if first_tomb != cap:
+        col_set(buf, 2 + cap + first_tomb, key)
+        col_set(buf, 2 + cap + cap + first_tomb, val)
+        col_set(buf, 2 + first_tomb, SLOT_USED)
+        col_set(buf, 0, col_get(buf, 0) + 1)
+        return COL_OK
+    return COL_ERR_FULL
+
+pub fn map_remove(buf: slice<mut u8>, key: u64) -> u64:
+    cap := col_get(buf, 1)
+    if cap == 0:
+        return COL_ERR_NOT_FOUND
+    start := col_hash(key) % cap
+    mut step: u64 := 0
+    while step < cap:
+        idx := (start + step) % cap
+        st := col_get(buf, 2 + idx)
+        if st == SLOT_EMPTY:
+            return COL_ERR_NOT_FOUND
+        if st == SLOT_USED and col_get(buf, 2 + cap + idx) == key:
+            col_set(buf, 2 + idx, SLOT_TOMB)
+            col_set(buf, 0, col_get(buf, 0) - 1)
+            return COL_OK
+        step = step + 1
+    return COL_ERR_NOT_FOUND

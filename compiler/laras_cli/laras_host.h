@@ -13,6 +13,15 @@
 #include <stdlib.h>
 
 static volatile int l_sigint_seen = 0;
+static uint64_t l_stage_seq = 0;
+
+static uint64_t l_fmt_hex64(uint64_t v, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        out[i] = hex[(v >> ((15 - i) * 4)) & 15];
+    }
+    return 16;
+}
 
 #if defined(_WIN32)
 #include <io.h>
@@ -103,10 +112,157 @@ static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             return (uint64_t)pmc.WorkingSetSize;
         return 0;
     }
+    if (n == 410) { /* check_alias(src_utf8, dst_utf8) -> 0 safe, 1 alias, 2 dst_is_dir, 3 err */
+        WCHAR *wa = l_utf8_to_wide((const char *)(uintptr_t)a1);
+        WCHAR *wb = l_utf8_to_wide((const char *)(uintptr_t)a2);
+        if (!wa || !wb) {
+            if (wa) l_wfree(wa);
+            if (wb) l_wfree(wb);
+            return 3;
+        }
+        HANDLE ha = CreateFileW(wa, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (ha == INVALID_HANDLE_VALUE) {
+            l_wfree(wa); l_wfree(wb);
+            return 3;
+        }
+        BY_HANDLE_FILE_INFORMATION ia;
+        if (!GetFileInformationByHandle(ha, &ia)) {
+            CloseHandle(ha); l_wfree(wa); l_wfree(wb);
+            return 3;
+        }
+        CloseHandle(ha);
+        DWORD attrb = GetFileAttributesW(wb);
+        if (attrb == INVALID_FILE_ATTRIBUTES) {
+            DWORD err = GetLastError();
+            l_wfree(wa); l_wfree(wb);
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return 0;
+            return 3;
+        }
+        HANDLE hb = CreateFileW(wb, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (hb == INVALID_HANDLE_VALUE) {
+            if (attrb & FILE_ATTRIBUTE_DIRECTORY) {
+                l_wfree(wa); l_wfree(wb);
+                return 2;
+            }
+            l_wfree(wa); l_wfree(wb);
+            return 3;
+        }
+        BY_HANDLE_FILE_INFORMATION ib;
+        if (!GetFileInformationByHandle(hb, &ib)) {
+            CloseHandle(hb); l_wfree(wa); l_wfree(wb);
+            return 3;
+        }
+        CloseHandle(hb);
+        l_wfree(wa); l_wfree(wb);
+        if (ib.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 2;
+        if (ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+            ia.nFileIndexHigh == ib.nFileIndexHigh &&
+            ia.nFileIndexLow == ib.nFileIndexLow) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 411) { /* unique_id(buf, cap) -> len */
+        char *out = (char *)(uintptr_t)a1;
+        uint64_t cap = a2;
+        if (!out || cap < 33) return 0;
+        uint64_t seq = ++l_stage_seq;
+        uint64_t pid = (uint64_t)GetCurrentProcessId();
+        uint64_t tick = (uint64_t)GetTickCount64();
+        uint64_t h1 = (pid << 32) ^ tick;
+        uint64_t h2 = (seq * 11400714819323198485ULL) ^ (uintptr_t)&seq;
+        l_fmt_hex64(h1, out);
+        l_fmt_hex64(h2, out + 16);
+        out[32] = 0;
+        return 32;
+    }
+    if (n == 412) { /* file_equal(path_a, path_b) -> 1 equal, 0 diff/err */
+        WCHAR *wa = l_utf8_to_wide((const char *)(uintptr_t)a1);
+        WCHAR *wb = l_utf8_to_wide((const char *)(uintptr_t)a2);
+        if (!wa || !wb) {
+            if (wa) l_wfree(wa);
+            if (wb) l_wfree(wb);
+            return 0;
+        }
+        HANDLE ha = CreateFileW(wa, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE hb = CreateFileW(wb, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        l_wfree(wa); l_wfree(wb);
+        if (ha == INVALID_HANDLE_VALUE || hb == INVALID_HANDLE_VALUE) {
+            if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+            if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+            return 0;
+        }
+        LARGE_INTEGER sa, sb;
+        int eq = 0;
+        if (GetFileSizeEx(ha, &sa) && GetFileSizeEx(hb, &sb) && sa.QuadPart == sb.QuadPart) {
+            eq = 1;
+            uint8_t ba[4096], bb[4096];
+            for (;;) {
+                DWORD ra = 0, rb = 0;
+                if (!ReadFile(ha, ba, sizeof(ba), &ra, NULL) || !ReadFile(hb, bb, sizeof(bb), &rb, NULL)) {
+                    eq = 0; break;
+                }
+                if (ra != rb) { eq = 0; break; }
+                if (ra == 0) break;
+                if (memcmp(ba, bb, ra) != 0) { eq = 0; break; }
+            }
+        }
+        CloseHandle(ha); CloseHandle(hb);
+        return (uint64_t)eq;
+    }
+    if (n == 413) { /* atomic_replace_if_diff(tmp_path, dst_path) -> 0 replaced, 1 unchanged, 2 err */
+        uint64_t eq = l_host_op(412, a1, a2, 0);
+        WCHAR *wt = l_utf8_to_wide((const char *)(uintptr_t)a1);
+        WCHAR *wd = l_utf8_to_wide((const char *)(uintptr_t)a2);
+        if (!wt || !wd) {
+            if (wt) l_wfree(wt);
+            if (wd) l_wfree(wd);
+            return 2;
+        }
+        if (eq == 1) {
+            DeleteFileW(wt);
+            l_wfree(wt); l_wfree(wd);
+            return 1;
+        }
+        BOOL ok = MoveFileExW(wt, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok) {
+            DeleteFileW(wt);
+            l_wfree(wt); l_wfree(wd);
+            return 2;
+        }
+        l_wfree(wt); l_wfree(wd);
+        return 0;
+    }
+    if (n == 414) { /* read_stdin_byte() -> 0..255 byte, 256 EOF, 257 EINTR/SIGINT, 258 err */
+        if (l_sigint_seen) { l_sigint_seen = 0; return 257; }
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        if (h == NULL || h == INVALID_HANDLE_VALUE) return 258;
+        uint8_t ch = 0;
+        DWORD got = 0;
+        if (!ReadFile(h, &ch, 1, &got, NULL)) {
+            if (l_sigint_seen || GetLastError() == ERROR_OPERATION_ABORTED) {
+                l_sigint_seen = 0;
+                return 257;
+            }
+            if (GetLastError() == ERROR_BROKEN_PIPE) return 256;
+            return 258;
+        }
+        if (got == 0) {
+            if (l_sigint_seen) { l_sigint_seen = 0; return 257; }
+            return 256;
+        }
+        return (uint64_t)ch;
+    }
     return (uint64_t)0 - 38;
 }
 #else
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <signal.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -187,6 +343,84 @@ static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (getrusage(RUSAGE_SELF, &ru) == 0)
             return (uint64_t)ru.ru_maxrss * 1024ULL;
         return 0;
+    }
+    if (n == 410) { /* check_alias(src, dst) -> 0 safe, 1 alias, 2 dst_is_dir, 3 err */
+        const char *pa = (const char *)(uintptr_t)a1;
+        const char *pb = (const char *)(uintptr_t)a2;
+        struct stat sa, sb, lb;
+        if (!pa || !pb || stat(pa, &sa) != 0) return 3;
+        if (lstat(pb, &lb) != 0) {
+            if (errno == ENOENT) return 0;
+            return 3;
+        }
+        if (stat(pb, &sb) != 0) {
+            /* dangling symlink or inaccessible destination: fail closed */
+            return 1;
+        }
+        if (S_ISDIR(sb.st_mode)) return 2;
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) return 1;
+        return 0;
+    }
+    if (n == 411) { /* unique_id(buf, cap) -> len */
+        char *out = (char *)(uintptr_t)a1;
+        uint64_t cap = a2;
+        if (!out || cap < 33) return 0;
+        uint64_t seq = ++l_stage_seq;
+        uint64_t pid = (uint64_t)getpid();
+        uint64_t h1 = (pid << 32) ^ (uintptr_t)&seq;
+        uint64_t h2 = seq * 11400714819323198485ULL;
+        l_fmt_hex64(h1, out);
+        l_fmt_hex64(h2, out + 16);
+        out[32] = 0;
+        return 32;
+    }
+    if (n == 412) { /* file_equal(path_a, path_b) -> 1 equal, 0 diff/err */
+        const char *pa = (const char *)(uintptr_t)a1;
+        const char *pb = (const char *)(uintptr_t)a2;
+        struct stat sa, sb;
+        if (!pa || !pb || stat(pa, &sa) != 0 || stat(pb, &sb) != 0) return 0;
+        if (!S_ISREG(sa.st_mode) || !S_ISREG(sb.st_mode)) return 0;
+        if (sa.st_size != sb.st_size) return 0;
+        int fa = open(pa, O_RDONLY);
+        int fb = open(pb, O_RDONLY);
+        if (fa < 0 || fb < 0) {
+            if (fa >= 0) close(fa);
+            if (fb >= 0) close(fb);
+            return 0;
+        }
+        uint8_t ba[4096], bb[4096];
+        int eq = 1;
+        for (;;) {
+            ssize_t ra = read(fa, ba, sizeof(ba));
+            ssize_t rb = read(fb, bb, sizeof(bb));
+            if (ra < 0 || rb < 0 || ra != rb) { eq = 0; break; }
+            if (ra == 0) break;
+            if (memcmp(ba, bb, (size_t)ra) != 0) { eq = 0; break; }
+        }
+        close(fa); close(fb);
+        return (uint64_t)eq;
+    }
+    if (n == 413) { /* atomic_replace_if_diff(tmp_path, dst_path) -> 0 replaced, 1 unchanged, 2 err */
+        const char *pt = (const char *)(uintptr_t)a1;
+        const char *pd = (const char *)(uintptr_t)a2;
+        if (l_host_op(412, a1, a2, 0) == 1) {
+            unlink(pt);
+            return 1;
+        }
+        if (rename(pt, pd) != 0) {
+            unlink(pt);
+            return 2;
+        }
+        return 0;
+    }
+    if (n == 414) { /* read_stdin_byte() -> 0..255 byte, 256 EOF, 257 EINTR/SIGINT, 258 err */
+        if (l_sigint_seen) { l_sigint_seen = 0; return 257; }
+        uint8_t ch = 0;
+        ssize_t k = read(0, &ch, 1);
+        if (k == 1) return (uint64_t)ch;
+        if (k == 0) return 256;
+        if (errno == EINTR || l_sigint_seen) { l_sigint_seen = 0; return 257; }
+        return 258;
     }
     return (uint64_t)0 - 38;
 }

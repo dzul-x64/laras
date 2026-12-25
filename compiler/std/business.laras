@@ -1,0 +1,93 @@
+# Laras Business Domain Core (Stage 11 / Stage 16 reference model)
+# Pure Laras: zero OS imports, zero binary float, explicit state machine & rollback.
+# Uses 8-byte LE u64 slots over caller-owned slice<mut u8> (safe full 64-bit on E1).
+#
+# State slots (12 u64 slots = 96 bytes):
+#   0: stock (initial 3)
+#   1: unit_price_idr (15000)
+#   2: sales_count
+#   3: revenue_idr
+#   4: debit_idr
+#   5: credit_idr
+#   6: order_state (0=none, 1=paid, 2=shipped)
+#   7: order_qty
+#   8: order_amount_idr
+#   9: idem_has_k1 (0 or 1)
+#  10: idem_k1_key
+#  11: idem_k1_qty
+
+const BIZ_OK: u64 = 0
+const BIZ_ERR_INVALID_QTY: u64 = 1
+const BIZ_ERR_NO_STOCK: u64 = 2
+const BIZ_ERR_PAYMENT_FAILED: u64 = 3
+const BIZ_ERR_IDEM_CONFLICT: u64 = 4
+const BIZ_ERR_ILLEGAL_STATE: u64 = 5
+
+const ORD_NONE: u64 = 0
+const ORD_PAID: u64 = 1
+const ORD_SHIPPED: u64 = 2
+
+pub fn biz_get(s: slice<u8>, slot: u64) -> u64:
+    off := slot * 8
+    return (s[off] as u64) + ((s[off + 1] as u64) << 8) + ((s[off + 2] as u64) << 16) + ((s[off + 3] as u64) << 24) + ((s[off + 4] as u64) << 32) + ((s[off + 5] as u64) << 40) + ((s[off + 6] as u64) << 48) + ((s[off + 7] as u64) << 56)
+
+pub fn biz_set(s: slice<mut u8>, slot: u64, v: u64) -> u64:
+    off := slot * 8
+    s[off] = (v & 255) as u8
+    s[off + 1] = ((v >> 8) & 255) as u8
+    s[off + 2] = ((v >> 16) & 255) as u8
+    s[off + 3] = ((v >> 24) & 255) as u8
+    s[off + 4] = ((v >> 32) & 255) as u8
+    s[off + 5] = ((v >> 40) & 255) as u8
+    s[off + 6] = ((v >> 48) & 255) as u8
+    s[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn biz_init(s: slice<mut u8>, init_stock: u64, unit_price_idr: u64) -> u64:
+    mut i: u64 := 0
+    while i < 12:
+        biz_set(s, i, 0)
+        i = i + 1
+    biz_set(s, 0, init_stock)
+    biz_set(s, 1, unit_price_idr)
+    return BIZ_OK
+
+# Places & pays an order with idempotency key `req_key`.
+# If `fail_payment == 1`, simulates failure AFTER tentatively reserving stock,
+# then rolls back stock deterministically so ledger & sales stay unchanged.
+pub fn biz_place_and_pay(s: slice<mut u8>, req_key: u64, qty: u64, fail_payment: u64) -> u64:
+    if qty == 0:
+        return BIZ_ERR_INVALID_QTY
+    # Idempotency check
+    if biz_get(s, 9) == 1 and biz_get(s, 10) == req_key:
+        if biz_get(s, 11) == qty:
+            return BIZ_OK
+        return BIZ_ERR_IDEM_CONFLICT
+    stock_before := biz_get(s, 0)
+    if stock_before < qty:
+        return BIZ_ERR_NO_STOCK
+    # Tentatively reserve stock
+    biz_set(s, 0, stock_before - qty)
+    if fail_payment == 1:
+        # Rollback stock deterministically
+        biz_set(s, 0, stock_before)
+        return BIZ_ERR_PAYMENT_FAILED
+    amount := qty * biz_get(s, 1)
+    biz_set(s, 2, biz_get(s, 2) + 1)
+    biz_set(s, 3, biz_get(s, 3) + amount)
+    biz_set(s, 4, biz_get(s, 4) + amount)
+    biz_set(s, 5, biz_get(s, 5) + amount)
+    biz_set(s, 6, ORD_PAID)
+    biz_set(s, 7, qty)
+    biz_set(s, 8, amount)
+    biz_set(s, 9, 1)
+    biz_set(s, 10, req_key)
+    biz_set(s, 11, qty)
+    return BIZ_OK
+
+# Ships a paid order WITHOUT decrementing stock a second time.
+pub fn biz_ship(s: slice<mut u8>) -> u64:
+    if biz_get(s, 6) != ORD_PAID:
+        return BIZ_ERR_ILLEGAL_STATE
+    biz_set(s, 6, ORD_SHIPPED)
+    return BIZ_OK

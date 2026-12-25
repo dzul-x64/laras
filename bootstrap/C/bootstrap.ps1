@@ -181,29 +181,58 @@ Move-Item -Force $recordTmp $recordPath
 
 Write-Host "SEED: PASS seed_bytes_written=$seedWritten scratch_bytes_written=$scratchWritten fingerprint_hit=0 input_fingerprint=$fpHash"
 
-# 2. Windows-host chain: the seed is a Windows PE (host-conditional snapshot)
-# that emits Linux x86-64 ELF outputs. We verify build determinism and
-# snapshot regeneration on the Windows host here; Linux-native execution of
-# the produced ELF is verified by bootstrap.sh / the Linux acceptance flow.
-$g1 = Join-Path $WorkDir 'g1.elf'
-$g2 = Join-Path $WorkDir 'g2.elf'
-& $seed $sysroot 'build' $sourceFile $g1
-if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed could not build g1"; exit 1 }
-& $seed $sysroot 'build' $sourceFile $g2
-if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed could not build g2"; exit 1 }
-$h1 = (Get-FileHash $g1 -Algorithm SHA256).Hash.ToLower()
-$h2 = (Get-FileHash $g2 -Algorithm SHA256).Hash.ToLower()
-if ($h1 -ne $h2) { Write-Host "CHAIN: FAIL g1/g2 not deterministic"; exit 1 }
-Write-Host "G1_SHA256=$h1"
-Write-Host "G2_IDENTICAL=PASS"
-
-$regen = Join-Path $WorkDir 'regen'
-New-Item -ItemType Directory -Force -Path $regen | Out-Null
+# 2. Windows-host native PE successor chain (F04):
+#    seed.exe --emit-c--> g1.c --clang--> G1.exe
+#    G1.exe   --emit-c--> g2.c --clang--> G2.exe
+#    Verify G1.exe == G2.exe (byte-identical PE), g1.c == g2.c, and G2.exe
+#    runs new/check/emit-c/build for a native Windows hello.exe.
+$g1c = Join-Path $WorkDir 'g1.c'
+$g2c = Join-Path $WorkDir 'g2.c'
+$g1Exe = Join-Path $WorkDir 'G1.exe'
+$g2Exe = Join-Path $WorkDir 'G2.exe'
 $rev = (& git -C $root rev-parse HEAD 2>$null)
 if (-not $rev) { $rev = 'unknown' }
 $rev = $rev.Trim()
-& $seed $sysroot 'emit-c' $sourceFile (Join-Path $regen 'snapshot.c') $rev
-if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed emit-c failed"; exit 1 }
+
+& $seed $sysroot 'emit-c' $sourceFile $g1c $rev
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed emit-c g1.c"; exit 1 }
+& $clang @flagArr -o $g1Exe $g1c
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL clang compile G1.exe"; exit 1 }
+
+& $g1Exe $sysroot 'emit-c' $sourceFile $g2c $rev
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL G1.exe emit-c g2.c"; exit 1 }
+& $clang @flagArr -o $g2Exe $g2c
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL clang compile G2.exe"; exit 1 }
+
+$hc1 = (Get-FileHash $g1c -Algorithm SHA256).Hash.ToLower()
+$hc2 = (Get-FileHash $g2c -Algorithm SHA256).Hash.ToLower()
+if ($hc1 -ne $hc2) { Write-Host "CHAIN: FAIL g1.c/g2.c not identical ($hc1 != $hc2)"; exit 1 }
+Write-Host "G1_C_SHA256=$hc1"
+Write-Host "G2_C_IDENTICAL=PASS"
+
+$hpe1 = (Get-FileHash $g1Exe -Algorithm SHA256).Hash.ToLower()
+$hpe2 = (Get-FileHash $g2Exe -Algorithm SHA256).Hash.ToLower()
+if ($hpe1 -ne $hpe2) { Write-Host "CHAIN: FAIL G1.exe/G2.exe not deterministic ($hpe1 != $hpe2)"; exit 1 }
+Write-Host "G1_PE_SHA256=$hpe1"
+Write-Host "G2_PE_IDENTICAL=PASS"
+
+# Verify G2.exe ELF64 cross-emission determinism as well
+$g1 = Join-Path $WorkDir 'g1.elf'
+$g2 = Join-Path $WorkDir 'g2.elf'
+& $g2Exe $sysroot 'build' $sourceFile $g1
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL G2.exe could not build g1.elf"; exit 1 }
+& $g2Exe $sysroot 'build' $sourceFile $g2
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL G2.exe could not build g2.elf"; exit 1 }
+$h1 = (Get-FileHash $g1 -Algorithm SHA256).Hash.ToLower()
+$h2 = (Get-FileHash $g2 -Algorithm SHA256).Hash.ToLower()
+if ($h1 -ne $h2) { Write-Host "CHAIN: FAIL g1.elf/g2.elf not deterministic"; exit 1 }
+Write-Host "G1_ELF_SHA256=$h1"
+Write-Host "G2_ELF_IDENTICAL=PASS"
+
+$regen = Join-Path $WorkDir 'regen'
+New-Item -ItemType Directory -Force -Path $regen | Out-Null
+& $g2Exe $sysroot 'emit-c' $sourceFile (Join-Path $regen 'snapshot.c') $rev
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL G2.exe emit-c failed"; exit 1 }
 $sc = (Get-FileHash $snapshot -Algorithm SHA256).Hash.ToLower()
 $rc = (Get-FileHash (Join-Path $regen 'snapshot.c') -Algorithm SHA256).Hash.ToLower()
 $sm = (Get-FileHash $metaPath -Algorithm SHA256).Hash.ToLower()
@@ -216,13 +245,20 @@ if (($sc -eq $rc) -and ($sm -eq $rm)) {
 
 $appDir = Join-Path $WorkDir 'app'
 if (Test-Path $appDir) { Remove-Item -Recurse -Force $appDir }
-& $seed $sysroot 'new' $appDir
+& $g2Exe $sysroot 'new' $appDir
 if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL new"; exit 1 }
-& $seed $sysroot 'check' (Join-Path $appDir 'src/app/main.laras')
+& $g2Exe $sysroot 'check' (Join-Path $appDir 'src/app/main.laras')
 if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL check"; exit 1 }
-& $seed $sysroot 'build' (Join-Path $appDir 'src/app/main.laras') (Join-Path $WorkDir 'hello.elf')
-if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL build hello"; exit 1 }
-$hello = (Get-FileHash (Join-Path $WorkDir 'hello.elf') -Algorithm SHA256).Hash.ToLower()
-Write-Host "HELLO_SHA256=$hello"
-Write-Host "CHAIN: PASS (windows-host seed prepared; deterministic ELF build+regen verified; Linux ELF execution requires Linux/WSL)"
+$helloC = Join-Path $WorkDir 'hello.c'
+$helloExe = Join-Path $WorkDir 'hello.exe'
+& $g2Exe $sysroot 'emit-c' (Join-Path $appDir 'src/app/main.laras') $helloC
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL emit-c hello"; exit 1 }
+& $clang @flagArr -o $helloExe $helloC
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL clang hello.exe"; exit 1 }
+& $helloExe
+if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL hello.exe exited $LASTEXITCODE"; exit 1 }
+$hello = (Get-FileHash $helloExe -Algorithm SHA256).Hash.ToLower()
+Write-Host "HELLO_PE_SHA256=$hello"
+Write-Host "HELLO_PE_RUN=PASS"
+Write-Host "CHAIN: PASS (native Windows PE chain seed.exe -> G1.exe -> G2.exe verified; G1==G2 identical; starter hello.exe executed)"
 exit 0

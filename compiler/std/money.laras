@@ -1,0 +1,61 @@
+# Laras Exact Decimal / Money Module (Stage 08 / Stage 16 foundation)
+# Pure Laras: zero OS imports, zero binary float, explicit currency & overflow errors.
+# Amounts are stored as exact scaled unsigned integers (e.g. scale=2: 0.10 -> 10, 0.50 -> 50;
+# IDR scale=0: Rp15.000 -> 15000).
+# Full 64-bit output is written in little-endian 8-byte layout over slice<mut u8>.
+
+const MON_OK: u64 = 0
+const MON_ERR_OVERFLOW: u64 = 1
+const MON_ERR_CURRENCY: u64 = 2
+const MON_ERR_INVALID_QTY: u64 = 3
+const MON_U64_MAX: u64 = 18446744073709551615
+
+const CUR_IDR: u64 = 1
+const CUR_USD: u64 = 2
+
+pub fn mon_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn mon_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn money_add(cur_a: u64, a: u64, cur_b: u64, b: u64, out: slice<mut u8>) -> u64:
+    if cur_a != cur_b:
+        return MON_ERR_CURRENCY
+    if a > MON_U64_MAX - b:
+        return MON_ERR_OVERFLOW
+    mon_u64_set(out, 0, a + b)
+    return MON_OK
+
+pub fn money_sub(cur_a: u64, a: u64, cur_b: u64, b: u64, out: slice<mut u8>) -> u64:
+    if cur_a != cur_b:
+        return MON_ERR_CURRENCY
+    if a < b:
+        return MON_ERR_OVERFLOW
+    mon_u64_set(out, 0, a - b)
+    return MON_OK
+
+pub fn money_mul_qty(cur: u64, unit_price: u64, qty: u64, out: slice<mut u8>) -> u64:
+    if cur == 0:
+        return MON_ERR_CURRENCY
+    if qty == 0:
+        mon_u64_set(out, 0, 0)
+        return MON_OK
+    if unit_price > MON_U64_MAX / qty:
+        return MON_ERR_OVERFLOW
+    mon_u64_set(out, 0, unit_price * qty)
+    return MON_OK
+
+# Verified balanced ledger check: returns 1 if total_debit == total_credit, else 0.
+pub fn ledger_is_balanced(debit: u64, credit: u64) -> u64:
+    if debit == credit:
+        return 1
+    return 0

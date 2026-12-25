@@ -259,6 +259,7 @@ const G_VC_REF: u64 = 42
 const G_VC_DIS: u64 = 43
 const G_VC_UNS: u64 = 44
 const G_REPL_SP: u64 = 45
+const G_REPL_NO_EXEC: u64 = 46
 
 # Path and scratch byte buffers (each 512 bytes unless noted)
 const B_EXE: u64 = 1024
@@ -359,6 +360,11 @@ const OP_SIGINT: u64 = 406
 const OP_IS_WIN: u64 = 407
 const OP_TEMPDIR: u64 = 408
 const OP_RSS: u64 = 409
+const OP_CHECK_ALIAS: u64 = 410
+const OP_UNIQUE_ID: u64 = 411
+const OP_FILE_EQUAL: u64 = 412
+const OP_REPLACE_IF_DIFF: u64 = 413
+const OP_READ_BYTE: u64 = 414
 
 # ===========================================================================
 # Low-level u64 load/store in mem arena (little-endian)
@@ -649,25 +655,25 @@ fn write_file_new(m: slice<mut u8>, poff: u64, plen: u64, data_off: u64, data_le
     return 1
 
 fn write_file_replace(m: slice<mut u8>, poff: u64, plen: u64, data_off: u64, data_len: u64) -> u64:
-    # Atomic stage + rename
+    # Unique per-run staging sibling + identical-write guard + atomic replace
     mut tlen: u64 := copy_bytes(m, B_TMP2, poff, plen)
     m[B_TMP2 + tlen] = 46
     m[B_TMP2 + tlen + 1] = 116
     m[B_TMP2 + tlen + 2] = 109
     m[B_TMP2 + tlen + 3] = 112
-    tlen = tlen + 4
+    m[B_TMP2 + tlen + 4] = 45
+    tlen = tlen + 5
+    uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_TMP2 + tlen, 64)), 64, 0)
+    if uid_len == 0:
+        return 1
+    tlen = tlen + uid_len
     m[B_TMP2 + tlen] = 0
     if write_file_new(m, B_TMP2, tlen, data_off, data_len) != 0:
         return 1
-    match linux.rename_at(slice(m, B_TMP2, tlen), slice(m, poff, plen)):
-        ok(z):
-            return 0
-        err(e):
-            match linux.unlink_at(slice(m, B_TMP2, tlen)):
-                ok(z2):
-                    return 1
-                err(e2):
-                    return 1
+    m[poff + plen] = 0
+    rc := linux.host_op(OP_REPLACE_IF_DIFF, linux.buf_addr(slice(m, B_TMP2, tlen + 1)), linux.buf_addr(slice(m, poff, plen + 1)), 0)
+    if rc == 0 or rc == 1:
+        return 0
     return 1
 
 # ===========================================================================
@@ -870,6 +876,19 @@ fn manifest_key_bit(m: slice<u8>, koff: u64, klen: u64) -> u64:
             return 16
     return 0
 
+fn has_dotdot_seg(m: slice<u8>, off: u64, len: u64) -> u64:
+    mut i: u64 := 0
+    while i < len:
+        seg_start := i
+        while i < len and is_sep(m[off + i]) == 0:
+            i = i + 1
+        seg_len := i - seg_start
+        if seg_len == 2 and m[off + seg_start] == 46 and m[off + seg_start + 1] == 46:
+            return 1
+        if i < len:
+            i = i + 1
+    return 0
+
 # Returns: 0 = no manifest, 1 = laras.toml valid, 2 = laras.mod valid, 3 = conflict, 4 = invalid
 fn manifest_discover_and_parse(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> u64:
     tn := copy_str(m, B_NAME, 3)
@@ -959,10 +978,12 @@ fn manifest_discover_and_parse(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> 
     # Require all 13 keys (bits 0..12 => 8191)
     if mask != 8191:
         return 4
-    # Reject absolute root or .. traversal
+    # Reject absolute root or .. traversal in root or entry
     if root_len == 0 or m[B_VAL] == 47 or m[B_VAL] == 92:
         return 4
-    if entry_len == 0:
+    if entry_len == 0 or m[B_ENTRY] == 47 or m[B_ENTRY] == 92:
+        return 4
+    if has_dotdot_seg(m, B_VAL, root_len) == 1 or has_dotdot_seg(m, B_ENTRY, entry_len) == 1:
         return 4
     # Build full entry path: <dir>/<root>/<entry>
     rl := path_join(m, B_TMP, ((dir_off) << 16) | (dir_len), ((B_VAL) << 16) | (root_len))
@@ -1097,15 +1118,28 @@ fn cmd_fmt(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
                 m[FMT_BUF + o] = 32
                 o = o + 1
                 k = k + 1
-            # Emit line content preserving comments and strings verbatim
+            # Emit line content preserving comments and strings verbatim (with escape handling)
             mut instr: u64 := 0
+            mut inesc: u64 := 0
             mut incmt: u64 := 0
             while p < le and o < FMT_CAP - 4:
                 c := m[WORK_BUF + p]
-                if incmt == 0 and c == 34:
-                    instr = 1 - instr
-                if instr == 0 and c == 35:
-                    incmt = 1
+                if incmt == 0:
+                    if instr == 1:
+                        if inesc == 1:
+                            inesc = 0
+                        else:
+                            if c == 92:
+                                inesc = 1
+                            else:
+                                if c == 34:
+                                    instr = 0
+                    else:
+                        if c == 34:
+                            instr = 1
+                        else:
+                            if c == 35:
+                                incmt = 1
                 m[FMT_BUF + o] = c
                 o = o + 1
                 p = p + 1
@@ -1159,8 +1193,139 @@ fn vc_report_line(m: slice<mut u8>, status: u64, line_no: u64, off: u64, ln: u64
     write_nl(linux.stdout(), m)
     return 0
 
+fn vc_skip_ws(m: slice<u8>, p0: u64, end: u64) -> u64:
+    mut p := p0
+    while p < end and is_ws(m[p]) == 1:
+        p = p + 1
+    return p
+
+fn vc_parse_u64(m: slice<u8>, p0: u64, end: u64) -> u64:
+    # Returns (value << 1) | 1 on valid unsigned int literal, or 0 on failure.
+    # For small constants (<= 1 << 62), fits cleanly without overflow.
+    mut p := vc_skip_ws(m, p0, end)
+    if p >= end or is_digit(m[p]) == 0:
+        return 0
+    mut v: u64 := 0
+    mut n: u64 := 0
+    while p < end and is_digit(m[p]) == 1:
+        d := (m[p] - 48) as u64
+        if v > 461168601842738790:
+            return 0
+        v = v * 10 + d
+        p = p + 1
+        n = n + 1
+    if n == 0:
+        return 0
+    return (v << 1) | 1
+
+# Evaluates a simple closed contract expression.
+# Returns: 0 = PROVEN TRUE, 1 = REFUTED FALSE, 2 = UNCHECKABLE/UNKNOWN
+fn vc_eval_closed(m: slice<u8>, s0: u64, end: u64) -> u64:
+    s := vc_skip_ws(m, s0, end)
+    mut e := end
+    while e > s and (m[e - 1] == 13 or is_ws(m[e - 1]) == 1):
+        e = e - 1
+    ln := e - s
+    if ln == 0:
+        return 2
+    if ln == 4 and m[s] == 116 and m[s + 1] == 114 and m[s + 2] == 117 and m[s + 3] == 101:
+        return 0
+    if ln == 5 and m[s] == 102 and m[s + 1] == 97 and m[s + 2] == 108 and m[s + 3] == 115 and m[s + 4] == 101:
+        return 1
+    # Try <u64> <cmp> <u64>
+    mut p := s
+    if p >= e or is_digit(m[p]) == 0:
+        return 2
+    mut lhs: u64 := 0
+    while p < e and is_digit(m[p]) == 1:
+        if lhs > 461168601842738790:
+            return 2
+        lhs = lhs * 10 + ((m[p] - 48) as u64)
+        p = p + 1
+    p = vc_skip_ws(m, p, e)
+    if p >= e:
+        return 2
+    mut op: u64 := 0
+    if p + 1 < e and m[p] == 61 and m[p + 1] == 61:
+        op = 1
+        p = p + 2
+    else:
+        if p + 1 < e and m[p] == 33 and m[p + 1] == 61:
+            op = 2
+            p = p + 2
+        else:
+            if p + 1 < e and m[p] == 60 and m[p + 1] == 61:
+                op = 3
+                p = p + 2
+            else:
+                if p + 1 < e and m[p] == 62 and m[p + 1] == 61:
+                    op = 4
+                    p = p + 2
+                else:
+                    if m[p] == 60:
+                        op = 5
+                        p = p + 1
+                    else:
+                        if m[p] == 62:
+                            op = 6
+                            p = p + 1
+                        else:
+                            return 2
+    p = vc_skip_ws(m, p, e)
+    if p >= e or is_digit(m[p]) == 0:
+        return 2
+    mut rhs: u64 := 0
+    while p < e and is_digit(m[p]) == 1:
+        if rhs > 461168601842738790:
+            return 2
+        rhs = rhs * 10 + ((m[p] - 48) as u64)
+        p = p + 1
+    p = vc_skip_ws(m, p, e)
+    if p != e:
+        return 2
+    mut ok: u64 := 0
+    if op == 1 and lhs == rhs:
+        ok = 1
+    if op == 2 and lhs != rhs:
+        ok = 1
+    if op == 3 and lhs <= rhs:
+        ok = 1
+    if op == 4 and lhs >= rhs:
+        ok = 1
+    if op == 5 and lhs < rhs:
+        ok = 1
+    if op == 6 and lhs > rhs:
+        ok = 1
+    if ok == 1:
+        return 0
+    return 1
+
+fn vc_match_word(m: slice<u8>, s: u64, e: u64, sid_len: u64) -> u64:
+    # Exact keyword match helper not used; kept inline below with delimiter check.
+    return 0
+
 fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
-    n := read_all_file(m, path_off, path_len, WORK_BUF, WORK_CAP - 1)
+    # F02: Share real E1 check pipeline FIRST so invalid syntax/types/placements
+    # are consistently rejected before any VC status is reported.
+    if resolve_target_input(m, path_off, path_len) != 0:
+        return 1
+    if resolve_sysroot(m) == 0 or gg(m, G_E1_LEN) == 0:
+        emit_err(m, 18)
+        return 98
+    mut cp: u64 := 0
+    cp = cmd_append(m, cp, B_E1, gg(m, G_E1_LEN), 1)
+    cp = cmd_append(m, cp, B_SYS, gg(m, G_SYS_LEN), 1)
+    m[B_NAME] = 99
+    m[B_NAME + 1] = 104
+    m[B_NAME + 2] = 101
+    m[B_NAME + 3] = 99
+    m[B_NAME + 4] = 107
+    cp = cmd_append(m, cp, B_NAME, 5, 0)
+    cp = cmd_append(m, cp, B_SRC, gg(m, G_SRC_LEN), 1)
+    chk_rc := run_cmd_buf(m, cp)
+    if chk_rc != 0:
+        return chk_rc
+    n := read_all_file(m, B_SRC, gg(m, G_SRC_LEN), WORK_BUF, WORK_CAP - 1)
     if n == 18446744073709551615:
         emit_err(m, 22)
         return 1
@@ -1183,33 +1348,26 @@ fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
         while le > ls and (m[WORK_BUF + le - 1] == 13 or is_ws(m[WORK_BUF + le - 1]) == 1):
             le = le - 1
         ll := le - ls
-        if ll >= 8:
-            # requires ...
-            if match_kw_at(m, WORK_BUF + ls, WORK_BUF + le, 1970365810, 8) == 1:
-                # Check for literal "false" after requires
-                mut status: u64 := 0
-                if ll >= 14 and m[WORK_BUF + le - 5] == 102 and m[WORK_BUF + le - 4] == 97 and m[WORK_BUF + le - 3] == 108 and m[WORK_BUF + le - 2] == 115 and m[WORK_BUF + le - 1] == 101:
-                    status = 1
-                vc_report_line(m, status, lno, WORK_BUF + ls, ll)
-            # ensures ...
-            if match_kw_at(m, WORK_BUF + ls, WORK_BUF + le, 1970499173, 7) == 1:
-                mut status: u64 := 0
-                if ll >= 13 and m[WORK_BUF + le - 5] == 102 and m[WORK_BUF + le - 4] == 97 and m[WORK_BUF + le - 3] == 108 and m[WORK_BUF + le - 2] == 115 and m[WORK_BUF + le - 1] == 101:
-                    status = 1
-                vc_report_line(m, status, lno, WORK_BUF + ls, ll)
-            # invariant ...
-            if match_kw_at(m, WORK_BUF + ls, WORK_BUF + le, 1635151465, 9) == 1:
-                mut status: u64 := 0
-                if ll >= 15 and m[WORK_BUF + le - 5] == 102 and m[WORK_BUF + le - 4] == 97 and m[WORK_BUF + le - 3] == 108 and m[WORK_BUF + le - 2] == 115 and m[WORK_BUF + le - 1] == 101:
-                    status = 1
-                vc_report_line(m, status, lno, WORK_BUF + ls, ll)
-            # decreases ...
-            if match_kw_at(m, WORK_BUF + ls, WORK_BUF + le, 1919116644, 9) == 1:
-                mut status: u64 := 0
-                if ll >= 11 and m[WORK_BUF + le - 1] == 48:
-                    status = 1
-                vc_report_line(m, status, lno, WORK_BUF + ls, ll)
-    if gg(m, G_VC_REF) > 0:
+        # requires <expr>
+        if ll > 9 and m[WORK_BUF + ls] == 114 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 113 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 105 and m[WORK_BUF + ls + 5] == 114 and m[WORK_BUF + ls + 6] == 101 and m[WORK_BUF + ls + 7] == 115 and is_ws(m[WORK_BUF + ls + 8]) == 1:
+            st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
+            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+        # ensures <expr>
+        if ll > 8 and m[WORK_BUF + ls] == 101 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 115 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 101 and m[WORK_BUF + ls + 6] == 115 and is_ws(m[WORK_BUF + ls + 7]) == 1:
+            st := vc_eval_closed(m, WORK_BUF + ls + 8, WORK_BUF + le)
+            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+        # invariant <expr>
+        if ll > 10 and m[WORK_BUF + ls] == 105 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 118 and m[WORK_BUF + ls + 3] == 97 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 105 and m[WORK_BUF + ls + 6] == 97 and m[WORK_BUF + ls + 7] == 110 and m[WORK_BUF + ls + 8] == 116 and is_ws(m[WORK_BUF + ls + 9]) == 1:
+            st := vc_eval_closed(m, WORK_BUF + ls + 10, WORK_BUF + le)
+            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+        # decreases <expr>: never falsely discharge without real termination proof
+        if ll > 10 and m[WORK_BUF + ls] == 100 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 99 and m[WORK_BUF + ls + 3] == 114 and m[WORK_BUF + ls + 4] == 101 and m[WORK_BUF + ls + 5] == 97 and m[WORK_BUF + ls + 6] == 115 and m[WORK_BUF + ls + 7] == 101 and m[WORK_BUF + ls + 8] == 115 and is_ws(m[WORK_BUF + ls + 9]) == 1:
+            mut st: u64 := 2
+            dv := vc_parse_u64(m, WORK_BUF + ls + 10, WORK_BUF + le)
+            if dv == 1:
+                st = 1
+            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+    if gg(m, G_VC_REF) > 0 or gg(m, G_VC_UNS) > 0:
         emit_err(m, 36)
         return 1
     write_str(linux.stdout(), m, 35)
@@ -1369,6 +1527,8 @@ fn repl_print_val(m: slice<mut u8>, ty: u64, val: u64) -> u64:
 
 # Checked arithmetic helpers for REPL evaluator (returns trap error in G_REPL_E_ERR)
 fn repl_checked_add(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
+    if gg(m, G_REPL_NO_EXEC) == 1:
+        return 0
     r := a + b
     if ty == TY_U64:
         if r < a:
@@ -1382,6 +1542,8 @@ fn repl_checked_add(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
     return r
 
 fn repl_checked_sub(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
+    if gg(m, G_REPL_NO_EXEC) == 1:
+        return 0
     if ty == TY_U64:
         if a < b:
             gs(m, G_REPL_E_ERR, RE_OVF)
@@ -1395,6 +1557,8 @@ fn repl_checked_sub(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
     return r
 
 fn repl_checked_mul(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
+    if gg(m, G_REPL_NO_EXEC) == 1:
+        return 0
     if a == 0 or b == 0:
         return 0
     r := a * b
@@ -1406,12 +1570,16 @@ fn repl_checked_mul(m: slice<mut u8>, a: u64, b: u64, ty: u64) -> u64:
     return r
 
 fn repl_checked_div(m: slice<mut u8>, a: u64, b: u64) -> u64:
+    if gg(m, G_REPL_NO_EXEC) == 1:
+        return 0
     if b == 0:
         gs(m, G_REPL_E_ERR, RE_DIV0)
         return 0
     return a / b
 
 fn repl_checked_mod(m: slice<mut u8>, a: u64, b: u64) -> u64:
+    if gg(m, G_REPL_NO_EXEC) == 1:
+        return 0
     if b == 0:
         gs(m, G_REPL_E_ERR, RE_DIV0)
         return 0
@@ -1624,6 +1792,8 @@ fn repl_eval_primary(m: slice<mut u8>) -> u64:
             gs(m, G_REPL_RET_VAL, 0)
             mut bp := FN_STORE + boff
             bend := bp + blen
+            if gg(m, G_REPL_NO_EXEC) == 1:
+                bp = bend
             while bp < bend and gg(m, G_REPL_RET_HIT) == 0 and gg(m, G_REPL_E_ERR) == 0:
                 ls := bp
                 while bp < bend and m[bp] != 10:
@@ -1760,6 +1930,10 @@ fn repl_eval_cmp(m: slice<mut u8>) -> u64:
         c0 := m[p]
         gs(m, G_REPL_EXPR_POS, p + 2)
         r := repl_eval_add(m)
+        rt := gg(m, G_REPL_LAST_TY)
+        if lt != rt and (lt == TY_STR or rt == TY_STR or lt == TY_BOOL or rt == TY_BOOL):
+            gs(m, G_REPL_E_ERR, RE_TYPE)
+            return 0
         mut res: u64 := 0
         if c0 == 61 and l == r:
             res = 1
@@ -1776,6 +1950,10 @@ fn repl_eval_cmp(m: slice<mut u8>) -> u64:
         c0 := m[p]
         gs(m, G_REPL_EXPR_POS, p + 1)
         r := repl_eval_add(m)
+        rt := gg(m, G_REPL_LAST_TY)
+        if lt != rt and (lt == TY_STR or rt == TY_STR or lt == TY_BOOL or rt == TY_BOOL):
+            gs(m, G_REPL_E_ERR, RE_TYPE)
+            return 0
         mut res: u64 := 0
         if c0 == 60 and l < r:
             res = 1
@@ -1794,7 +1972,13 @@ fn repl_eval_and(m: slice<mut u8>) -> u64:
         e := gg(m, G_REPL_EXPR_END)
         if p + 3 <= e and m[p] == 97 and m[p + 1] == 110 and m[p + 2] == 100 and (p + 3 == e or is_alnum(m[p + 3]) == 0):
             gs(m, G_REPL_EXPR_POS, p + 3)
+            old_ne := gg(m, G_REPL_NO_EXEC)
+            if l == 0:
+                gs(m, G_REPL_NO_EXEC, 1)
             r := repl_eval_cmp(m)
+            gs(m, G_REPL_NO_EXEC, old_ne)
+            if gg(m, G_REPL_E_ERR) != 0:
+                return 0
             mut res: u64 := 0
             if l != 0 and r != 0:
                 res = 1
@@ -1813,7 +1997,13 @@ fn repl_eval_or(m: slice<mut u8>) -> u64:
         e := gg(m, G_REPL_EXPR_END)
         if p + 2 <= e and m[p] == 111 and m[p + 1] == 114 and (p + 2 == e or is_alnum(m[p + 2]) == 0):
             gs(m, G_REPL_EXPR_POS, p + 2)
+            old_ne := gg(m, G_REPL_NO_EXEC)
+            if l != 0:
+                gs(m, G_REPL_NO_EXEC, 1)
             r := repl_eval_and(m)
+            gs(m, G_REPL_NO_EXEC, old_ne)
+            if gg(m, G_REPL_E_ERR) != 0:
+                return 0
             mut res: u64 := 0
             if l != 0 or r != 0:
                 res = 1
@@ -2077,31 +2267,27 @@ fn repl_line_ends_colon(m: slice<u8>, loff: u64, llen: u64) -> u64:
 fn repl_read_line(m: slice<mut u8>) -> u64:
     mut n: u64 := 0
     mut done: u64 := 0
-    mut b: [u8; 1] := [0]
     while done == 0 and n < LINE_CAP - 1:
-        if linux.host_op(OP_SIGINT, 1, 0, 0) == 1:
+        b := linux.host_op(OP_READ_BYTE, 0, 0, 0)
+        if b == 257:
+            # EINTR / Ctrl+C cancels immediately without consuming next input byte
             gs(m, G_REPL_EOF, 2)
             return 0
-        match linux.read(linux.stdin(), slice(b, 0, 1)):
-            ok(k):
-                if k == 0:
-                    if n == 0:
-                        gs(m, G_REPL_EOF, 1)
-                    done = 1
-                else:
-                    if b[0] == 10:
-                        done = 1
-                    else:
-                        if b[0] != 13:
-                            m[LINE_BUF + n] = b[0]
-                            n = n + 1
-            err(e):
-                if e == 4:
-                    # EINTR from Ctrl+C
-                    gs(m, G_REPL_EOF, 2)
-                    return 0
+        if b == 256:
+            if n == 0:
+                gs(m, G_REPL_EOF, 1)
+            done = 1
+        else:
+            if b >= 258:
                 gs(m, G_REPL_EOF, 1)
                 done = 1
+            else:
+                if b == 10:
+                    done = 1
+                else:
+                    if b != 13:
+                        m[LINE_BUF + n] = b as u8
+                        n = n + 1
     m[LINE_BUF + n] = 0
     return n
 
@@ -2232,6 +2418,13 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     if gg(m, G_E1_LEN) == 0:
         emit_err(m, 18)
         return 98
+    # F01: Guard input/output identity BEFORE invoking any child compiler.
+    m[B_SRC + gg(m, G_SRC_LEN)] = 0
+    m[out_off + out_len] = 0
+    alias_rc := linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_SRC, gg(m, G_SRC_LEN) + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
+    if alias_rc != 0:
+        emit_err(m, 23)
+        return 1
     tgt := gg(m, G_TGT)
     if tgt == 1:
         # Direct native Linux ELF64 build via sealed E1
@@ -2248,11 +2441,46 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
         p = cmd_append(m, p, out_off, out_len, 1)
         return run_cmd_buf(m, p)
     # windows-x64 PE32+ build via E1 emit-c + host C compiler (clang on Win, x86_64-w64-mingw32-gcc on Linux)
-    mut cl: u64 := copy_bytes(m, B_TMP2, out_off, out_len)
-    m[B_TMP2 + cl] = 46
-    m[B_TMP2 + cl + 1] = 99
-    cl = cl + 2
-    m[B_TMP2 + cl] = 0
+    # F01/F05: Stage .c and .meta.json in a unique private TEMP directory with a
+    # constant filename ("module.c") so COFF .file symbols in MinGW/GCC PE output
+    # never contain a random staging UID. Stage executable in unique sibling of
+    # output, link with --no-insert-timestamp, and atomically replace ONLY if bytes differ.
+    uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_REV, 64)), 64, 0)
+    if uid_len == 0:
+        emit_err(m, 23)
+        return 1
+    # B_NAME = "laras_pe_<uid>"
+    m[B_NAME] = 108
+    m[B_NAME + 1] = 97
+    m[B_NAME + 2] = 114
+    m[B_NAME + 3] = 97
+    m[B_NAME + 4] = 115
+    m[B_NAME + 5] = 95
+    m[B_NAME + 6] = 112
+    m[B_NAME + 7] = 101
+    m[B_NAME + 8] = 95
+    dl := 9 + copy_bytes(m, B_NAME + 9, B_REV, uid_len)
+    m[B_NAME + dl] = 0
+    # B_DIR = "<TEMP>/laras_pe_<uid>"
+    sd_len := path_join(m, B_DIR, (B_TDIR << 16) | gg(m, G_TMP_LEN), (B_NAME << 16) | dl)
+    m[B_DIR + sd_len] = 0
+    match linux.make_dir(slice(m, B_DIR, sd_len + 1)):
+        ok(z):
+            z2 := 0
+        err(e):
+            emit_err(m, 23)
+            return 1
+    # B_NAME = "module.c"
+    m[B_NAME] = 109
+    m[B_NAME + 1] = 111
+    m[B_NAME + 2] = 100
+    m[B_NAME + 3] = 117
+    m[B_NAME + 4] = 108
+    m[B_NAME + 5] = 101
+    m[B_NAME + 6] = 46
+    m[B_NAME + 7] = 99
+    m[B_NAME + 8] = 0
+    cl := path_join(m, B_TMP2, (B_DIR << 16) | sd_len, (B_NAME << 16) | 8)
     mut p: u64 := 0
     p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
     p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
@@ -2267,11 +2495,27 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     p = cmd_append(m, p, B_TMP2, cl, 1)
     rc := run_cmd_buf(m, p)
     if rc != 0:
+        match linux.unlink_at(slice(m, B_TMP2, cl)):
+            ok(z):
+                z2 := 0
+            err(e):
+                z2 := 0
+        m[B_DIR + sd_len] = 0
+        linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
         return rc
-    # Compile generated C to PE32+
+    # B_TMP = "<out>.laras-stage-<uid>.tmp"
+    mut tl: u64 := copy_bytes(m, B_TMP, out_off, out_len)
+    m[B_TMP + tl] = 46
+    m[B_TMP + tl + 1] = 116
+    m[B_TMP + tl + 2] = 109
+    m[B_TMP + tl + 3] = 112
+    m[B_TMP + tl + 4] = 45
+    tl = tl + 5
+    tl = tl + copy_bytes(m, B_TMP + tl, B_REV, uid_len)
+    m[B_TMP + tl] = 0
+    # Compile generated C to staged PE32+ with deterministic timestamp
     mut cp: u64 := 0
     if gg(m, G_IS_WIN) == 1:
-        # clang -std=gnu11 -O2 -o <out> <tmp.c>
         m[B_NAME] = 99
         m[B_NAME + 1] = 108
         m[B_NAME + 2] = 97
@@ -2279,7 +2523,6 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
         m[B_NAME + 4] = 103
         cp = cmd_append(m, cp, B_NAME, 5, 0)
     else:
-        # x86_64-w64-mingw32-gcc -std=gnu11 -O2 -o <out> <tmp.c>
         m[B_NAME] = 120
         m[B_NAME + 1] = 56
         m[B_NAME + 2] = 54
@@ -2303,41 +2546,92 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
         m[B_NAME + 20] = 99
         m[B_NAME + 21] = 99
         cp = cmd_append(m, cp, B_NAME, 22, 0)
+    # -Wl,--no-insert-timestamp
+    m[B_NAME] = 45
+    m[B_NAME + 1] = 87
+    m[B_NAME + 2] = 108
+    m[B_NAME + 3] = 44
+    m[B_NAME + 4] = 45
+    m[B_NAME + 5] = 45
+    m[B_NAME + 6] = 110
+    m[B_NAME + 7] = 111
+    m[B_NAME + 8] = 45
+    m[B_NAME + 9] = 105
+    m[B_NAME + 10] = 110
+    m[B_NAME + 11] = 115
+    m[B_NAME + 12] = 101
+    m[B_NAME + 13] = 114
+    m[B_NAME + 14] = 116
+    m[B_NAME + 15] = 45
+    m[B_NAME + 16] = 116
+    m[B_NAME + 17] = 105
+    m[B_NAME + 18] = 109
+    m[B_NAME + 19] = 101
+    m[B_NAME + 20] = 115
+    m[B_NAME + 21] = 116
+    m[B_NAME + 22] = 97
+    m[B_NAME + 23] = 109
+    m[B_NAME + 24] = 112
+    cp = cmd_append(m, cp, B_NAME, 25, 0)
     m[B_NAME] = 45
     m[B_NAME + 1] = 111
     cp = cmd_append(m, cp, B_NAME, 2, 0)
-    cp = cmd_append(m, cp, out_off, out_len, 1)
+    cp = cmd_append(m, cp, B_TMP, tl, 1)
     cp = cmd_append(m, cp, B_TMP2, cl, 1)
     rc2 := run_cmd_buf(m, cp)
+    # Clean up private staging .c and .c.meta.json in TEMP
     match linux.unlink_at(slice(m, B_TMP2, cl)):
         ok(z):
             z2 := 0
         err(e):
             z2 := 0
-    # Clean up sibling .meta.json produced during transient PE build
-    mut ml: u64 := copy_bytes(m, B_TMP2, out_off, out_len)
+    mut ml: u64 := cl
     m[B_TMP2 + ml] = 46
-    m[B_TMP2 + ml + 1] = 99
-    m[B_TMP2 + ml + 2] = 46
-    m[B_TMP2 + ml + 3] = 109
-    m[B_TMP2 + ml + 4] = 101
-    m[B_TMP2 + ml + 5] = 116
-    m[B_TMP2 + ml + 6] = 97
-    m[B_TMP2 + ml + 7] = 46
-    m[B_TMP2 + ml + 8] = 106
-    m[B_TMP2 + ml + 9] = 115
-    m[B_TMP2 + ml + 10] = 111
-    m[B_TMP2 + ml + 11] = 110
-    match linux.unlink_at(slice(m, B_TMP2, ml + 12)):
+    m[B_TMP2 + ml + 1] = 109
+    m[B_TMP2 + ml + 2] = 101
+    m[B_TMP2 + ml + 3] = 116
+    m[B_TMP2 + ml + 4] = 97
+    m[B_TMP2 + ml + 5] = 46
+    m[B_TMP2 + ml + 6] = 106
+    m[B_TMP2 + ml + 7] = 115
+    m[B_TMP2 + ml + 8] = 111
+    m[B_TMP2 + ml + 9] = 110
+    match linux.unlink_at(slice(m, B_TMP2, ml + 10)):
         ok(z):
             z2 := 0
         err(e):
             z2 := 0
-    return rc2
+    m[B_DIR + sd_len] = 0
+    linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
+    if rc2 != 0:
+        match linux.unlink_at(slice(m, B_TMP, tl)):
+            ok(z):
+                z2 := 0
+            err(e):
+                z2 := 0
+        return rc2
+    # Re-check alias before atomic publication, then replace ONLY if bytes differ.
+    pub_alias := linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_SRC, gg(m, G_SRC_LEN) + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
+    if pub_alias != 0:
+        match linux.unlink_at(slice(m, B_TMP, tl)):
+            ok(z):
+                z2 := 0
+            err(e):
+                z2 := 0
+        emit_err(m, 23)
+        return 1
+    rep_rc := linux.host_op(OP_REPLACE_IF_DIFF, linux.buf_addr(slice(m, B_TMP, tl + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
+    if rep_rc == 0 or rep_rc == 1:
+        return 0
+    emit_err(m, 23)
+    return 1
 
 fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64) -> u64:
-    # Build to temp path OUTSIDE project directory, run, clean up temp!
-    mut tn: u64 := 0
+    # Build to unique temp path OUTSIDE project directory, run, clean up temp!
+    uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_REV, 64)), 64, 0)
+    if uid_len == 0:
+        emit_err(m, 23)
+        return 1
     m[B_NAME] = 108
     m[B_NAME + 1] = 97
     m[B_NAME + 2] = 114
@@ -2347,13 +2641,14 @@ fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64) -> u64:
     m[B_NAME + 6] = 114
     m[B_NAME + 7] = 117
     m[B_NAME + 8] = 110
-    tn = 9
+    m[B_NAME + 9] = 95
+    mut tn: u64 := 10 + copy_bytes(m, B_NAME + 10, B_REV, uid_len)
     if gg(m, G_IS_WIN) == 1:
-        m[B_NAME + 9] = 46
-        m[B_NAME + 10] = 101
-        m[B_NAME + 11] = 120
-        m[B_NAME + 12] = 101
-        tn = 13
+        m[B_NAME + tn] = 46
+        m[B_NAME + tn + 1] = 101
+        m[B_NAME + tn + 2] = 120
+        m[B_NAME + tn + 3] = 101
+        tn = tn + 4
     ol := path_join(m, B_OUT, (B_TDIR << 16) | gg(m, G_TMP_LEN), (B_NAME << 16) | tn)
     rc := cmd_build(m, src_off, src_len, B_OUT, ol)
     if rc != 0:
@@ -2382,7 +2677,7 @@ fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
             write_str(linux.stdout(), m, 49)
             return 0
     write_str(linux.stdout(), m, 50)
-    return 0
+    return 1
 
 fn run_cli(m: slice<mut u8>) -> u64:
     init_host(m)
@@ -2431,15 +2726,18 @@ fn run_cli(m: slice<mut u8>) -> u64:
                                     return 1
                                 i = i + 1
                                 tl := copy_arg_to(m, i, B_VAL, 64)
-                                if tl == 9 and m[B_VAL] == 108:
+                                if tl == 9 and m[B_VAL] == 108 and m[B_VAL + 1] == 105 and m[B_VAL + 2] == 110 and m[B_VAL + 3] == 117 and m[B_VAL + 4] == 120 and m[B_VAL + 5] == 45 and m[B_VAL + 6] == 120 and m[B_VAL + 7] == 54 and m[B_VAL + 8] == 52:
                                     gs(m, G_TGT, 1)
                                 else:
-                                    if tl == 11 and m[B_VAL] == 119:
+                                    if tl == 11 and m[B_VAL] == 119 and m[B_VAL + 1] == 105 and m[B_VAL + 2] == 110 and m[B_VAL + 3] == 100 and m[B_VAL + 4] == 111 and m[B_VAL + 5] == 119 and m[B_VAL + 6] == 115 and m[B_VAL + 7] == 45 and m[B_VAL + 8] == 120 and m[B_VAL + 9] == 54 and m[B_VAL + 10] == 52:
                                         gs(m, G_TGT, 2)
                                     else:
                                         emit_err(m, 20)
                                         return 1
                             else:
+                                if n > 0 and m[B_NAME] == 45:
+                                    emit_err(m, 19)
+                                    return 1
                                 if pos_cmd == 0:
                                     cmd_len = copy_arg_to(m, i, B_DIR, 512)
                                     pos_cmd = 1
@@ -2451,6 +2749,9 @@ fn run_cli(m: slice<mut u8>) -> u64:
                                         if pos_a2 == 0:
                                             a2_len = copy_arg_to(m, i, B_ARG2, 512)
                                             pos_a2 = 1
+                                        else:
+                                            emit_err(m, 19)
+                                            return 1
             err(e):
                 return 1
         i = i + 1
