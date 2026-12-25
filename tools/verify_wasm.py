@@ -99,7 +99,8 @@ def main() -> int:
     wasm_bytes = build_wasm_module()
     wasmtime_bin = shutil.which("wasmtime")
     node_bin = shutil.which("node")
-    if not wasmtime_bin and not node_bin:
+    bun_bin = shutil.which("bun")
+    if not wasmtime_bin and not node_bin and not bun_bin:
         print("NO_WASM_RUNTIME_FOUND", file=sys.stderr)
         return 2
 
@@ -129,6 +130,21 @@ def main() -> int:
             rn = subprocess.run([node_bin, "-e", js], capture_output=True, text=True)
             assert rn.returncode == 0 and rn.stdout.strip() == "45000,42", f"node wasm failed: rc={rn.returncode} out={rn.stdout!r} err={rn.stderr!r}"
             print(f"NODE_WASM: PASS ({rn.stdout.strip()})")
+
+        if bun_bin:
+            js = (
+                "const fs=require('fs');"
+                f"const buf=fs.readFileSync({str(p)!r});"
+                "WebAssembly.instantiate(buf).then(({instance})=>{"
+                "const t=instance.exports.order_total(3n,15000n);"
+                "const s=instance.exports.sim_check();"
+                "console.log(t.toString()+','+s.toString());"
+                "if(t!==45000n||s!==42n) process.exit(1);"
+                "}).catch(e=>{console.error(e);process.exit(1);});"
+            )
+            rb = subprocess.run([bun_bin, "-e", js], capture_output=True, text=True)
+            assert rb.returncode == 0 and rb.stdout.strip() == "45000,42", f"bun wasm failed: rc={rb.returncode} out={rb.stdout!r} err={rb.stderr!r}"
+            print(f"BUN_WASM: PASS ({rb.stdout.strip()})")
 
     print("WASM_VERIFY: PASS")
     return 0

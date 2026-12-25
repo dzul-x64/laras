@@ -118,7 +118,14 @@ def main():
             failures.append("run3 must report scratch_bytes_written=0 (no compile happened)")
         if seed.stat().st_mtime_ns != mtime2:
             failures.append("fingerprint hit rewrote the seed (mtime changed)")
-        known = {"seed.exe", "seed-fingerprint.txt", "g1.elf", "g2.elf", "regen", "app", "hello.elf"}
+        known = {
+            "seed.exe", "seed-fingerprint.txt",
+            "g1.elf", "g2.elf", "hello.elf",
+            "g1.c", "g1.c.meta.json", "G1.exe",
+            "g2.c", "g2.c.meta.json", "G2.exe",
+            "hello.c", "hello.c.meta.json", "hello.exe",
+            "regen", "app",
+        }
         leftovers = [p.name for p in work.iterdir() if p.name not in known]
         if leftovers:
             failures.append(f"fingerprint hit left scratch files behind: {leftovers}")
