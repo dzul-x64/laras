@@ -473,6 +473,27 @@ pub fn run_checked(buf: slice<mut u8>, path_off: u64, path_len: u64, want: slice
         err(e):
             return machine.err(e)
 
+# Run a shell command (NUL-terminated bytes at buf[cmd_off .. cmd_off+cmd_len],
+# last byte must be 0). Returns child exit code. Transition helper for R05.
+# Uses virtual syscall 400 handled by the C prelude (Windows and Linux).
+pub fn run_cmd(buf: slice<mut u8>, cmd_off: u64, cmd_len: u64) -> Result<u64, u64>:
+    blen := machine.slice_len(buf)
+    if cmd_len == 0 or cmd_len > 32768:
+        return machine.err(ERR_EINVAL)
+    if cmd_off > blen or cmd_len > blen - cmd_off:
+        return machine.err(ERR_EINVAL)
+    if buf[cmd_off + cmd_len - 1] != 0:
+        return machine.err(ERR_EINVAL)
+    mut i: u64 := 0
+    while i < cmd_len - 1:
+        if buf[cmd_off + i] == 0:
+            return machine.err(ERR_EINVAL)
+        i = i + 1
+    raw := machine.syscall(400, machine.slice_ptr(buf) + cmd_off, 0, 0, 0, 0, 0)
+    if raw >= ERRNO_MIN_RAW:
+        return machine.err(machine.wrap_sub(0, raw))
+    return machine.ok(raw)
+
 pub fn close(f: OwnedFile) -> Result<u64, u64>:
     fd := machine.unwrap_fd(f)
     raw := machine.syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
