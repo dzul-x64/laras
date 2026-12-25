@@ -360,7 +360,7 @@ fn emit_diag_span(src: string, off: u64, code: u64) -> u64:
 
 fn emit_preamble() -> u64:
     sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
-    sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;static int l_argc=0;static char** l_argv=0;\n")
+    sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;static int l_argc=0;static char** l_argv=0;static uint64_t l_lval=0;static const char* l_lsv=0;\n")
     sb.str("static int l_fs_read(const char* p){const char* rp=(strcmp(p,\"input.laras\")==0)?l_cli_in:p;FILE* f=fopen(rp,\"rb\");if(!f){fprintf(stderr,\"E2_ERR 95 0:0\\n\");fflush(stderr);return 0;}size_t n=fread(l_fs_buf,1,262143,f);if(n==262143&&fgetc(f)!=EOF){fclose(f);fprintf(stderr,\"E2_ERR 97 0:0\\n\");fflush(stderr);return 0;}l_fs_buf[n]=0;fclose(f);return 1;}\n")
     sb.str("static int l_fs_write(const char* p,const char* s){FILE* f=fopen(p,\"wb\");if(!f)return 0;size_t n=strlen(s);size_t w=fwrite(s,1,n,f);fclose(f);return w==n;}\n")
     sb.str("typedef struct{uint64_t ok,v;}l_opt_u64;\n")
@@ -944,6 +944,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut imm_lns := List<u64>()
         mut u8_sts := List<u64>()
         mut u8_lns := List<u64>()
+        mut cur_match_kind := 0
         mut ens_has := 0
         mut ens_add := 0
 
@@ -1043,6 +1044,48 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         return 1
                     pos = pos + 1
                     continue
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10:
+                    m_obj_st := sts.get(pos + 1).or(0)
+                    m_obj_ln := lens.get(pos + 1).or(0)
+                    m_fn_st := sts.get(pos + 3).or(0)
+                    m_fn_ln := lens.get(pos + 3).or(0)
+                    if str_eq(src, m_obj_st, m_obj_ln, "linux") == 1:
+                        pos = pos + 5
+                        if str_eq(src, m_fn_st, m_fn_ln, "arg") == 1:
+                            cur_match_kind = 2
+                            sb.str("{\nl_lsv=l_linux_arg(")
+                            if kinds.get(pos).or(99) == 11:
+                                sb.u64(vals.get(pos).or(0))
+                                sb.str("ULL")
+                            else:
+                                la_s := sts.get(pos).or(0)
+                                la_l := lens.get(pos).or(0)
+                                sb.str("v_")
+                                _la := emit_slice(src, la_s, la_l)
+                            sb.str(");int _l_ok=(l_lsv!=0);\n")
+                        else:
+                            if str_eq(src, m_fn_st, m_fn_ln, "free") == 1:
+                                cur_match_kind = 1
+                                lf_s := sts.get(pos).or(0)
+                                lf_l := lens.get(pos).or(0)
+                                sb.str("{\nl_lval=l_linux_free(v_")
+                                _lf := emit_slice(src, lf_s, lf_l)
+                                sb.str(");int _l_ok=1;\n")
+                            else:
+                                cur_match_kind = 1
+                                la2_s := sts.get(pos).or(0)
+                                la2_l := lens.get(pos).or(0)
+                                sb.str("{\nl_lval=l_linux_")
+                                _lfn := emit_slice(src, m_fn_st, m_fn_ln)
+                                sb.str("(v_")
+                                _la2 := emit_slice(src, la2_s, la2_l)
+                                sb.str(");int _l_ok=(l_lval!=0);\n")
+                        while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                            pos = pos + 1
+                        pos = pos + 1
+                        depth = depth + 1
+                        continue
+                cur_match_kind = 0
                 while pos < kinds.len() and kinds.get(pos).or(99) != 20 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
                 pos = pos + 1
@@ -1097,17 +1140,29 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     pos = pos + 1
                 continue
             if tk == 51:
-                # ok(src):
+                # ok(v):
                 pos = pos + 2
                 ok_st := sts.get(pos).or(0)
                 ok_ln := lens.get(pos).or(0)
                 def_sts.add(ok_st)
                 def_lns.add(ok_ln)
-                str_sts.add(ok_st)
-                str_lns.add(ok_ln)
-                sb.str("if(_l_ok){\nconst char* v_")
-                _okz := emit_slice(src, ok_st, ok_ln)
-                sb.str("=l_fs_buf;\n")
+                if cur_match_kind == 1:
+                    sb.str("if(_l_ok){\nuint64_t v_")
+                    _okz := emit_slice(src, ok_st, ok_ln)
+                    sb.str("=l_lval;\n")
+                else:
+                    if cur_match_kind == 2:
+                        str_sts.add(ok_st)
+                        str_lns.add(ok_ln)
+                        sb.str("if(_l_ok){\nconst char* v_")
+                        _okz := emit_slice(src, ok_st, ok_ln)
+                        sb.str("=l_lsv;\n")
+                    else:
+                        str_sts.add(ok_st)
+                        str_lns.add(ok_ln)
+                        sb.str("if(_l_ok){\nconst char* v_")
+                        _okz := emit_slice(src, ok_st, ok_ln)
+                        sb.str("=l_fs_buf;\n")
                 while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
                 pos = pos + 1
@@ -1731,7 +1786,18 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                 if nxk == 24:
                                     imm_sts.add(id_st)
                                     imm_lns.add(id_ln)
-                                    sb.str("uint64_t v_")
+                                    mut is_lbytes := 0
+                                    if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10:
+                                        lb_o_st := sts.get(pos + 2).or(0)
+                                        lb_o_ln := lens.get(pos + 2).or(0)
+                                        lb_m_st := sts.get(pos + 4).or(0)
+                                        lb_m_ln := lens.get(pos + 4).or(0)
+                                        if str_eq(src, lb_o_st, lb_o_ln, "linux") == 1 and str_eq(src, lb_m_st, lb_m_ln, "bytes") == 1:
+                                            is_lbytes = 1
+                                    if is_lbytes == 1:
+                                        sb.str("uint8_t* v_")
+                                    else:
+                                        sb.str("uint64_t v_")
                                 else:
                                     sb.str("v_")
                                 _z := emit_slice(src, id_st, id_ln)
