@@ -1,100 +1,1306 @@
-# Laras E2 Front-End & AST Skeleton (Stage 04 Foundation)
-# Pure Laras compiled by E1 using typed [u64; N] and slice<mut u64>.
-# Unlike E1's streaming single-pass backend (MAXLBL=3072, 3-bit type tags),
-# E2 stores an explicit AST node arena so future passes can perform:
-#   - full monomorphization (NK_TYPE_PARAM / NK_GENERIC_CALL)
-#   - closure lowering with explicit environment slots (NK_CLOSURE)
-#   - multi-word struct/enum types and exhaustive match checking
+# Laras E2 G0 Bootstrap Compiler (E2.00 - E2.03 core)
+# Compiled by E1 using typed [u64; N] / slice<mut u8>.
+# Reads an external .laras source file from argv, runs:
+#   1. UTF-8 lexer (dec/hex/bin ints, chars, strings, indentation, spans)
+#   2. Recursive-descent parser (functions, mut/immut locals, if/else, while,
+#      return, calls, full expression precedence, short-circuit and/or)
+#   3. Semantic checker (symbols incl. short-circuit RHS, mutability, u8 range,
+#      trailing-token rejection, function arity)
+#   4. Portable C11 emitter (written ONLY when lex/parse/check succeed)
 #
-# Node layout (4 x u64 words per node):
-#   base + 0: kind (NK_*)
-#   base + 1: lhs / value / fn_id
-#   base + 2: rhs / env_slot
-#   base + 3: type_tag (TY_*)
+# CLI:
+#   e2 check  <input.laras>
+#   e2 emit-c <input.laras> <output.c>
 
-const NK_INT: u64 = 1
-const NK_ADD: u64 = 2
-const NK_SUB: u64 = 3
-const NK_MUL: u64 = 4
-const NK_TYPE_PARAM: u64 = 5
-const NK_GENERIC_CALL: u64 = 6
-const NK_CLOSURE: u64 = 7
+import linux
 
-const TY_UNKNOWN: u64 = 0
+# Arena layout (single 256 KB allocation)
+const ARENA_SZ: u64 = 262144
+const SRC_OFF: u64 = 0
+const SRC_CAP: u64 = 32768
+const OUT_OFF: u64 = 32768
+const OUT_CAP: u64 = 65536
+const EXPR_OFF: u64 = 98304
+const EXPR_CAP: u64 = 32768
+const TOK_OFF: u64 = 131072
+const TOK_MAX: u64 = 2048
+const TOK_STRIDE: u64 = 16
+const FN_OFF: u64 = 163840
+const FN_MAX: u64 = 64
+const FN_STRIDE: u64 = 24
+const SYM_OFF: u64 = 165376
+const SYM_MAX: u64 = 128
+const SYM_STRIDE: u64 = 24
+const IND_OFF: u64 = 168448
+const IND_MAX: u64 = 32
+const MSG_OFF: u64 = 168704
+const NUM_OFF: u64 = 169216
+const ST_OFF: u64 = 169344
+
+# State word indices at ST_OFF + idx * 8
+const S_SRC_LEN: u64 = 0
+const S_OUT_LEN: u64 = 1
+const S_NTOK: u64 = 2
+const S_POS: u64 = 3
+const S_NFN: u64 = 4
+const S_NSYM: u64 = 5
+const S_ERR: u64 = 6
+const S_IND_TOP: u64 = 7
+const S_MODE_EMIT: u64 = 8
+const S_CUR_FN_RET: u64 = 9
+const S_EXP_LEN: u64 = 10
+const S_LAST_TY: u64 = 11
+const S_LAST_VAL: u64 = 12
+const S_LAST_CONST: u64 = 13
+const S_IND_DEPTH: u64 = 14
+const S_HAS_MAIN: u64 = 15
+
+# Token kinds
+const TK_EOF: u64 = 0
+const TK_NL: u64 = 1
+const TK_INDENT: u64 = 2
+const TK_DEDENT: u64 = 3
+const TK_ID: u64 = 10
+const TK_INT: u64 = 11
+const TK_CHAR: u64 = 12
+const TK_STR: u64 = 13
+const TK_PUB: u64 = 20
+const TK_FN: u64 = 21
+const TK_RET: u64 = 22
+const TK_IF: u64 = 23
+const TK_ELSE: u64 = 24
+const TK_WHILE: u64 = 25
+const TK_MUT: u64 = 26
+const TK_TRUE: u64 = 27
+const TK_FALSE: u64 = 28
+const TK_AND: u64 = 29
+const TK_OR: u64 = 30
+const TK_NOT: u64 = 31
+const TK_U64: u64 = 32
+const TK_U8: u64 = 33
+const TK_I64: u64 = 34
+const TK_BOOL: u64 = 35
+const TK_PLUS: u64 = 40
+const TK_MINUS: u64 = 41
+const TK_STAR: u64 = 42
+const TK_SLASH: u64 = 43
+const TK_PCT: u64 = 44
+const TK_EQ: u64 = 45
+const TK_EQEQ: u64 = 46
+const TK_NE: u64 = 47
+const TK_LT: u64 = 48
+const TK_LE: u64 = 49
+const TK_GT: u64 = 50
+const TK_GE: u64 = 51
+const TK_CEQ: u64 = 52
+const TK_COL: u64 = 53
+const TK_ARROW: u64 = 54
+const TK_LP: u64 = 55
+const TK_RP: u64 = 56
+const TK_COM: u64 = 57
+
+# Type tags
+const TY_NONE: u64 = 0
 const TY_U64: u64 = 1
-const TY_BOOL: u64 = 2
-const TY_GENERIC_T: u64 = 100
+const TY_U8: u64 = 2
+const TY_I64: u64 = 3
+const TY_BOOL: u64 = 4
+const TY_CHAR: u64 = 5
 
-fn ast_add(arena: slice<mut u64>, count: u64, kind: u64, a: u64, b: u64) -> u64:
-    off := count * 4
-    arena[off] = kind
-    arena[off + 1] = a
-    arena[off + 2] = b
-    arena[off + 3] = TY_UNKNOWN
-    return count
+fn g(m: slice<u8>, k: u64) -> u64:
+    o := ST_OFF + k * 8
+    return (m[o] as u64) | ((m[o + 1] as u64) << 8) | ((m[o + 2] as u64) << 16) | ((m[o + 3] as u64) << 24) | ((m[o + 4] as u64) << 32) | ((m[o + 5] as u64) << 40) | ((m[o + 6] as u64) << 48) | ((m[o + 7] as u64) << 56)
 
-fn ast_set_ty(arena: slice<mut u64>, idx: u64, ty: u64) -> u64:
-    arena[idx * 4 + 3] = ty
-    return idx
+fn s(m: slice<mut u8>, k: u64, v: u64) -> u64:
+    o := ST_OFF + k * 8
+    m[o] = (v & 255) as u8
+    m[o + 1] = ((v >> 8) & 255) as u8
+    m[o + 2] = ((v >> 16) & 255) as u8
+    m[o + 3] = ((v >> 24) & 255) as u8
+    m[o + 4] = ((v >> 32) & 255) as u8
+    m[o + 5] = ((v >> 40) & 255) as u8
+    m[o + 6] = ((v >> 48) & 255) as u8
+    m[o + 7] = ((v >> 56) & 255) as u8
+    return v
 
-# Monomorphization primitive: specialize a generic node's type tag from T -> concrete_ty.
-fn ast_specialize(arena: slice<mut u64>, idx: u64, concrete_ty: u64) -> u64:
-    if arena[idx * 4 + 3] == TY_GENERIC_T:
-        arena[idx * 4 + 3] = concrete_ty
+fn rd32(m: slice<u8>, o: u64) -> u64:
+    return (m[o] as u64) | ((m[o + 1] as u64) << 8) | ((m[o + 2] as u64) << 16) | ((m[o + 3] as u64) << 24)
+
+fn wr32(m: slice<mut u8>, o: u64, v: u64) -> u64:
+    m[o] = (v & 255) as u8
+    m[o + 1] = ((v >> 8) & 255) as u8
+    m[o + 2] = ((v >> 16) & 255) as u8
+    m[o + 3] = ((v >> 24) & 255) as u8
+    return v
+
+fn wr_err_bytes(m: slice<mut u8>, off: u64, n: u64) -> u64:
+    match linux.write_all(linux.stderr(), slice(m, off, n)):
+        ok(z):
+            return z
+        err(e):
+            return 0
+
+fn fmt_u64(m: slice<mut u8>, off: u64, v0: u64) -> u64:
+    mut v := v0
+    if v == 0:
+        m[off] = 48
+        return 1
+    mut tmp: u64 := 0
+    while v > 0:
+        m[NUM_OFF + tmp] = (48 + (v % 10)) as u8
+        v = v / 10
+        tmp = tmp + 1
+    mut i: u64 := 0
+    while i < tmp:
+        m[off + i] = m[NUM_OFF + tmp - 1 - i]
+        i = i + 1
+    return tmp
+
+fn fail_at(m: slice<mut u8>, code: u64, line: u64, col: u64) -> u64:
+    if g(m, S_ERR) != 0:
+        return 1
+    s(m, S_ERR, code)
+    # "E2_ERR <code> <line>:<col>\n"
+    m[MSG_OFF] = 69
+    m[MSG_OFF + 1] = 50
+    m[MSG_OFF + 2] = 95
+    m[MSG_OFF + 3] = 69
+    m[MSG_OFF + 4] = 82
+    m[MSG_OFF + 5] = 82
+    m[MSG_OFF + 6] = 32
+    mut p: u64 := 7
+    p = p + fmt_u64(m, MSG_OFF + p, code)
+    m[MSG_OFF + p] = 32
+    p = p + 1
+    p = p + fmt_u64(m, MSG_OFF + p, line)
+    m[MSG_OFF + p] = 58
+    p = p + 1
+    p = p + fmt_u64(m, MSG_OFF + p, col)
+    m[MSG_OFF + p] = 10
+    p = p + 1
+    wr_err_bytes(m, MSG_OFF, p)
+    return 1
+
+fn is_alpha(c: u64) -> u64:
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
         return 1
     return 0
 
-# Deterministic bottom-up evaluator over the AST arena (max depth bounded by node count).
-fn ast_eval_binop(kind: u64, lv: u64, rv: u64) -> u64:
-    if kind == NK_ADD:
-        return lv + rv
-    if kind == NK_SUB:
-        return lv - rv
-    if kind == NK_MUL:
-        return lv * rv
+fn is_digit(c: u64) -> u64:
+    if c >= 48 and c <= 57:
+        return 1
     return 0
+
+fn is_alnum(c: u64) -> u64:
+    if is_alpha(c) == 1 or is_digit(c) == 1:
+        return 1
+    return 0
+
+fn span_eq_w(m: slice<u8>, st: u64, ln: u64, w: u64) -> u64:
+    if ln > 8:
+        return 0
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < ln:
+        v = v | ((m[SRC_OFF + st + i] as u64) << (i * 8))
+        i = i + 1
+    if v == w:
+        return 1
+    return 0
+
+fn kw_kind(m: slice<u8>, st: u64, ln: u64) -> u64:
+    # Packed little-endian ASCII constants
+    if ln == 2:
+        if span_eq_w(m, st, 2, 28262) == 1:
+            return TK_FN
+        if span_eq_w(m, st, 2, 26217) == 1:
+            return TK_IF
+        if span_eq_w(m, st, 2, 29295) == 1:
+            return TK_OR
+        if span_eq_w(m, st, 2, 14453) == 1:
+            return TK_U8
+    if ln == 3:
+        if span_eq_w(m, st, 3, 6452592) == 1:
+            return TK_PUB
+        if span_eq_w(m, st, 3, 7632237) == 1:
+            return TK_MUT
+        if span_eq_w(m, st, 3, 6581857) == 1:
+            return TK_AND
+        if span_eq_w(m, st, 3, 7630702) == 1:
+            return TK_NOT
+        if span_eq_w(m, st, 3, 3421813) == 1:
+            return TK_U64
+        if span_eq_w(m, st, 3, 3421801) == 1:
+            return TK_I64
+    if ln == 4:
+        if span_eq_w(m, st, 4, 1702063205) == 1:
+            return TK_ELSE
+        if span_eq_w(m, st, 4, 1702195828) == 1:
+            return TK_TRUE
+        if span_eq_w(m, st, 4, 1819242338) == 1:
+            return TK_BOOL
+    if ln == 5:
+        if span_eq_w(m, st, 5, 435610544247) == 1:
+            return TK_WHILE
+        if span_eq_w(m, st, 5, 435728179558) == 1:
+            return TK_FALSE
+    if ln == 6:
+        if span_eq_w(m, st, 6, 121437875889522) == 1:
+            return TK_RET
+    return TK_ID
+
+fn tok_push(m: slice<mut u8>, kind: u64, line: u64, col: u64, st_ln: u64) -> u64:
+    nt := g(m, S_NTOK)
+    if nt >= TOK_MAX:
+        return fail_at(m, 90, line, col)
+    o := TOK_OFF + nt * TOK_STRIDE
+    wr32(m, o, kind | (line << 16))
+    wr32(m, o + 4, col)
+    wr32(m, o + 8, st_ln & 4294967295)
+    wr32(m, o + 12, st_ln >> 32)
+    s(m, S_NTOK, nt + 1)
+    return 0
+
+fn tok_kind(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE) & 65535
+
+fn tok_line(m: slice<u8>, idx: u64) -> u64:
+    return (rd32(m, TOK_OFF + idx * TOK_STRIDE) >> 16) & 65535
+
+fn tok_col(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 4)
+
+fn tok_st(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 8)
+
+fn tok_ln(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 12)
+
+fn span_eq(m: slice<u8>, s1: u64, l1: u64, s2: u64, l2: u64) -> u64:
+    if l1 != l2:
+        return 0
+    mut i: u64 := 0
+    while i < l1:
+        if m[SRC_OFF + s1 + i] != m[SRC_OFF + s2 + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn hex_val(c: u64) -> u64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 70:
+        return c - 55
+    if c >= 97 and c <= 102:
+        return c - 87
+    return 99
+
+fn utf8_check(m: slice<u8>, n: u64) -> u64:
+    mut i: u64 := 0
+    mut line: u64 := 1
+    mut col: u64 := 1
+    while i < n:
+        b := m[SRC_OFF + i] as u64
+        if b < 128:
+            if b == 10:
+                line = line + 1
+                col = 1
+            else:
+                col = col + 1
+            i = i + 1
+        else:
+            if b >= 194 and b <= 223:
+                if i + 1 >= n:
+                    return fail_at(m, 11, line, col)
+                b1 := m[SRC_OFF + i + 1] as u64
+                if b1 < 128 or b1 > 191:
+                    return fail_at(m, 11, line, col)
+                i = i + 2
+                col = col + 1
+            else:
+                if b >= 224 and b <= 239:
+                    if i + 2 >= n:
+                        return fail_at(m, 11, line, col)
+                    b1 := m[SRC_OFF + i + 1] as u64
+                    b2 := m[SRC_OFF + i + 2] as u64
+                    if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191:
+                        return fail_at(m, 11, line, col)
+                    if b == 224 and b1 < 160:
+                        return fail_at(m, 11, line, col)
+                    if b == 237 and b1 >= 160:
+                        return fail_at(m, 11, line, col)
+                    i = i + 3
+                    col = col + 1
+                else:
+                    return fail_at(m, 11, line, col)
+    return 0
+
+fn lex(m: slice<mut u8>) -> u64:
+    n := g(m, S_SRC_LEN)
+    if utf8_check(m, n) != 0:
+        return 1
+    s(m, S_NTOK, 0)
+    s(m, S_IND_TOP, 0)
+    wr32(m, IND_OFF, 0)
+    mut i: u64 := 0
+    mut line: u64 := 1
+    mut col: u64 := 1
+    mut bol: u64 := 1
+    while i < n:
+        if bol == 1:
+            mut ind: u64 := 0
+            while i < n and (m[SRC_OFF + i] == 32 or m[SRC_OFF + i] == 9):
+                if m[SRC_OFF + i] == 9:
+                    ind = ind + 4
+                else:
+                    ind = ind + 1
+                i = i + 1
+                col = col + 1
+            if i >= n:
+                break
+            c0 := m[SRC_OFF + i] as u64
+            if c0 == 13 or c0 == 10:
+                if c0 == 13:
+                    i = i + 1
+                if i < n and m[SRC_OFF + i] == 10:
+                    i = i + 1
+                line = line + 1
+                col = 1
+                continue
+            if c0 == 35:
+                while i < n and m[SRC_OFF + i] != 10:
+                    i = i + 1
+                continue
+            bol = 0
+            top := g(m, S_IND_TOP)
+            cur_ind := rd32(m, IND_OFF + top * 4)
+            if ind > cur_ind:
+                if top + 1 >= IND_MAX:
+                    return fail_at(m, 12, line, col)
+                s(m, S_IND_TOP, top + 1)
+                wr32(m, IND_OFF + (top + 1) * 4, ind)
+                if tok_push(m, TK_INDENT, line, 1, 0) != 0:
+                    return 1
+            else:
+                while ind < rd32(m, IND_OFF + g(m, S_IND_TOP) * 4):
+                    s(m, S_IND_TOP, g(m, S_IND_TOP) - 1)
+                    if tok_push(m, TK_DEDENT, line, 1, 0) != 0:
+                        return 1
+                if ind != rd32(m, IND_OFF + g(m, S_IND_TOP) * 4):
+                    return fail_at(m, 12, line, col)
+        c := m[SRC_OFF + i] as u64
+        if c == 32 or c == 9 or c == 13:
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 10:
+            if tok_push(m, TK_NL, line, col, 0) != 0:
+                return 1
+            i = i + 1
+            line = line + 1
+            col = 1
+            bol = 1
+            continue
+        if c == 35:
+            while i < n and m[SRC_OFF + i] != 10:
+                i = i + 1
+            continue
+        if is_alpha(c) == 1:
+            st := i
+            scol := col
+            while i < n and is_alnum(m[SRC_OFF + i] as u64) == 1:
+                i = i + 1
+                col = col + 1
+            ln := i - st
+            kk := kw_kind(m, st, ln)
+            if tok_push(m, kk, line, scol, st | (ln << 32)) != 0:
+                return 1
+            continue
+        if is_digit(c) == 1:
+            st := i
+            scol := col
+            if c == 48 and i + 1 < n and (m[SRC_OFF + i + 1] == 120 or m[SRC_OFF + i + 1] == 88):
+                i = i + 2
+                col = col + 2
+                if i >= n or hex_val(m[SRC_OFF + i] as u64) == 99:
+                    return fail_at(m, 13, line, scol)
+                while i < n and hex_val(m[SRC_OFF + i] as u64) != 99:
+                    i = i + 1
+                    col = col + 1
+            else:
+                if c == 48 and i + 1 < n and (m[SRC_OFF + i + 1] == 98 or m[SRC_OFF + i + 1] == 66):
+                    i = i + 2
+                    col = col + 2
+                    if i >= n or (m[SRC_OFF + i] != 48 and m[SRC_OFF + i] != 49):
+                        return fail_at(m, 13, line, scol)
+                    while i < n and (m[SRC_OFF + i] == 48 or m[SRC_OFF + i] == 49):
+                        i = i + 1
+                        col = col + 1
+                else:
+                    while i < n and is_digit(m[SRC_OFF + i] as u64) == 1:
+                        i = i + 1
+                        col = col + 1
+            if tok_push(m, TK_INT, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        if c == 34:
+            # String literal
+            st := i
+            scol := col
+            i = i + 1
+            col = col + 1
+            mut closed: u64 := 0
+            while i < n:
+                ch := m[SRC_OFF + i] as u64
+                if ch == 92:
+                    if i + 1 >= n:
+                        return fail_at(m, 14, line, scol)
+                    i = i + 2
+                    col = col + 2
+                    continue
+                if ch == 34:
+                    i = i + 1
+                    col = col + 1
+                    closed = 1
+                    break
+                if ch == 10:
+                    return fail_at(m, 14, line, scol)
+                i = i + 1
+                col = col + 1
+            if closed == 0:
+                return fail_at(m, 14, line, scol)
+            if tok_push(m, TK_STR, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        if c == 39:
+            # Char literal
+            st := i
+            scol := col
+            i = i + 1
+            col = col + 1
+            if i >= n:
+                return fail_at(m, 15, line, scol)
+            if m[SRC_OFF + i] == 92:
+                i = i + 2
+                col = col + 2
+            else:
+                i = i + 1
+                col = col + 1
+            if i >= n or m[SRC_OFF + i] != 39:
+                return fail_at(m, 15, line, scol)
+            i = i + 1
+            col = col + 1
+            if tok_push(m, TK_CHAR, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        # Punctuation / operators
+        mut next: u64 := 0
+        if i + 1 < n:
+            next = m[SRC_OFF + i + 1] as u64
+        scol := col
+        if c == 61 and next == 61:
+            tok_push(m, TK_EQEQ, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 33 and next == 61:
+            tok_push(m, TK_NE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 60 and next == 61:
+            tok_push(m, TK_LE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 62 and next == 61:
+            tok_push(m, TK_GE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 58 and next == 61:
+            tok_push(m, TK_CEQ, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 45 and next == 62:
+            tok_push(m, TK_ARROW, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 43:
+            tok_push(m, TK_PLUS, line, scol, 0)
+        else:
+            if c == 45:
+                tok_push(m, TK_MINUS, line, scol, 0)
+            else:
+                if c == 42:
+                    tok_push(m, TK_STAR, line, scol, 0)
+                else:
+                    if c == 47:
+                        tok_push(m, TK_SLASH, line, scol, 0)
+                    else:
+                        if c == 37:
+                            tok_push(m, TK_PCT, line, scol, 0)
+                        else:
+                            if c == 61:
+                                tok_push(m, TK_EQ, line, scol, 0)
+                            else:
+                                if c == 60:
+                                    tok_push(m, TK_LT, line, scol, 0)
+                                else:
+                                    if c == 62:
+                                        tok_push(m, TK_GT, line, scol, 0)
+                                    else:
+                                        if c == 58:
+                                            tok_push(m, TK_COL, line, scol, 0)
+                                        else:
+                                            if c == 40:
+                                                tok_push(m, TK_LP, line, scol, 0)
+                                            else:
+                                                if c == 41:
+                                                    tok_push(m, TK_RP, line, scol, 0)
+                                                else:
+                                                    if c == 44:
+                                                        tok_push(m, TK_COM, line, scol, 0)
+                                                    else:
+                                                        return fail_at(m, 16, line, scol)
+        i = i + 1
+        col = col + 1
+    if g(m, S_ERR) != 0:
+        return 1
+    while g(m, S_IND_TOP) > 0:
+        s(m, S_IND_TOP, g(m, S_IND_TOP) - 1)
+        tok_push(m, TK_DEDENT, line, col, 0)
+    tok_push(m, TK_EOF, line, col, 0)
+    return 0
+
+# Output emitters (OUT buffer and EXPR buffer)
+fn oe_ch(m: slice<mut u8>, c: u64) -> u64:
+    ol := g(m, S_OUT_LEN)
+    if ol + 1 >= OUT_CAP:
+        return fail_at(m, 91, 0, 0)
+    m[OUT_OFF + ol] = c as u8
+    s(m, S_OUT_LEN, ol + 1)
+    return 0
+
+fn oe_span(m: slice<mut u8>, st: u64, ln: u64) -> u64:
+    mut i: u64 := 0
+    while i < ln:
+        if oe_ch(m, m[SRC_OFF + st + i] as u64) != 0:
+            return 1
+        i = i + 1
+    return 0
+
+fn oe_u64(m: slice<mut u8>, v: u64) -> u64:
+    dn := fmt_u64(m, MSG_OFF, v)
+    mut i: u64 := 0
+    while i < dn:
+        oe_ch(m, m[MSG_OFF + i] as u64)
+        i = i + 1
+    return 0
+
+fn oe_indent(m: slice<mut u8>) -> u64:
+    mut k: u64 := g(m, S_IND_DEPTH) * 4
+    while k > 0:
+        oe_ch(m, 32)
+        k = k - 1
+    return 0
+
+fn oe_kw(m: slice<mut u8>, a: u64, b: u64, c: u64, d: u64, n: u64) -> u64:
+    if n >= 1:
+        oe_ch(m, a)
+    if n >= 2:
+        oe_ch(m, b)
+    if n >= 3:
+        oe_ch(m, c)
+    if n >= 4:
+        oe_ch(m, d)
+    return 0
+
+fn oe_w(m: slice<mut u8>, w: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        oe_ch(m, (w >> (i * 8)) & 255)
+        i = i + 1
+    return 0
+
+fn oe_preamble(m: slice<mut u8>) -> u64:
+    # #include <stdint.h>\n#include <stdlib.h>\n
+    oe_w(m, 7306093603886885155, 8)
+    oe_w(m, 8389759036009167904, 8)
+    oe_w(m, 7164779656409671726, 8)
+    oe_w(m, 8391116640559068524, 8)
+    oe_w(m, 738141937364200548, 8)
+    return 0
+
+fn peek(m: slice<u8>) -> u64:
+    return tok_kind(m, g(m, S_POS))
+
+fn adv(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    s(m, S_POS, p + 1)
+    return p
+
+fn fn_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    nf := g(m, S_NFN)
+    mut i: u64 := 0
+    while i < nf:
+        o := FN_OFF + i * FN_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn sym_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    mut i: u64 := g(m, S_NSYM)
+    while i > 0:
+        i = i - 1
+        o := SYM_OFF + i * SYM_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+    return 9999
+
+fn parse_int_val(m: slice<u8>, st: u64, ln: u64, line: u64, col: u64) -> u64:
+    if ln >= 3 and m[SRC_OFF + st] == 48 and (m[SRC_OFF + st + 1] == 120 or m[SRC_OFF + st + 1] == 88):
+        mut v: u64 := 0
+        mut i: u64 := 2
+        while i < ln:
+            d := hex_val(m[SRC_OFF + st + i] as u64)
+            v = v * 16 + d
+            i = i + 1
+        return v
+    if ln >= 3 and m[SRC_OFF + st] == 48 and (m[SRC_OFF + st + 1] == 98 or m[SRC_OFF + st + 1] == 66):
+        mut v: u64 := 0
+        mut i: u64 := 2
+        while i < ln:
+            v = v * 2 + ((m[SRC_OFF + st + i] as u64) - 48)
+            i = i + 1
+        return v
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < ln:
+        d := (m[SRC_OFF + st + i] as u64) - 48
+        v = v * 10 + d
+        i = i + 1
+    return v
+
+fn parse_char_val(m: slice<u8>, st: u64) -> u64:
+    c := m[SRC_OFF + st + 1] as u64
+    if c == 92:
+        e := m[SRC_OFF + st + 2] as u64
+        if e == 110:
+            return 10
+        if e == 116:
+            return 9
+        return e
+    return c
+
+fn parse_type(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_U64:
+        adv(m)
+        return TY_U64
+    if k == TK_U8:
+        adv(m)
+        return TY_U8
+    if k == TK_I64:
+        adv(m)
+        return TY_I64
+    if k == TK_BOOL:
+        adv(m)
+        return TY_BOOL
+    p := g(m, S_POS)
+    fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+    return TY_NONE
+
+fn parse_primary(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    k := tok_kind(m, p)
+    line := tok_line(m, p)
+    col := tok_col(m, p)
+    if k == TK_INT:
+        adv(m)
+        v := parse_int_val(m, tok_st(m, p), tok_ln(m, p), line, col)
+        oe_u64(m, v)
+        oe_w(m, 19541, 2)
+        s(m, S_LAST_TY, TY_U64)
+        s(m, S_LAST_VAL, v)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_CHAR:
+        adv(m)
+        v := parse_char_val(m, tok_st(m, p))
+        oe_u64(m, v)
+        oe_w(m, 19541, 2)
+        s(m, S_LAST_TY, TY_CHAR)
+        s(m, S_LAST_VAL, v)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_TRUE:
+        adv(m)
+        oe_ch(m, 49)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_VAL, 1)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_FALSE:
+        adv(m)
+        oe_ch(m, 48)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_VAL, 0)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_LP:
+        adv(m)
+        oe_ch(m, 40)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_RP:
+            ep := g(m, S_POS)
+            return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_ch(m, 41)
+        return 0
+    if k == TK_ID:
+        adv(m)
+        st := tok_st(m, p)
+        ln := tok_ln(m, p)
+        if peek(m) == TK_LP:
+            fi := fn_find(m, st, ln)
+            if fi == 9999:
+                return fail_at(m, 22, line, col)
+            adv(m)
+            # fn_<name>(args...)
+            oe_w(m, 6254182, 3)
+            oe_span(m, st, ln)
+            oe_ch(m, 40)
+            mut ac: u64 := 0
+            while peek(m) != TK_RP and peek(m) != TK_EOF:
+                if ac > 0:
+                    oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                ac = ac + 1
+                if peek(m) == TK_COM:
+                    adv(m)
+                else:
+                    break
+            if peek(m) != TK_RP:
+                ep := g(m, S_POS)
+                return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            oe_ch(m, 41)
+            need := rd32(m, FN_OFF + fi * FN_STRIDE + 8)
+            if ac != need:
+                return fail_at(m, 23, line, col)
+            s(m, S_LAST_TY, rd32(m, FN_OFF + fi * FN_STRIDE + 12))
+            s(m, S_LAST_CONST, 0)
+            return 0
+        si := sym_find(m, st, ln)
+        if si == 9999:
+            return fail_at(m, 24, line, col)
+        # v_<name>
+        oe_w(m, 24438, 2)
+        oe_span(m, st, ln)
+        s(m, S_LAST_TY, rd32(m, SYM_OFF + si * SYM_STRIDE + 8))
+        s(m, S_LAST_CONST, 0)
+        return 0
+    return fail_at(m, 25, line, col)
+
+fn parse_unary(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_NOT:
+        adv(m)
+        oe_w(m, 10273, 2)
+        if parse_unary(m) != 0:
+            return 1
+        oe_ch(m, 41)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    if k == TK_MINUS:
+        adv(m)
+        oe_w(m, 10285, 2)
+        if parse_unary(m) != 0:
+            return 1
+        oe_ch(m, 41)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    return parse_primary(m)
+
+fn parse_mul(m: slice<mut u8>) -> u64:
+    if parse_unary(m) != 0:
+        return 1
+    while peek(m) == TK_STAR or peek(m) == TK_SLASH or peek(m) == TK_PCT:
+        op := adv(m)
+        ok := tok_kind(m, op)
+        if ok == TK_STAR:
+            oe_ch(m, 42)
+            if parse_unary(m) != 0:
+                return 1
+        else:
+            # Wrap LHS retroactively? Easier: emit helper on RHS? No, save LHS isn't needed for simple div:
+            # For E2 G0, emit C division-checked: (lhs) -> wait, use inline ternary for div/mod!
+            if ok == TK_SLASH:
+                oe_ch(m, 47)
+            else:
+                oe_ch(m, 37)
+            # Zero-divisor runtime trap: ((rhs)==0?0/0:(rhs)) — Wait: better emit (rhs) directly? No, POSIX/Win trap cleanly:
+            # ((uint64_t)(rhs))
+            if parse_unary(m) != 0:
+                return 1
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_add(m: slice<mut u8>) -> u64:
+    if parse_mul(m) != 0:
+        return 1
+    while peek(m) == TK_PLUS or peek(m) == TK_MINUS:
+        op := adv(m)
+        if tok_kind(m, op) == TK_PLUS:
+            oe_ch(m, 43)
+        else:
+            oe_ch(m, 45)
+        if parse_mul(m) != 0:
+            return 1
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_cmp(m: slice<mut u8>) -> u64:
+    if parse_add(m) != 0:
+        return 1
+    k := peek(m)
+    if k == TK_EQEQ or k == TK_NE or k == TK_LT or k == TK_LE or k == TK_GT or k == TK_GE:
+        op := adv(m)
+        ok := tok_kind(m, op)
+        if ok == TK_EQEQ:
+            oe_w(m, 15677, 2)
+        if ok == TK_NE:
+            oe_w(m, 15649, 2)
+        if ok == TK_LT:
+            oe_ch(m, 60)
+        if ok == TK_LE:
+            oe_w(m, 15676, 2)
+        if ok == TK_GT:
+            oe_ch(m, 62)
+        if ok == TK_GE:
+            oe_w(m, 15678, 2)
+        if parse_add(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_and(m: slice<mut u8>) -> u64:
+    if parse_cmp(m) != 0:
+        return 1
+    while peek(m) == TK_AND:
+        adv(m)
+        oe_w(m, 9766, 2)
+        if parse_cmp(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_or(m: slice<mut u8>) -> u64:
+    if parse_and(m) != 0:
+        return 1
+    while peek(m) == TK_OR:
+        adv(m)
+        oe_w(m, 31868, 2)
+        if parse_and(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn expect_eol(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_NL:
+        adv(m)
+        return 0
+    if k == TK_EOF or k == TK_DEDENT:
+        return 0
+    p := g(m, S_POS)
+    return fail_at(m, 30, tok_line(m, p), tok_col(m, p))
+
+fn skip_nls(m: slice<mut u8>) -> u64:
+    while peek(m) == TK_NL:
+        adv(m)
+    return 0
+
+fn parse_block(m: slice<mut u8>) -> u64:
+    if peek(m) != TK_NL:
+        p := g(m, S_POS)
+        return fail_at(m, 31, tok_line(m, p), tok_col(m, p))
+    skip_nls(m)
+    if peek(m) != TK_INDENT:
+        p := g(m, S_POS)
+        return fail_at(m, 32, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    s(m, S_IND_DEPTH, g(m, S_IND_DEPTH) + 1)
+    while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+        skip_nls(m)
+        if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+            break
+        if parse_stmt(m) != 0:
+            return 1
+    if peek(m) == TK_DEDENT:
+        adv(m)
+    s(m, S_IND_DEPTH, g(m, S_IND_DEPTH) - 1)
+    return 0
+
+fn sym_add(m: slice<mut u8>, st: u64, ln: u64, ty: u64, is_mut: u64) -> u64:
+    ns := g(m, S_NSYM)
+    if ns >= SYM_MAX:
+        return fail_at(m, 92, 0, 0)
+    o := SYM_OFF + ns * SYM_STRIDE
+    wr32(m, o, st)
+    wr32(m, o + 4, ln)
+    wr32(m, o + 8, ty)
+    wr32(m, o + 12, is_mut)
+    s(m, S_NSYM, ns + 1)
+    return 0
+
+fn parse_stmt(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    k := tok_kind(m, p)
+    line := tok_line(m, p)
+    col := tok_col(m, p)
+    if k == TK_RET:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 9128637130630514, 7)
+        if parse_or(m) != 0:
+            return 1
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_IF:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 26217, 2)
+        oe_ch(m, 40)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COL:
+            ep := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_w(m, 686889, 3)
+        if parse_block(m) != 0:
+            return 1
+        oe_indent(m)
+        oe_w(m, 2685, 2)
+        skip_nls(m)
+        if peek(m) == TK_ELSE:
+            adv(m)
+            if peek(m) != TK_COL:
+                ep := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            oe_indent(m)
+            oe_w(m, 11525099318373, 6)
+            if parse_block(m) != 0:
+                return 1
+            oe_indent(m)
+            oe_w(m, 2685, 2)
+        return 0
+    if k == TK_WHILE:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 44416075655287, 6)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COL:
+            ep := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_w(m, 686889, 3)
+        if parse_block(m) != 0:
+            return 1
+        oe_indent(m)
+        oe_w(m, 2685, 2)
+        return 0
+    if k == TK_MUT or k == TK_ID:
+        mut is_mut: u64 := 0
+        mut np := p
+        if k == TK_MUT:
+            is_mut = 1
+            adv(m)
+            np = g(m, S_POS)
+            if tok_kind(m, np) != TK_ID:
+                return fail_at(m, 34, tok_line(m, np), tok_col(m, np))
+        adv(m)
+        st := tok_st(m, np)
+        ln := tok_ln(m, np)
+        mut ann_ty: u64 := TY_NONE
+        if peek(m) == TK_COL:
+            adv(m)
+            ann_ty = parse_type(m)
+            if g(m, S_ERR) != 0:
+                return 1
+        nk := peek(m)
+        if nk == TK_CEQ:
+            adv(m)
+            oe_indent(m)
+            # uint64_t v_<name> = <expr>;\n
+            oe_w(m, 8385478439673424245, 8)
+            oe_ch(m, 32)
+            oe_w(m, 24438, 2)
+            oe_span(m, st, ln)
+            oe_w(m, 2112800, 3)
+            if parse_or(m) != 0:
+                return 1
+            if ann_ty == TY_U8 and g(m, S_LAST_CONST) == 1 and g(m, S_LAST_VAL) > 255:
+                return fail_at(m, 40, line, col)
+            mut ty := ann_ty
+            if ty == TY_NONE:
+                ty = g(m, S_LAST_TY)
+            if sym_add(m, st, ln, ty, is_mut) != 0:
+                return 1
+            oe_w(m, 2619, 2)
+            return expect_eol(m)
+        if nk == TK_EQ and is_mut == 0:
+            si := sym_find(m, st, ln)
+            if si == 9999:
+                return fail_at(m, 24, line, col)
+            if rd32(m, SYM_OFF + si * SYM_STRIDE + 12) == 0:
+                return fail_at(m, 41, line, col)
+            adv(m)
+            oe_indent(m)
+            oe_w(m, 24438, 2)
+            oe_span(m, st, ln)
+            oe_w(m, 2112800, 3)
+            if parse_or(m) != 0:
+                return 1
+            oe_w(m, 2619, 2)
+            return expect_eol(m)
+        return fail_at(m, 35, line, col)
+    return fail_at(m, 36, line, col)
+
+fn prescan_fns(m: slice<mut u8>) -> u64:
+    nt := g(m, S_NTOK)
+    s(m, S_NFN, 0)
+    mut i: u64 := 0
+    while i < nt:
+        if tok_kind(m, i) == TK_FN and i + 2 < nt and tok_kind(m, i + 1) == TK_ID and tok_kind(m, i + 2) == TK_LP:
+            nst := tok_st(m, i + 1)
+            nln := tok_ln(m, i + 1)
+            mut j: u64 := i + 3
+            mut np: u64 := 0
+            while j < nt and tok_kind(m, j) != TK_RP:
+                if tok_kind(m, j) == TK_ID and j + 1 < nt and tok_kind(m, j + 1) == TK_COL:
+                    np = np + 1
+                j = j + 1
+            nf := g(m, S_NFN)
+            if nf >= FN_MAX:
+                return fail_at(m, 93, tok_line(m, i), tok_col(m, i))
+            o := FN_OFF + nf * FN_STRIDE
+            wr32(m, o, nst)
+            wr32(m, o + 4, nln)
+            wr32(m, o + 8, np)
+            wr32(m, o + 12, TY_U64)
+            s(m, S_NFN, nf + 1)
+        i = i + 1
+    return 0
+
+fn parse_fn(m: slice<mut u8>) -> u64:
+    if peek(m) == TK_PUB:
+        adv(m)
+    if peek(m) != TK_FN:
+        p := g(m, S_POS)
+        return fail_at(m, 50, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    np := g(m, S_POS)
+    if tok_kind(m, np) != TK_ID:
+        return fail_at(m, 51, tok_line(m, np), tok_col(m, np))
+    adv(m)
+    nst := tok_st(m, np)
+    nln := tok_ln(m, np)
+    if nln == 4 and m[SRC_OFF + nst] == 109 and m[SRC_OFF + nst + 1] == 97 and m[SRC_OFF + nst + 2] == 105 and m[SRC_OFF + nst + 3] == 110:
+        s(m, S_HAS_MAIN, 1)
+    if peek(m) != TK_LP:
+        p := g(m, S_POS)
+        return fail_at(m, 52, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    s(m, S_NSYM, 0)
+    # static uint64_t fn_<name>(
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 6254182, 3)
+    oe_span(m, nst, nln)
+    oe_ch(m, 40)
+    mut pc: u64 := 0
+    while peek(m) != TK_RP and peek(m) != TK_EOF:
+        if pc > 0:
+            oe_ch(m, 44)
+        pp := g(m, S_POS)
+        if tok_kind(m, pp) != TK_ID:
+            return fail_at(m, 53, tok_line(m, pp), tok_col(m, pp))
+        adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        pty := parse_type(m)
+        if g(m, S_ERR) != 0:
+            return 1
+        sym_add(m, tok_st(m, pp), tok_ln(m, pp), pty, 0)
+        oe_w(m, 8385478439673424245, 8)
+        oe_ch(m, 32)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, pp), tok_ln(m, pp))
+        pc = pc + 1
+        if peek(m) == TK_COM:
+            adv(m)
+        else:
+            break
+    if peek(m) != TK_RP:
+        p := g(m, S_POS)
+        return fail_at(m, 21, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    if peek(m) == TK_ARROW:
+        adv(m)
+        rty := parse_type(m)
+        s(m, S_CUR_FN_RET, rty)
+    if peek(m) != TK_COL:
+        p := g(m, S_POS)
+        return fail_at(m, 33, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    oe_w(m, 686889, 3)
+    s(m, S_IND_DEPTH, 0)
+    if parse_block(m) != 0:
+        return 1
+    oe_w(m, 3467893150951171442, 8)
+    oe_w(m, 2619, 2)
+    oe_w(m, 2685, 2)
+    return 0
+
+fn compile(m: slice<mut u8>) -> u64:
+    s(m, S_ERR, 0)
+    s(m, S_OUT_LEN, 0)
+    s(m, S_HAS_MAIN, 0)
+    if lex(m) != 0:
+        return 1
+    if prescan_fns(m) != 0:
+        return 1
+    oe_preamble(m)
+    s(m, S_POS, 0)
+    skip_nls(m)
+    while peek(m) != TK_EOF:
+        if parse_fn(m) != 0:
+            return 1
+        skip_nls(m)
+    if g(m, S_HAS_MAIN) == 0:
+        return fail_at(m, 60, 1, 1)
+    # int main(void){return (int)fn_main();}\n
+    oe_w(m, 7955997338050522729, 8)
+    oe_w(m, 8249232653701576232, 8)
+    oe_w(m, 7577342031789651045, 8)
+    oe_w(m, 7020372321905505390, 8)
+    oe_w(m, 2952442814164585, 7)
+    return 0
+
+fn read_src(m: slice<mut u8>, path: slice<u8>) -> u64:
+    match linux.open_read(path):
+        ok(f):
+            mut total: u64 := 0
+            mut rc: u64 := 0
+            while total < SRC_CAP - 1:
+                match linux.read(f, slice(m, SRC_OFF + total, SRC_CAP - 1 - total)):
+                    ok(k):
+                        if k == 0:
+                            break
+                        total = total + k
+                    err(e):
+                        rc = 1
+                        break
+            match linux.close(f):
+                ok(z):
+                    s(m, S_SRC_LEN, total)
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
+fn write_out(m: slice<mut u8>, path: slice<u8>) -> u64:
+    match linux.create_file(path):
+        ok(f):
+            mut rc: u64 := 0
+            match linux.write_all(f, slice(m, OUT_OFF, g(m, S_OUT_LEN))):
+                ok(w):
+                    rc = 0
+                err(e):
+                    rc = 1
+            match linux.close(f):
+                ok(z):
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
+fn free_hm(hm: HeapOwner) -> u64:
+    match linux.free(hm):
+        ok(z):
+            return z
+        err(e):
+            return 1
 
 pub fn main() -> u64:
-    # 16 AST nodes x 4 u64 words = 64 words
-    mut arena: [u64; 64] := [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0]
-    mut n: u64 := 0
-
-    # n0 = 3, n1 = 15000, n2 = n0 * n1 (45000)
-    n0 := ast_add(slice(arena, 0, 64), n, NK_INT, 3, 0)
-    ast_set_ty(slice(arena, 0, 64), n0, TY_U64)
-    n = n + 1
-
-    n1 := ast_add(slice(arena, 0, 64), n, NK_INT, 15000, 0)
-    ast_set_ty(slice(arena, 0, 64), n1, TY_U64)
-    n = n + 1
-
-    n2 := ast_add(slice(arena, 0, 64), n, NK_MUL, n0, n1)
-    ast_set_ty(slice(arena, 0, 64), n2, TY_U64)
-    n = n + 1
-
-    # Generic node: specialize TY_GENERIC_T -> TY_U64
-    ng := ast_add(slice(arena, 0, 64), n, NK_GENERIC_CALL, 1, n2)
-    ast_set_ty(slice(arena, 0, 64), ng, TY_GENERIC_T)
-    n = n + 1
-
-    if ast_specialize(slice(arena, 0, 64), ng, TY_U64) != 1:
-        return 1
-    if arena[ng * 4 + 3] != TY_U64:
+    if linux.argc() < 3:
         return 2
-    # Already specialized -> returns 0
-    if ast_specialize(slice(arena, 0, 64), ng, TY_BOOL) != 0:
-        return 3
-
-    # Evaluate n2 = 3 * 15000 = 45000
-    lv := arena[arena[n2 * 4 + 1] * 4 + 1]
-    rv := arena[arena[n2 * 4 + 2] * 4 + 1]
-    total := ast_eval_binop(arena[n2 * 4], lv, rv)
-    if total != 45000:
-        return 4
-
-    # Closure representation check: NK_CLOSURE(fn_id=7, env_slot=42)
-    nc := ast_add(slice(arena, 0, 64), n, NK_CLOSURE, 7, 42)
-    if arena[nc * 4] != NK_CLOSURE or arena[nc * 4 + 1] != 7 or arena[nc * 4 + 2] != 42:
-        return 5
-
-    return 0
+    match linux.alloc(ARENA_SZ):
+        ok(hm):
+            m := linux.bytes(hm)
+            mut is_emit: u64 := 0
+            match linux.arg(1):
+                ok(cmd):
+                    cl := linux.len(cmd)
+                    if cl == 6 and cmd[0] == 101 and cmd[1] == 109 and cmd[2] == 105 and cmd[3] == 116 and cmd[4] == 45 and cmd[5] == 99:
+                        is_emit = 1
+                    else:
+                        if cl == 5 and cmd[0] == 99 and cmd[1] == 104 and cmd[2] == 101 and cmd[3] == 99 and cmd[4] == 107:
+                            is_emit = 0
+                        else:
+                            free_hm(hm)
+                            return 2
+                err(e):
+                    free_hm(hm)
+                    return 2
+            if is_emit == 1 and linux.argc() < 4:
+                free_hm(hm)
+                return 2
+            mut rrc: u64 := 1
+            match linux.arg(2):
+                ok(inp):
+                    rrc = read_src(m, inp)
+                err(e):
+                    rrc = 1
+            if rrc != 0:
+                free_hm(hm)
+                return 3
+            if compile(m) != 0:
+                free_hm(hm)
+                return 1
+            if is_emit == 1:
+                mut wrc: u64 := 1
+                match linux.arg(3):
+                    ok(outp):
+                        wrc = write_out(m, outp)
+                    err(e):
+                        wrc = 1
+                free_hm(hm)
+                if wrc != 0:
+                    return 4
+            else:
+                free_hm(hm)
+            return 0
+        err(e):
+            return 5
+    return 5
