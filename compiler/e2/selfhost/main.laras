@@ -237,6 +237,7 @@ fn emit_preamble() -> u64:
     sb.str("static void l_sb_u64(uint64_t v){char tmp[32];int i=0;if(!v){l_sb_byte(48);return;}while(v){tmp[i++]=(char)(48+v%10);v/=10;}while(i>0)l_sb_byte((uint64_t)tmp[--i]);}\n")
     sb.str("static uint64_t l_sb_write(const char* p){if(strcmp(p,\"output.c\")==0){if(l_cli_check)return 1;return (uint64_t)l_fs_write(l_cli_out,l_sb);}return (uint64_t)l_fs_write(p,l_sb);}\n")
     sb.str("static uint64_t l_str_len(const char* s){return (uint64_t)strlen(s);}\n")
+    sb.str("static uint64_t l_nz(uint64_t b){if(!b)exit(136);return b;}\n")
     sb.str("static uint64_t l_str_at(const char* s,uint64_t i){return (uint64_t)(unsigned char)s[i];}\n")
     sb.str("static char l_mod_path[512];static const char* l_str_mod_path(const char* s,uint64_t o,uint64_t n){if(n>500)n=500;memcpy(l_mod_path,s+o,n);memcpy(l_mod_path+n,\".laras\",7);return l_mod_path;}\n")
     sb.str("static uint8_t* fn_slice(uint8_t* p,uint64_t off,uint64_t len){(void)len;return p+off;}\n")
@@ -1509,6 +1510,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 return 7
             mut paren := 0
             mut prev_val := 0
+            mut nz_open := 0
+            mut nz_p := 0
             while pos < kinds.len():
                 et := kinds.get(pos).or(99)
                 if et == 90 or et == 22 or et == 99:
@@ -2028,9 +2031,13 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 if et == 32:
                     sb.str("*")
                 if et == 33:
-                    sb.str("/")
+                    sb.str("/l_nz(")
+                    nz_open = 1
+                    nz_p = paren
                 if et == 34:
-                    sb.str("%")
+                    sb.str("%l_nz(")
+                    nz_open = 1
+                    nz_p = paren
                 if et == 35:
                     sb.str("<<")
                 if et == 36:
@@ -2066,7 +2073,22 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     sb.str("||")
                 if et == 14:
                     sb.str("!")
+                if nz_open == 1 and paren == nz_p:
+                    if et == 11:
+                        sb.str(")")
+                        nz_open = 0
+                    if et == 10:
+                        nx_nz := kinds.get(pos + 1).or(99)
+                        if nx_nz != 20 and nx_nz != 27 and nx_nz != 46:
+                            sb.str(")")
+                            nz_open = 0
+                    if et == 21:
+                        sb.str(")")
+                        nz_open = 0
                 pos = pos + 1
+            if nz_open == 1:
+                sb.str(")")
+                nz_open = 0
             if paren != 0:
                 println("E2_SELF_ERR: unclosed paren")
                 return 7
