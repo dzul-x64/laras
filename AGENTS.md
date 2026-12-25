@@ -20,7 +20,7 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
   - **Self-host fixed point `G1 -> G2 -> G3` PASS (native multi-file, zero concatenation)**: `G2.c` and `G3.c` are both `25666` bytes with **identical SHA-256 `100877cd3647eb209aed77021e7811a427e5563bb5ef357a64f3c65112475e4d`** across all 6 generations on **Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`)**.
   - Verified on `G2`: **4/4** positive programs (`multi_fn`, `rec_fib`, `ctrl_logic`, `nested_while`), **8/8** negative programs (`neg_bad_char`, `neg_missing_colon`, `neg_unclosed_paren`, `neg_unterm_str`, `neg_empty`, `neg_missing_tokens`, `neg_unknown_mod`, `neg_tokens_then_unknown`, all `artifact=False`).
 - **Stage 04–16 verifiers (all PASS)**: `verify_stage04.py`, `verify_std.py` (incl. `repl_smoke`), `verify_http.py`, `verify_sqlite.py` (`sqlite3.exe` 3.55.0), `verify_wasm.py` (Bun, `114671e`, `BUN_WASM: PASS (45000,42)`), `verify_arm64.py` (`qemu-aarch64`), `verify_embed.py` (`bytes=24064, has_float=False`), `verify_business_sim_e2e.py`, and `laras_lsp.py` stdio smoke test (`LSP_RC=0`).
-- **Remaining open**: Legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`. Local commits (`ea35238..HEAD`) are ready to push when owner authorizes; Production remains **HOLD**.
+- **Remaining open**: Local commits (`ea35238..HEAD`) are ready to push when owner authorizes; Production remains **HOLD**. Legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) removed.
 - **Next exact action**: Owner review to push local commits to remote and decide production qualification.
 <!-- progress:end -->
 
