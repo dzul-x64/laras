@@ -2115,6 +2115,35 @@ fn repl_cmd_history(m: slice<mut u8>) -> u64:
         i = i + 1
     return 0
 
+fn repl_has_prefix(m: slice<u8>, off: u64, n: u64, poff: u64, plen: u64) -> u64:
+    if plen > n:
+        return 0
+    return eq_bytes(m, off, poff, plen)
+
+fn repl_cmd_complete(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
+    mut i: u64 := 0
+    ns := gg(m, G_REPL_NSYM)
+    while i < ns:
+        eoff := SYM_BASE + i * SYM_STRIDE
+        fl := u64_get(m, eoff + 48)
+        if (fl & 2) != 0:
+            nl := u64_get(m, eoff + 32)
+            if repl_has_prefix(m, eoff, nl, poff, plen) == 1:
+                write_bytes(linux.stdout(), m, eoff, nl)
+                write_nl(linux.stdout(), m)
+        i = i + 1
+    i = 0
+    nf := gg(m, G_REPL_NFN)
+    while i < nf:
+        foff := FN_BASE + i * FN_STRIDE
+        if u64_get(m, foff + 72) == 1:
+            nl := u64_get(m, foff + 32)
+            if repl_has_prefix(m, foff, nl, poff, plen) == 1:
+                write_bytes(linux.stdout(), m, foff, nl)
+                write_nl(linux.stdout(), m)
+        i = i + 1
+    return 0
+
 fn repl_cmd_vars(m: slice<mut u8>) -> u64:
     mut i: u64 := 0
     ns := gg(m, G_REPL_NSYM)
@@ -2342,6 +2371,11 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
             return repl_cmd_vars(m)
         if ln == 8 and m[s + 1] == 104 and m[s + 2] == 105 and m[s + 3] == 115 and m[s + 4] == 116 and m[s + 5] == 111 and m[s + 6] == 114 and m[s + 7] == 121:
             return repl_cmd_history(m)
+        if ln >= 10 and m[s + 1] == 99 and m[s + 2] == 111 and m[s + 3] == 109 and m[s + 4] == 112 and m[s + 5] == 108 and m[s + 6] == 101 and m[s + 7] == 116 and m[s + 8] == 101 and is_ws(m[s + 9]) == 1:
+            mut pc := s + 10
+            while pc < e and is_ws(m[pc]) == 1:
+                pc = pc + 1
+            return repl_cmd_complete(m, pc, e - pc)
         if ln >= 6 and m[s + 1] == 115 and m[s + 2] == 97 and m[s + 3] == 118 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
             mut ps := s + 6
             while ps < e and is_ws(m[ps]) == 1:
