@@ -53,7 +53,7 @@ fn emit_preamble() -> u64:
     sb.str("static uint64_t l_str_at(const char* s,uint64_t i){return (uint64_t)(unsigned char)s[i];}\n")
     return 0
 
-fn compile_source(src: string) -> u64:
+fn compile_unit(src: string, is_main: u64) -> u64:
     mut kinds := List<u64>()
     mut vals := List<u64>()
     mut sts := List<u64>()
@@ -225,8 +225,9 @@ fn compile_source(src: string) -> u64:
         println("E2_SELF_ERR: truncated source")
         return 2
 
-    sb.reset()
-    _pz0 := emit_preamble()
+    if is_main == 0:
+        sb.reset()
+        _pz0 := emit_preamble()
     mut fi := 0
     while fi < kinds.len():
         ftk := kinds.get(fi).or(99)
@@ -603,14 +604,71 @@ fn compile_source(src: string) -> u64:
                 _fv3 := emit_slice(src, cur_fv_st, cur_fv_ln)
                 sb.str("++){\n")
 
-    sb.str("int main(void){return (int)fn_main();}\n")
-    sb.write("output.c")
+    if is_main == 1:
+        sb.str("int main(void){return (int)fn_main();}\n")
+        sb.write("output.c")
     return 0
 
+fn detect_import(src: string) -> u64:
+    # Returns: 0=no user import, 1=import tokens, 2=unknown/missing module
+    n := str.len(src)
+    mut i := 0
+    mut found_tok := 0
+    while i < n:
+        mut sp := 0
+        while i < n and (str.at(src, i) == 32 or str.at(src, i) == 9):
+            sp = sp + 1
+            i = i + 1
+        if sp == 0 and i + 7 < n:
+            is_imp := str_eq(src, i, 7, "import ")
+            if is_imp == 1:
+                mut ms := i + 7
+                while ms < n and str.at(src, ms) == 32:
+                    ms = ms + 1
+                mut me := ms
+                while me < n and tokens.is_ident_char(str.at(src, me)) == 1:
+                    me = me + 1
+                ml := me - ms
+                is_std := str_eq(src, ms, ml, "std")
+                is_alloc := str_eq(src, ms, ml, "alloc")
+                is_tok := str_eq(src, ms, ml, "tokens")
+                if is_std == 0 and is_alloc == 0:
+                    if is_tok == 1:
+                        found_tok = 1
+                    else:
+                        return 2
+        while i < n and str.at(src, i) != 10:
+            i = i + 1
+        if i < n:
+            i = i + 1
+    return found_tok
+
 pub fn main() -> u64:
+    mut imp_mode := 0
     match fs.read_text("input.laras"):
-        ok(src):
-            return compile_source(src)
+        ok(src0):
+            imp_mode = detect_import(src0)
+            if imp_mode == 2:
+                println("E2_SELF_ERR: missing module")
+                return 9
+            if imp_mode == 0:
+                sb.reset()
+                _pz := emit_preamble()
+                return compile_unit(src0, 1)
+        err(e):
+            println("E2_SELF_ERR: cannot read input.laras")
+            return 8
+    match fs.read_text("tokens.laras"):
+        ok(tsrc):
+            rc := compile_unit(tsrc, 0)
+            if rc != 0:
+                return rc
+        err(e):
+            println("E2_SELF_ERR: missing module tokens.laras")
+            return 9
+    match fs.read_text("input.laras"):
+        ok(msrc):
+            return compile_unit(msrc, 1)
         err(e):
             println("E2_SELF_ERR: cannot read input.laras")
             return 8
