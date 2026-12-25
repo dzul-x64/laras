@@ -34,10 +34,17 @@ fn str_eq(src: string, start: u64, length: u64, pat: string) -> u64:
 
 fn emit_preamble() -> u64:
     sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
-    sb.str("static char l_fs_buf[65536];\n")
-    sb.str("static int l_fs_read(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;size_t n=fread(l_fs_buf,1,65535,f);l_fs_buf[n]=0;fclose(f);return 1;}\n")
+    sb.str("static char l_fs_buf[131072];\n")
+    sb.str("static int l_fs_read(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;size_t n=fread(l_fs_buf,1,131071,f);l_fs_buf[n]=0;fclose(f);return 1;}\n")
     sb.str("static int l_fs_write(const char* p,const char* s){FILE* f=fopen(p,\"wb\");if(!f)return 0;size_t n=strlen(s);size_t w=fwrite(s,1,n,f);fclose(f);return w==n;}\n")
     sb.str("typedef struct{uint64_t ok,v;}l_opt_u64;\n")
+    sb.str("typedef struct{uint64_t ok;const char* v;}l_opt_str;\n")
+    sb.str("typedef struct{const char** d;uint64_t n,c;}l_list_str;\n")
+    sb.str("static void l_ls_add(l_list_str* l,const char* x){if(l->n==l->c){l->c=l->c?l->c*2:8;l->d=realloc(l->d,l->c*sizeof(const char*));}l->d[l->n++]=x;}\n")
+    sb.str("static uint64_t l_ls_len(l_list_str* l){return l->n;}\n")
+    sb.str("static l_opt_str l_ls_get(l_list_str* l,uint64_t i){l_opt_str o={0,\"\"};if(i<l->n){o.ok=1;o.v=l->d[i];}return o;}\n")
+    sb.str("static void l_println_opt_str(l_opt_str o){if(o.ok)printf(\"some(%s)\\n\",o.v);else puts(\"none\");}\n")
+    sb.str("typedef struct{uint64_t tag,val;}l_enum;\n")
     sb.str("typedef struct{uint64_t* d,n,c;}l_list_u64;\n")
     sb.str("static void l_lu_add(l_list_u64* l,uint64_t x){if(l->n==l->c){l->c=l->c?l->c*2:8;l->d=realloc(l->d,l->c*8);}l->d[l->n++]=x;}\n")
     sb.str("static uint64_t l_lu_len(l_list_u64* l){return l->n;}\n")
@@ -299,6 +306,13 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         fi = fi + 1
 
     mut pos := 0
+    mut st_sts := List<u64>()
+    mut st_lns := List<u64>()
+    mut en_sts := List<u64>()
+    mut en_lns := List<u64>()
+    mut ev_sts := List<u64>()
+    mut ev_lns := List<u64>()
+    mut ev_cnt := 0
     while pos < kinds.len() and kinds.get(pos).or(99) != 99:
         while pos < kinds.len() and kinds.get(pos).or(99) == 90:
             pos = pos + 1
@@ -307,6 +321,55 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         if kinds.get(pos).or(99) == 17:
             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                 pos = pos + 1
+            continue
+        if kinds.get(pos).or(99) == 58:
+            # struct Name:
+            pos = pos + 1
+            sn_st := sts.get(pos).or(0)
+            sn_ln := lens.get(pos).or(0)
+            st_sts.add(sn_st)
+            st_lns.add(sn_ln)
+            sb.str("typedef struct{")
+            while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            pos = pos + 1
+            while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                if kinds.get(pos).or(99) == 10:
+                    sb.str("uint64_t f_")
+                    fs_st := sts.get(pos).or(0)
+                    fs_ln := lens.get(pos).or(0)
+                    _fsz := emit_slice(src, fs_st, fs_ln)
+                    sb.str(";")
+                while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                    pos = pos + 1
+                if kinds.get(pos).or(99) == 90:
+                    pos = pos + 1
+            pos = pos + 1
+            sb.str("}s_")
+            _snz := emit_slice(src, sn_st, sn_ln)
+            sb.str(";\n")
+            continue
+        if kinds.get(pos).or(99) == 59:
+            # enum Name:
+            pos = pos + 1
+            en_st := sts.get(pos).or(0)
+            en_ln := lens.get(pos).or(0)
+            en_sts.add(en_st)
+            en_lns.add(en_ln)
+            while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            pos = pos + 1
+            ev_cnt = 0
+            while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                if kinds.get(pos).or(99) == 10:
+                    ev_sts.add(sts.get(pos).or(0))
+                    ev_lns.add(lens.get(pos).or(0))
+                    ev_cnt = ev_cnt + 1
+                while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                    pos = pos + 1
+                if kinds.get(pos).or(99) == 90:
+                    pos = pos + 1
+            pos = pos + 1
             continue
         if kinds.get(pos).or(99) == 1:
             pos = pos + 1
@@ -433,7 +496,85 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             mut cur_fv_st := 0
             mut cur_fv_ln := 0
             if tk == 50:
-                # match fs.read_text("..."):
+                # match fs.read_text("...")  OR  match enum_var:
+                if kinds.get(pos + 2).or(99) == 22:
+                    mv_st := sts.get(pos + 1).or(0)
+                    mv_ln := lens.get(pos + 1).or(0)
+                    pos = pos + 3
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                        pos = pos + 1
+                    pos = pos + 1
+                    mut arm_cnt := 0
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                        while pos < kinds.len() and kinds.get(pos).or(99) == 90:
+                            pos = pos + 1
+                        if kinds.get(pos).or(99) == 92 or kinds.get(pos).or(99) == 99:
+                            break
+                        # Enum.Variant[(bind)]:
+                        vn_st := sts.get(pos + 2).or(0)
+                        vn_ln := lens.get(pos + 2).or(0)
+                        mut vtag := 0
+                        mut vi := 0
+                        while vi < ev_sts.len():
+                            est := ev_sts.get(vi).or(0)
+                            eln := ev_lns.get(vi).or(0)
+                            if eln == vn_ln:
+                                mut eq := 1
+                                mut ci := 0
+                                while ci < eln:
+                                    if str.at(src, est + ci) != str.at(src, vn_st + ci):
+                                        eq = 0
+                                    ci = ci + 1
+                                if eq == 1:
+                                    vtag = vi
+                            vi = vi + 1
+                        pos = pos + 3
+                        mut has_bind := 0
+                        mut b_st := 0
+                        mut b_ln := 0
+                        if kinds.get(pos).or(99) == 20:
+                            has_bind = 1
+                            b_st = sts.get(pos + 1).or(0)
+                            b_ln = lens.get(pos + 1).or(0)
+                            pos = pos + 3
+                        if arm_cnt > 0:
+                            sb.str("else ")
+                        sb.str("if(v_")
+                        _mvz := emit_slice(src, mv_st, mv_ln)
+                        sb.str(".tag==")
+                        sb.u64(vtag)
+                        sb.str("){\n")
+                        if has_bind == 1:
+                            sb.str("uint64_t v_")
+                            _bz := emit_slice(src, b_st, b_ln)
+                            sb.str("=v_")
+                            _mvz2 := emit_slice(src, mv_st, mv_ln)
+                            sb.str(".val;\n")
+                        arm_cnt = arm_cnt + 1
+                        while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                            pos = pos + 1
+                        pos = pos + 1
+                        while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                            if kinds.get(pos).or(99) == 3:
+                                sb.str("return ")
+                                pos = pos + 1
+                                if kinds.get(pos).or(99) == 11:
+                                    sb.u64(vals.get(pos).or(0))
+                                    sb.str("ULL;\n")
+                                else:
+                                    sb.str("v_")
+                                    rv_st := sts.get(pos).or(0)
+                                    rv_ln := lens.get(pos).or(0)
+                                    _rvz := emit_slice(src, rv_st, rv_ln)
+                                    sb.str(";\n")
+                            pos = pos + 1
+                        pos = pos + 1
+                        sb.str("}\n")
+                    if ev_cnt > 0 and arm_cnt < ev_cnt:
+                        println("E2_SELF_ERR: non-exhaustive match")
+                        return 8
+                    pos = pos + 1
+                    continue
                 while pos < kinds.len() and kinds.get(pos).or(99) != 20 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
                 pos = pos + 1
@@ -517,13 +658,16 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         mln := lens.get(pos + 4).or(0)
                         if str_eq(src, mst, mln, "get") == 1:
                             p_is_opt = 1
-                if p_is_str == 1:
-                    sb.str("puts(")
+                if p_is_opt == 1 and p_is_str == 1:
+                    sb.str("l_println_opt_str(")
                 else:
                     if p_is_opt == 1:
                         sb.str("l_println_opt(")
                     else:
-                        sb.str("printf(\"%llu\\n\",(unsigned long long)")
+                        if p_is_str == 1:
+                            sb.str("puts(")
+                        else:
+                            sb.str("printf(\"%llu\\n\",(unsigned long long)")
                 pos = pos + 1
                 mode = 1
             if tk == 6:
@@ -613,7 +757,12 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         continue
                     else:
                         if kinds.get(pos + 2).or(99) == 54:
-                            sb.str("l_list_u64 v_")
+                            if kinds.get(pos + 4).or(99) == 53:
+                                str_sts.add(id_st)
+                                str_lns.add(id_ln)
+                                sb.str("l_list_str v_")
+                            else:
+                                sb.str("l_list_u64 v_")
                             _z := emit_slice(src, id_st, id_ln)
                             sb.str("={0};\n")
                             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
@@ -678,6 +827,96 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                             if nxk == 24 and kinds.get(pos + 2).or(99) == 10:
                                 sl_st := sts.get(pos + 2).or(0)
                                 sl_ln := lens.get(pos + 2).or(0)
+                                # Check if RHS is a struct constructor `StructName(field = val, ...)`
+                                mut is_scon := 0
+                                mut sc_i := 0
+                                while sc_i < st_sts.len():
+                                    sst := st_sts.get(sc_i).or(0)
+                                    sln := st_lns.get(sc_i).or(0)
+                                    if sln == sl_ln:
+                                        mut eq := 1
+                                        mut ci := 0
+                                        while ci < sln:
+                                            if str.at(src, sst + ci) != str.at(src, sl_st + ci):
+                                                eq = 0
+                                            ci = ci + 1
+                                        if eq == 1:
+                                            is_scon = 1
+                                    sc_i = sc_i + 1
+                                if is_scon == 1:
+                                    sb.str("s_")
+                                    _stz := emit_slice(src, sl_st, sl_ln)
+                                    sb.str(" v_")
+                                    _vz := emit_slice(src, id_st, id_ln)
+                                    sb.str("={")
+                                    pos = pos + 4
+                                    mut fc := 0
+                                    while pos < kinds.len() and kinds.get(pos).or(99) != 21 and kinds.get(pos).or(99) != 99:
+                                        if kinds.get(pos).or(99) == 10 and kinds.get(pos + 1).or(99) == 25:
+                                            if fc > 0:
+                                                sb.str(",")
+                                            sb.str(".f_")
+                                            fn2_st := sts.get(pos).or(0)
+                                            fn2_ln := lens.get(pos).or(0)
+                                            _fz2 := emit_slice(src, fn2_st, fn2_ln)
+                                            sb.str("=")
+                                            sb.u64(vals.get(pos + 2).or(0))
+                                            sb.str("ULL")
+                                            fc = fc + 1
+                                            pos = pos + 3
+                                        else:
+                                            pos = pos + 1
+                                    sb.str("};\n")
+                                    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                        pos = pos + 1
+                                    continue
+                                # Check if RHS is an enum constructor `EnumName.Variant[(val)]`
+                                mut is_econ := 0
+                                mut ec_i := 0
+                                while ec_i < en_sts.len():
+                                    est := en_sts.get(ec_i).or(0)
+                                    eln := en_lns.get(ec_i).or(0)
+                                    if eln == sl_ln:
+                                        mut eq := 1
+                                        mut ci := 0
+                                        while ci < eln:
+                                            if str.at(src, est + ci) != str.at(src, sl_st + ci):
+                                                eq = 0
+                                            ci = ci + 1
+                                        if eq == 1:
+                                            is_econ = 1
+                                    ec_i = ec_i + 1
+                                if is_econ == 1:
+                                    vn_st := sts.get(pos + 4).or(0)
+                                    vn_ln := lens.get(pos + 4).or(0)
+                                    mut vtag := 0
+                                    mut vi := 0
+                                    while vi < ev_sts.len():
+                                        est := ev_sts.get(vi).or(0)
+                                        eln := ev_lns.get(vi).or(0)
+                                        if eln == vn_ln:
+                                            mut eq := 1
+                                            mut ci := 0
+                                            while ci < eln:
+                                                if str.at(src, est + ci) != str.at(src, vn_st + ci):
+                                                    eq = 0
+                                                ci = ci + 1
+                                            if eq == 1:
+                                                vtag = vi
+                                        vi = vi + 1
+                                    mut eval := 0
+                                    if kinds.get(pos + 5).or(99) == 20:
+                                        eval = vals.get(pos + 6).or(0)
+                                    sb.str("l_enum v_")
+                                    _vz := emit_slice(src, id_st, id_ln)
+                                    sb.str("={")
+                                    sb.u64(vtag)
+                                    sb.str(",")
+                                    sb.u64(eval)
+                                    sb.str("ULL};\n")
+                                    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                        pos = pos + 1
+                                    continue
                                 if str_eq(src, sl_st, sl_ln, "slice") == 1:
                                     # view := slice(data, off, len)
                                     sb.str("uint64_t* v_")
@@ -820,11 +1059,29 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         paren = paren + 1
                                         prev_val = 0
                                         continue
+                                    mut is_str_o := 0
+                                    mut sti2 := 0
+                                    while sti2 < str_sts.len():
+                                        sst := str_sts.get(sti2).or(0)
+                                        sln := str_lns.get(sti2).or(0)
+                                        if sln == obj_ln:
+                                            mut eq := 1
+                                            mut ci := 0
+                                            while ci < sln:
+                                                if str.at(src, sst + ci) != str.at(src, obj_st + ci):
+                                                    eq = 0
+                                                ci = ci + 1
+                                            if eq == 1:
+                                                is_str_o = 1
+                                        sti2 = sti2 + 1
                                     if is_add == 1:
-                                        if kinds.get(pos + 4).or(99) == 60:
-                                            println("E2_SELF_ERR: type mismatch adding string to List<u64>")
-                                            return 8
-                                        sb.str("l_lu_add(&v_")
+                                        if is_str_o == 1:
+                                            sb.str("l_ls_add(&v_")
+                                        else:
+                                            if kinds.get(pos + 4).or(99) == 60:
+                                                println("E2_SELF_ERR: type mismatch adding string to List<u64>")
+                                                return 8
+                                            sb.str("l_lu_add(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
                                         sb.str(",")
                                         pos = pos + 4
@@ -836,7 +1093,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                             if is_set_o == 1:
                                                 sb.str("l_su_len(&v_")
                                             else:
-                                                sb.str("l_lu_len(&v_")
+                                                if is_str_o == 1:
+                                                    sb.str("l_ls_len(&v_")
+                                                else:
+                                                    sb.str("l_lu_len(&v_")
                                             _oz := emit_slice(src, obj_st, obj_ln)
                                             sb.str(")")
                                             pos = pos + 5
@@ -870,10 +1130,13 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                         else:
                                                             sb.str("l_mu_get(&v_")
                                                     else:
-                                                        if has_or == 1:
-                                                            sb.str("l_lu_get_or(&v_")
+                                                        if is_str_o == 1:
+                                                            sb.str("l_ls_get(&v_")
                                                         else:
-                                                            sb.str("l_lu_get(&v_")
+                                                            if has_or == 1:
+                                                                sb.str("l_lu_get_or(&v_")
+                                                            else:
+                                                                sb.str("l_lu_get(&v_")
                                                     _oz := emit_slice(src, obj_st, obj_ln)
                                                     sb.str(",")
                                                     pos = pos + 4
@@ -888,6 +1151,11 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                     else:
                                                         sb.str("v_")
                                                         _oz := emit_slice(src, obj_st, obj_ln)
+                                                        sb.str(".f_")
+                                                        _fz3 := emit_slice(src, mem_st, mem_ln)
+                                                        pos = pos + 3
+                                                        prev_val = 1
+                                                        continue
                     else:
                         if kinds.get(pos + 1).or(99) == 25 and mode == 3:
                             # Named argument label: `price = 14` -> skip `price =`
@@ -925,6 +1193,37 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                             pos = pos + 3
                             continue
                         if kinds.get(pos + 1).or(99) == 20:
+                            # Check if this identifier is a user struct constructor inside an expression
+                            cs_st := sts.get(pos).or(0)
+                            cs_ln := lens.get(pos).or(0)
+                            mut is_sc_e := 0
+                            mut sci := 0
+                            while sci < st_sts.len():
+                                sst := st_sts.get(sci).or(0)
+                                sln := st_lns.get(sci).or(0)
+                                if sln == cs_ln:
+                                    mut eq := 1
+                                    mut ci := 0
+                                    while ci < sln:
+                                        if str.at(src, sst + ci) != str.at(src, cs_st + ci):
+                                            eq = 0
+                                        ci = ci + 1
+                                    if eq == 1:
+                                        is_sc_e = 1
+                                sci = sci + 1
+                            if is_sc_e == 1:
+                                # Skip StructName(field = val, ...) and emit first field value as uint64_t slot
+                                mut sval := 0
+                                pos = pos + 2
+                                while pos < kinds.len() and kinds.get(pos).or(99) != 21 and kinds.get(pos).or(99) != 99:
+                                    if kinds.get(pos).or(99) == 11 and sval == 0:
+                                        sval = vals.get(pos).or(0)
+                                    pos = pos + 1
+                                sb.u64(sval)
+                                sb.str("ULL")
+                                prev_val = 1
+                                pos = pos + 1
+                                continue
                             sb.str("fn_")
                         else:
                             sb.str("v_")
@@ -1014,6 +1313,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 sb.str(");v_")
                 _fv3 := emit_slice(src, cur_fv_st, cur_fv_ln)
                 sb.str("++){\n")
+        while depth > 0:
+            sb.str("}\n")
+            depth = depth - 1
 
     if is_main == 1:
         sb.str("int main(void){return (int)fn_main();}\n")
