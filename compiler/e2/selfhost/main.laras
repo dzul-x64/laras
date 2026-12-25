@@ -44,6 +44,13 @@ fn emit_preamble() -> u64:
     sb.str("static l_opt_u64 l_lu_get(l_list_u64* l,uint64_t i){l_opt_u64 o={0,0};if(i<l->n){o.ok=1;o.v=l->d[i];}return o;}\n")
     sb.str("static uint64_t l_lu_get_or(l_list_u64* l,uint64_t i,uint64_t d){l_opt_u64 o=l_lu_get(l,i);return o.ok?o.v:d;}\n")
     sb.str("static uint64_t l_lu_sum(l_list_u64* l){uint64_t s=0;for(uint64_t i=0;i<l->n;i++)s+=l->d[i];return s;}\n")
+    sb.str("typedef struct{uint64_t d[64],n;}l_set_u64;\n")
+    sb.str("static void l_su_insert(l_set_u64* s,uint64_t x){for(uint64_t i=0;i<s->n;i++)if(s->d[i]==x)return;if(s->n<64)s->d[s->n++]=x;}\n")
+    sb.str("static uint64_t l_su_len(l_set_u64* s){return s->n;}\n")
+    sb.str("typedef struct{uint64_t k[64],v[64],n;}l_map_u64;\n")
+    sb.str("static void l_mu_put(l_map_u64* m,uint64_t k,uint64_t v){for(uint64_t i=0;i<m->n;i++)if(m->k[i]==k){m->v[i]=v;return;}if(m->n<64){m->k[m->n]=k;m->v[m->n]=v;m->n++;}}\n")
+    sb.str("static l_opt_u64 l_mu_get(l_map_u64* m,uint64_t k){l_opt_u64 o={0,0};for(uint64_t i=0;i<m->n;i++)if(m->k[i]==k){o.ok=1;o.v=m->v[i];return o;}return o;}\n")
+    sb.str("static uint64_t l_mu_get_or(l_map_u64* m,uint64_t k,uint64_t d){l_opt_u64 o=l_mu_get(m,k);return o.ok?o.v:d;}\n")
     sb.str("static void l_println_opt(l_opt_u64 o){if(o.ok)printf(\"some(%llu)\\n\",(unsigned long long)o.v);else puts(\"none\");}\n")
     sb.str("static int l_str_eq(const char* a,const char* b){return strcmp(a,b)==0;}\n")
     sb.str("static char l_sb[131072];static uint64_t l_sb_n=0;\n")
@@ -369,6 +376,12 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut depth := 1
         mut str_sts := List<u64>()
         mut str_lns := List<u64>()
+        mut set_sts := List<u64>()
+        mut set_lns := List<u64>()
+        mut map_sts := List<u64>()
+        mut map_lns := List<u64>()
+        mut imm_sts := List<u64>()
+        mut imm_lns := List<u64>()
 
         while pos < kinds.len() and kinds.get(pos).or(99) != 99 and depth > 0:
             tk := kinds.get(pos).or(99)
@@ -494,11 +507,35 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 mode = 2
             if tk == 18:
-                # for <var> in 0..<expr>:
+                # for <var> in 0..<expr>:  OR  for <var> in [a, b, c]:
                 pos = pos + 1
                 cur_fv_st = sts.get(pos).or(0)
                 cur_fv_ln = lens.get(pos).or(0)
-                pos = pos + 4
+                pos = pos + 2
+                if kinds.get(pos).or(99) == 46:
+                    pos = pos + 1
+                    sb.str("uint64_t _arr[]={")
+                    mut acnt := 0
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 47 and kinds.get(pos).or(99) != 99:
+                        if kinds.get(pos).or(99) == 11:
+                            sb.u64(vals.get(pos).or(0))
+                            sb.str("ULL")
+                            acnt = acnt + 1
+                        if kinds.get(pos).or(99) == 26:
+                            sb.str(",")
+                        pos = pos + 1
+                    pos = pos + 1
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                        pos = pos + 1
+                    pos = pos + 1
+                    depth = depth + 1
+                    sb.str("};for(uint64_t _ai=0;_ai<")
+                    sb.u64(acnt)
+                    sb.str(";_ai++){uint64_t v_")
+                    _fv0 := emit_slice(src, cur_fv_st, cur_fv_ln)
+                    sb.str("=_arr[_ai];\n")
+                    continue
+                pos = pos + 2
                 sb.str("for(uint64_t v_")
                 _fv1 := emit_slice(src, cur_fv_st, cur_fv_ln)
                 sb.str("=0;v_")
@@ -554,6 +591,24 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                                 pos = pos + 1
                             continue
+                        if kinds.get(pos + 2).or(99) == 62:
+                            set_sts.add(id_st)
+                            set_lns.add(id_ln)
+                            sb.str("l_set_u64 v_")
+                            _z := emit_slice(src, id_st, id_ln)
+                            sb.str("={0};\n")
+                            while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                pos = pos + 1
+                            continue
+                        if kinds.get(pos + 2).or(99) == 63:
+                            map_sts.add(id_st)
+                            map_lns.add(id_ln)
+                            sb.str("l_map_u64 v_")
+                            _z := emit_slice(src, id_st, id_ln)
+                            sb.str("={0};\n")
+                            while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                pos = pos + 1
+                            continue
                         sb.str("uint64_t v_")
                         _z := emit_slice(src, id_st, id_ln)
                         sb.str("=")
@@ -592,7 +647,45 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                             sb.str("};\n")
                             continue
                         else:
+                            if nxk == 24 and kinds.get(pos + 2).or(99) == 10:
+                                sl_st := sts.get(pos + 2).or(0)
+                                sl_ln := lens.get(pos + 2).or(0)
+                                if str_eq(src, sl_st, sl_ln, "slice") == 1:
+                                    # view := slice(data, off, len)
+                                    sb.str("uint64_t* v_")
+                                    _z := emit_slice(src, id_st, id_ln)
+                                    sb.str("=(v_")
+                                    data_st := sts.get(pos + 4).or(0)
+                                    data_ln := lens.get(pos + 4).or(0)
+                                    _dz := emit_slice(src, data_st, data_ln)
+                                    sb.str("+")
+                                    sb.u64(vals.get(pos + 6).or(0))
+                                    sb.str("ULL);\n")
+                                    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                        pos = pos + 1
+                                    continue
+                            if nxk == 25:
+                                mut is_imm := 0
+                                mut ii := 0
+                                while ii < imm_sts.len():
+                                    ist := imm_sts.get(ii).or(0)
+                                    iln := imm_lns.get(ii).or(0)
+                                    if iln == id_ln:
+                                        mut eq := 1
+                                        mut ci := 0
+                                        while ci < iln:
+                                            if str.at(src, ist + ci) != str.at(src, id_st + ci):
+                                                eq = 0
+                                            ci = ci + 1
+                                        if eq == 1:
+                                            is_imm = 1
+                                    ii = ii + 1
+                                if is_imm == 1:
+                                    println("E2_SELF_ERR: cannot assign to immutable variable")
+                                    return 8
                             if nxk == 24:
+                                imm_sts.add(id_st)
+                                imm_lns.add(id_ln)
                                 sb.str("uint64_t v_")
                             else:
                                 sb.str("v_")
@@ -604,10 +697,18 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 println("E2_SELF_ERR: unexpected statement")
                 return 7
             mut paren := 0
+            mut prev_val := 0
             while pos < kinds.len():
                 et := kinds.get(pos).or(99)
                 if et == 90 or et == 22 or et == 99:
                     break
+                mut cur_val := 0
+                if et == 60 or et == 11 or et == 10:
+                    cur_val = 1
+                if prev_val == 1 and cur_val == 1 and mode == 3:
+                    println("E2_SELF_ERR: unexpected trailing token")
+                    return 7
+                prev_val = cur_val
                 if et == 60:
                     s_st := sts.get(pos).or(0)
                     s_ln := lens.get(pos).or(0)
@@ -643,19 +744,75 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     is_len := str_eq(src, mem_st, mem_ln, "len")
                                     is_get := str_eq(src, mem_st, mem_ln, "get")
                                     is_sum := str_eq(src, mem_st, mem_ln, "sum")
+                                    is_ins := str_eq(src, mem_st, mem_ln, "insert")
+                                    is_put := str_eq(src, mem_st, mem_ln, "put")
+                                    mut is_set_o := 0
+                                    mut si2 := 0
+                                    while si2 < set_sts.len():
+                                        sst := set_sts.get(si2).or(0)
+                                        sln := set_lns.get(si2).or(0)
+                                        if sln == obj_ln:
+                                            mut eq := 1
+                                            mut ci := 0
+                                            while ci < sln:
+                                                if str.at(src, sst + ci) != str.at(src, obj_st + ci):
+                                                    eq = 0
+                                                ci = ci + 1
+                                            if eq == 1:
+                                                is_set_o = 1
+                                        si2 = si2 + 1
+                                    mut is_map_o := 0
+                                    mut mi2 := 0
+                                    while mi2 < map_sts.len():
+                                        mst := map_sts.get(mi2).or(0)
+                                        mln := map_lns.get(mi2).or(0)
+                                        if mln == obj_ln:
+                                            mut eq := 1
+                                            mut ci := 0
+                                            while ci < mln:
+                                                if str.at(src, mst + ci) != str.at(src, obj_st + ci):
+                                                    eq = 0
+                                                ci = ci + 1
+                                            if eq == 1:
+                                                is_map_o = 1
+                                        mi2 = mi2 + 1
+                                    if is_ins == 1 and is_set_o == 1:
+                                        sb.str("l_su_insert(&v_")
+                                        _oz := emit_slice(src, obj_st, obj_ln)
+                                        sb.str(",")
+                                        pos = pos + 4
+                                        paren = paren + 1
+                                        prev_val = 0
+                                        continue
+                                    if is_put == 1 and is_map_o == 1:
+                                        sb.str("l_mu_put(&v_")
+                                        _oz := emit_slice(src, obj_st, obj_ln)
+                                        sb.str(",")
+                                        pos = pos + 4
+                                        paren = paren + 1
+                                        prev_val = 0
+                                        continue
                                     if is_add == 1:
+                                        if kinds.get(pos + 4).or(99) == 60:
+                                            println("E2_SELF_ERR: type mismatch adding string to List<u64>")
+                                            return 8
                                         sb.str("l_lu_add(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
                                         sb.str(",")
                                         pos = pos + 4
                                         paren = paren + 1
+                                        prev_val = 0
                                         continue
                                     else:
                                         if is_len == 1:
-                                            sb.str("l_lu_len(&v_")
+                                            if is_set_o == 1:
+                                                sb.str("l_su_len(&v_")
+                                            else:
+                                                sb.str("l_lu_len(&v_")
                                             _oz := emit_slice(src, obj_st, obj_ln)
                                             sb.str(")")
                                             pos = pos + 5
+                                            prev_val = 1
                                             continue
                                         else:
                                             if is_sum == 1:
@@ -663,6 +820,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                 _oz := emit_slice(src, obj_st, obj_ln)
                                                 sb.str(")")
                                                 pos = pos + 5
+                                                prev_val = 1
                                                 continue
                                             else:
                                                 if is_get == 1:
@@ -678,14 +836,21 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                         lk = lk + 1
                                                     if lk + 1 < kinds.len() and kinds.get(lk).or(99) == 27 and kinds.get(lk + 1).or(99) == 13:
                                                         has_or = 1
-                                                    if has_or == 1:
-                                                        sb.str("l_lu_get_or(&v_")
+                                                    if is_map_o == 1:
+                                                        if has_or == 1:
+                                                            sb.str("l_mu_get_or(&v_")
+                                                        else:
+                                                            sb.str("l_mu_get(&v_")
                                                     else:
-                                                        sb.str("l_lu_get(&v_")
+                                                        if has_or == 1:
+                                                            sb.str("l_lu_get_or(&v_")
+                                                        else:
+                                                            sb.str("l_lu_get(&v_")
                                                     _oz := emit_slice(src, obj_st, obj_ln)
                                                     sb.str(",")
                                                     pos = pos + 4
                                                     paren = paren + 1
+                                                    prev_val = 0
                                                     continue
                                                 else:
                                                     if kinds.get(pos + 3).or(99) == 20:
