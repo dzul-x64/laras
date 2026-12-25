@@ -7,16 +7,17 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Last reviewed baseline: `89ff67a` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS**, E2 bitwise/cast/break/continue `f298947`, readable `C04` demo `89ff67a` identical on 3 platforms, Stage 04–16 verifiers PASS incl. Bun WASM & `sqlite3.exe` & `qemu-aarch64` & Business Simulator E2E), 2026-12-25. Production remains **HOLD**.
+- Last reviewed baseline: `987edec` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS**, `str`/`sb`/`std.fs.write_text`, modular readable `compiler/e2/selfhost/` verified **byte-identical SHA-256 across 3 platforms**, Stage 04–16 verifiers PASS incl. Bun WASM & `sqlite3.exe` & `qemu-aarch64` & Business Simulator E2E), 2026-12-25. Production remains **HOLD**.
 - **S0 core hardening (`e9dcead`, `114671e`, verified)**: `bootstrap/C/bootstrap.ps1` reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. `tools/test_bootstrap_ps1.py` updated for PE32+ outputs -> **`PASS bootstrap.ps1`**.
-- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, `f298947`)**:
+- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, `f298947`, `303f654`, `987edec`)**:
   - `tools/verify_e2.py`: **`E2_VERIFY: PASS (passed=38 failed=0)`** on native Windows x64 (**22/22** frozen programs `p00`–`p20` + `imports/main`, **2/2** `DIV_ZERO` traps `rc=136`, **14/14** frozen negatives `n01`–`n14`).
   - Bitwise (`|`, `&`, `<<`, `>>`), `as <type>`, `break`, `continue`: `BIT_CTRL_RC=42 (want 42)`.
+  - `std.fs.write_text` + `read_text` (`303f654`): `Halo, E2! RC=0` identically on Windows x64, Linux x64, and Linux AArch64 (`qemu-aarch64`).
   - `compiler/e2/c04_demo.laras` (`89ff67a`): `42|100|4950|3|some(2)|none|42|42| RC=0` identically on Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`).
-  - Cross-host WSL Debian: **10/10 Linux x64 PASS** + **10/10 Linux AArch64 (`qemu-aarch64`) PASS**.
-- **Stage 04–16 verifiers (all PASS on `89ff67a`)**: `verify_stage04.py`, `verify_std.py` (incl. `repl_smoke`), `verify_http.py`, `verify_sqlite.py` (`sqlite3.exe` 3.55.0), `verify_wasm.py` (Bun, `114671e`, `BUN_WASM: PASS (45000,42)`), `verify_arm64.py` (`qemu-aarch64`), `verify_embed.py` (`bytes=24064, has_float=False`), `verify_business_sim_e2e.py`, and `laras_lsp.py` stdio smoke test (`LSP_RC=0`).
-- **Remaining open**: `E2.12` full readable E2 self-host G1->G2 cutover (modular E2 compiler compiling itself to identical snapshot C/metadata), plus legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`.
-- **Next exact action**: Build readable modular E2 self-host G1->G2 (`E2.12`) and cut over from E1 once canonical snapshot identity is proven.
+  - `compiler/e2/selfhost/{tokens.laras,main.laras}` (`987edec`): modular readable E2 compiler (`str.*`, `sb.*`, `List<u64>.get().or()`, `string` params). Verified **5/5** positive programs, **4/4** negatives (no artifact), real import check (`MISSING_MOD: E2_ERR 70, rc=1, artifact=False`), and **byte-identical SHA-256** (`88465594ceca5cfc7c59f744fd017cf1d61f63e2a86981e130ffe8832a2e637c`) on Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`).
+- **Stage 04–16 verifiers (all PASS)**: `verify_stage04.py`, `verify_std.py` (incl. `repl_smoke`), `verify_http.py`, `verify_sqlite.py` (`sqlite3.exe` 3.55.0), `verify_wasm.py` (Bun, `114671e`, `BUN_WASM: PASS (45000,42)`), `verify_arm64.py` (`qemu-aarch64`), `verify_embed.py` (`bytes=24064, has_float=False`), `verify_business_sim_e2e.py`, and `laras_lsp.py` stdio smoke test (`LSP_RC=0`).
+- **Remaining open**: Full `E2.12` grammar expansion so `compiler/e2/selfhost/` compiles *itself* (fixed point `G2 == G3` replacing E1 completely), plus legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`.
+- **Next exact action**: Expand `compiler/e2/selfhost/` to parse full E2 subset (functions, `if`/`else`, `while`, `List`, `str`, `sb`, `fs`, `import`) so it compiles itself to an identical snapshot C and cuts over from E1.
 <!-- progress:end -->
 
 ## Delivery sequence
