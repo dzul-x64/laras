@@ -60,12 +60,34 @@ def main() -> int:
                 raise RuntimeError(f"std/{mod.name} check failed ({c.returncode}): {c.stderr.strip()}")
             print(f"std/{mod.name}: check=0")
 
-        # 3. REPL :vars, :type (no-exec), and full u64 arg passing
-        repl_in = "mut p := 15000\nfn double(x: u64) -> u64: x * 2\ndouble(300)\n:type 1 / 0\n:vars\n:quit\n"
+        # 3. REPL :vars, :type (no-exec), :save/:load, :history, :complete, and full u64 arg passing
+        sess = work / "repl_session.laras"
+        repl_in = (
+            "mut p := 15000\n"
+            "mut price_idr: u64 := 15000\n"
+            "fn double(x: u64) -> u64: x * 2\n"
+            "double(300)\n"
+            ":type 1 / 0\n"
+            f":save {sess}\n"
+            ":history\n"
+            ":complete price\n"
+            ":reset\n"
+            f":load {sess}\n"
+            ":vars\n"
+            "p + price_idr\n"
+            ":quit\n"
+        )
         r = subprocess.run([laras, "repl"], input=repl_in, capture_output=True, text=True)
-        if r.returncode != 0 or "600" not in r.stdout or "u64" not in r.stdout or "fn double/1" not in r.stdout:
+        if (
+            r.returncode != 0
+            or "600" not in r.stdout
+            or "u64" not in r.stdout
+            or "price_idr" not in r.stdout
+            or "1: mut p := 15000" not in r.stdout
+            or "30000" not in r.stdout
+        ):
             raise RuntimeError(f"repl smoke failed (rc={r.returncode}): {r.stdout!r} {r.stderr!r}")
-        print("repl_smoke: rc=0")
+        print("repl_smoke: rc=0 (vars/type/save/load/history/complete)")
 
     print("ALL_CHECKS: PASS")
     return 0
