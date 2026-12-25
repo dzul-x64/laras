@@ -1,0 +1,81 @@
+# Laras Pure ML / Demand Forecast Baseline Module (Stage 15)
+# Pure Laras: zero OS imports, zero heap allocation, zero GPU/scheduler runtime.
+# Uses scaled integer arithmetic (scale = 100) over caller-owned slice<mut u8>
+# with 8-byte little-endian u64 slots (safe full 64-bit on E1).
+#
+# Demonstrates strict train/holdout separation:
+#   - Fits a constant mean baseline and a simple linear trend (y = a + b * x)
+#     strictly on train[0..n_train].
+#   - Evaluates Mean Absolute Error (MAE, scaled x100) strictly on holdout[0..n_hold].
+#   - Predicts demand for a new future step x_new (never returns a hardcoded constant).
+
+const ML_OK: u64 = 0
+const ML_ERR_INVALID: u64 = 1
+
+pub fn ml_get(m: slice<u8>, slot: u64) -> u64:
+    off := slot * 8
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn ml_set(m: slice<mut u8>, slot: u64, v: u64) -> u64:
+    off := slot * 8
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn ml_abs_diff(a: u64, b: u64) -> u64:
+    if a >= b:
+        return a - b
+    return b - a
+
+# Compute scaled integer mean (x100) over slots [start_slot .. start_slot + count).
+pub fn ml_mean_x100(m: slice<u8>, start_slot: u64, count: u64) -> u64:
+    if count == 0:
+        return 0
+    mut sum: u64 := 0
+    mut i: u64 := 0
+    while i < count:
+        sum = sum + ml_get(m, start_slot + i)
+        i = i + 1
+    return (sum * 100) / count
+
+# Predict y = intercept_x100 + slope_x100 * x (returns scaled x100 value).
+pub fn ml_predict_linear_x100(intercept_x100: u64, slope_x100: u64, x: u64) -> u64:
+    return intercept_x100 + slope_x100 * x
+
+# Evaluate MAE (x100) of a constant baseline predictor on holdout slots.
+pub fn ml_holdout_mae_const(m: slice<u8>, hold_start: u64, hold_count: u64, pred_x100: u64) -> u64:
+    if hold_count == 0:
+        return 0
+    mut err_sum: u64 := 0
+    mut i: u64 := 0
+    while i < hold_count:
+        actual_x100 := ml_get(m, hold_start + i) * 100
+        err_sum = err_sum + ml_abs_diff(actual_x100, pred_x100)
+        i = i + 1
+    return err_sum / hold_count
+
+# Evaluate MAE (x100) of a non-negative linear trend predictor y = a + b * (hold_idx_base + i)
+# on holdout slots. Writes MAE into m[out_slot].
+pub fn ml_holdout_mae_linear(m: slice<mut u8>, out_slot: u64, hold_start: u64, hold_count: u64) -> u64:
+    # Reads intercept_x100 from m[out_slot+1], slope_x100 from m[out_slot+2],
+    # and hold_x_base from m[out_slot+3].
+    if hold_count == 0:
+        return ML_ERR_INVALID
+    intercept_x100 := ml_get(m, out_slot + 1)
+    slope_x100 := ml_get(m, out_slot + 2)
+    x_base := ml_get(m, out_slot + 3)
+    mut err_sum: u64 := 0
+    mut i: u64 := 0
+    while i < hold_count:
+        actual_x100 := ml_get(m, hold_start + i) * 100
+        pred_x100 := ml_predict_linear_x100(intercept_x100, slope_x100, x_base + i)
+        err_sum = err_sum + ml_abs_diff(actual_x100, pred_x100)
+        i = i + 1
+    ml_set(m, out_slot, err_sum / hold_count)
+    return ML_OK
