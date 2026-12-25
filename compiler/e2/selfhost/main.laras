@@ -68,6 +68,7 @@ fn emit_preamble() -> u64:
     sb.str("static uint64_t l_sb_write(const char* p){return (uint64_t)l_fs_write(p,l_sb);}\n")
     sb.str("static uint64_t l_str_len(const char* s){return (uint64_t)strlen(s);}\n")
     sb.str("static uint64_t l_str_at(const char* s,uint64_t i){return (uint64_t)(unsigned char)s[i];}\n")
+    sb.str("static uint8_t* fn_slice(uint8_t* p,uint64_t off,uint64_t len){(void)len;return p+off;}\n")
     return 0
 
 fn compile_unit(src: string, is_main: u64) -> u64:
@@ -997,8 +998,11 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     mode = 3
                 else:
                     if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 46:
-                        # mut name: [u64; N] := [...]
-                        sb.str("uint64_t v_")
+                        # mut name: [u8|u64; N] := [...]
+                        if kinds.get(pos + 3).or(99) == 55:
+                            sb.str("uint8_t v_")
+                        else:
+                            sb.str("uint64_t v_")
                         _z := emit_slice(src, id_st, id_ln)
                         sb.str("[]={")
                         while pos < kinds.len() and kinds.get(pos).or(99) != 24 and kinds.get(pos).or(99) != 99:
@@ -1052,8 +1056,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         mode = 3
             if tk == 10:
                 nxk := kinds.get(pos + 1).or(99)
-                if nxk == 27:
-                    # Standalone method/module call stmt: sb.reset(), ind.add(0), etc.
+                if nxk == 27 or nxk == 46 or nxk == 20:
+                    # Standalone method/module/fn call or slice index assignment: sb.reset(), fn(x), s[i] = v
                     mode = 3
                 else:
                     id_st := sts.get(pos).or(0)
@@ -1584,8 +1588,12 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 if et == 39:
                     sb.str("^")
                 if et == 65:
-                    # Skip `as u8` / `as u64` cast suffix cleanly
+                    # Widen `as u64` cleanly via `+0ULL` to avoid 32-bit C int shift UB; skip `as u8`
+                    if kinds.get(pos + 1).or(99) == 4:
+                        sb.str("+0ULL")
                     pos = pos + 1
+                if et == 25 and mode == 3:
+                    sb.str("=")
                 if et == 40:
                     sb.str("==")
                 if et == 41:
