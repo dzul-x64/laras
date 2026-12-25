@@ -190,9 +190,14 @@ $g1c = Join-Path $WorkDir 'g1.c'
 $g2c = Join-Path $WorkDir 'g2.c'
 $g1Exe = Join-Path $WorkDir 'G1.exe'
 $g2Exe = Join-Path $WorkDir 'G2.exe'
-$rev = (& git -C $root rev-parse HEAD 2>$null)
-if (-not $rev) { $rev = 'unknown' }
-$rev = $rev.Trim()
+$rev = $null
+foreach ($line in (Get-Content $pin -ErrorAction SilentlyContinue)) {
+    if ($line.StartsWith('source_revision=')) { $rev = $line.Substring(16).Trim() }
+}
+if (-not $rev) {
+    Write-Host "CHAIN: FAIL missing source_revision in $pin"
+    exit 1
+}
 
 & $seed $sysroot 'emit-c' $sourceFile $g1c $rev
 if ($LASTEXITCODE -ne 0) { Write-Host "CHAIN: FAIL seed emit-c g1.c"; exit 1 }
@@ -241,6 +246,8 @@ if (($sc -eq $rc) -and ($sm -eq $rm)) {
     Write-Host "REGEN_IDENTICAL=PASS"
 } else {
     Write-Host "REGEN_IDENTICAL=DIFF (source changed since shipped snapshot; regenerate bootstrap/C snapshot pair)"
+    Write-Host "CHAIN: FAIL regeneration mismatch against pinned snapshot/meta"
+    exit 1
 }
 
 $appDir = Join-Path $WorkDir 'app'
