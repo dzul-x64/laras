@@ -261,6 +261,7 @@ const G_VC_UNS: u64 = 44
 const G_REPL_SP: u64 = 45
 const G_REPL_NO_EXEC: u64 = 46
 const G_REPL_HIST_N: u64 = 47
+const G_E2_LEN: u64 = 48
 
 # Path and scratch byte buffers (each 512 bytes unless noted)
 const B_EXE: u64 = 1024
@@ -283,6 +284,7 @@ const B_VAL: u64 = 9216
 const B_TDIR: u64 = 9728
 const B_MSG: u64 = 10240
 const B_LINE: u64 = 12288
+const B_E2: u64 = 14336
 
 # REPL symbol table: MAX_SYM = 128, stride 64B = 8192B
 #   +0..32: name bytes
@@ -704,6 +706,34 @@ fn init_host(m: slice<mut u8>) -> u64:
         gs(m, G_TGT, 2)
     else:
         gs(m, G_TGT, 1)
+    # Check env LARAS_E2 (preferred semantic authority) or sibling e2(.exe)
+    m[B_NAME] = 76
+    m[B_NAME + 1] = 65
+    m[B_NAME + 2] = 82
+    m[B_NAME + 3] = 65
+    m[B_NAME + 4] = 83
+    m[B_NAME + 5] = 95
+    m[B_NAME + 6] = 69
+    m[B_NAME + 7] = 50
+    m[B_NAME + 8] = 0
+    ev2 := linux.host_op(OP_GETENV, linux.buf_addr(slice(m, B_NAME, 64)), linux.buf_addr(slice(m, B_E2, 512)), 512)
+    if ev2 > 0 and path_exists(m, B_E2, ev2) == 1:
+        gs(m, G_E2_LEN, ev2)
+    else:
+        m[B_NAME] = 101
+        m[B_NAME + 1] = 50
+        mut nl2: u64 := 2
+        if gg(m, G_IS_WIN) == 1:
+            m[B_NAME + 2] = 46
+            m[B_NAME + 3] = 101
+            m[B_NAME + 4] = 120
+            m[B_NAME + 5] = 101
+            nl2 = 6
+        jl2 := path_join(m, B_E2, ((B_EXEDIR) << 16) | (dl), ((B_NAME) << 16) | (nl2))
+        if path_exists(m, B_E2, jl2) == 1:
+            gs(m, G_E2_LEN, jl2)
+        else:
+            gs(m, G_E2_LEN, 0)
     # Check env LARAS_E1
     en := copy_str(m, B_NAME, 62)
     m[B_NAME + en] = 0
@@ -2753,6 +2783,23 @@ fn resolve_target_input(m: slice<mut u8>, off: u64, ln: u64) -> u64:
 fn cmd_check(m: slice<mut u8>, target_off: u64, target_len: u64) -> u64:
     if resolve_target_input(m, target_off, target_len) != 0:
         return 1
+    if gg(m, G_E2_LEN) > 0:
+        mut p2: u64 := 0
+        p2 = cmd_append(m, p2, B_E2, gg(m, G_E2_LEN), 1)
+        m[B_NAME] = 99
+        m[B_NAME + 1] = 104
+        m[B_NAME + 2] = 101
+        m[B_NAME + 3] = 99
+        m[B_NAME + 4] = 107
+        p2 = cmd_append(m, p2, B_NAME, 5, 0)
+        p2 = cmd_append(m, p2, B_SRC, gg(m, G_SRC_LEN), 1)
+        rc2 := run_cmd_buf(m, p2)
+        if rc2 == 0:
+            if gg(m, G_JSON) == 1:
+                write_str(linux.stdout(), m, 54)
+            else:
+                write_str(linux.stdout(), m, 42)
+        return rc2
     if resolve_sysroot(m) == 0:
         emit_err(m, 18)
         return 98
@@ -2780,12 +2827,13 @@ fn cmd_check(m: slice<mut u8>, target_off: u64, target_len: u64) -> u64:
 fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
     if resolve_target_input(m, src_off, src_len) != 0:
         return 1
-    if resolve_sysroot(m) == 0:
-        emit_err(m, 18)
-        return 98
-    if gg(m, G_E1_LEN) == 0:
-        emit_err(m, 18)
-        return 98
+    if gg(m, G_E2_LEN) == 0:
+        if resolve_sysroot(m) == 0:
+            emit_err(m, 18)
+            return 98
+        if gg(m, G_E1_LEN) == 0:
+            emit_err(m, 18)
+            return 98
     # F01: Guard input/output identity BEFORE invoking any child compiler.
     m[B_SRC + gg(m, G_SRC_LEN)] = 0
     m[out_off + out_len] = 0
@@ -2850,8 +2898,11 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     m[B_NAME + 8] = 0
     cl := path_join(m, B_TMP2, (B_DIR << 16) | sd_len, (B_NAME << 16) | 8)
     mut p: u64 := 0
-    p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
-    p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
+    if gg(m, G_E2_LEN) > 0:
+        p = cmd_append(m, p, B_E2, gg(m, G_E2_LEN), 1)
+    else:
+        p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
+        p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
     m[B_NAME] = 101
     m[B_NAME + 1] = 109
     m[B_NAME + 2] = 105
