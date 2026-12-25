@@ -2136,6 +2136,126 @@ fn repl_cmd_vars(m: slice<mut u8>) -> u64:
         i = i + 1
     return 0
 
+fn repl_cmd_save(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
+    if plen == 0 or plen >= 500:
+        repl_err_report(m, RE_SYNTAX)
+        return 1
+    p_len := copy_bytes(m, B_TMP, poff, plen)
+    m[B_TMP + p_len] = 0
+    mut pos: u64 := 0
+    mut i: u64 := 0
+    ns := gg(m, G_REPL_NSYM)
+    while i < ns:
+        eoff := SYM_BASE + i * SYM_STRIDE
+        fl := u64_get(m, eoff + 48)
+        ty := u64_get(m, eoff + 40)
+        if (fl & 2) != 0 and (ty == TY_U64 or ty == TY_BOOL or ty == TY_I64):
+            nl := u64_get(m, eoff + 32)
+            val := u64_get(m, eoff + 56)
+            if pos + nl + 64 >= WORK_CAP:
+                repl_err_report(m, RE_SYNTAX)
+                return 1
+            if (fl & 8) != 0:
+                m[WORK_BUF + pos] = 99
+                m[WORK_BUF + pos + 1] = 111
+                m[WORK_BUF + pos + 2] = 110
+                m[WORK_BUF + pos + 3] = 115
+                m[WORK_BUF + pos + 4] = 116
+                m[WORK_BUF + pos + 5] = 32
+                pos = pos + 6
+            else:
+                if (fl & 1) != 0:
+                    m[WORK_BUF + pos] = 109
+                    m[WORK_BUF + pos + 1] = 117
+                    m[WORK_BUF + pos + 2] = 116
+                    m[WORK_BUF + pos + 3] = 32
+                    pos = pos + 4
+            pos = pos + copy_bytes(m, WORK_BUF + pos, eoff, nl)
+            m[WORK_BUF + pos] = 58
+            m[WORK_BUF + pos + 1] = 32
+            pos = pos + 2
+            if ty == TY_U64:
+                m[WORK_BUF + pos] = 117
+                m[WORK_BUF + pos + 1] = 54
+                m[WORK_BUF + pos + 2] = 52
+                pos = pos + 3
+            if ty == TY_I64:
+                m[WORK_BUF + pos] = 105
+                m[WORK_BUF + pos + 1] = 54
+                m[WORK_BUF + pos + 2] = 52
+                pos = pos + 3
+            if ty == TY_BOOL:
+                m[WORK_BUF + pos] = 98
+                m[WORK_BUF + pos + 1] = 111
+                m[WORK_BUF + pos + 2] = 111
+                m[WORK_BUF + pos + 3] = 108
+                pos = pos + 4
+            m[WORK_BUF + pos] = 32
+            if (fl & 8) != 0:
+                m[WORK_BUF + pos + 1] = 61
+                m[WORK_BUF + pos + 2] = 32
+                pos = pos + 3
+            else:
+                m[WORK_BUF + pos + 1] = 58
+                m[WORK_BUF + pos + 2] = 61
+                m[WORK_BUF + pos + 3] = 32
+                pos = pos + 4
+            if ty == TY_BOOL:
+                if val != 0:
+                    m[WORK_BUF + pos] = 116
+                    m[WORK_BUF + pos + 1] = 114
+                    m[WORK_BUF + pos + 2] = 117
+                    m[WORK_BUF + pos + 3] = 101
+                    pos = pos + 4
+                else:
+                    m[WORK_BUF + pos] = 102
+                    m[WORK_BUF + pos + 1] = 97
+                    m[WORK_BUF + pos + 2] = 108
+                    m[WORK_BUF + pos + 3] = 115
+                    m[WORK_BUF + pos + 4] = 101
+                    pos = pos + 5
+            else:
+                dn := fmt_u64(m, WORK_BUF + pos, val)
+                pos = pos + dn
+            m[WORK_BUF + pos] = 10
+            pos = pos + 1
+        i = i + 1
+    if write_file_replace(m, B_TMP, p_len, WORK_BUF, pos) != 0:
+        repl_err_report(m, RE_SYNTAX)
+        return 1
+    return 0
+
+fn repl_cmd_load(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
+    if plen == 0 or plen >= 500:
+        repl_err_report(m, RE_SYNTAX)
+        return 1
+    p_len := copy_bytes(m, B_TMP, poff, plen)
+    m[B_TMP + p_len] = 0
+    flen := read_all_file(m, B_TMP, p_len, WORK_BUF, WORK_CAP)
+    if flen == 18446744073709551615:
+        repl_err_report(m, RE_SYNTAX)
+        return 1
+    mut off: u64 := 0
+    while off < flen:
+        ls := off
+        while off < flen and m[WORK_BUF + off] != 10:
+            off = off + 1
+        mut le: u64 := off
+        if off < flen and m[WORK_BUF + off] == 10:
+            off = off + 1
+        if le > ls and m[WORK_BUF + le - 1] == 13:
+            le = le - 1
+        llen := le - ls
+        if llen > 0 and llen < UNIT_CAP:
+            mut skip: u64 := 0
+            if m[WORK_BUF + ls] == 58:
+                skip = 1
+            if skip == 0:
+                copy_bytes(m, UNIT_BUF, WORK_BUF + ls, llen)
+                if repl_exec_unit(m, llen) != 0:
+                    return 1
+    return 0
+
 # Execute a single complete REPL unit stored in UNIT_BUF[0..ulen]
 fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
     gs(m, G_REPL_E_ERR, RE_NONE)
@@ -2180,6 +2300,16 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
             return 0
         if ln == 5 and m[s + 1] == 118 and m[s + 2] == 97 and m[s + 3] == 114 and m[s + 4] == 115:
             return repl_cmd_vars(m)
+        if ln >= 6 and m[s + 1] == 115 and m[s + 2] == 97 and m[s + 3] == 118 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
+            mut ps := s + 6
+            while ps < e and is_ws(m[ps]) == 1:
+                ps = ps + 1
+            return repl_cmd_save(m, ps, e - ps)
+        if ln >= 6 and m[s + 1] == 108 and m[s + 2] == 111 and m[s + 3] == 97 and m[s + 4] == 100 and is_ws(m[s + 5]) == 1:
+            mut pl := s + 6
+            while pl < e and is_ws(m[pl]) == 1:
+                pl = pl + 1
+            return repl_cmd_load(m, pl, e - pl)
         if ln >= 6 and m[s + 1] == 116 and m[s + 2] == 121 and m[s + 3] == 112 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
             gs(m, G_REPL_EXPR_POS, s + 6)
             gs(m, G_REPL_EXPR_END, e)
