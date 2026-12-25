@@ -7,17 +7,16 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Last reviewed baseline: `f93b444` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS** on native Windows x64, cross-host **10/10 PASS** on Linux x64 and Linux AArch64 via `qemu-aarch64` in WSL Debian), 2026-12-25. Production remains **HOLD**.
-- **S0 core hardening (`e9dcead`, verified)**: `bootstrap/C/bootstrap.ps1` reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. Verified `PAIR: PASS`, `G1_PE == G2_PE == seed == 8ab1d992...`, `G1_ELF == G2_ELF == 85ec0af4...`, `REGEN_IDENTICAL=PASS`, `HELLO_PE_RUN=PASS`, `BOOT_PS1_RC=0`. `product.py` Windows native & Linux target both `rc=0`. Git ref inventory recorded outside repo (`laras-independent`, `main` worktree, `stash@{0}` preserved, no tags).
-- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, compiled by E1 + clang, zero Python/Rust)**: `tools/verify_e2.py` reports **`E2_VERIFY: PASS (passed=38 failed=0)`** on native Windows x64:
-  - **22 / 22 frozen positive programs PASS**: `p00`–`p20` + `imports/main` (UTF-8 `"Halo, 雪"`, arrays, named+default args, `struct`, `enum` + exhaustive `match`, `imports/main` with `pub` check, generic `identity<T>`, `List<u64>`/`List<string>`/`List<Product>`, `Set<u64>`, `Map<u64, u64>`, `for..in`, `Option` `println`, closures `fn[cap](x) => ...` with `.filter().map().sum()`, `requires`/`ensures` contracts, `std.fs.read_text`, `slice`).
-  - **Deterministic DIV_ZERO trap**: flipped `p03` and `p18` lower to `l_div`/`l_mod` and exit `136` (`TRAP flip_p03: PASS`, `TRAP flip_p18: PASS`).
-  - **14 / 14 frozen negatives PASS** (all non-zero with exact `line:col` span and no emitted artifact): `n01`–`n14` (incl. `n06` `List<u64>` type mismatch `E2_ERR 50` and `n11` missing closure capture `E2_ERR 51`).
-- **Cross-host verification in WSL Debian (2026-12-25)**: `p00`, `p05`, `p09`, `p10`, `p11`, `p12`, `p13`, `p14`, `p15`, `p17` compiled and executed identically on:
-  - Linux x64 ELF64 (`gcc -std=c11 -O2`): **10 / 10 PASS**
-  - Linux AArch64 ELF64 (`aarch64-linux-gnu-gcc -std=c11 -O2 -static` + `/usr/local/bin/qemu-aarch64`): **10 / 10 PASS**
-- **Remaining open**: E2 self-host G1->G2 (`E2.12`), combined Stage 00–16 solid-rectangle integration items per `ORDER.tsv` (`C04`, `CLI`, `REPL`, `STD`, `IO`, `SHIP`, `JSON`, `LSP`, `ZED`, `DATA`, `PKG`, `NET`, `DB`, `TASK`, `DX`, `ARM`, `SPEC`, `FINAL`).
-- **Next exact action**: Begin `E2.12` (readable E2 self-host G1->G2 and canonical seed) and audit remaining `ORDER.tsv` Stage 00–16 deliverables.
+- Last reviewed baseline: `89ff67a` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS**, E2 bitwise/cast/break/continue `f298947`, readable `C04` demo `89ff67a` identical on 3 platforms, Stage 04–16 verifiers PASS incl. Bun WASM & `sqlite3.exe` & `qemu-aarch64` & Business Simulator E2E), 2026-12-25. Production remains **HOLD**.
+- **S0 core hardening (`e9dcead`, `114671e`, verified)**: `bootstrap/C/bootstrap.ps1` reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. `tools/test_bootstrap_ps1.py` updated for PE32+ outputs -> **`PASS bootstrap.ps1`**.
+- **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, `f298947`)**:
+  - `tools/verify_e2.py`: **`E2_VERIFY: PASS (passed=38 failed=0)`** on native Windows x64 (**22/22** frozen programs `p00`–`p20` + `imports/main`, **2/2** `DIV_ZERO` traps `rc=136`, **14/14** frozen negatives `n01`–`n14`).
+  - Bitwise (`|`, `&`, `<<`, `>>`), `as <type>`, `break`, `continue`: `BIT_CTRL_RC=42 (want 42)`.
+  - `compiler/e2/c04_demo.laras` (`89ff67a`): `42|100|4950|3|some(2)|none|42|42| RC=0` identically on Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`).
+  - Cross-host WSL Debian: **10/10 Linux x64 PASS** + **10/10 Linux AArch64 (`qemu-aarch64`) PASS**.
+- **Stage 04–16 verifiers (all PASS on `89ff67a`)**: `verify_stage04.py`, `verify_std.py` (incl. `repl_smoke`), `verify_http.py`, `verify_sqlite.py` (`sqlite3.exe` 3.55.0), `verify_wasm.py` (Bun, `114671e`, `BUN_WASM: PASS (45000,42)`), `verify_arm64.py` (`qemu-aarch64`), `verify_embed.py` (`bytes=24064, has_float=False`), `verify_business_sim_e2e.py`, and `laras_lsp.py` stdio smoke test (`LSP_RC=0`).
+- **Remaining open**: `E2.12` full readable E2 self-host G1->G2 cutover (modular E2 compiler compiling itself to identical snapshot C/metadata), plus legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`.
+- **Next exact action**: Build readable modular E2 self-host G1->G2 (`E2.12`) and cut over from E1 once canonical snapshot identity is proven.
 <!-- progress:end -->
 
 ## Delivery sequence
