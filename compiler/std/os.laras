@@ -1,0 +1,64 @@
+# Laras Cross-OS Path Contract Module (Stage 06)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides portable POSIX + Windows path classification, absolute-path check,
+# basename/extension indexing, and fail-closed `..` traversal detection.
+
+pub fn os_is_sep(c: u8) -> u64:
+    if c == 47 or c == 92:
+        return 1
+    return 0
+
+# Returns 1 if path m[off..off+n] is absolute (POSIX `/...` or Windows `X:\` / `X:/`).
+pub fn os_is_abs(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    if m[off] == 47:
+        return 1
+    if n >= 3 and m[off + 1] == 58 and os_is_sep(m[off + 2]) == 1:
+        c := m[off]
+        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            return 1
+    return 0
+
+# Returns 1 if path m[off..off+n] contains a `..` traversal segment or NUL byte.
+pub fn os_has_traversal(m: slice<u8>, off: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    mut seg_start: u64 := 0
+    while i <= n:
+        mut at_end: u64 := 0
+        if i == n:
+            at_end = 1
+        else:
+            c := m[off + i]
+            if c == 0:
+                return 1
+            if os_is_sep(c) == 1:
+                at_end = 1
+        if at_end == 1:
+            seg_len := i - seg_start
+            if seg_len == 2 and m[off + seg_start] == 46 and m[off + seg_start + 1] == 46:
+                return 1
+            seg_start = i + 1
+        i = i + 1
+    return 0
+
+# Returns relative offset of the basename within m[off..off+n].
+pub fn os_basename_off(m: slice<u8>, off: u64, n: u64) -> u64:
+    mut last: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        if os_is_sep(m[off + i]) == 1:
+            last = i + 1
+        i = i + 1
+    return last
+
+# Returns relative offset of the file extension dot in basename, or n if none.
+pub fn os_ext_off(m: slice<u8>, off: u64, n: u64) -> u64:
+    base := os_basename_off(m, off, n)
+    mut dot: u64 := n
+    mut i: u64 := base
+    while i < n:
+        if m[off + i] == 46 and i > base:
+            dot = i
+        i = i + 1
+    return dot
