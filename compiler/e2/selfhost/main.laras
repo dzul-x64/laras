@@ -230,7 +230,19 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         if c == 62 and nx == 61:
                             tk = 45
                             tl = 2
+                        if c == 60 and nx == 60:
+                            tk = 35
+                            tl = 2
+                        if c == 62 and nx == 62:
+                            tk = 36
+                            tl = 2
                         if tk == 0:
+                            if c == 38:
+                                tk = 37
+                            if c == 124:
+                                tk = 38
+                            if c == 94:
+                                tk = 39
                             if c == 44:
                                 tk = 26
                             if c == 46:
@@ -316,12 +328,33 @@ fn compile_unit(src: string, is_main: u64) -> u64:
     mut req_fn_sts := List<u64>()
     mut req_fn_lns := List<u64>()
     mut req_lim := List<u64>()
+    mut gconst_sts := List<u64>()
+    mut gconst_lns := List<u64>()
     while pos < kinds.len() and kinds.get(pos).or(99) != 99:
         while pos < kinds.len() and kinds.get(pos).or(99) == 90:
             pos = pos + 1
         if kinds.get(pos).or(99) == 99:
             break
         if kinds.get(pos).or(99) == 17:
+            while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            continue
+        if kinds.get(pos).or(99) == 64:
+            # const NAME: TYPE = VALUE
+            pos = pos + 1
+            cn_st := sts.get(pos).or(0)
+            cn_ln := lens.get(pos).or(0)
+            gconst_sts.add(cn_st)
+            gconst_lns.add(cn_ln)
+            while pos < kinds.len() and kinds.get(pos).or(99) != 25 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            pos = pos + 1
+            cval := vals.get(pos).or(0)
+            sb.str("static const uint64_t v_")
+            _cnz := emit_slice(src, cn_st, cn_ln)
+            sb.str("=")
+            sb.u64(cval)
+            sb.str("ULL;\n")
             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                 pos = pos + 1
             continue
@@ -417,6 +450,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             pos = pos + 1
             mut is_str_p := 0
             mut is_list_p := 0
+            mut is_slice_p := 0
             if kinds.get(pos).or(99) == 22:
                 pos = pos + 1
                 ptk := kinds.get(pos).or(99)
@@ -428,14 +462,23 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         is_list_p = 1
                         pos = pos + 4
                     else:
-                        pos = pos + 1
+                        if ptk == 10 and kinds.get(pos + 1).or(99) == 42:
+                            is_slice_p = 1
+                            while pos < kinds.len() and kinds.get(pos).or(99) != 44 and kinds.get(pos).or(99) != 99:
+                                pos = pos + 1
+                            pos = pos + 1
+                        else:
+                            pos = pos + 1
             if is_str_p == 1:
                 sb.str("const char* v_")
             else:
                 if is_list_p == 1:
                     sb.str("l_list_u64 v_")
                 else:
-                    sb.str("uint64_t v_")
+                    if is_slice_p == 1:
+                        sb.str("uint8_t* v_")
+                    else:
+                        sb.str("uint64_t v_")
             _pz := emit_slice(src, p_st, p_ln)
             if kinds.get(pos).or(99) == 25:
                 pos = pos + 2
@@ -1480,6 +1523,21 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         is_def = 1
                                 di = di + 1
                             if is_def == 0:
+                                mut gi := 0
+                                while gi < gconst_sts.len():
+                                    gst := gconst_sts.get(gi).or(0)
+                                    gln := gconst_lns.get(gi).or(0)
+                                    if gln == uid_ln:
+                                        mut geq := 1
+                                        mut gci := 0
+                                        while gci < gln:
+                                            if str.at(src, gst + gci) != str.at(src, uid_st + gci):
+                                                geq = 0
+                                            gci = gci + 1
+                                        if geq == 1:
+                                            is_def = 1
+                                    gi = gi + 1
+                            if is_def == 0:
                                 println("E2_SELF_ERR: undefined identifier")
                                 return 8
                             sb.str("v_")
@@ -1515,6 +1573,19 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     sb.str("/")
                 if et == 34:
                     sb.str("%")
+                if et == 35:
+                    sb.str("<<")
+                if et == 36:
+                    sb.str(">>")
+                if et == 37:
+                    sb.str("&")
+                if et == 38:
+                    sb.str("|")
+                if et == 39:
+                    sb.str("^")
+                if et == 65:
+                    # Skip `as u8` / `as u64` cast suffix cleanly
+                    pos = pos + 1
                 if et == 40:
                     sb.str("==")
                 if et == 41:
