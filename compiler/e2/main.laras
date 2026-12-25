@@ -58,6 +58,9 @@ const S_LAST_CONST: u64 = 13
 const S_IND_DEPTH: u64 = 14
 const S_HAS_MAIN: u64 = 15
 const S_NSTDEF: u64 = 16
+const S_CUR_FN: u64 = 17
+const S_ENS_HAS: u64 = 18
+const S_ENS_ADD: u64 = 19
 const STDEF_OFF: u64 = 200000
 const STDEF_STRIDE: u64 = 16
 const STF_OFF: u64 = 200512
@@ -1026,6 +1029,9 @@ fn parse_primary(m: slice<mut u8>) -> u64:
                 a_start := g(m, S_OUT_LEN)
                 if parse_or(m) != 0:
                     return 1
+                if target_idx == 0 and rd32(m, FN_OFF + fi * FN_STRIDE + 16) == 1 and g(m, S_LAST_CONST) == 1:
+                    if g(m, S_LAST_VAL) >= rd32(m, FN_OFF + fi * FN_STRIDE + 20):
+                        return fail_at(m, 63, line, col)
                 a_len := g(m, S_OUT_LEN) - a_start
                 s(m, S_OUT_LEN, a_start)
                 mut ci: u64 := 0
@@ -1303,6 +1309,45 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
     k := tok_kind(m, p)
     line := tok_line(m, p)
     col := tok_col(m, p)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 8315178084276987250) == 1:
+        # requires <param> < <const>
+        adv(m)
+        if peek(m) == TK_ID and tok_kind(m, g(m, S_POS) + 1) == TK_LT and tok_kind(m, g(m, S_POS) + 2) == TK_INT:
+            adv(m)
+            adv(m)
+            ip := adv(m)
+            bv := parse_int_val(m, tok_st(m, ip), tok_ln(m, ip), tok_line(m, ip), tok_col(m, ip))
+            cfi := g(m, S_CUR_FN)
+            if cfi != 9999:
+                fo := FN_OFF + cfi * FN_STRIDE
+                wr32(m, fo + 16, 1)
+                wr32(m, fo + 20, bv)
+            return expect_eol(m)
+        return fail_at(m, 64, line, col)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 32481164592901733) == 1:
+        # ensures <c1> == <c2>  OR  ensures result == <param> + <k>
+        adv(m)
+        ep1 := g(m, S_POS)
+        if tok_kind(m, ep1) == TK_INT and tok_kind(m, ep1 + 1) == TK_EQEQ and tok_kind(m, ep1 + 2) == TK_INT:
+            v1 := parse_int_val(m, tok_st(m, ep1), tok_ln(m, ep1), tok_line(m, ep1), tok_col(m, ep1))
+            v2 := parse_int_val(m, tok_st(m, ep1 + 2), tok_ln(m, ep1 + 2), tok_line(m, ep1 + 2), tok_col(m, ep1 + 2))
+            adv(m)
+            adv(m)
+            adv(m)
+            if v1 != v2:
+                return fail_at(m, 61, line, col)
+            return expect_eol(m)
+        if tok_kind(m, ep1) == TK_ID and span_eq_w(m, tok_st(m, ep1), tok_ln(m, ep1), 128009175786866) == 1 and tok_kind(m, ep1 + 1) == TK_EQEQ and tok_kind(m, ep1 + 2) == TK_ID and tok_kind(m, ep1 + 3) == TK_PLUS and tok_kind(m, ep1 + 4) == TK_INT:
+            adv(m)
+            adv(m)
+            adv(m)
+            adv(m)
+            kp := adv(m)
+            kv := parse_int_val(m, tok_st(m, kp), tok_ln(m, kp), tok_line(m, kp), tok_col(m, kp))
+            s(m, S_ENS_HAS, 1)
+            s(m, S_ENS_ADD, kv)
+            return expect_eol(m)
+        return fail_at(m, 64, line, col)
     if k == TK_RET:
         adv(m)
         rp := g(m, S_POS)
@@ -1311,6 +1356,10 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
                 si := sym_find(m, tok_st(m, rp + 2), tok_ln(m, rp + 2))
                 if si != 9999 and rd32(m, SYM_OFF + si * SYM_STRIDE + 8) == 7:
                     return fail_at(m, 45, tok_line(m, rp), tok_col(m, rp))
+        if g(m, S_ENS_HAS) == 1 and tok_kind(m, rp) == TK_ID and tok_kind(m, rp + 1) == TK_PLUS and tok_kind(m, rp + 2) == TK_INT:
+            rv := parse_int_val(m, tok_st(m, rp + 2), tok_ln(m, rp + 2), tok_line(m, rp + 2), tok_col(m, rp + 2))
+            if rv != g(m, S_ENS_ADD):
+                return fail_at(m, 62, line, col)
         oe_indent(m)
         oe_w(m, 9128637130630514, 7)
         if parse_or(m) != 0:
@@ -1733,6 +1782,9 @@ fn parse_fn(m: slice<mut u8>) -> u64:
         return fail_at(m, 52, tok_line(m, p), tok_col(m, p))
     adv(m)
     s(m, S_NSYM, 0)
+    s(m, S_CUR_FN, fn_find(m, nst, nln))
+    s(m, S_ENS_HAS, 0)
+    s(m, S_ENS_ADD, 0)
     # static uint64_t fn_<name>(
     oe_w(m, 8439855006267569267, 8)
     oe_w(m, 2338598784368668265, 8)
