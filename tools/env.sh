@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Portable environment helper for LARAS verification scripts.
-# Removes hardcoded developer paths while respecting explicit ELAN_HOME /
-# LARAS_ELAN_HOME / PATH settings and failing with a precise prerequisite error.
+# Product path uses the Laras compiler (bootstrap/C + bootstrap/E1).
+# Legacy Rust/Lean replay requirements are not active product dependencies.
 
 laras_require_cmd() {
   local cmd="$1"
@@ -30,13 +30,5 @@ laras_resolve_env() {
     export PATH="$ELAN_HOME/bin:$PATH"
   fi
 
-  laras_require_cmd cargo "install Rust toolchain or add cargo to PATH" || return $?
-  laras_require_cmd rustc "install Rust toolchain or add rustc to PATH" || return $?
-  laras_require_cmd lean "set ELAN_HOME or LARAS_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
-  laras_require_cmd lake "set ELAN_HOME or LARAS_ELAN_HOME to a Lean 4.37.1 elan home" || return $?
-  laras_require_cmd ld "install GNU binutils" || return $?
-  laras_require_cmd objdump "install GNU binutils" || return $?
   laras_require_cmd python3 "install Python 3" || return $?
 }
-
-laras_resolve_env || exit $?
