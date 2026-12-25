@@ -1,0 +1,100 @@
+# Laras E2 Front-End & AST Skeleton (Stage 04 Foundation)
+# Pure Laras compiled by E1 using typed [u64; N] and slice<mut u64>.
+# Unlike E1's streaming single-pass backend (MAXLBL=3072, 3-bit type tags),
+# E2 stores an explicit AST node arena so future passes can perform:
+#   - full monomorphization (NK_TYPE_PARAM / NK_GENERIC_CALL)
+#   - closure lowering with explicit environment slots (NK_CLOSURE)
+#   - multi-word struct/enum types and exhaustive match checking
+#
+# Node layout (4 x u64 words per node):
+#   base + 0: kind (NK_*)
+#   base + 1: lhs / value / fn_id
+#   base + 2: rhs / env_slot
+#   base + 3: type_tag (TY_*)
+
+const NK_INT: u64 = 1
+const NK_ADD: u64 = 2
+const NK_SUB: u64 = 3
+const NK_MUL: u64 = 4
+const NK_TYPE_PARAM: u64 = 5
+const NK_GENERIC_CALL: u64 = 6
+const NK_CLOSURE: u64 = 7
+
+const TY_UNKNOWN: u64 = 0
+const TY_U64: u64 = 1
+const TY_BOOL: u64 = 2
+const TY_GENERIC_T: u64 = 100
+
+fn ast_add(arena: slice<mut u64>, count: u64, kind: u64, a: u64, b: u64) -> u64:
+    off := count * 4
+    arena[off] = kind
+    arena[off + 1] = a
+    arena[off + 2] = b
+    arena[off + 3] = TY_UNKNOWN
+    return count
+
+fn ast_set_ty(arena: slice<mut u64>, idx: u64, ty: u64) -> u64:
+    arena[idx * 4 + 3] = ty
+    return idx
+
+# Monomorphization primitive: specialize a generic node's type tag from T -> concrete_ty.
+fn ast_specialize(arena: slice<mut u64>, idx: u64, concrete_ty: u64) -> u64:
+    if arena[idx * 4 + 3] == TY_GENERIC_T:
+        arena[idx * 4 + 3] = concrete_ty
+        return 1
+    return 0
+
+# Deterministic bottom-up evaluator over the AST arena (max depth bounded by node count).
+fn ast_eval_binop(kind: u64, lv: u64, rv: u64) -> u64:
+    if kind == NK_ADD:
+        return lv + rv
+    if kind == NK_SUB:
+        return lv - rv
+    if kind == NK_MUL:
+        return lv * rv
+    return 0
+
+pub fn main() -> u64:
+    # 16 AST nodes x 4 u64 words = 64 words
+    mut arena: [u64; 64] := [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0]
+    mut n: u64 := 0
+
+    # n0 = 3, n1 = 15000, n2 = n0 * n1 (45000)
+    n0 := ast_add(slice(arena, 0, 64), n, NK_INT, 3, 0)
+    ast_set_ty(slice(arena, 0, 64), n0, TY_U64)
+    n = n + 1
+
+    n1 := ast_add(slice(arena, 0, 64), n, NK_INT, 15000, 0)
+    ast_set_ty(slice(arena, 0, 64), n1, TY_U64)
+    n = n + 1
+
+    n2 := ast_add(slice(arena, 0, 64), n, NK_MUL, n0, n1)
+    ast_set_ty(slice(arena, 0, 64), n2, TY_U64)
+    n = n + 1
+
+    # Generic node: specialize TY_GENERIC_T -> TY_U64
+    ng := ast_add(slice(arena, 0, 64), n, NK_GENERIC_CALL, 1, n2)
+    ast_set_ty(slice(arena, 0, 64), ng, TY_GENERIC_T)
+    n = n + 1
+
+    if ast_specialize(slice(arena, 0, 64), ng, TY_U64) != 1:
+        return 1
+    if arena[ng * 4 + 3] != TY_U64:
+        return 2
+    # Already specialized -> returns 0
+    if ast_specialize(slice(arena, 0, 64), ng, TY_BOOL) != 0:
+        return 3
+
+    # Evaluate n2 = 3 * 15000 = 45000
+    lv := arena[arena[n2 * 4 + 1] * 4 + 1]
+    rv := arena[arena[n2 * 4 + 2] * 4 + 1]
+    total := ast_eval_binop(arena[n2 * 4], lv, rv)
+    if total != 45000:
+        return 4
+
+    # Closure representation check: NK_CLOSURE(fn_id=7, env_slot=42)
+    nc := ast_add(slice(arena, 0, 64), n, NK_CLOSURE, 7, 42)
+    if arena[nc * 4] != NK_CLOSURE or arena[nc * 4 + 1] != 7 or arena[nc * 4 + 2] != 42:
+        return 5
+
+    return 0
