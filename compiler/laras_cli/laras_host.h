@@ -257,6 +257,48 @@ static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         }
         return (uint64_t)ch;
     }
+    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, 0) -> exit_code */
+        WCHAR *wcmd = l_utf8_to_wide((const char *)(uintptr_t)a1);
+        WCHAR *wout = l_utf8_to_wide((const char *)(uintptr_t)a2);
+        if (!wcmd || !wout) {
+            if (wcmd) l_wfree(wcmd);
+            if (wout) l_wfree(wout);
+            return 127;
+        }
+        SECURITY_ATTRIBUTES sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE hf = CreateFileW(wout, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) {
+            l_wfree(wcmd); l_wfree(wout);
+            return 127;
+        }
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = hf;
+        si.hStdError = hf;
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(hf);
+            l_wfree(wcmd); l_wfree(wout);
+            return 127;
+        }
+        l_wfree(wcmd);
+        l_wfree(wout);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(hf);
+        return (uint64_t)code;
+    }
     return (uint64_t)0 - 38;
 }
 #else
@@ -267,6 +309,7 @@ static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 static void l_posix_sigint_handler(int sig) {
     (void)sig;
@@ -421,6 +464,28 @@ static uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (k == 0) return 256;
         if (errno == EINTR || l_sigint_seen) { l_sigint_seen = 0; return 257; }
         return 258;
+    }
+    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, 0) -> exit_code */
+        const char *cmd = (const char *)(uintptr_t)a1;
+        const char *outp = (const char *)(uintptr_t)a2;
+        if (!cmd || !outp) return 127;
+        pid_t pid = fork();
+        if (pid < 0) return 127;
+        if (pid == 0) {
+            int fd = open(outp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) {
+                dup2(fd, 1);
+                dup2(fd, 2);
+                if (fd > 2) close(fd);
+            }
+            execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) < 0) return 127;
+        if (WIFEXITED(st)) return (uint64_t)WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return (uint64_t)(128 + WTERMSIG(st));
+        return 127;
     }
     return (uint64_t)0 - 38;
 }
