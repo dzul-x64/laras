@@ -10,14 +10,11 @@ before any seed compilation; do not edit these by hand.
 
 ## Offline bootstrap
 
-> **Transition caveat (v0.14):** the shipped `snapshot.c` is still the
-> v0.13 Rust-generated pair whose seed has `SRC_CAP=131072` baked in,
-> and the current `main.laras` exceeds that. Until a Laras-generated
-> snapshot is published (Linux run, see Regeneration below), step 2
-> needs the bridge compiler first: build the bridge revision's
-> `main.laras` with the shipped seed, then use the bridge binary as
-> the builder. `bootstrap.sh` detects the oversize source and names
-> this instead of failing inside the seed.
+The shipped `snapshot.c`/`snapshot.c.meta.json` pair is the Laras-generated
+`laras-snapshot-meta/2` snapshot for the current source. `bootstrap.sh`
+(Linux/WSL) and `bootstrap.ps1` (Windows) validate the pinned pair before
+compiling the seed, then build the compiler from source and verify the
+native rebuild/hello flow.
 
 ```sh
 bootstrap/C/bootstrap.sh [workdir]

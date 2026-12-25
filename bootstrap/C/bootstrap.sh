@@ -48,17 +48,6 @@ test -f "$source_file" || { echo "missing $source_file" >&2; exit 1; }
 "$work/pair_verify" "$pin" "$snapshot" "$meta" \
     "$sysroot/linux.laras" "$source_file" || exit 1
 
-# The shipped v0.13 seed has SRC_CAP=131072 baked in. The current
-# source exceeds it, so the seed alone cannot build step 2; a bridge
-# compiler (SRC_CAP=262144) built from the bridge revision must build
-# native1 first (see "Regeneration" in bootstrap/C/README.md). Fail
-# loudly here instead of with the seed's opaque read-cap error.
-src_bytes="$(wc -c < "$source_file")"
-if [ "$src_bytes" -gt 131072 ]; then
-    echo "source is $src_bytes bytes, above the shipped seed SRC_CAP=131072" >&2
-    echo "build the bridge compiler first (see Regeneration in bootstrap/C/README.md)" >&2
-    exit 1
-fi
 
 echo "work=$work"
 echo "cc=$CC"
