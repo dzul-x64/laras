@@ -61,6 +61,13 @@ const S_NSTDEF: u64 = 16
 const S_CUR_FN: u64 = 17
 const S_ENS_HAS: u64 = 18
 const S_ENS_ADD: u64 = 19
+const S_MOD_DIR_LEN: u64 = 20
+const S_NMOD: u64 = 21
+const S_IS_PUB_MOD: u64 = 22
+const MOD_DIR_OFF: u64 = 210000
+const MOD_PATH_OFF: u64 = 211024
+const MOD_OFF: u64 = 212048
+const MOD_STRIDE: u64 = 16
 const STDEF_OFF: u64 = 200000
 const STDEF_STRIDE: u64 = 16
 const STF_OFF: u64 = 200512
@@ -1002,11 +1009,85 @@ fn parse_primary(m: slice<mut u8>) -> u64:
         adv(m)
         st := tok_st(m, p)
         ln := tok_ln(m, p)
+        if peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_ID and tok_kind(m, g(m, S_POS) + 2) == TK_LP:
+            # Module-qualified call: <mod>.<fn>(args...)
+            mut mod_ok: u64 := 0
+            mut mi: u64 := 0
+            while mi < g(m, S_NMOD):
+                mo := MOD_OFF + mi * MOD_STRIDE
+                if span_eq(m, st, ln, rd32(m, mo), rd32(m, mo + 4)) == 1:
+                    mod_ok = 1
+                mi = mi + 1
+            if mod_ok == 0:
+                return fail_at(m, 70, line, col)
+            adv(m)
+            fp := adv(m)
+            fst := tok_st(m, fp)
+            fln := tok_ln(m, fp)
+            fi := fn_find(m, fst, fln)
+            if fi == 9999:
+                return fail_at(m, 22, tok_line(m, fp), tok_col(m, fp))
+            if rd32(m, FN_OFF + fi * FN_STRIDE + 20) == 0:
+                return fail_at(m, 71, tok_line(m, fp), tok_col(m, fp))
+            adv(m)
+            oe_w(m, 6254182, 3)
+            oe_span(m, fst, fln)
+            oe_ch(m, 40)
+            mut ac: u64 := 0
+            while peek(m) != TK_RP and peek(m) != TK_EOF:
+                if ac > 0:
+                    oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                ac = ac + 1
+                if peek(m) == TK_COM:
+                    adv(m)
+                else:
+                    break
+            if peek(m) != TK_RP:
+                ep := g(m, S_POS)
+                return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            oe_ch(m, 41)
+            s(m, S_LAST_TY, TY_U64)
+            s(m, S_LAST_CONST, 0)
+            return 0
         if peek(m) == TK_LP:
             fi := fn_find(m, st, ln)
             if fi == 9999:
                 return fail_at(m, 22, line, col)
             adv(m)
+            if rd32(m, FN_OFF + fi * FN_STRIDE + 12) == 99:
+                # Generic 1-param call: monomorphize _str or _u64
+                a_start := g(m, S_OUT_LEN)
+                if parse_or(m) != 0:
+                    return 1
+                aty := g(m, S_LAST_TY)
+                a_len := g(m, S_OUT_LEN) - a_start
+                s(m, S_OUT_LEN, a_start)
+                mut ci: u64 := 0
+                while ci < a_len:
+                    m[CALL_OFF + ci] = m[OUT_OFF + a_start + ci]
+                    ci = ci + 1
+                if peek(m) != TK_RP:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_w(m, 6254182, 3)
+                oe_span(m, st, ln)
+                if aty == 6:
+                    oe_w(m, 1920234335, 4)
+                else:
+                    oe_w(m, 875984223, 4)
+                oe_ch(m, 40)
+                mut ci2: u64 := 0
+                while ci2 < a_len:
+                    oe_ch(m, m[CALL_OFF + ci2] as u64)
+                    ci2 = ci2 + 1
+                oe_ch(m, 41)
+                s(m, S_LAST_TY, aty)
+                s(m, S_LAST_CONST, 0)
+                return 0
             need := rd32(m, FN_OFF + fi * FN_STRIDE + 8)
             mut slot_used: u64 := 0
             mut ac: u64 := 0
@@ -1731,13 +1812,22 @@ fn prescan_fns(m: slice<mut u8>) -> u64:
     s(m, S_NFN, 0)
     mut i: u64 := 0
     while i < nt:
-        if tok_kind(m, i) == TK_FN and i + 2 < nt and tok_kind(m, i + 1) == TK_ID and tok_kind(m, i + 2) == TK_LP:
+        if tok_kind(m, i) == TK_FN and i + 2 < nt and tok_kind(m, i + 1) == TK_ID and (tok_kind(m, i + 2) == TK_LP or tok_kind(m, i + 2) == TK_LT):
             nst := tok_st(m, i + 1)
             nln := tok_ln(m, i + 1)
             nf := g(m, S_NFN)
             if nf >= FN_MAX:
                 return fail_at(m, 93, tok_line(m, i), tok_col(m, i))
+            mut is_gen: u64 := 0
             mut j: u64 := i + 3
+            if tok_kind(m, i + 2) == TK_LT:
+                is_gen = 1
+                while j < nt and tok_kind(m, j) != TK_LP:
+                    j = j + 1
+                j = j + 1
+            mut is_pub: u64 := 0
+            if i > 0 and tok_kind(m, i - 1) == TK_PUB:
+                is_pub = 1
             mut np: u64 := 0
             while j < nt and tok_kind(m, j) != TK_RP:
                 if tok_kind(m, j) == TK_ID and j + 1 < nt and tok_kind(m, j + 1) == TK_COL:
@@ -1757,7 +1847,12 @@ fn prescan_fns(m: slice<mut u8>) -> u64:
             wr32(m, o, nst)
             wr32(m, o + 4, nln)
             wr32(m, o + 8, np)
-            wr32(m, o + 12, TY_U64)
+            if is_gen == 1:
+                wr32(m, o + 12, 99)
+            else:
+                wr32(m, o + 12, TY_U64)
+            wr32(m, o + 16, 0)
+            wr32(m, o + 20, is_pub)
             s(m, S_NFN, nf + 1)
         i = i + 1
     return 0
@@ -1777,6 +1872,76 @@ fn parse_fn(m: slice<mut u8>) -> u64:
     nln := tok_ln(m, np)
     if nln == 4 and m[SRC_OFF + nst] == 109 and m[SRC_OFF + nst + 1] == 97 and m[SRC_OFF + nst + 2] == 105 and m[SRC_OFF + nst + 3] == 110:
         s(m, S_HAS_MAIN, 1)
+    if peek(m) == TK_LT:
+        # Generic fn<T>(param: T) -> T: emit _u64 and _str specializations
+        adv(m)
+        while peek(m) != TK_GT and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) != TK_GT:
+            gp := g(m, S_POS)
+            return fail_at(m, 21, tok_line(m, gp), tok_col(m, gp))
+        adv(m)
+        if peek(m) != TK_LP:
+            lp := g(m, S_POS)
+            return fail_at(m, 52, tok_line(m, lp), tok_col(m, lp))
+        adv(m)
+        gpp := adv(m)
+        while peek(m) != TK_RP and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) == TK_RP:
+            adv(m)
+        if peek(m) == TK_ARROW:
+            adv(m)
+            adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        skip_nls(m)
+        if peek(m) != TK_INDENT:
+            ip := g(m, S_POS)
+            return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+        adv(m)
+        while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) == TK_DEDENT:
+            adv(m)
+        # static uint64_t fn_<name>_u64(uint64_t v_<p>){return v_<p>;}\n
+        oe_w(m, 8439855006267569267, 8)
+        oe_w(m, 2338598784368668265, 8)
+        oe_w(m, 6254182, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 875984223, 4)
+        oe_ch(m, 40)
+        oe_w(m, 8385478439673424245, 8)
+        oe_ch(m, 32)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 686889, 3)
+        oe_w(m, 9128637130630514, 7)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 2619, 2)
+        oe_w(m, 2685, 2)
+        # static const char* fn_<name>_str(const char* v_<p>){return v_<p>;}\n
+        oe_w(m, 7142818313584866419, 8)
+        oe_w(m, 7018969010300743279, 8)
+        oe_w(m, 2108018, 3)
+        oe_w(m, 6254182, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 1920234335, 4)
+        oe_ch(m, 40)
+        oe_w(m, 7521891487163772771, 8)
+        oe_w(m, 539652705, 4)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 686889, 3)
+        oe_w(m, 9128637130630514, 7)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 2619, 2)
+        oe_w(m, 2685, 2)
+        return 0
     if peek(m) != TK_LP:
         p := g(m, S_POS)
         return fail_at(m, 52, tok_line(m, p), tok_col(m, p))
@@ -1844,31 +2009,129 @@ fn parse_fn(m: slice<mut u8>) -> u64:
     oe_w(m, 2685, 2)
     return 0
 
+fn read_mod_append(m: slice<mut u8>, m_st: u64, m_ln: u64) -> u64:
+    # Build "<mod_dir><mod>.laras\0" at MOD_PATH_OFF
+    dl := g(m, S_MOD_DIR_LEN)
+    mut pl: u64 := 0
+    while pl < dl:
+        m[MOD_PATH_OFF + pl] = m[MOD_DIR_OFF + pl]
+        pl = pl + 1
+    mut mi: u64 := 0
+    while mi < m_ln:
+        m[MOD_PATH_OFF + pl] = m[SRC_OFF + m_st + mi]
+        pl = pl + 1
+        mi = mi + 1
+    # ".laras"
+    m[MOD_PATH_OFF + pl] = 46
+    m[MOD_PATH_OFF + pl + 1] = 108
+    m[MOD_PATH_OFF + pl + 2] = 97
+    m[MOD_PATH_OFF + pl + 3] = 114
+    m[MOD_PATH_OFF + pl + 4] = 97
+    m[MOD_PATH_OFF + pl + 5] = 115
+    pl = pl + 6
+    m[MOD_PATH_OFF + pl] = 0
+    match linux.open_read(slice(m, MOD_PATH_OFF, pl)):
+        ok(f):
+            base := g(m, S_SRC_LEN)
+            if base + 1 >= SRC_CAP:
+                match linux.close(f):
+                    ok(z):
+                        return 1
+                    err(e):
+                        return 1
+            m[SRC_OFF + base] = 10
+            mut total := base + 1
+            mut rc: u64 := 0
+            while total < SRC_CAP - 1:
+                match linux.read(f, slice(m, SRC_OFF + total, SRC_CAP - 1 - total)):
+                    ok(k):
+                        if k == 0:
+                            break
+                        total = total + k
+                    err(e):
+                        rc = 1
+                        break
+            match linux.close(f):
+                ok(z):
+                    s(m, S_SRC_LEN, total)
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
 fn compile(m: slice<mut u8>) -> u64:
     s(m, S_ERR, 0)
     s(m, S_OUT_LEN, 0)
     s(m, S_HAS_MAIN, 0)
+    s(m, S_NMOD, 0)
     if lex(m) != 0:
         return 1
+    # Resolve top-level `import <mod>` by loading <dir>/<mod>.laras and re-lexing
+    mut loaded_any: u64 := 0
+    mut ti: u64 := 0
+    nt0 := g(m, S_NTOK)
+    while ti + 1 < nt0:
+        if tok_kind(m, ti) == TK_ID and span_eq_w(m, tok_st(m, ti), tok_ln(m, ti), 128034844732777) == 1 and tok_kind(m, ti + 1) == TK_ID:
+            mst := tok_st(m, ti + 1)
+            mln := tok_ln(m, ti + 1)
+            if read_mod_append(m, mst, mln) != 0:
+                return fail_at(m, 70, tok_line(m, ti), tok_col(m, ti))
+            nm := g(m, S_NMOD)
+            mo := MOD_OFF + nm * MOD_STRIDE
+            wr32(m, mo, mst)
+            wr32(m, mo + 4, mln)
+            s(m, S_NMOD, nm + 1)
+            loaded_any = 1
+        ti = ti + 1
+    if loaded_any == 1:
+        if lex(m) != 0:
+            return 1
     if prescan_fns(m) != 0:
         return 1
     oe_preamble(m)
+    # Forward declarations so imported/mutually-recursive functions resolve in any order
+    mut pfi: u64 := 0
+    while pfi < g(m, S_NFN):
+        pfo := FN_OFF + pfi * FN_STRIDE
+        if rd32(m, pfo + 12) != 99:
+            oe_w(m, 8439855006267569267, 8)
+            oe_w(m, 2338598784368668265, 8)
+            oe_w(m, 6254182, 3)
+            oe_span(m, rd32(m, pfo), rd32(m, pfo + 4))
+            oe_ch(m, 40)
+            pnp := rd32(m, pfo + 8)
+            mut ppi: u64 := 0
+            while ppi < pnp and ppi < 4:
+                if ppi > 0:
+                    oe_ch(m, 44)
+                oe_w(m, 8385478439673424245, 8)
+                ppi = ppi + 1
+            oe_ch(m, 41)
+            oe_w(m, 2619, 2)
+        pfi = pfi + 1
     s(m, S_POS, 0)
     s(m, S_NSTDEF, 0)
     skip_nls(m)
     while peek(m) != TK_EOF:
         tk := peek(m)
         tp := g(m, S_POS)
-        if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 127970521019507) == 1:
-            if parse_struct_or_enum(m, 0) != 0:
-                return 1
+        if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 128034844732777) == 1:
+            adv(m)
+            adv(m)
+            expect_eol(m)
         else:
-            if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 1836412517) == 1:
-                if parse_struct_or_enum(m, 1) != 0:
+            if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 127970521019507) == 1:
+                if parse_struct_or_enum(m, 0) != 0:
                     return 1
             else:
-                if parse_fn(m) != 0:
-                    return 1
+                if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 1836412517) == 1:
+                    if parse_struct_or_enum(m, 1) != 0:
+                        return 1
+                else:
+                    if parse_fn(m) != 0:
+                        return 1
         skip_nls(m)
     if g(m, S_HAS_MAIN) == 0:
         return fail_at(m, 60, 1, 1)
@@ -1956,6 +2219,24 @@ pub fn main() -> u64:
             mut rrc: u64 := 1
             match linux.arg(2):
                 ok(inp):
+                    il := linux.len(inp)
+                    mut last_sep: u64 := 0
+                    mut has_sep: u64 := 0
+                    mut si: u64 := 0
+                    while si < il:
+                        ch := inp[si] as u64
+                        if ch == 47 or ch == 92:
+                            last_sep = si
+                            has_sep = 1
+                        si = si + 1
+                    if has_sep == 1:
+                        mut di: u64 := 0
+                        while di <= last_sep and di < 500:
+                            m[MOD_DIR_OFF + di] = inp[di]
+                            di = di + 1
+                        s(m, S_MOD_DIR_LEN, di)
+                    else:
+                        s(m, S_MOD_DIR_LEN, 0)
                     rrc = read_src(m, inp)
                 err(e):
                     rrc = 1
