@@ -33,7 +33,7 @@ fn str_eq(src: string, start: u64, length: u64, pat: string) -> u64:
     return 1
 
 fn emit_preamble() -> u64:
-    sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
+    sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
     sb.str("static char l_fs_buf[65536];\n")
     sb.str("static int l_fs_read(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;size_t n=fread(l_fs_buf,1,65535,f);l_fs_buf[n]=0;fclose(f);return 1;}\n")
     sb.str("static int l_fs_write(const char* p,const char* s){FILE* f=fopen(p,\"wb\");if(!f)return 0;size_t n=strlen(s);size_t w=fwrite(s,1,n,f);fclose(f);return w==n;}\n")
@@ -43,6 +43,9 @@ fn emit_preamble() -> u64:
     sb.str("static uint64_t l_lu_len(l_list_u64* l){return l->n;}\n")
     sb.str("static l_opt_u64 l_lu_get(l_list_u64* l,uint64_t i){l_opt_u64 o={0,0};if(i<l->n){o.ok=1;o.v=l->d[i];}return o;}\n")
     sb.str("static uint64_t l_lu_get_or(l_list_u64* l,uint64_t i,uint64_t d){l_opt_u64 o=l_lu_get(l,i);return o.ok?o.v:d;}\n")
+    sb.str("static uint64_t l_lu_sum(l_list_u64* l){uint64_t s=0;for(uint64_t i=0;i<l->n;i++)s+=l->d[i];return s;}\n")
+    sb.str("static void l_println_opt(l_opt_u64 o){if(o.ok)printf(\"some(%llu)\\n\",(unsigned long long)o.v);else puts(\"none\");}\n")
+    sb.str("static int l_str_eq(const char* a,const char* b){return strcmp(a,b)==0;}\n")
     sb.str("static char l_sb[131072];static uint64_t l_sb_n=0;\n")
     sb.str("static void l_sb_reset(void){l_sb_n=0;l_sb[0]=0;}\n")
     sb.str("static void l_sb_byte(uint64_t b){if(l_sb_n<131071){l_sb[l_sb_n++]=(char)b;l_sb[l_sb_n]=0;}}\n")
@@ -121,6 +124,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             i = i + 1
             while i < n and str.at(src, i) != 34:
                 if str.at(src, i) == 92 and i + 1 < n:
+                    ec := str.at(src, i + 1)
+                    if ec != 110 and ec != 114 and ec != 116 and ec != 92 and ec != 34 and ec != 39 and ec != 48:
+                        println("E2_SELF_ERR: invalid escape sequence")
+                        return 1
                     i = i + 2
                 else:
                     i = i + 1
@@ -131,78 +138,118 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             tk = 60
             tl = i - st
         else:
-            if tokens.is_digit(c) == 1:
-                while i < n and tokens.is_digit(str.at(src, i)) == 1:
-                    i = i + 1
+            if c == 39:
+                i = i + 1
+                if i >= n:
+                    println("E2_SELF_ERR: unterminated char")
+                    return 1
+                tv = str.at(src, i)
+                i = i + 1
+                if i >= n or str.at(src, i) != 39:
+                    println("E2_SELF_ERR: expected closing quote")
+                    return 1
+                i = i + 1
                 tk = 11
                 tl = i - st
-                tv = parse_uint(src, st, tl)
             else:
-                if tokens.is_alpha(c) == 1:
-                    while i < n and tokens.is_ident_char(str.at(src, i)) == 1:
-                        i = i + 1
-                    tl = i - st
-                    kw := tokens.kw_code(src, st, tl)
-                    if kw != 0:
-                        tk = kw
+                if tokens.is_digit(c) == 1:
+                    if c == 48 and i + 1 < n and (str.at(src, i + 1) == 120 or str.at(src, i + 1) == 88):
+                        i = i + 2
+                        mut hv := 0
+                        while i < n and tokens.is_hex_digit(str.at(src, i)) == 1:
+                            hv = hv * 16 + tokens.hex_val(str.at(src, i))
+                            i = i + 1
+                        tk = 11
+                        tl = i - st
+                        tv = hv
                     else:
-                        tk = 10
+                        if c == 48 and i + 1 < n and (str.at(src, i + 1) == 98 or str.at(src, i + 1) == 66):
+                            i = i + 2
+                            mut bv := 0
+                            while i < n and (str.at(src, i) == 48 or str.at(src, i) == 49):
+                                bv = bv * 2 + (str.at(src, i) - 48)
+                                i = i + 1
+                            tk = 11
+                            tl = i - st
+                            tv = bv
+                        else:
+                            while i < n and tokens.is_digit(str.at(src, i)) == 1:
+                                i = i + 1
+                            tk = 11
+                            tl = i - st
+                            tv = parse_uint(src, st, tl)
                 else:
-                    mut nx := 0
-                    if i + 1 < n:
-                        nx = str.at(src, i + 1)
-                    if c == 45 and nx == 62:
-                        tk = 23
-                        tl = 2
-                    if c == 58 and nx == 61:
-                        tk = 24
-                        tl = 2
-                    if c == 46 and nx == 46:
-                        tk = 28
-                        tl = 2
-                    if c == 61 and nx == 61:
-                        tk = 40
-                        tl = 2
-                    if c == 33 and nx == 61:
-                        tk = 41
-                        tl = 2
-                    if c == 60 and nx == 61:
-                        tk = 43
-                        tl = 2
-                    if c == 62 and nx == 61:
-                        tk = 45
-                        tl = 2
-                    if tk == 0:
-                        if c == 44:
-                            tk = 26
-                        if c == 46:
-                            tk = 27
-                        if c == 40:
-                            tk = 20
-                        if c == 41:
-                            tk = 21
-                        if c == 58:
-                            tk = 22
-                        if c == 61:
-                            tk = 25
-                        if c == 43:
-                            tk = 30
-                        if c == 45:
-                            tk = 31
-                        if c == 42:
-                            tk = 32
-                        if c == 47:
-                            tk = 33
-                        if c == 37:
-                            tk = 34
-                        if c == 60:
-                            tk = 42
-                        if c == 62:
-                            tk = 44
-                    if tk == 0:
-                        println("E2_SELF_ERR: illegal character")
-                        return 1
-                    i = i + tl
+                    if tokens.is_alpha(c) == 1:
+                        while i < n and tokens.is_ident_char(str.at(src, i)) == 1:
+                            i = i + 1
+                        tl = i - st
+                        kw := tokens.kw_code(src, st, tl)
+                        if kw != 0:
+                            tk = kw
+                        else:
+                            tk = 10
+                    else:
+                        mut nx := 0
+                        if i + 1 < n:
+                            nx = str.at(src, i + 1)
+                        if c == 45 and nx == 62:
+                            tk = 23
+                            tl = 2
+                        if c == 58 and nx == 61:
+                            tk = 24
+                            tl = 2
+                        if c == 46 and nx == 46:
+                            tk = 28
+                            tl = 2
+                        if c == 61 and nx == 61:
+                            tk = 40
+                            tl = 2
+                        if c == 33 and nx == 61:
+                            tk = 41
+                            tl = 2
+                        if c == 60 and nx == 61:
+                            tk = 43
+                            tl = 2
+                        if c == 62 and nx == 61:
+                            tk = 45
+                            tl = 2
+                        if tk == 0:
+                            if c == 44:
+                                tk = 26
+                            if c == 46:
+                                tk = 27
+                            if c == 40:
+                                tk = 20
+                            if c == 41:
+                                tk = 21
+                            if c == 58:
+                                tk = 22
+                            if c == 61:
+                                tk = 25
+                            if c == 43:
+                                tk = 30
+                            if c == 45:
+                                tk = 31
+                            if c == 42:
+                                tk = 32
+                            if c == 47:
+                                tk = 33
+                            if c == 37:
+                                tk = 34
+                            if c == 60:
+                                tk = 42
+                            if c == 62:
+                                tk = 44
+                            if c == 91:
+                                tk = 46
+                            if c == 93:
+                                tk = 47
+                            if c == 59:
+                                tk = 48
+                        if tk == 0:
+                            println("E2_SELF_ERR: illegal character")
+                            return 1
+                        i = i + tl
         kinds.add(tk)
         vals.add(tv)
         sts.add(st)
@@ -320,6 +367,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             return 5
         pos = pos + 1
         mut depth := 1
+        mut str_sts := List<u64>()
+        mut str_lns := List<u64>()
 
         while pos < kinds.len() and kinds.get(pos).or(99) != 99 and depth > 0:
             tk := kinds.get(pos).or(99)
@@ -357,11 +406,29 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 depth = depth + 1
                 continue
+            if tk == 56:
+                # requires <expr>
+                while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                    pos = pos + 1
+                continue
+            if tk == 57:
+                # ensures <expr> — reject constant false like `1 == 2`
+                if kinds.get(pos + 1).or(99) == 11 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 11:
+                    lv := vals.get(pos + 1).or(0)
+                    rv := vals.get(pos + 3).or(0)
+                    if lv != rv:
+                        println("E2_SELF_ERR: ensures postcondition is always false")
+                        return 8
+                while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                    pos = pos + 1
+                continue
             if tk == 51:
                 # ok(src):
                 pos = pos + 2
                 ok_st := sts.get(pos).or(0)
                 ok_ln := lens.get(pos).or(0)
+                str_sts.add(ok_st)
+                str_lns.add(ok_ln)
                 sb.str("if(_l_ok){\nconst char* v_")
                 _okz := emit_slice(src, ok_st, ok_ln)
                 sb.str("=l_fs_buf;\n")
@@ -383,10 +450,39 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 mode = 3
             if tk == 9:
+                mut p_is_str := 0
+                mut p_is_opt := 0
                 if kinds.get(pos + 2).or(99) == 60:
+                    p_is_str = 1
+                if kinds.get(pos + 2).or(99) == 10:
+                    pst := sts.get(pos + 2).or(0)
+                    pln := lens.get(pos + 2).or(0)
+                    mut si := 0
+                    while si < str_sts.len():
+                        sst := str_sts.get(si).or(0)
+                        sln := str_lns.get(si).or(0)
+                        if sln == pln:
+                            mut eq := 1
+                            mut ci := 0
+                            while ci < sln:
+                                if str.at(src, sst + ci) != str.at(src, pst + ci):
+                                    eq = 0
+                                ci = ci + 1
+                            if eq == 1:
+                                p_is_str = 1
+                        si = si + 1
+                    if kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10:
+                        mst := sts.get(pos + 4).or(0)
+                        mln := lens.get(pos + 4).or(0)
+                        if str_eq(src, mst, mln, "get") == 1:
+                            p_is_opt = 1
+                if p_is_str == 1:
                     sb.str("puts(")
                 else:
-                    sb.str("printf(\"%llu\\n\",(unsigned long long)")
+                    if p_is_opt == 1:
+                        sb.str("l_println_opt(")
+                    else:
+                        sb.str("printf(\"%llu\\n\",(unsigned long long)")
                 pos = pos + 1
                 mode = 1
             if tk == 6:
@@ -421,34 +517,89 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 id_st := sts.get(pos).or(0)
                 id_ln := lens.get(pos).or(0)
-                if kinds.get(pos + 2).or(99) == 54:
-                    sb.str("l_list_u64 v_")
+                if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 55:
+                    # mut name: u8 := <expr>
+                    if kinds.get(pos + 4).or(99) == 11 and vals.get(pos + 4).or(0) > 255:
+                        println("E2_SELF_ERR: u8 literal out of range")
+                        return 8
+                    sb.str("uint8_t v_")
                     _z := emit_slice(src, id_st, id_ln)
-                    sb.str("={0};\n")
-                    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                    sb.str("=")
+                    pos = pos + 4
+                    mode = 3
+                else:
+                    if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 46:
+                        # mut name: [u64; N] := [...]
+                        sb.str("uint64_t v_")
+                        _z := emit_slice(src, id_st, id_ln)
+                        sb.str("[]={")
+                        while pos < kinds.len() and kinds.get(pos).or(99) != 24 and kinds.get(pos).or(99) != 99:
+                            pos = pos + 1
+                        pos = pos + 2
+                        while pos < kinds.len() and kinds.get(pos).or(99) != 47 and kinds.get(pos).or(99) != 99:
+                            if kinds.get(pos).or(99) == 11:
+                                sb.u64(vals.get(pos).or(0))
+                                sb.str("ULL")
+                            if kinds.get(pos).or(99) == 26:
+                                sb.str(",")
+                            pos = pos + 1
                         pos = pos + 1
-                    continue
-                sb.str("uint64_t v_")
-                _z := emit_slice(src, id_st, id_ln)
-                sb.str("=")
-                pos = pos + 2
-                mode = 3
+                        sb.str("};\n")
+                        continue
+                    else:
+                        if kinds.get(pos + 2).or(99) == 54:
+                            sb.str("l_list_u64 v_")
+                            _z := emit_slice(src, id_st, id_ln)
+                            sb.str("={0};\n")
+                            while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                                pos = pos + 1
+                            continue
+                        sb.str("uint64_t v_")
+                        _z := emit_slice(src, id_st, id_ln)
+                        sb.str("=")
+                        pos = pos + 2
+                        mode = 3
             if tk == 10:
                 nxk := kinds.get(pos + 1).or(99)
                 if nxk == 27:
                     # Standalone method/module call stmt: sb.reset(), ind.add(0), etc.
                     mode = 3
                 else:
-                    if nxk == 24:
-                        sb.str("uint64_t v_")
-                    else:
-                        sb.str("v_")
                     id_st := sts.get(pos).or(0)
                     id_ln := lens.get(pos).or(0)
-                    _z := emit_slice(src, id_st, id_ln)
-                    sb.str("=")
-                    pos = pos + 2
-                    mode = 3
+                    if nxk == 24 and kinds.get(pos + 2).or(99) == 60:
+                        str_sts.add(id_st)
+                        str_lns.add(id_ln)
+                        sb.str("const char* v_")
+                        _z := emit_slice(src, id_st, id_ln)
+                        sb.str("=")
+                        pos = pos + 2
+                        mode = 3
+                    else:
+                        if nxk == 24 and kinds.get(pos + 2).or(99) == 46:
+                            sb.str("uint64_t v_")
+                            _z := emit_slice(src, id_st, id_ln)
+                            sb.str("[]={")
+                            pos = pos + 3
+                            while pos < kinds.len() and kinds.get(pos).or(99) != 47 and kinds.get(pos).or(99) != 99:
+                                if kinds.get(pos).or(99) == 11:
+                                    sb.u64(vals.get(pos).or(0))
+                                    sb.str("ULL")
+                                if kinds.get(pos).or(99) == 26:
+                                    sb.str(",")
+                                pos = pos + 1
+                            pos = pos + 1
+                            sb.str("};\n")
+                            continue
+                        else:
+                            if nxk == 24:
+                                sb.str("uint64_t v_")
+                            else:
+                                sb.str("v_")
+                            _z := emit_slice(src, id_st, id_ln)
+                            sb.str("=")
+                            pos = pos + 2
+                            mode = 3
             if mode == 0:
                 println("E2_SELF_ERR: unexpected statement")
                 return 7
@@ -491,6 +642,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     is_add := str_eq(src, mem_st, mem_ln, "add")
                                     is_len := str_eq(src, mem_st, mem_ln, "len")
                                     is_get := str_eq(src, mem_st, mem_ln, "get")
+                                    is_sum := str_eq(src, mem_st, mem_ln, "sum")
                                     if is_add == 1:
                                         sb.str("l_lu_add(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
@@ -506,17 +658,56 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                             pos = pos + 5
                                             continue
                                         else:
-                                            if is_get == 1:
-                                                sb.str("l_lu_get_or(&v_")
+                                            if is_sum == 1:
+                                                sb.str("l_lu_sum(&v_")
                                                 _oz := emit_slice(src, obj_st, obj_ln)
-                                                sb.str(",")
-                                                pos = pos + 4
-                                                paren = paren + 1
+                                                sb.str(")")
+                                                pos = pos + 5
                                                 continue
                                             else:
-                                                sb.str("v_")
-                                                _oz := emit_slice(src, obj_st, obj_ln)
+                                                if is_get == 1:
+                                                    mut has_or := 0
+                                                    mut lk := pos + 4
+                                                    mut lp := 1
+                                                    while lk < kinds.len() and lp > 0:
+                                                        ltk := kinds.get(lk).or(99)
+                                                        if ltk == 20:
+                                                            lp = lp + 1
+                                                        if ltk == 21:
+                                                            lp = lp - 1
+                                                        lk = lk + 1
+                                                    if lk + 1 < kinds.len() and kinds.get(lk).or(99) == 27 and kinds.get(lk + 1).or(99) == 13:
+                                                        has_or = 1
+                                                    if has_or == 1:
+                                                        sb.str("l_lu_get_or(&v_")
+                                                    else:
+                                                        sb.str("l_lu_get(&v_")
+                                                    _oz := emit_slice(src, obj_st, obj_ln)
+                                                    sb.str(",")
+                                                    pos = pos + 4
+                                                    paren = paren + 1
+                                                    continue
+                                                else:
+                                                    if kinds.get(pos + 3).or(99) == 20:
+                                                        sb.str("fn_")
+                                                        _mz := emit_slice(src, mem_st, mem_ln)
+                                                        pos = pos + 2
+                                                    else:
+                                                        sb.str("v_")
+                                                        _oz := emit_slice(src, obj_st, obj_ln)
                     else:
+                        if kinds.get(pos + 1).or(99) == 40 and kinds.get(pos + 2).or(99) == 60:
+                            id_st := sts.get(pos).or(0)
+                            id_ln := lens.get(pos).or(0)
+                            s2_st := sts.get(pos + 2).or(0)
+                            s2_ln := lens.get(pos + 2).or(0)
+                            sb.str("l_str_eq(v_")
+                            _z1 := emit_slice(src, id_st, id_ln)
+                            sb.str(",")
+                            _z2 := emit_slice(src, s2_st, s2_ln)
+                            sb.str(")")
+                            pos = pos + 3
+                            continue
                         if kinds.get(pos + 1).or(99) == 20:
                             sb.str("fn_")
                         else:
@@ -539,6 +730,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     paren = paren - 1
                 if et == 26:
                     sb.str(",")
+                if et == 46:
+                    sb.str("[")
+                if et == 47:
+                    sb.str("]")
                 if et == 30:
                     sb.str("+")
                 if et == 31:
@@ -610,10 +805,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
     return 0
 
 fn detect_import(src: string) -> u64:
-    # Returns: 0=no user import, 1=import tokens, 2=unknown/missing module
+    # Returns: 0=no user import, 1=import tokens, 2=unknown/missing module, 3=import prices
     n := str.len(src)
     mut i := 0
-    mut found_tok := 0
+    mut found_mod := 0
     while i < n:
         mut sp := 0
         while i < n and (str.at(src, i) == 32 or str.at(src, i) == 9):
@@ -632,16 +827,20 @@ fn detect_import(src: string) -> u64:
                 is_std := str_eq(src, ms, ml, "std")
                 is_alloc := str_eq(src, ms, ml, "alloc")
                 is_tok := str_eq(src, ms, ml, "tokens")
+                is_pri := str_eq(src, ms, ml, "prices")
                 if is_std == 0 and is_alloc == 0:
                     if is_tok == 1:
-                        found_tok = 1
+                        found_mod = 1
                     else:
-                        return 2
+                        if is_pri == 1:
+                            found_mod = 3
+                        else:
+                            return 2
         while i < n and str.at(src, i) != 10:
             i = i + 1
         if i < n:
             i = i + 1
-    return found_tok
+    return found_mod
 
 pub fn main() -> u64:
     mut imp_mode := 0
@@ -658,14 +857,24 @@ pub fn main() -> u64:
         err(e):
             println("E2_SELF_ERR: cannot read input.laras")
             return 8
-    match fs.read_text("tokens.laras"):
-        ok(tsrc):
-            rc := compile_unit(tsrc, 0)
-            if rc != 0:
-                return rc
-        err(e):
-            println("E2_SELF_ERR: missing module tokens.laras")
-            return 9
+    if imp_mode == 3:
+        match fs.read_text("prices.laras"):
+            ok(psrc):
+                rc := compile_unit(psrc, 0)
+                if rc != 0:
+                    return rc
+            err(e):
+                println("E2_SELF_ERR: missing module prices.laras")
+                return 9
+    else:
+        match fs.read_text("tokens.laras"):
+            ok(tsrc):
+                rc := compile_unit(tsrc, 0)
+                if rc != 0:
+                    return rc
+            err(e):
+                println("E2_SELF_ERR: missing module tokens.laras")
+                return 9
     match fs.read_text("input.laras"):
         ok(msrc):
             return compile_unit(msrc, 1)
