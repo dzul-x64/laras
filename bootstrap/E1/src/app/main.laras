@@ -185,6 +185,61 @@ const MEMW: u64 = 1024
 # Character classes
 # ---------------------------------------------------------------------------
 
+fn c_seq_bound(out: slice<mut u8>, mem: slice<mut u8>, slot: u64) -> u64:
+    ty := mg(mem, A_TYPB + slot)
+    if is_arr_ty(ty) == 1:
+        return cnum(out, mem, mg(mem, A_SIZB + slot))
+    cputc(out, mem, 118)
+    cnum(out, mem, slot)
+    cputc(out, mem, 46)
+    return cputc(out, mem, 110)
+
+fn c_seq_elem_base(out: slice<mut u8>, mem: slice<mut u8>, slot: u64, with_cast: u64) -> u64:
+    ty := mg(mem, A_TYPB + slot)
+    if ty == 4:
+        cputc(out, mem, 118)
+        return cnum(out, mem, slot)
+    if ty == 7:
+        cputc(out, mem, 40)
+        cputc(out, mem, 40)
+        cp_packed(out, mem, 8385478439673424245, 8)
+        cputc(out, mem, 42)
+        cputc(out, mem, 41)
+        cputc(out, mem, 118)
+        cnum(out, mem, slot)
+        cputc(out, mem, 46)
+        cputc(out, mem, 112)
+        return cputc(out, mem, 41)
+    if with_cast == 1:
+        cuchar_cast(out, mem)
+    cputc(out, mem, 118)
+    cnum(out, mem, slot)
+    if ty == 2:
+        cputc(out, mem, 46)
+        return cputc(out, mem, 112)
+    return 0
+
+fn is_slice_ty(ty: u64) -> u64:
+    if ty == 2:
+        return 1
+    if ty == 7:
+        return 1
+    return 0
+
+fn is_arr_ty(ty: u64) -> u64:
+    if ty == 4:
+        return 1
+    if ty == 5:
+        return 1
+    return 0
+
+fn is_u64_seq(ty: u64) -> u64:
+    if ty == 4:
+        return 1
+    if ty == 7:
+        return 1
+    return 0
+
 fn is_alpha(c: u64) -> u64:
     if c >= 97:
         if c <= 122:
@@ -493,7 +548,7 @@ fn find_const(src: slice<u8>, mem: slice<mut u8>, key: u64) -> u64:
         i = i + 1
     return 255
 
-# type tags: 0 u64, 1 bool, 2 slice, 3 Result, 5 u8 array, 6 opaque handle
+# type tags: 0 u64, 1 bool, 2 slice<u8>, 3 Result, 4 u64 array, 5 u8 array, 6 opaque handle, 7 slice<u64>
 fn parse_type(src: slice<u8>, mem: slice<mut u8>) -> u64:
     ms(mem, M_DTY, 0)
     ms(mem, M_DSIZE, 8)
@@ -515,16 +570,21 @@ fn parse_type(src: slice<u8>, mem: slice<mut u8>) -> u64:
         adv(src, mem)
         if is_kw(src, mem, 7632237, 3) == 1:
             adv(src, mem)
-        # E1 supports byte slices only; reject non-u8 element types (prevents silent truncation).
-        if is_kw(src, mem, 14453, 2) == 0:
-            ms(mem, M_ERR, 25)
-            return 1
+        mut sty: u64 := 2
+        if is_kw(src, mem, 14453, 2) == 1:
+            sty = 2
+        else:
+            if is_kw(src, mem, 3421813, 3) == 1:
+                sty = 7
+            else:
+                ms(mem, M_ERR, 25)
+                return 1
         adv(src, mem)
         if mg(mem, M_TOK) != T_GT:
             ms(mem, M_ERR, 25)
             return 1
         adv(src, mem)
-        ms(mem, M_DTY, 2)
+        ms(mem, M_DTY, sty)
         ms(mem, M_DSIZE, 16)
         return 0
     if is_kw(src, mem, 128009175786834, 6) == 1:
@@ -538,7 +598,7 @@ fn parse_type(src: slice<u8>, mem: slice<mut u8>) -> u64:
         if parse_type(src, mem) != 0:
             return 1
         mut pw := 1
-        if mg(mem, M_DTY) == 2:
+        if is_slice_ty(mg(mem, M_DTY)) == 1:
             pw = 2
         if mg(mem, M_TOK) != T_COMMA:
             ms(mem, M_ERR, 25)
@@ -555,12 +615,17 @@ fn parse_type(src: slice<u8>, mem: slice<mut u8>) -> u64:
         ms(mem, M_DPAY, pw)
         return 0
     if mg(mem, M_TOK) == T_LB:
-        ms(mem, M_DTY, 5)
         adv(src, mem)
-        # E1 supports byte arrays only; reject non-u8 element types (prevents silent truncation).
-        if is_kw(src, mem, 14453, 2) == 0:
-            ms(mem, M_ERR, 24)
-            return 1
+        mut aty: u64 := 5
+        if is_kw(src, mem, 14453, 2) == 1:
+            aty = 5
+        else:
+            if is_kw(src, mem, 3421813, 3) == 1:
+                aty = 4
+            else:
+                ms(mem, M_ERR, 24)
+                return 1
+        ms(mem, M_DTY, aty)
         adv(src, mem)
         if expect(src, mem, T_SEMI) != 0:
             return 1
@@ -591,7 +656,10 @@ fn add_local(mem: slice<mut u8>, key: u64, is_mut: u64, ty: u64, size: u64) -> u
     if i >= MAXLOC:
         ms(mem, M_ERR, 4)
         return 0
-    off := mg(mem, M_FRAMEOFF) + size
+    mut bytes := size
+    if ty == 4:
+        bytes = size * 8
+    off := mg(mem, M_FRAMEOFF) + bytes
     if off > 262144:
         ms(mem, M_ERR, 4)
         return 0
@@ -1146,6 +1214,12 @@ fn e_load_byte_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
 fn e_store_byte_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     return ep(out, mem, 0x0288, 2)
 
+fn e_load_qword_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0x028B48, 3)
+
+fn e_store_qword_rdx(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
+    return ep(out, mem, 0x028948, 3)
+
 fn e_lea_rax_off(out: slice<mut u8>, mem: slice<mut u8>, off: u64) -> u64:
     mut p := ep(out, mem, 0x8D48, 2)
     p = ep(out, mem, 0x85, 1)
@@ -1174,15 +1248,22 @@ fn e_store_byte_arr(out: slice<mut u8>, mem: slice<mut u8>, off: u64, i: u64) ->
     p = ep(out, mem, 0x8588, 2)
     return ep(out, mem, 4294967296 - (off - i), 4)
 
+fn e_store_qword_arr(out: slice<mut u8>, mem: slice<mut u8>, off: u64, i: u64) -> u64:
+    mut p := ep(out, mem, 0x858948, 3)
+    return ep(out, mem, 4294967296 - (off - i * 8), 4)
+
 # Turns RAX (index) into RDX (checked element address) for a local array/slice.
 fn e_index_addr(out: slice<mut u8>, mem: slice<mut u8>, slot: u64) -> u64:
     off := mg(mem, A_OFFB + slot)
-    if mg(mem, A_TYPB + slot) == 5:
+    ty := mg(mem, A_TYPB + slot)
+    if is_arr_ty(ty) == 1:
         mut p := ep(out, mem, 0x3D48, 2)
         p = ep(out, mem, mg(mem, A_SIZB + slot), 4)
         p = ep(out, mem, 0x72, 1)
         p = ep(out, mem, 2, 1)
         p = ep(out, mem, 0x0B0F, 2)
+        if ty == 4:
+            p = ep(out, mem, 0x03E0C148, 4)
         p = ep(out, mem, 0x8D48, 2)
         p = ep(out, mem, 0x95, 1)
         p = ep(out, mem, 4294967296 - off, 4)
@@ -1193,6 +1274,8 @@ fn e_index_addr(out: slice<mut u8>, mem: slice<mut u8>, slot: u64) -> u64:
     p = ep(out, mem, 0x72, 1)
     p = ep(out, mem, 2, 1)
     p = ep(out, mem, 0x0B0F, 2)
+    if ty == 7:
+        p = ep(out, mem, 0x03E0C148, 4)
     p = ep(out, mem, 0x8B48, 2)
     p = ep(out, mem, 0x95, 1)
     p = ep(out, mem, 4294967296 - off, 4)
@@ -1356,7 +1439,7 @@ fn cnum(out: slice<mut u8>, mem: slice<mut u8>, v: u64) -> u64:
     return 0
 
 fn ctempname(out: slice<mut u8>, mem: slice<mut u8>, kind: u64, id: u64) -> u64:
-    if kind == 2:
+    if is_slice_ty(kind) == 1:
         cputc(out, mem, 115)
     else:
         if kind == 3:
@@ -1366,7 +1449,7 @@ fn ctempname(out: slice<mut u8>, mem: slice<mut u8>, kind: u64, id: u64) -> u64:
     return cnum(out, mem, id)
 
 fn ctype_text(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
-    if kind == 2:
+    if is_slice_ty(kind) == 1:
         return cp_packed(out, mem, 111477644882796, 6)
     if kind == 3:
         return cp_packed(out, mem, 1936028268, 4)
@@ -1376,7 +1459,7 @@ fn cnewtemp(out: slice<mut u8>, mem: slice<mut u8>, kind: u64) -> u64:
     id := mg(mem, M_CTMP)
     ms(mem, M_CTMP, id + 1)
     ms(mem, M_CVAL, id)
-    if kind == 2:
+    if is_slice_ty(kind) == 1:
         cp_packed(out, mem, 111477644882796, 6)
         cputc(out, mem, 32)
     else:
@@ -1556,7 +1639,7 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                     cputc(out, mem, 59)
                     cputc(out, mem, 10)
                     return 0
-                if mg(mem, A_TYPB + slot) == 5:
+                if is_arr_ty(mg(mem, A_TYPB + slot)) == 1:
                     ms(mem, M_ERR, 41)
                     return 1
                 cnewtemp(out, mem, mg(mem, A_TYPB + slot))
@@ -1565,7 +1648,7 @@ fn p_primary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 cputc(out, mem, 59)
                 cputc(out, mem, 10)
                 return 0
-            if mg(mem, A_TYPB + slot) == 2:
+            if is_slice_ty(mg(mem, A_TYPB + slot)) == 1:
                 e_load_local(out, mem, mg(mem, A_OFFB + slot) - 8)
                 ep(out, mem, 0xC28948, 3)
                 e_load_local(out, mem, mg(mem, A_OFFB + slot))
@@ -1618,7 +1701,7 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             e_push(out, mem)
             na = na + 1
             narg = narg + 1
-            if mg(mem, M_ETYPE) == 2:
+            if is_slice_ty(mg(mem, M_ETYPE)) == 1:
                 e_push_rdx(out, mem)
                 na = na + 1
             if mg(mem, M_TOK) == T_COMMA:
@@ -1641,7 +1724,7 @@ fn p_call(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         ms(mem, M_ERR, 9)
         return 1
     if mg(mem, M_EMITC) == 1:
-        if mg(mem, A_FNTB + fid) == 5:
+        if is_arr_ty(mg(mem, A_FNTB + fid)) == 1:
             ms(mem, M_ERR, 41)
             return 1
         mut j := narg
@@ -2195,9 +2278,11 @@ fn p_index(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if slot == 255:
         ms(mem, M_CODE, 1)
         return 1
-    if mg(mem, A_TYPB + slot) != 2 and mg(mem, A_TYPB + slot) != 5:
-        ms(mem, M_ERR, 27)
-        return 1
+    ty := mg(mem, A_TYPB + slot)
+    if is_arr_ty(ty) == 0:
+        if is_slice_ty(ty) == 0:
+            ms(mem, M_ERR, 27)
+            return 1
     adv(src, mem)
     if p_expr(src, out, mem) != 0:
         return 1
@@ -2214,28 +2299,14 @@ fn p_index(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         cputc(out, mem, 62)
         cputc(out, mem, 61)
         cputc(out, mem, 32)
-        if mg(mem, A_TYPB + slot) == 5:
-            cnum(out, mem, mg(mem, A_SIZB + slot))
-        else:
-            cputc(out, mem, 118)
-            cnum(out, mem, slot)
-            cputc(out, mem, 46)
-            cputc(out, mem, 110)
+        c_seq_bound(out, mem, slot)
         cputc(out, mem, 41)
         ctrap_stmt(out, mem)
         ctempname(out, mem, 0, mg(mem, M_CVAL))
         cputc(out, mem, 32)
         cputc(out, mem, 61)
         cputc(out, mem, 32)
-        cuchar_cast(out, mem)
-        if mg(mem, A_TYPB + slot) == 5:
-            cputc(out, mem, 118)
-            cnum(out, mem, slot)
-        else:
-            cputc(out, mem, 118)
-            cnum(out, mem, slot)
-            cputc(out, mem, 46)
-            cputc(out, mem, 112)
+        c_seq_elem_base(out, mem, slot, 1)
         cputc(out, mem, 91)
         ctempname(out, mem, 0, idx)
         cputc(out, mem, 93)
@@ -2244,7 +2315,10 @@ fn p_index(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         ms(mem, M_ETYPE, 0)
         return 0
     e_index_addr(out, mem, slot)
-    e_load_byte_rdx(out, mem)
+    if is_u64_seq(ty) == 1:
+        e_load_qword_rdx(out, mem)
+    else:
+        e_load_byte_rdx(out, mem)
     ms(mem, M_ETYPE, 0)
     return 0
 
@@ -2259,9 +2333,11 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     if bslot == 255:
         ms(mem, M_CODE, 1)
         return 1
-    if mg(mem, A_TYPB + bslot) != 2 and mg(mem, A_TYPB + bslot) != 5:
-        ms(mem, M_ERR, 28)
-        return 1
+    bty := mg(mem, A_TYPB + bslot)
+    if is_arr_ty(bty) == 0:
+        if is_slice_ty(bty) == 0:
+            ms(mem, M_ERR, 28)
+            return 1
     if expect(src, mem, T_COMMA) != 0:
         return 1
     if p_expr(src, out, mem) != 0:
@@ -2287,13 +2363,7 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         cputc(out, mem, 32)
         cputc(out, mem, 62)
         cputc(out, mem, 32)
-        if mg(mem, A_TYPB + bslot) == 5:
-            cnum(out, mem, mg(mem, A_SIZB + bslot))
-        else:
-            cputc(out, mem, 118)
-            cnum(out, mem, bslot)
-            cputc(out, mem, 46)
-            cputc(out, mem, 110)
+        c_seq_bound(out, mem, bslot)
         cputc(out, mem, 41)
         cputc(out, mem, 124)
         cputc(out, mem, 124)
@@ -2303,13 +2373,7 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         cputc(out, mem, 62)
         cputc(out, mem, 32)
         cputc(out, mem, 40)
-        if mg(mem, A_TYPB + bslot) == 5:
-            cnum(out, mem, mg(mem, A_SIZB + bslot))
-        else:
-            cputc(out, mem, 118)
-            cnum(out, mem, bslot)
-            cputc(out, mem, 46)
-            cputc(out, mem, 110)
+        c_seq_bound(out, mem, bslot)
         cputc(out, mem, 32)
         cputc(out, mem, 45)
         ctempname(out, mem, 0, startt)
@@ -2323,18 +2387,41 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         cputc(out, mem, 32)
         cputc(out, mem, 61)
         cputc(out, mem, 32)
-        if mg(mem, A_TYPB + bslot) == 5:
+        if is_u64_seq(bty) == 1:
+            cputc(out, mem, 40)
+            cp_packed(out, mem, 7234309766870429301, 8)
+            cputc(out, mem, 32)
+            cp_packed(out, mem, 1918986339, 4)
+            cputc(out, mem, 42)
+            cputc(out, mem, 41)
+            cputc(out, mem, 40)
+            cputc(out, mem, 40)
+            cp_packed(out, mem, 8385478439673424245, 8)
+            cputc(out, mem, 42)
+            cputc(out, mem, 41)
             cputc(out, mem, 118)
             cnum(out, mem, bslot)
+            if bty == 7:
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+            cputc(out, mem, 32)
+            cputc(out, mem, 43)
+            cputc(out, mem, 32)
+            ctempname(out, mem, 0, startt)
+            cputc(out, mem, 41)
         else:
-            cputc(out, mem, 118)
-            cnum(out, mem, bslot)
-            cputc(out, mem, 46)
-            cputc(out, mem, 112)
-        cputc(out, mem, 32)
-        cputc(out, mem, 43)
-        cputc(out, mem, 32)
-        ctempname(out, mem, 0, startt)
+            if bty == 5:
+                cputc(out, mem, 118)
+                cnum(out, mem, bslot)
+            else:
+                cputc(out, mem, 118)
+                cnum(out, mem, bslot)
+                cputc(out, mem, 46)
+                cputc(out, mem, 112)
+            cputc(out, mem, 32)
+            cputc(out, mem, 43)
+            cputc(out, mem, 32)
+            ctempname(out, mem, 0, startt)
         cputc(out, mem, 59)
         cputc(out, mem, 10)
         ctempname(out, mem, 2, sn)
@@ -2346,13 +2433,16 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
         ctempname(out, mem, 0, endt)
         cputc(out, mem, 59)
         cputc(out, mem, 10)
-        ms(mem, M_ETYPE, 2)
+        if is_u64_seq(bty) == 1:
+            ms(mem, M_ETYPE, 7)
+        else:
+            ms(mem, M_ETYPE, 2)
         return 0
     e_push(out, mem)
     e_pop_rcx(out, mem)
     e_pop_rdx(out, mem)
     boff := mg(mem, A_OFFB + bslot)
-    if mg(mem, A_TYPB + bslot) == 5:
+    if is_arr_ty(bty) == 1:
         e_lea_rax_off(out, mem, boff)
         e_mov_r8_imm(out, mem, mg(mem, A_SIZB + bslot))
     else:
@@ -2368,9 +2458,14 @@ fn p_slice(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     p = ep(out, mem, 0x76, 1)
     p = ep(out, mem, 2, 1)
     p = ep(out, mem, 0x0B0F, 2)
+    if is_u64_seq(bty) == 1:
+        p = ep(out, mem, 0x03E2C148, 4)
     p = ep(out, mem, 0xD00148, 3)
     p = ep(out, mem, 0xCA8948, 3)
-    ms(mem, M_ETYPE, 2)
+    if is_u64_seq(bty) == 1:
+        ms(mem, M_ETYPE, 7)
+    else:
+        ms(mem, M_ETYPE, 2)
     return 0
 
 fn p_unary(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
@@ -2814,13 +2909,18 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
     if slot == 255:
         ms(mem, M_ERR, 26)
         return 1
+    ty := mg(mem, A_TYPB + slot)
     off := mg(mem, A_OFFB + slot)
     cnt := mg(mem, A_SIZB + slot)
     if mg(mem, M_EMITC) == 1:
-        cp_packed(out, mem, 7234309766870429301, 8)
-        cputc(out, mem, 32)
-        cp_packed(out, mem, 1918986339, 4)
-        cputc(out, mem, 32)
+        if ty == 4:
+            cp_packed(out, mem, 8385478439673424245, 8)
+            cputc(out, mem, 32)
+        else:
+            cp_packed(out, mem, 7234309766870429301, 8)
+            cputc(out, mem, 32)
+            cp_packed(out, mem, 1918986339, 4)
+            cputc(out, mem, 32)
         cputc(out, mem, 118)
         cnum(out, mem, slot)
         cputc(out, mem, 91)
@@ -2840,16 +2940,17 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
             if p_expr(src, out, mem) != 0:
                 return 1
             if mg(mem, M_EMITC) == 1:
-                cputc(out, mem, 105)
-                cputc(out, mem, 102)
-                cputc(out, mem, 40)
-                ctempname(out, mem, 0, mg(mem, M_CVAL))
-                cputc(out, mem, 32)
-                cputc(out, mem, 62)
-                cputc(out, mem, 32)
-                cnum(out, mem, 255)
-                cputc(out, mem, 41)
-                ctrap_stmt(out, mem)
+                if ty != 4:
+                    cputc(out, mem, 105)
+                    cputc(out, mem, 102)
+                    cputc(out, mem, 40)
+                    ctempname(out, mem, 0, mg(mem, M_CVAL))
+                    cputc(out, mem, 32)
+                    cputc(out, mem, 62)
+                    cputc(out, mem, 32)
+                    cnum(out, mem, 255)
+                    cputc(out, mem, 41)
+                    ctrap_stmt(out, mem)
                 cputc(out, mem, 118)
                 cnum(out, mem, slot)
                 cputc(out, mem, 91)
@@ -2858,12 +2959,16 @@ fn parse_array_init(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u
                 cputc(out, mem, 32)
                 cputc(out, mem, 61)
                 cputc(out, mem, 32)
-                cuchar_cast(out, mem)
+                if ty != 4:
+                    cuchar_cast(out, mem)
                 ctempname(out, mem, 0, mg(mem, M_CVAL))
                 cputc(out, mem, 59)
                 cputc(out, mem, 10)
             else:
-                e_store_byte_arr(out, mem, off, i)
+                if ty == 4:
+                    e_store_qword_arr(out, mem, off, i)
+                else:
+                    e_store_byte_arr(out, mem, off, i)
             i = i + 1
             if mg(mem, M_TOK) == T_COMMA:
                 adv(src, mem)
@@ -2887,8 +2992,8 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
             return 1
     if expect(src, mem, T_WALRUS) != 0:
         return 1
-    if mg(mem, M_DTY) == 5:
-        slot := add_local(mem, key, mg(mem, M_DMUT), 5, mg(mem, M_DSIZE))
+    if is_arr_ty(mg(mem, M_DTY)) == 1:
+        slot := add_local(mem, key, mg(mem, M_DMUT), mg(mem, M_DTY), mg(mem, M_DSIZE))
         if mg(mem, M_ERR) != 0:
             return 1
         return parse_array_init(src, out, mem)
@@ -2896,8 +3001,8 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
         return 1
     mut ty := mg(mem, M_DTY)
     mut sz := mg(mem, M_DSIZE)
-    if mg(mem, M_ETYPE) == 2:
-        ty = 2
+    if is_slice_ty(mg(mem, M_ETYPE)) == 1:
+        ty = mg(mem, M_ETYPE)
         sz = 16
     if mg(mem, M_ETYPE) == 3:
         ty = 3
@@ -2923,9 +3028,13 @@ fn parse_decl_after_name(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>)
             ms(mem, A_RPB + slot, 1)
         return 0
     e_store_local(out, mem, off)
-    if ty == 2 or ty == 3:
+    if is_slice_ty(ty) == 1:
         ep(out, mem, 0xD08948, 3)
         e_store_local(out, mem, off - 8)
+    else:
+        if ty == 3:
+            ep(out, mem, 0xD08948, 3)
+            e_store_local(out, mem, off - 8)
     if ty == 3:
         if sz == 24:
             ep(out, mem, 0xC88948, 3)
@@ -3220,9 +3329,11 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if slot == 255:
                 ms(mem, M_CODE, 1)
                 return 1
-            if mg(mem, A_TYPB + slot) != 2 and mg(mem, A_TYPB + slot) != 5:
-                ms(mem, M_ERR, 27)
-                return 1
+            ty := mg(mem, A_TYPB + slot)
+            if is_arr_ty(ty) == 0:
+                if is_slice_ty(ty) == 0:
+                    ms(mem, M_ERR, 27)
+                    return 1
             adv(src, mem)
             if p_expr(src, out, mem) != 0:
                 return 1
@@ -3244,31 +3355,18 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 cputc(out, mem, 62)
                 cputc(out, mem, 61)
                 cputc(out, mem, 32)
-                if mg(mem, A_TYPB + slot) == 5:
-                    cnum(out, mem, mg(mem, A_SIZB + slot))
-                else:
-                    cputc(out, mem, 118)
-                    cnum(out, mem, slot)
-                    cputc(out, mem, 46)
-                    cputc(out, mem, 110)
+                c_seq_bound(out, mem, slot)
                 cputc(out, mem, 41)
                 ctrap_stmt(out, mem)
-                cputc(out, mem, 118)
-                cnum(out, mem, slot)
-                if mg(mem, A_TYPB + slot) == 5:
-                    cputc(out, mem, 91)
-                    ctempname(out, mem, 0, idx)
-                    cputc(out, mem, 93)
-                else:
-                    cputc(out, mem, 46)
-                    cputc(out, mem, 112)
-                    cputc(out, mem, 91)
-                    ctempname(out, mem, 0, idx)
-                    cputc(out, mem, 93)
+                c_seq_elem_base(out, mem, slot, 0)
+                cputc(out, mem, 91)
+                ctempname(out, mem, 0, idx)
+                cputc(out, mem, 93)
                 cputc(out, mem, 32)
                 cputc(out, mem, 61)
                 cputc(out, mem, 32)
-                cuchar_cast(out, mem)
+                if is_u64_seq(ty) == 0:
+                    cuchar_cast(out, mem)
                 ctempname(out, mem, 0, valign)
                 cputc(out, mem, 59)
                 cputc(out, mem, 10)
@@ -3280,7 +3378,10 @@ fn parse_stmt(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if p_expr(src, out, mem) != 0:
                 return 1
             e_pop_rdx(out, mem)
-            e_store_byte_rdx(out, mem)
+            if is_u64_seq(ty) == 1:
+                e_store_qword_rdx(out, mem)
+            else:
+                e_store_byte_rdx(out, mem)
             return 0
         if mg(mem, M_TOK) == T_LP:
             ms(mem, M_TMP, key)
@@ -3406,7 +3507,7 @@ fn cprotos(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     mut fid := 0
     while fid < mg(mem, M_FNN):
         if mg(mem, A_FKB + fid) == 1:
-            if mg(mem, A_FNTB + fid) == 5:
+            if is_arr_ty(mg(mem, A_FNTB + fid)) == 1:
                 ms(mem, M_ERR, 41)
                 return 1
             ctype_text(out, mem, mg(mem, A_FNTB + fid))
@@ -3421,7 +3522,7 @@ fn cprotos(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             mut first: u64 := 1
             while words > 0:
                 kind := (pk >> (3 * pi)) % 8
-                if kind == 5:
+                if is_arr_ty(kind) == 1:
                     ms(mem, M_ERR, 41)
                     return 1
                 if first == 0:
@@ -3432,7 +3533,7 @@ fn cprotos(out: slice<mut u8>, mem: slice<mut u8>) -> u64:
                 cputc(out, mem, 32)
                 cputc(out, mem, 118)
                 cnum(out, mem, pi)
-                if kind == 2:
+                if is_slice_ty(kind) == 1:
                     words = words - 2
                 else:
                     words = words - 1
@@ -3793,7 +3894,7 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if mg(mem, M_ERR) != 0:
                 return 1
             ms(mem, A_PWORDB + slot, np)
-            if mg(mem, M_DTY) == 2:
+            if is_slice_ty(mg(mem, M_DTY)) == 1:
                 np = np + 2
             else:
                 np = np + 1
@@ -3825,7 +3926,7 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
     ms(mem, A_FNTB + fid, mg(mem, M_RETTY))
     ms(mem, A_FRWB + fid, mg(mem, M_RETW))
     if mg(mem, M_EMITC) == 1:
-        if mg(mem, M_RETTY) == 5:
+        if is_arr_ty(mg(mem, M_RETTY)) == 1:
             ms(mem, M_ERR, 41)
             return 1
         ms(mem, M_CTMP, 0)
@@ -3841,7 +3942,7 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             if pi2 > 0:
                 cputc(out, mem, 44)
                 cputc(out, mem, 32)
-            if mg(mem, A_TYPB + pi2) == 5:
+            if is_arr_ty(mg(mem, A_TYPB + pi2)) == 1:
                 ms(mem, M_ERR, 41)
                 return 1
             ctype_text(out, mem, mg(mem, A_TYPB + pi2))
@@ -3869,7 +3970,7 @@ fn parse_fn(src: slice<u8>, out: slice<mut u8>, mem: slice<mut u8>) -> u64:
             w := mg(mem, A_PWORDB + i)
             off := mg(mem, A_OFFB + i)
             e_param_store(out, mem, off, w)
-            if mg(mem, A_TYPB + i) == 2:
+            if is_slice_ty(mg(mem, A_TYPB + i)) == 1:
                 e_param_store_len(out, mem, off, w + 1)
             i = i + 1
     if parse_block(src, out, mem) != 0:
@@ -3943,7 +4044,7 @@ fn scan_fn(src: slice<u8>, mem: slice<mut u8>) -> u64:
                 return 1
             pk = pk | (mg(mem, M_DTY) << (3 * pi))
             pi = pi + 1
-            if mg(mem, M_DTY) == 2:
+            if is_slice_ty(mg(mem, M_DTY)) == 1:
                 words = words + 2
             else:
                 words = words + 1
@@ -4357,20 +4458,20 @@ fn read_source(src: slice<mut u8>, mem: slice<mut u8>, n: u64) -> u64:
     ms(mem, M_SRCLEN, done)
     return rc
 
-# 1 = run, 2 = build, 3 = check, 4 = new, 0 = no command word.
+# 1 = run, 2 = build, 3 = check, 4 = new, 5 = emit-c, 0 = no command word.
 fn cmd_is(mem: slice<u8>, base: u64, n: u64) -> u64:
     if n == 3:
-        if mem[base] == 114 and mem[base + 1] == 117 and mem[base + 2] == 110:
+        if word_eq8(mem, base, 7239026, 3) == 1:
             return 1
-        if mem[base] == 110 and mem[base + 1] == 101 and mem[base + 2] == 119:
+        if word_eq8(mem, base, 7824750, 3) == 1:
             return 4
     if n == 5:
-        if mem[base] == 99 and mem[base + 1] == 104 and mem[base + 2] == 101 and mem[base + 3] == 99 and mem[base + 4] == 107:
+        if word_eq8(mem, base, 461229090915, 5) == 1:
             return 3
-        if mem[base] == 98 and mem[base + 1] == 117 and mem[base + 2] == 105 and mem[base + 3] == 108 and mem[base + 4] == 100:
+        if word_eq8(mem, base, 431315580258, 5) == 1:
             return 2
     if n == 6:
-        if mem[base] == 101 and mem[base + 1] == 109 and mem[base + 2] == 105 and mem[base + 3] == 116 and mem[base + 4] == 45 and mem[base + 5] == 99:
+        if word_eq8(mem, base, 109046877744485, 6) == 1:
             return 5
     return 0
 
@@ -4796,32 +4897,40 @@ fn help_kind(d: slice<u8>) -> u64:
                 return 2
         return 0
     if n == 6:
-        if d[0] == 45 and d[1] == 45 and d[2] == 104 and d[3] == 101 and d[4] == 108 and d[5] == 112:
-            return 1
-        return 0
+        return word_eq8(d, 0, 123610860105005, 6)
     if n == 9:
-        if d[0] == 45 and d[1] == 45 and d[2] == 118 and d[3] == 101 and d[4] == 114 and d[5] == 115 and d[6] == 105 and d[7] == 111 and d[8] == 110:
-            return 2
+        if d[8] == 110:
+            if word_eq8(d, 0, 8028074745930329389, 8) == 1:
+                return 2
         return 0
     return 0
 
 # kind 1 = "--target", 2 = "linux-x64", 3 = "windows-x64".
+fn word_eq8(mem: slice<u8>, off: u64, packed: u64, n: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        v = v | ((mem[off + i] as u64) << (i * 8))
+        i = i + 1
+    if v == packed:
+        return 1
+    return 0
+
 fn word_is(mem: slice<mut u8>, idx: u64, kind: u64) -> u64:
     n := copy_arg(mem, idx, P_PATHB)
     if kind == 1:
         if n == 8:
-            if mem[P_PATHB] == 45 and mem[P_PATHB + 1] == 45 and mem[P_PATHB + 2] == 116 and mem[P_PATHB + 3] == 97 and mem[P_PATHB + 4] == 114 and mem[P_PATHB + 5] == 103 and mem[P_PATHB + 6] == 101 and mem[P_PATHB + 7] == 116:
-                return 1
+            return word_eq8(mem, P_PATHB, 8387223622006353197, 8)
         return 0
     if kind == 2:
         if n == 9:
-            if mem[P_PATHB] == 108 and mem[P_PATHB + 1] == 105 and mem[P_PATHB + 2] == 110 and mem[P_PATHB + 3] == 117 and mem[P_PATHB + 4] == 120 and mem[P_PATHB + 5] == 45 and mem[P_PATHB + 6] == 120 and mem[P_PATHB + 7] == 54 and mem[P_PATHB + 8] == 52:
-                return 1
+            if mem[P_PATHB + 8] == 52:
+                return word_eq8(mem, P_PATHB, 3924937070642882924, 8)
         return 0
     if kind == 3:
         if n == 11:
-            if mem[P_PATHB] == 119 and mem[P_PATHB + 1] == 105 and mem[P_PATHB + 2] == 110 and mem[P_PATHB + 3] == 100 and mem[P_PATHB + 4] == 111 and mem[P_PATHB + 5] == 119 and mem[P_PATHB + 6] == 115 and mem[P_PATHB + 7] == 45 and mem[P_PATHB + 8] == 120 and mem[P_PATHB + 9] == 54 and mem[P_PATHB + 10] == 52:
-                return 1
+            if word_eq8(mem, P_PATHB, 3275092674338515319, 8) == 1:
+                return word_eq8(mem, P_PATHB + 8, 3421816, 3)
         return 0
     return 0
 
