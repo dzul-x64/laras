@@ -2043,6 +2043,99 @@ fn repl_eval_or(m: slice<mut u8>) -> u64:
             more = 0
     return l
 
+# Write REPL type name to handle h
+fn repl_write_ty(h: WriteHandle, m: slice<mut u8>, ty: u64) -> u64:
+    if ty == TY_UNIT:
+        m[B_MSG] = 117
+        m[B_MSG + 1] = 110
+        m[B_MSG + 2] = 105
+        m[B_MSG + 3] = 116
+        return write_bytes(h, m, B_MSG, 4)
+    if ty == TY_U64:
+        m[B_MSG] = 117
+        m[B_MSG + 1] = 54
+        m[B_MSG + 2] = 52
+        return write_bytes(h, m, B_MSG, 3)
+    if ty == TY_I64:
+        m[B_MSG] = 105
+        m[B_MSG + 1] = 54
+        m[B_MSG + 2] = 52
+        return write_bytes(h, m, B_MSG, 3)
+    if ty == TY_BOOL:
+        m[B_MSG] = 98
+        m[B_MSG + 1] = 111
+        m[B_MSG + 2] = 111
+        m[B_MSG + 3] = 108
+        return write_bytes(h, m, B_MSG, 4)
+    if ty == TY_STR:
+        m[B_MSG] = 115
+        m[B_MSG + 1] = 116
+        m[B_MSG + 2] = 114
+        return write_bytes(h, m, B_MSG, 3)
+    m[B_MSG] = 114
+    m[B_MSG + 1] = 101
+    m[B_MSG + 2] = 102
+    return write_bytes(h, m, B_MSG, 3)
+
+fn repl_cmd_vars(m: slice<mut u8>) -> u64:
+    mut i: u64 := 0
+    ns := gg(m, G_REPL_NSYM)
+    while i < ns:
+        eoff := SYM_BASE + i * SYM_STRIDE
+        fl := u64_get(m, eoff + 48)
+        if (fl & 2) != 0:
+            nl := u64_get(m, eoff + 32)
+            ty := u64_get(m, eoff + 40)
+            val := u64_get(m, eoff + 56)
+            write_bytes(linux.stdout(), m, eoff, nl)
+            m[B_MSG] = 58
+            m[B_MSG + 1] = 32
+            write_bytes(linux.stdout(), m, B_MSG, 2)
+            repl_write_ty(linux.stdout(), m, ty)
+            if (fl & 1) != 0:
+                m[B_MSG] = 32
+                m[B_MSG + 1] = 40
+                m[B_MSG + 2] = 109
+                m[B_MSG + 3] = 117
+                m[B_MSG + 4] = 116
+                m[B_MSG + 5] = 41
+                write_bytes(linux.stdout(), m, B_MSG, 6)
+            if (fl & 8) != 0:
+                m[B_MSG] = 32
+                m[B_MSG + 1] = 40
+                m[B_MSG + 2] = 99
+                m[B_MSG + 3] = 111
+                m[B_MSG + 4] = 110
+                m[B_MSG + 5] = 115
+                m[B_MSG + 6] = 116
+                m[B_MSG + 7] = 41
+                write_bytes(linux.stdout(), m, B_MSG, 8)
+            m[B_MSG] = 32
+            m[B_MSG + 1] = 61
+            m[B_MSG + 2] = 32
+            write_bytes(linux.stdout(), m, B_MSG, 3)
+            repl_print_val(m, ty, val)
+        i = i + 1
+    i = 0
+    nf := gg(m, G_REPL_NFN)
+    while i < nf:
+        foff := FN_BASE + i * FN_STRIDE
+        if u64_get(m, foff + 72) == 1:
+            nl := u64_get(m, foff + 32)
+            np := u64_get(m, foff + 40)
+            m[B_MSG] = 102
+            m[B_MSG + 1] = 110
+            m[B_MSG + 2] = 32
+            write_bytes(linux.stdout(), m, B_MSG, 3)
+            write_bytes(linux.stdout(), m, foff, nl)
+            m[B_MSG] = 47
+            write_bytes(linux.stdout(), m, B_MSG, 1)
+            dn := fmt_u64(m, B_MSG, np)
+            m[B_MSG + dn] = 10
+            write_bytes(linux.stdout(), m, B_MSG, dn + 1)
+        i = i + 1
+    return 0
+
 # Execute a single complete REPL unit stored in UNIT_BUF[0..ulen]
 fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
     gs(m, G_REPL_E_ERR, RE_NONE)
@@ -2058,11 +2151,51 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
     # Comment only
     if m[s] == 35:
         return 0
-    # Session commands (:help, :reset, :quit)
+    # Session commands (:help, :vars, :type <expr>, :reset, :quit)
     if m[s] == 58:
         ln := e - s
         if ln == 5 and m[s + 1] == 104 and m[s + 2] == 101 and m[s + 3] == 108 and m[s + 4] == 112:
             write_str(linux.stderr(), m, 13)
+            m[B_MSG] = 58
+            m[B_MSG + 1] = 118
+            m[B_MSG + 2] = 97
+            m[B_MSG + 3] = 114
+            m[B_MSG + 4] = 115
+            m[B_MSG + 5] = 44
+            m[B_MSG + 6] = 32
+            m[B_MSG + 7] = 58
+            m[B_MSG + 8] = 116
+            m[B_MSG + 9] = 121
+            m[B_MSG + 10] = 112
+            m[B_MSG + 11] = 101
+            m[B_MSG + 12] = 32
+            m[B_MSG + 13] = 60
+            m[B_MSG + 14] = 101
+            m[B_MSG + 15] = 120
+            m[B_MSG + 16] = 112
+            m[B_MSG + 17] = 114
+            m[B_MSG + 18] = 62
+            m[B_MSG + 19] = 10
+            write_bytes(linux.stderr(), m, B_MSG, 20)
+            return 0
+        if ln == 5 and m[s + 1] == 118 and m[s + 2] == 97 and m[s + 3] == 114 and m[s + 4] == 115:
+            return repl_cmd_vars(m)
+        if ln >= 6 and m[s + 1] == 116 and m[s + 2] == 121 and m[s + 3] == 112 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
+            gs(m, G_REPL_EXPR_POS, s + 6)
+            gs(m, G_REPL_EXPR_END, e)
+            old_ne := gg(m, G_REPL_NO_EXEC)
+            gs(m, G_REPL_NO_EXEC, 1)
+            repl_eval_or(m)
+            gs(m, G_REPL_NO_EXEC, old_ne)
+            if gg(m, G_REPL_E_ERR) != 0:
+                repl_err_report(m, gg(m, G_REPL_E_ERR))
+                return 1
+            ep := repl_skip_ws(m)
+            if ep < e:
+                repl_err_report(m, RE_SYNTAX)
+                return 1
+            repl_write_ty(linux.stdout(), m, gg(m, G_REPL_LAST_TY))
+            write_nl(linux.stdout(), m)
             return 0
         if ln == 6 and m[s + 1] == 114 and m[s + 2] == 101 and m[s + 3] == 115 and m[s + 4] == 101 and m[s + 5] == 116:
             repl_reset(m)

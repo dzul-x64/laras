@@ -1,0 +1,237 @@
+# Laras Application Data Module (Stage 08)
+# Pure Laras: zero OS imports, zero binary float, explicit errors.
+# Uses a single slice<mut u8> arena (consistent with collections.laras and E1 09).
+# Provides exact Decimal(scale=2) parsing, strict CSV field parsing (UTF-8,
+# quoted commas, escaped quotes, LF/CRLF), calendar date validation, and
+# ISO-8601 timestamp normalization with UTC offset.
+# All 64-bit outputs use explicit 8-byte little-endian layout.
+
+const DATA_OK: u64 = 0
+const DATA_ERR_FORMAT: u64 = 1
+const DATA_ERR_OVERFLOW: u64 = 2
+const DATA_ERR_CSV_UNCLOSED: u64 = 3
+const DATA_ERR_DATE: u64 = 4
+const DATA_ERR_JSON_TYPE: u64 = 5
+
+const DATA_U64_MAX: u64 = 18446744073709551615
+
+pub fn data_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+pub fn data_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+# Parse exact unsigned decimal with up to 2 fractional digits into scale=2 integer.
+# Input bytes: m[off..off+n]. Output u64 written to m[out_off..out_off+8].
+# Example: "0.10" -> 10, "0.2" -> 20, "15" -> 1500, "12.345" -> DATA_ERR_FORMAT.
+pub fn dec2_parse(m: slice<mut u8>, off: u64, n: u64, out_off: u64) -> u64:
+    if n == 0:
+        return DATA_ERR_FORMAT
+    mut i: u64 := 0
+    mut val: u64 := 0
+    mut saw_digit: u64 := 0
+    mut frac: u64 := 0
+    mut in_frac: u64 := 0
+    while i < n:
+        c := m[off + i]
+        if c == 46:
+            if in_frac == 1:
+                return DATA_ERR_FORMAT
+            in_frac = 1
+        else:
+            if c < 48 or c > 57:
+                return DATA_ERR_FORMAT
+            saw_digit = 1
+            if in_frac == 1:
+                if frac >= 2:
+                    return DATA_ERR_FORMAT
+                frac = frac + 1
+            d := (c - 48) as u64
+            if val > (DATA_U64_MAX - d) / 10:
+                return DATA_ERR_OVERFLOW
+            val = val * 10 + d
+        i = i + 1
+    if saw_digit == 0:
+        return DATA_ERR_FORMAT
+    while frac < 2:
+        if val > DATA_U64_MAX / 10:
+            return DATA_ERR_OVERFLOW
+        val = val * 10
+        frac = frac + 1
+    data_u64_set(m, out_off, val)
+    return DATA_OK
+
+# Strict CSV single-field reader starting at m[pos..end_pos].
+# Handles quoted fields with embedded commas and "" escaped quotes, LF and CRLF.
+# Writes at m[out_off..]:
+#   out_off+0..8   = decoded field length
+#   out_off+8..16  = next read position (past delimiter/newline)
+#   out_off+16..24 = delimiter kind: 0=EOF, 1=comma, 2=newline
+#   out_off+32..   = decoded field bytes
+pub fn csv_read_field(m: slice<mut u8>, pos: u64, end_pos: u64, out_off: u64) -> u64:
+    if pos >= end_pos:
+        data_u64_set(m, out_off, 0)
+        data_u64_set(m, out_off + 8, end_pos)
+        data_u64_set(m, out_off + 16, 0)
+        return DATA_OK
+    mut i := pos
+    mut w: u64 := 0
+    if m[i] == 34:
+        i = i + 1
+        mut closed: u64 := 0
+        while i < end_pos and closed == 0:
+            c := m[i]
+            if c == 34:
+                if i + 1 < end_pos and m[i + 1] == 34:
+                    m[out_off + 32 + w] = 34
+                    w = w + 1
+                    i = i + 2
+                else:
+                    closed = 1
+                    i = i + 1
+            else:
+                m[out_off + 32 + w] = c
+                w = w + 1
+                i = i + 1
+        if closed == 0:
+            return DATA_ERR_CSV_UNCLOSED
+        if i >= end_pos:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, end_pos)
+            data_u64_set(m, out_off + 16, 0)
+            return DATA_OK
+        if m[i] == 44:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 1)
+            data_u64_set(m, out_off + 16, 1)
+            return DATA_OK
+        if m[i] == 13 and i + 1 < end_pos and m[i + 1] == 10:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 2)
+            data_u64_set(m, out_off + 16, 2)
+            return DATA_OK
+        if m[i] == 10:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 1)
+            data_u64_set(m, out_off + 16, 2)
+            return DATA_OK
+        return DATA_ERR_FORMAT
+    while i < end_pos:
+        c := m[i]
+        if c == 44:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 1)
+            data_u64_set(m, out_off + 16, 1)
+            return DATA_OK
+        if c == 13 and i + 1 < end_pos and m[i + 1] == 10:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 2)
+            data_u64_set(m, out_off + 16, 2)
+            return DATA_OK
+        if c == 10:
+            data_u64_set(m, out_off, w)
+            data_u64_set(m, out_off + 8, i + 1)
+            data_u64_set(m, out_off + 16, 2)
+            return DATA_OK
+        if c == 34:
+            return DATA_ERR_FORMAT
+        m[out_off + 32 + w] = c
+        w = w + 1
+        i = i + 1
+    data_u64_set(m, out_off, w)
+    data_u64_set(m, out_off + 8, end_pos)
+    data_u64_set(m, out_off + 16, 0)
+    return DATA_OK
+
+pub fn is_leap_year(y: u64) -> u64:
+    if (y % 400) == 0:
+        return 1
+    if (y % 100) == 0:
+        return 0
+    if (y % 4) == 0:
+        return 1
+    return 0
+
+pub fn days_in_month(y: u64, m: u64) -> u64:
+    if m == 1 or m == 3 or m == 5 or m == 7 or m == 8 or m == 10 or m == 12:
+        return 31
+    if m == 4 or m == 6 or m == 9 or m == 11:
+        return 30
+    if m == 2:
+        if is_leap_year(y) == 1:
+            return 29
+        return 28
+    return 0
+
+pub fn date_is_valid(y: u64, m: u64, d: u64) -> u64:
+    if y < 1970 or m < 1 or m > 12 or d < 1:
+        return 0
+    if d > days_in_month(y, m):
+        return 0
+    return 1
+
+# Convert valid calendar date + time + signed offset into UTC epoch seconds.
+# ymd = y * 10000 + mo * 100 + d; hms = h * 10000 + mi * 100 + s.
+# Reads offset from m[out_off+8..out_off+16] (magnitude in seconds, <= 86399)
+# and sign from m[out_off+16] (0='+', 1='-').
+# Writes epoch seconds into m[out_off..out_off+8].
+pub fn timestamp_to_utc_epoch(m: slice<mut u8>, out_off: u64, ymd: u64, hms: u64) -> u64:
+    y := ymd / 10000
+    mo := (ymd / 100) % 100
+    d := ymd % 100
+    h := hms / 10000
+    mi := (hms / 100) % 100
+    s := hms % 100
+    off_sec := data_u64_get(m, out_off + 8)
+    off_sign := m[out_off + 16] as u64
+    if date_is_valid(y, mo, d) == 0:
+        return DATA_ERR_DATE
+    if h > 23 or mi > 59 or s > 59 or off_sec > 86399 or off_sign > 1:
+        return DATA_ERR_DATE
+    mut days: u64 := 0
+    mut cy: u64 := 1970
+    while cy < y:
+        if is_leap_year(cy) == 1:
+            days = days + 366
+        else:
+            days = days + 365
+        cy = cy + 1
+    mut cm: u64 := 1
+    while cm < mo:
+        days = days + days_in_month(y, cm)
+        cm = cm + 1
+    days = days + (d - 1)
+    local_sec := days * 86400 + h * 3600 + mi * 60 + s
+    if off_sign == 0:
+        if local_sec < off_sec:
+            return DATA_ERR_DATE
+        data_u64_set(m, out_off, local_sec - off_sec)
+    else:
+        data_u64_set(m, out_off, local_sec + off_sec)
+    return DATA_OK
+
+# Validate that m[off..off+n] is a well-formed JSON unsigned integer literal.
+pub fn json_parse_u64(m: slice<mut u8>, off: u64, n: u64, out_off: u64) -> u64:
+    if n == 0:
+        return DATA_ERR_JSON_TYPE
+    mut i: u64 := 0
+    mut val: u64 := 0
+    while i < n:
+        c := m[off + i]
+        if c < 48 or c > 57:
+            return DATA_ERR_JSON_TYPE
+        d := (c - 48) as u64
+        if val > (DATA_U64_MAX - d) / 10:
+            return DATA_ERR_OVERFLOW
+        val = val * 10 + d
+        i = i + 1
+    data_u64_set(m, out_off, val)
+    return DATA_OK
