@@ -1,0 +1,85 @@
+# Laras HTTP/1.1 Protocol Contract Module (Stage 10)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides strict HTTP method parsing, path-safety validation (rejects `..`
+# and control bytes/CRLF), and bounded decimal Content-Length parsing.
+
+const HTTP_OK: u64 = 0
+const HTTP_ERR_METHOD: u64 = 1
+const HTTP_ERR_PATH: u64 = 2
+const HTTP_ERR_HEADER: u64 = 3
+const HTTP_ERR_OVERFLOW: u64 = 4
+
+const HTTP_METHOD_UNKNOWN: u64 = 0
+const HTTP_METHOD_GET: u64 = 1
+const HTTP_METHOD_POST: u64 = 2
+const HTTP_METHOD_PUT: u64 = 3
+const HTTP_METHOD_DELETE: u64 = 4
+
+const HTTP_STATUS_OK: u64 = 200
+const HTTP_STATUS_CREATED: u64 = 201
+const HTTP_STATUS_BAD_REQUEST: u64 = 400
+const HTTP_STATUS_NOT_FOUND: u64 = 404
+const HTTP_STATUS_CONFLICT: u64 = 409
+
+# Classify HTTP method at m[off..off+n].
+pub fn http_parse_method(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 3:
+        if m[off] == 71 and m[off + 1] == 69 and m[off + 2] == 84:
+            return HTTP_METHOD_GET
+        if m[off] == 80 and m[off + 1] == 85 and m[off + 2] == 84:
+            return HTTP_METHOD_PUT
+        return HTTP_METHOD_UNKNOWN
+    if n == 4:
+        if m[off] == 80 and m[off + 1] == 79 and m[off + 2] == 83 and m[off + 3] == 84:
+            return HTTP_METHOD_POST
+        return HTTP_METHOD_UNKNOWN
+    if n == 6:
+        if m[off] == 68 and m[off + 1] == 69 and m[off + 2] == 76 and m[off + 3] == 69 and m[off + 4] == 84 and m[off + 5] == 69:
+            return HTTP_METHOD_DELETE
+        return HTTP_METHOD_UNKNOWN
+    return HTTP_METHOD_UNKNOWN
+
+# Validate HTTP request target path: must start with '/', no CR/LF/NUL/space,
+# and no ".." traversal segment. Returns 1 if safe, 0 otherwise.
+pub fn http_safe_path(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0 or n > 1024:
+        return 0
+    if m[off] != 47:
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        c := m[off + i]
+        if c <= 32 or c == 127:
+            return 0
+        if c == 92:
+            return 0
+        if c == 46 and i + 1 < n and m[off + i + 1] == 46:
+            return 0
+        i = i + 1
+    return 1
+
+# Parse ASCII unsigned Content-Length value at m[off..off+n] into out_off (8B LE).
+# Rejects empty string, non-digits, and values exceeding max_len.
+pub fn http_parse_content_length(m: slice<mut u8>, off: u64, n: u64, max_len: u64, out_off: u64) -> u64:
+    if n == 0:
+        return HTTP_ERR_HEADER
+    mut val: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        c := m[off + i]
+        if c < 48 or c > 57:
+            return HTTP_ERR_HEADER
+        d := (c - 48) as u64
+        if val > (max_len - d) / 10:
+            return HTTP_ERR_OVERFLOW
+        val = val * 10 + d
+        i = i + 1
+    m[out_off] = (val & 255) as u8
+    m[out_off + 1] = ((val >> 8) & 255) as u8
+    m[out_off + 2] = ((val >> 16) & 255) as u8
+    m[out_off + 3] = ((val >> 24) & 255) as u8
+    m[out_off + 4] = ((val >> 32) & 255) as u8
+    m[out_off + 5] = ((val >> 40) & 255) as u8
+    m[out_off + 6] = ((val >> 48) & 255) as u8
+    m[out_off + 7] = ((val >> 56) & 255) as u8
+    return HTTP_OK
