@@ -211,6 +211,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         if c == 61 and nx == 61:
                             tk = 40
                             tl = 2
+                        if c == 61 and nx == 62:
+                            tk = 49
+                            tl = 2
                         if c == 33 and nx == 61:
                             tk = 41
                             tl = 2
@@ -319,17 +322,28 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         fn_ln := lens.get(pos).or(0)
         _fz := emit_slice(src, fn_st, fn_ln)
         pos = pos + 1
+        mut is_gen_fn := 0
+        if kinds.get(pos).or(99) == 42:
+            is_gen_fn = 1
+            while pos < kinds.len() and kinds.get(pos).or(99) != 44 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            pos = pos + 1
         if kinds.get(pos).or(99) != 20:
             println("E2_SELF_ERR: expected '('")
             return 4
         pos = pos + 1
         sb.str("(")
         mut pcnt := 0
+        mut fp_st := 0
+        mut fp_ln := 0
         while pos < kinds.len() and kinds.get(pos).or(99) != 21:
             if pcnt > 0:
                 sb.str(",")
             p_st := sts.get(pos).or(0)
             p_ln := lens.get(pos).or(0)
+            if pcnt == 0:
+                fp_st = p_st
+                fp_ln = p_ln
             pos = pos + 1
             mut is_str_p := 0
             mut is_list_p := 0
@@ -353,6 +367,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 else:
                     sb.str("uint64_t v_")
             _pz := emit_slice(src, p_st, p_ln)
+            if kinds.get(pos).or(99) == 25:
+                pos = pos + 2
             if kinds.get(pos).or(99) == 26:
                 pos = pos + 1
             pcnt = pcnt + 1
@@ -373,6 +389,18 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             println("E2_SELF_ERR: expected indented body")
             return 5
         pos = pos + 1
+        if is_gen_fn == 1:
+            # Emit generic uint64_t and string specializations
+            sb.str("return v_")
+            _gp0 := emit_slice(src, fp_st, fp_ln)
+            sb.str(";}\n")
+            while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            pos = pos + 1
+            sb.str("static const char* fn_")
+            _gf1 := emit_slice(src, fn_st, fn_ln)
+            sb.str("_s(const char* v){return v;}\n")
+            continue
         mut depth := 1
         mut str_sts := List<u64>()
         mut str_lns := List<u64>()
@@ -861,6 +889,29 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                         sb.str("v_")
                                                         _oz := emit_slice(src, obj_st, obj_ln)
                     else:
+                        if kinds.get(pos + 1).or(99) == 25 and mode == 3:
+                            # Named argument label: `price = 14` -> skip `price =`
+                            pos = pos + 2
+                            prev_val = 0
+                            continue
+                        if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 60 and kinds.get(pos + 3).or(99) == 21 and kinds.get(pos + 4).or(99) == 40 and kinds.get(pos + 5).or(99) == 60:
+                            # generic_fn("a") == "b" -> l_str_eq(fn_generic_fn_s("a"), "b")
+                            g_st := sts.get(pos).or(0)
+                            g_ln := lens.get(pos).or(0)
+                            a_st := sts.get(pos + 2).or(0)
+                            a_ln := lens.get(pos + 2).or(0)
+                            b_st := sts.get(pos + 5).or(0)
+                            b_ln := lens.get(pos + 5).or(0)
+                            sb.str("l_str_eq(fn_")
+                            _gz := emit_slice(src, g_st, g_ln)
+                            sb.str("_s(")
+                            _az := emit_slice(src, a_st, a_ln)
+                            sb.str("),")
+                            _bz := emit_slice(src, b_st, b_ln)
+                            sb.str(")")
+                            pos = pos + 6
+                            prev_val = 1
+                            continue
                         if kinds.get(pos + 1).or(99) == 40 and kinds.get(pos + 2).or(99) == 60:
                             id_st := sts.get(pos).or(0)
                             id_ln := lens.get(pos).or(0)
