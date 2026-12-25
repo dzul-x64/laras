@@ -67,15 +67,15 @@ def main() -> int:
         ("p06", 42, None),
         ("p07", 6, None),
         ("p08", 42, None),
+        ("p09", 42, None),
+        ("p10", 42, None),
         ("p18", 42, None),
         ("p19", 42, None),
         ("p20", 42, None),
     ]
-    g0_neg = ["n01", "n02", "n03", "n04", "n05", "n07", "n12", "n13"]
+    g0_neg = ["n01", "n02", "n03", "n04", "n05", "n07", "n08", "n12", "n13"]
 
     g1_pos = [
-        ("p09", 42, None),
-        ("p10", 42, None),
         ("imports/main", 42, None),
         ("p11", 42, None),
         ("p12", 0, b"10000\nsome(0)\nsome(9999)\n49995000\n"),
@@ -85,7 +85,7 @@ def main() -> int:
         ("p16", 42, None),
         ("p17", 0, b"Halo\n"),
     ]
-    g1_neg = ["n06", "n08", "n09", "n10", "n11", "n14"]
+    g1_neg = ["n06", "n09", "n10", "n11", "n14"]
 
     pos_list = g0_pos + (g1_pos if full else [])
     neg_list = g0_neg + (g1_neg if full else [])

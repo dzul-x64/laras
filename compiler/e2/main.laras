@@ -57,6 +57,11 @@ const S_LAST_VAL: u64 = 12
 const S_LAST_CONST: u64 = 13
 const S_IND_DEPTH: u64 = 14
 const S_HAS_MAIN: u64 = 15
+const S_NSTDEF: u64 = 16
+const STDEF_OFF: u64 = 200000
+const STDEF_STRIDE: u64 = 16
+const STF_OFF: u64 = 200512
+const STF_STRIDE: u64 = 16
 
 # Token kinds
 const TK_EOF: u64 = 0
@@ -609,6 +614,11 @@ fn lex(m: slice<mut u8>) -> u64:
             i = i + 1
             col = col + 1
             continue
+        if c == 46:
+            tok_push(m, 61, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
         return fail_at(m, 16, line, scol)
     if g(m, S_ERR) != 0:
         return 1
@@ -709,6 +719,120 @@ fn adv(m: slice<mut u8>) -> u64:
     p := g(m, S_POS)
     s(m, S_POS, p + 1)
     return p
+
+fn stdef_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    ns := g(m, S_NSTDEF)
+    mut i: u64 := 0
+    while i < ns:
+        o := STDEF_OFF + i * STDEF_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn stf_find(m: slice<u8>, si: u64, st: u64, ln: u64) -> u64:
+    nf := rd32(m, STDEF_OFF + si * STDEF_STRIDE + 8)
+    mut i: u64 := 0
+    while i < nf and i < 8:
+        o := STF_OFF + (si * 8 + i) * STF_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn parse_struct_or_enum(m: slice<mut u8>, is_enum: u64) -> u64:
+    adv(m)
+    np := g(m, S_POS)
+    if tok_kind(m, np) != TK_ID:
+        return fail_at(m, 51, tok_line(m, np), tok_col(m, np))
+    adv(m)
+    nst := tok_st(m, np)
+    nln := tok_ln(m, np)
+    if peek(m) != TK_COL:
+        cp := g(m, S_POS)
+        return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+    adv(m)
+    skip_nls(m)
+    if peek(m) != TK_INDENT:
+        ip := g(m, S_POS)
+        return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+    adv(m)
+    si := g(m, S_NSTDEF)
+    if si >= 16:
+        return fail_at(m, 93, tok_line(m, np), tok_col(m, np))
+    so := STDEF_OFF + si * STDEF_STRIDE
+    wr32(m, so, nst)
+    wr32(m, so + 4, nln)
+    wr32(m, so + 12, is_enum)
+    mut nf: u64 := 0
+    while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+        skip_nls(m)
+        if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+            break
+        fp := g(m, S_POS)
+        if tok_kind(m, fp) != TK_ID:
+            return fail_at(m, 53, tok_line(m, fp), tok_col(m, fp))
+        adv(m)
+        mut has_pay: u64 := 0
+        if is_enum == 0:
+            if peek(m) != TK_COL:
+                cp := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+            adv(m)
+            parse_type(m)
+            if g(m, S_ERR) != 0:
+                return 1
+        else:
+            if peek(m) == TK_LP:
+                adv(m)
+                parse_type(m)
+                if peek(m) != TK_RP:
+                    rp := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                adv(m)
+                has_pay = 1
+        if nf < 8:
+            fo := STF_OFF + (si * 8 + nf) * STF_STRIDE
+            wr32(m, fo, tok_st(m, fp))
+            wr32(m, fo + 4, tok_ln(m, fp))
+            wr32(m, fo + 8, has_pay)
+        nf = nf + 1
+        expect_eol(m)
+        if g(m, S_ERR) != 0:
+            return 1
+    if peek(m) == TK_DEDENT:
+        adv(m)
+    wr32(m, so + 8, nf)
+    s(m, S_NSTDEF, si + 1)
+    if is_enum == 1:
+        # typedef struct { uint64_t tag; uint64_t payload; } en_<name>;\n
+        oe_w(m, 2334664938711185780, 8)
+        oe_w(m, 8872219236440896627, 8)
+        oe_w(m, 6860168006088619296, 8)
+        oe_w(m, 8439811016894980212, 8)
+        oe_w(m, 2338598784368668265, 8)
+        oe_w(m, 4279652677097972080, 8)
+        oe_w(m, 104927747669280, 6)
+        oe_span(m, nst, nln)
+        oe_w(m, 2619, 2)
+    else:
+        # typedef struct { uint64_t f_<a>; ... } st_<name>;\n
+        oe_w(m, 2334664938711185780, 8)
+        oe_w(m, 8872219236440896627, 8)
+        mut fi: u64 := 0
+        while fi < nf and fi < 8:
+            fo := STF_OFF + (si * 8 + fi) * STF_STRIDE
+            oe_w(m, 8385478439673424245, 8)
+            oe_w(m, 6252064, 3)
+            oe_span(m, rd32(m, fo), rd32(m, fo + 4))
+            oe_ch(m, 59)
+            fi = fi + 1
+        oe_ch(m, 125)
+        oe_ch(m, 32)
+        oe_w(m, 6255731, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 2619, 2)
+    return 0
 
 fn fn_find(m: slice<u8>, st: u64, ln: u64) -> u64:
     nf := g(m, S_NFN)
@@ -957,19 +1081,29 @@ fn parse_primary(m: slice<mut u8>) -> u64:
         oe_w(m, 24438, 2)
         oe_span(m, st, ln)
         sty := rd32(m, SYM_OFF + si * SYM_STRIDE + 8)
-        if peek(m) == 58:
+        if peek(m) == 61:
             adv(m)
-            oe_ch(m, 91)
-            if parse_or(m) != 0:
-                return 1
-            if peek(m) != 59:
-                ep := g(m, S_POS)
-                return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+            fp := g(m, S_POS)
+            if tok_kind(m, fp) != TK_ID:
+                return fail_at(m, 25, tok_line(m, fp), tok_col(m, fp))
             adv(m)
-            oe_ch(m, 93)
+            oe_w(m, 6252078, 3)
+            oe_span(m, tok_st(m, fp), tok_ln(m, fp))
             s(m, S_LAST_TY, TY_U64)
         else:
-            s(m, S_LAST_TY, sty)
+            if peek(m) == 58:
+                adv(m)
+                oe_ch(m, 91)
+                if parse_or(m) != 0:
+                    return 1
+                if peek(m) != 59:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_ch(m, 93)
+                s(m, S_LAST_TY, TY_U64)
+            else:
+                s(m, S_LAST_TY, sty)
         s(m, S_LAST_CONST, 0)
         return 0
     return fail_at(m, 25, line, col)
@@ -1229,6 +1363,101 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
         oe_indent(m)
         oe_w(m, 2685, 2)
         return 0
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 448345170285) == 1:
+        adv(m)
+        sp := g(m, S_POS)
+        if tok_kind(m, sp) != TK_ID:
+            return fail_at(m, 25, tok_line(m, sp), tok_col(m, sp))
+        ssi := sym_find(m, tok_st(m, sp), tok_ln(m, sp))
+        if ssi == 9999:
+            return fail_at(m, 24, tok_line(m, sp), tok_col(m, sp))
+        sty := rd32(m, SYM_OFF + ssi * SYM_STRIDE + 8)
+        if sty < 200:
+            return fail_at(m, 20, tok_line(m, sp), tok_col(m, sp))
+        ei := sty - 200
+        nv := rd32(m, STDEF_OFF + ei * STDEF_STRIDE + 8)
+        adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        skip_nls(m)
+        if peek(m) != TK_INDENT:
+            ip := g(m, S_POS)
+            return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+        adv(m)
+        mut covered: u64 := 0
+        while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+            skip_nls(m)
+            if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+                break
+            ep := g(m, S_POS)
+            if tok_kind(m, ep) != TK_ID:
+                return fail_at(m, 25, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            if peek(m) != 61:
+                dp := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, dp), tok_col(m, dp))
+            adv(m)
+            vp := g(m, S_POS)
+            if tok_kind(m, vp) != TK_ID:
+                return fail_at(m, 25, tok_line(m, vp), tok_col(m, vp))
+            vi := stf_find(m, ei, tok_st(m, vp), tok_ln(m, vp))
+            if vi == 9999:
+                return fail_at(m, 24, tok_line(m, vp), tok_col(m, vp))
+            adv(m)
+            covered = covered | (1 << vi)
+            mut has_bind: u64 := 0
+            mut bst: u64 := 0
+            mut bln: u64 := 0
+            if peek(m) == TK_LP:
+                adv(m)
+                bp := g(m, S_POS)
+                if tok_kind(m, bp) != TK_ID:
+                    return fail_at(m, 25, tok_line(m, bp), tok_col(m, bp))
+                has_bind = 1
+                bst = tok_st(m, bp)
+                bln = tok_ln(m, bp)
+                adv(m)
+                if peek(m) != TK_RP:
+                    rp := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                adv(m)
+            if peek(m) != TK_COL:
+                cp2 := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, cp2), tok_col(m, cp2))
+            adv(m)
+            # if(v_<sp>.tag==<vi>){ uint64_t v_<bind>=v_<sp>.payload; ... }
+            oe_indent(m)
+            oe_w(m, 2647657, 3)
+            oe_w(m, 24438, 2)
+            oe_span(m, tok_st(m, sp), tok_ln(m, sp))
+            oe_w(m, 67333936739374, 6)
+            oe_u64(m, vi)
+            oe_w(m, 686889, 3)
+            saved_ns := g(m, S_NSYM)
+            if has_bind == 1:
+                oe_indent(m)
+                oe_w(m, 8385478439673424245, 8)
+                oe_ch(m, 32)
+                oe_w(m, 24438, 2)
+                oe_span(m, bst, bln)
+                oe_w(m, 2112800, 3)
+                oe_w(m, 24438, 2)
+                oe_span(m, tok_st(m, sp), tok_ln(m, sp))
+                oe_w(m, 7233184988217307182, 8)
+                oe_w(m, 2619, 2)
+                sym_add(m, bst, bln, TY_U64, 0)
+            if parse_block(m) != 0:
+                return 1
+            s(m, S_NSYM, saved_ns)
+            oe_indent(m)
+            oe_w(m, 2685, 2)
+        if peek(m) == TK_DEDENT:
+            adv(m)
+        if covered != ((1 << nv) - 1):
+            return fail_at(m, 46, line, col)
+        return 0
     if k == TK_MUT or k == TK_ID:
         mut is_mut: u64 := 0
         mut np := p
@@ -1279,6 +1508,84 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
                 if sym_add(m, st, ln, 7, is_mut) != 0:
                     return 1
                 return expect_eol(m)
+            if peek(m) == TK_ID:
+                tidx := stdef_find(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)))
+                if tidx != 9999:
+                    is_en := rd32(m, STDEF_OFF + tidx * STDEF_STRIDE + 12)
+                    tp := adv(m)
+                    if is_en == 0 and peek(m) == TK_LP:
+                        # st_<T> v_<name> = { .f_a = expr, ... };\n
+                        adv(m)
+                        oe_w(m, 6255731, 3)
+                        oe_span(m, tok_st(m, tp), tok_ln(m, tp))
+                        oe_ch(m, 32)
+                        oe_w(m, 24438, 2)
+                        oe_span(m, st, ln)
+                        oe_w(m, 2112800, 3)
+                        oe_ch(m, 123)
+                        mut fc: u64 := 0
+                        while peek(m) != TK_RP and peek(m) != TK_EOF:
+                            if fc > 0:
+                                oe_ch(m, 44)
+                            fnp := g(m, S_POS)
+                            if tok_kind(m, fnp) != TK_ID:
+                                return fail_at(m, 25, tok_line(m, fnp), tok_col(m, fnp))
+                            adv(m)
+                            if peek(m) != TK_EQ:
+                                ep := g(m, S_POS)
+                                return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+                            adv(m)
+                            oe_w(m, 6252078, 3)
+                            oe_span(m, tok_st(m, fnp), tok_ln(m, fnp))
+                            oe_ch(m, 61)
+                            if parse_or(m) != 0:
+                                return 1
+                            fc = fc + 1
+                            if peek(m) == TK_COM:
+                                adv(m)
+                            else:
+                                break
+                        if peek(m) != TK_RP:
+                            rp := g(m, S_POS)
+                            return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                        adv(m)
+                        oe_ch(m, 125)
+                        oe_w(m, 2619, 2)
+                        sym_add(m, st, ln, 100 + tidx, is_mut)
+                        return expect_eol(m)
+                    if is_en == 1 and peek(m) == 61:
+                        # en_<E> v_<name> = { <tag>, <payload> };\n
+                        adv(m)
+                        vp := g(m, S_POS)
+                        if tok_kind(m, vp) != TK_ID:
+                            return fail_at(m, 25, tok_line(m, vp), tok_col(m, vp))
+                        vi := stf_find(m, tidx, tok_st(m, vp), tok_ln(m, vp))
+                        if vi == 9999:
+                            return fail_at(m, 24, tok_line(m, vp), tok_col(m, vp))
+                        adv(m)
+                        oe_w(m, 6254181, 3)
+                        oe_span(m, tok_st(m, tp), tok_ln(m, tp))
+                        oe_ch(m, 32)
+                        oe_w(m, 24438, 2)
+                        oe_span(m, st, ln)
+                        oe_w(m, 2112800, 3)
+                        oe_ch(m, 123)
+                        oe_u64(m, vi)
+                        oe_ch(m, 44)
+                        if peek(m) == TK_LP:
+                            adv(m)
+                            if parse_or(m) != 0:
+                                return 1
+                            if peek(m) != TK_RP:
+                                rp := g(m, S_POS)
+                                return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                            adv(m)
+                        else:
+                            oe_ch(m, 48)
+                        oe_ch(m, 125)
+                        oe_w(m, 2619, 2)
+                        sym_add(m, st, ln, 200 + tidx, is_mut)
+                        return expect_eol(m)
             if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 435459550323) == 1 and tok_kind(m, g(m, S_POS) + 1) == TK_LP:
                 # slice(arr, start, len) -> uint64_t* v_<name> = &v_<arr>[<start>];
                 adv(m)
@@ -1495,10 +1802,21 @@ fn compile(m: slice<mut u8>) -> u64:
         return 1
     oe_preamble(m)
     s(m, S_POS, 0)
+    s(m, S_NSTDEF, 0)
     skip_nls(m)
     while peek(m) != TK_EOF:
-        if parse_fn(m) != 0:
-            return 1
+        tk := peek(m)
+        tp := g(m, S_POS)
+        if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 127970521019507) == 1:
+            if parse_struct_or_enum(m, 0) != 0:
+                return 1
+        else:
+            if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 1836412517) == 1:
+                if parse_struct_or_enum(m, 1) != 0:
+                    return 1
+            else:
+                if parse_fn(m) != 0:
+                    return 1
         skip_nls(m)
     if g(m, S_HAS_MAIN) == 0:
         return fail_at(m, 60, 1, 1)
