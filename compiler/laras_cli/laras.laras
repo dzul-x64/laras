@@ -260,6 +260,7 @@ const G_VC_DIS: u64 = 43
 const G_VC_UNS: u64 = 44
 const G_REPL_SP: u64 = 45
 const G_REPL_NO_EXEC: u64 = 46
+const G_REPL_HIST_N: u64 = 47
 
 # Path and scratch byte buffers (each 512 bytes unless noted)
 const B_EXE: u64 = 1024
@@ -330,6 +331,9 @@ const MAN_BUF: u64 = 631040
 const MAN_CAP: u64 = 32768
 const SHA_BUF: u64 = 663808
 const SCRATCH_BUF: u64 = 664064
+const HIST_BUF: u64 = 900000
+const HIST_MAX: u64 = 16
+const HIST_STRIDE: u64 = 128
 
 # REPL value types
 const TY_UNIT: u64 = 0
@@ -2077,6 +2081,40 @@ fn repl_write_ty(h: WriteHandle, m: slice<mut u8>, ty: u64) -> u64:
     m[B_MSG + 2] = 102
     return write_bytes(h, m, B_MSG, 3)
 
+fn repl_hist_push(m: slice<mut u8>, soff: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    mut cnt: u64 := gg(m, G_REPL_HIST_N)
+    if cnt >= HIST_MAX:
+        mut i: u64 := 1
+        while i < HIST_MAX:
+            copy_bytes(m, HIST_BUF + (i - 1) * HIST_STRIDE, HIST_BUF + i * HIST_STRIDE, HIST_STRIDE)
+            i = i + 1
+        cnt = HIST_MAX - 1
+    mut cl: u64 := n
+    if cl > 119:
+        cl = 119
+    eoff := HIST_BUF + cnt * HIST_STRIDE
+    u64_set(m, eoff, cl)
+    copy_bytes(m, eoff + 8, soff, cl)
+    gs(m, G_REPL_HIST_N, cnt + 1)
+    return 0
+
+fn repl_cmd_history(m: slice<mut u8>) -> u64:
+    cnt := gg(m, G_REPL_HIST_N)
+    mut i: u64 := 0
+    while i < cnt:
+        eoff := HIST_BUF + i * HIST_STRIDE
+        cl := u64_get(m, eoff)
+        dn := fmt_u64(m, B_MSG, i + 1)
+        m[B_MSG + dn] = 58
+        m[B_MSG + dn + 1] = 32
+        write_bytes(linux.stdout(), m, B_MSG, dn + 2)
+        write_bytes(linux.stdout(), m, eoff + 8, cl)
+        write_nl(linux.stdout(), m)
+        i = i + 1
+    return 0
+
 fn repl_cmd_vars(m: slice<mut u8>) -> u64:
     mut i: u64 := 0
     ns := gg(m, G_REPL_NSYM)
@@ -2271,6 +2309,8 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
     # Comment only
     if m[s] == 35:
         return 0
+    if m[s] != 58:
+        repl_hist_push(m, s, e - s)
     # Session commands (:help, :vars, :type <expr>, :reset, :quit)
     if m[s] == 58:
         ln := e - s
@@ -2300,6 +2340,8 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
             return 0
         if ln == 5 and m[s + 1] == 118 and m[s + 2] == 97 and m[s + 3] == 114 and m[s + 4] == 115:
             return repl_cmd_vars(m)
+        if ln == 8 and m[s + 1] == 104 and m[s + 2] == 105 and m[s + 3] == 115 and m[s + 4] == 116 and m[s + 5] == 111 and m[s + 6] == 114 and m[s + 7] == 121:
+            return repl_cmd_history(m)
         if ln >= 6 and m[s + 1] == 115 and m[s + 2] == 97 and m[s + 3] == 118 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
             mut ps := s + 6
             while ps < e and is_ws(m[ps]) == 1:
