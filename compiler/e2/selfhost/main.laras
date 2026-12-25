@@ -335,6 +335,29 @@ fn check_u8_const(src: string, start_off: u64) -> u64:
         return 1
     return 0
 
+fn emit_diag_span(src: string, off: u64, code: u64) -> u64:
+    mut ln := 1
+    mut col := 1
+    mut j := 0
+    n := str.len(src)
+    while j < off and j < n:
+        if str.at(src, j) == 10:
+            ln = ln + 1
+            col = 1
+        else:
+            col = col + 1
+        j = j + 1
+    sb.reset()
+    sb.str("E2_ERR ")
+    sb.u64(code)
+    sb.str(" ")
+    sb.u64(ln)
+    sb.str(":")
+    sb.u64(col)
+    sb.str("\n")
+    _ew := sb.write("stderr")
+    return code
+
 fn emit_preamble() -> u64:
     sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
     sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;\n")
@@ -384,7 +407,7 @@ fn emit_preamble() -> u64:
     sb.str("static void l_sb_byte(uint64_t b){if(l_sb_n<262143){l_sb[l_sb_n++]=(char)b;l_sb[l_sb_n]=0;}}\n")
     sb.str("static void l_sb_str(const char* s){while(*s&&l_sb_n<262143){l_sb[l_sb_n++]=*s++;}l_sb[l_sb_n]=0;}\n")
     sb.str("static void l_sb_u64(uint64_t v){char tmp[32];int i=0;if(!v){l_sb_byte(48);return;}while(v){tmp[i++]=(char)(48+v%10);v/=10;}while(i>0)l_sb_byte((uint64_t)tmp[--i]);}\n")
-    sb.str("static uint64_t l_sb_write(const char* p){if(strcmp(p,\"output.c\")==0){if(l_cli_check)return 1;return (uint64_t)l_fs_write(l_cli_out,l_sb);}return (uint64_t)l_fs_write(p,l_sb);}\n")
+    sb.str("static uint64_t l_sb_write(const char* p){if(strcmp(p,\"stderr\")==0){fputs(l_sb,stderr);fflush(stderr);return 1;}if(strcmp(p,\"output.c\")==0){if(l_cli_check)return 1;return (uint64_t)l_fs_write(l_cli_out,l_sb);}return (uint64_t)l_fs_write(p,l_sb);}\n")
     sb.str("static uint64_t l_str_len(const char* s){return (uint64_t)strlen(s);}\n")
     sb.str("static uint64_t l_nz(uint64_t b){if(!b)exit(136);return b;}\n")
     sb.str("static uint64_t l_str_at(const char* s,uint64_t i){return (uint64_t)(unsigned char)s[i];}\n")
@@ -462,12 +485,14 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 if str.at(src, i) == 92 and i + 1 < n:
                     ec := str.at(src, i + 1)
                     if ec != 110 and ec != 114 and ec != 116 and ec != 92 and ec != 34 and ec != 39 and ec != 48:
+                        _ed := emit_diag_span(src, i, 14)
                         println("E2_SELF_ERR: invalid escape sequence")
                         return 1
                     i = i + 2
                 else:
                     i = i + 1
             if i >= n:
+                _ed := emit_diag_span(src, st, 14)
                 println("E2_SELF_ERR: unterminated string")
                 return 1
             i = i + 1
@@ -1001,6 +1026,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         pos = pos + 1
                         sb.str("}\n")
                     if ev_cnt > 0 and arm_cnt < ev_cnt:
+                        err_off_m := sts.get(pos).or(0)
+                        _ed := emit_diag_span(src, err_off_m, 46)
                         println("E2_SELF_ERR: non-exhaustive match")
                         return 8
                     pos = pos + 1
@@ -1048,6 +1075,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     lv := vals.get(pos + 1).or(0)
                     rv := vals.get(pos + 3).or(0)
                     if lv != rv:
+                        err_off_61 := sts.get(pos).or(0)
+                        _ed := emit_diag_span(src, err_off_61, 61)
                         println("E2_SELF_ERR: ensures postcondition is always false")
                         return 8
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 30 and kinds.get(pos + 5).or(99) == 11:
@@ -1086,10 +1115,14 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     rs_st := sts.get(pos + 1).or(0)
                     rs_ln := lens.get(pos + 1).or(0)
                     if str_eq(src, rs_st, rs_ln, "slice") == 1:
+                        err_off_45 := sts.get(pos).or(0)
+                        _ed := emit_diag_span(src, err_off_45, 45)
                         println("E2_SELF_ERR: cannot return slice of local storage")
                         return 8
                 if ens_has == 1 and kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 30 and kinds.get(pos + 3).or(99) == 11:
                     if vals.get(pos + 3).or(0) != ens_add:
+                        err_off_62 := sts.get(pos).or(0)
+                        _ed := emit_diag_span(src, err_off_62, 62)
                         println("E2_SELF_ERR: return value violates ensures postcondition")
                         return 8
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 20 and kinds.get(pos + 5).or(99) == 2:
@@ -1146,6 +1179,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                 is_c = 0
                                             ci = ci + 1
                                     if is_p == 0 and is_c == 0:
+                                        err_off_51 := sts.get(pos).or(0)
+                                        _ed := emit_diag_span(src, err_off_51, 51)
                                         println("E2_SELF_ERR: uncaptured outer variable in closure")
                                         return 8
                                 cp = cp + 1
@@ -1362,6 +1397,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 sb.str("else{\n")
                 continue
             if tk == 5:
+                mut_st := sts.get(pos).or(0)
                 pos = pos + 1
                 id_st := sts.get(pos).or(0)
                 id_ln := lens.get(pos).or(0)
@@ -1371,6 +1407,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     # mut name: u8 := <expr>
                     off_u8_decl := sts.get(pos + 4).or(0)
                     if check_u8_const(src, off_u8_decl) == 1:
+                        _ed := emit_diag_span(src, mut_st, 40)
                         println("E2_SELF_ERR: u8 literal out of range")
                         return 8
                     u8_sts.add(id_st)
@@ -1647,6 +1684,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         is_imm = 1
                                     ii = ii + 1
                                 if is_imm == 1:
+                                    _ed := emit_diag_span(src, id_st, 41)
                                     println("E2_SELF_ERR: cannot assign to immutable variable")
                                     return 8
                                 mut is_u8v := 0
@@ -1659,6 +1697,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     ui = ui + 1
                                 off_u8_asg := sts.get(pos + 2).or(0)
                                 if is_u8v == 1 and check_u8_const(src, off_u8_asg) == 1:
+                                    _ed := emit_diag_span(src, id_st, 40)
                                     println("E2_SELF_ERR: u8 literal out of range")
                                     return 8
                             if nxk == 24:
@@ -1686,6 +1725,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 if et == 60 or et == 11 or et == 10:
                     cur_val = 1
                 if prev_val == 1 and cur_val == 1 and mode == 3:
+                    err_off_30 := sts.get(pos).or(0)
+                    _ed := emit_diag_span(src, err_off_30, 30)
                     println("E2_SELF_ERR: unexpected trailing token")
                     return 7
                 prev_val = cur_val
@@ -1921,6 +1962,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                     sb.str("l_ls_add(&v_")
                                                 else:
                                                     if kinds.get(pos + 4).or(99) == 60:
+                                                        err_off_50 := sts.get(pos).or(0)
+                                                        _ed := emit_diag_span(src, err_off_50, 50)
                                                         println("E2_SELF_ERR: type mismatch adding string to List<u64>")
                                                         return 8
                                                     sb.str("l_lu_add(&v_")
@@ -2141,6 +2184,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     rst := req_fn_sts.get(ri).or(0)
                                     rln := req_fn_lns.get(ri).or(0)
                                     if rln == cs_ln and span_eq(src, rst, cs_st, rln) == 1 and carg >= req_lim.get(ri).or(0):
+                                        err_off_63 := sts.get(pos).or(0)
+                                        _ed := emit_diag_span(src, err_off_63, 63)
                                         println("E2_SELF_ERR: call violates requires precondition")
                                         return 8
                                     ri = ri + 1
@@ -2165,6 +2210,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         is_def = 1
                                     gi = gi + 1
                             if is_def == 0:
+                                err_off_24 := sts.get(pos).or(0)
+                                _ed := emit_diag_span(src, err_off_24, 24)
                                 println("E2_SELF_ERR: undefined identifier")
                                 return 8
                             sb.str("v_")
