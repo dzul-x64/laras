@@ -7,7 +7,7 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Last reviewed baseline: `b9e2ecf` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS**, `str`/`sb`/`std.fs.write_text`, modular readable `compiler/e2/selfhost/` **G2 == G3 fixed point verified byte-identical SHA-256 across 3 platforms**, Stage 04–16 verifiers PASS incl. Bun WASM & `sqlite3.exe` & `qemu-aarch64` & Business Simulator E2E), 2026-12-25. Production remains **HOLD**.
+- Last reviewed baseline: `f4d723d` on `laras-independent` (S0 core hardening `e9dcead`, pure-Laras E2 compiler `tools/verify_e2.py` **38/38 PASS**, `str`/`sb`/`std.fs.write_text`, modular readable `compiler/e2/selfhost/` **native multi-file `G2 == G3` fixed point verified byte-identical SHA-256 across 3 platforms**, Stage 04–16 verifiers PASS incl. Bun WASM & `sqlite3.exe` & `qemu-aarch64` & Business Simulator E2E), 2026-12-25. Production remains **HOLD**.
 - **S0 core hardening (`e9dcead`, `114671e`, verified)**: `bootstrap/C/bootstrap.ps1` reads `source_revision` strictly from `bootstrap/C/pair_pin.txt` (never `git HEAD`) and fails closed on `REGEN_IDENTICAL=DIFF`. `tools/test_bootstrap_ps1.py` updated for PE32+ outputs -> **`PASS bootstrap.ps1`**.
 - **E2 pure-Laras compiler (`compiler/e2/main.laras`, `f93b444`, `f298947`, `303f654`, `e1b9654`)**:
   - `tools/verify_e2.py`: **`E2_VERIFY: PASS (passed=38 failed=0)`** on native Windows x64 (**22/22** frozen programs `p00`–`p20` + `imports/main`, **2/2** `DIV_ZERO` traps `rc=136`, **14/14** frozen negatives `n01`–`n14`).
@@ -15,13 +15,13 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
   - `std.fs.write_text` + `read_text` (`303f654`): `Halo, E2! RC=0` identically on Windows x64, Linux x64, and Linux AArch64 (`qemu-aarch64`).
   - `compiler/e2/c04_demo.laras` (`89ff67a`): `42|100|4950|3|some(2)|none|42|42| RC=0` identically on Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`).
   - `TOK_MAX` raised 4x (`2048 -> 8192`, `ARENA_SZ = 393216`, `TOK_OFF = 262144`) in `compiler/e2/main.laras` (`e1b9654`).
-- **E2.12 modular readable self-host compiler (`compiler/e2/selfhost/{tokens.laras,main.laras}`, `987edec`, `e1b9654`, `888c7fa`, `b9e2ecf`)**:
-  - Supports multi-function programs, recursion, `mut`, `:=`, `=`, `if`/`else`, `while`, `for..in 0..N`, `and`/`or`/`not`, `break`/`continue`, `println`, `string` literals/params, `str.*`, `sb.*`, `List<u64>`, `match fs.read_text`, forward declarations, and `import` handling.
-  - **Self-host fixed point `G1 -> G2 -> G3` PASS**: `G2.c` and `G3.c` are both `23962` bytes with **identical SHA-256 `0290d5c8ee6131a0ff45c0f27613e113fcea3e336104f1c1372d0d80cef5c87b`** across all 6 generations on **Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`)**.
-  - Verified on `G2`: **4/4** positive programs (`multi_fn`, `rec_fib`, `ctrl_logic`, `nested_while`), **5/5** negative programs (`neg_bad_char`, `neg_missing_colon`, `neg_unclosed_paren`, `neg_unterm_str`, `neg_empty`, all `artifact=False`).
+- **E2.12 modular readable self-host compiler (`compiler/e2/selfhost/{tokens.laras,main.laras}`, `987edec`, `e1b9654`, `888c7fa`, `b9e2ecf`, `f4d723d`)**:
+  - Supports multi-function programs, recursion, `mut`, `:=`, `=`, `if`/`else`, `while`, `for..in 0..N`, `and`/`or`/`not`, `break`/`continue`, `println`, `string` literals/params, `str.*`, `sb.*`, `List<u64>`, `match fs.read_text`, forward declarations, and **native multi-file `import tokens` resolution** (fail-closed on missing/unknown modules with `artifact=False`).
+  - **Self-host fixed point `G1 -> G2 -> G3` PASS (native multi-file, zero concatenation)**: `G2.c` and `G3.c` are both `25666` bytes with **identical SHA-256 `100877cd3647eb209aed77021e7811a427e5563bb5ef357a64f3c65112475e4d`** across all 6 generations on **Windows x64, Linux x64 (`gcc`), and Linux AArch64 (`qemu-aarch64`)**.
+  - Verified on `G2`: **4/4** positive programs (`multi_fn`, `rec_fib`, `ctrl_logic`, `nested_while`), **8/8** negative programs (`neg_bad_char`, `neg_missing_colon`, `neg_unclosed_paren`, `neg_unterm_str`, `neg_empty`, `neg_missing_tokens`, `neg_unknown_mod`, `neg_tokens_then_unknown`, all `artifact=False`).
 - **Stage 04–16 verifiers (all PASS)**: `verify_stage04.py`, `verify_std.py` (incl. `repl_smoke`), `verify_http.py`, `verify_sqlite.py` (`sqlite3.exe` 3.55.0), `verify_wasm.py` (Bun, `114671e`, `BUN_WASM: PASS (45000,42)`), `verify_arm64.py` (`qemu-aarch64`), `verify_embed.py` (`bytes=24064, has_float=False`), `verify_business_sim_e2e.py`, and `laras_lsp.py` stdio smoke test (`LSP_RC=0`).
-- **Remaining open**: Native multi-file `import <mod>` loading inside `compiler/e2/selfhost/` (currently verified via concatenated unit for `G2 == G3`) and legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`. Local commits are ready to push after owner confirmation.
-- **Next exact action**: Ask owner whether to push local commits (`ea35238..HEAD`) to remote and/or continue expanding `compiler/e2/selfhost/` for native multi-file module resolution and full E1 cutover.
+- **Remaining open**: Legacy Rust tests (`test_canonical_lf.py`, `test_cgen_portable_casts.py`) referencing removed `compiler/crates/cgen/src/lib.rs`. Local commits (`ea35238..HEAD`) are ready to push when owner authorizes; Production remains **HOLD**.
+- **Next exact action**: Owner review to push local commits to remote and decide production qualification.
 <!-- progress:end -->
 
 ## Delivery sequence
