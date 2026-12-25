@@ -1,0 +1,103 @@
+# Laras SQL Persistence & Transaction Contract Module (Stage 11)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides strict SQL identifier validation, single-quote SQL literal escaping
+# (fail-closed on NUL byte or capacity overflow), and an explicit transaction
+# state machine for idempotent double-entry persistence.
+
+const SQL_OK: u64 = 0
+const SQL_ERR_INVALID_IDENT: u64 = 1
+const SQL_ERR_INVALID_BYTE: u64 = 2
+const SQL_ERR_OVERFLOW: u64 = 3
+const SQL_ERR_TX_STATE: u64 = 4
+const SQL_ERR_COMMIT_FAILED: u64 = 5
+
+const SQL_TX_IDLE: u64 = 0
+const SQL_TX_OPEN: u64 = 1
+const SQL_TX_COMMITTED: u64 = 2
+const SQL_TX_ROLLED_BACK: u64 = 3
+
+# Validate ASCII SQL identifier: [A-Za-z_][A-Za-z0-9_]*, length 1..64.
+pub fn sql_valid_ident(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0 or n > 64:
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        c := m[off + i]
+        mut ok: u64 := 0
+        if c >= 65 and c <= 90:
+            ok = 1
+        if c >= 97 and c <= 122:
+            ok = 1
+        if c == 95:
+            ok = 1
+        if i > 0 and c >= 48 and c <= 57:
+            ok = 1
+        if ok == 0:
+            return 0
+        i = i + 1
+    return 1
+
+# Escape an input byte range as a single-quoted SQL text literal: 'a''b'.
+# Rejects embedded NUL (0x00) bytes and destination buffer overflow.
+# Layout at dst_off: 8-byte LE length header followed by the quoted bytes.
+# Uses 6 register words total (within E1 ABI limit).
+pub fn sql_quote_text(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64, dst_cap: u64) -> u64:
+    if dst_cap < 10:
+        return SQL_ERR_OVERFLOW
+    body_off := dst_off + 8
+    body_cap := dst_cap - 8
+    mut o: u64 := 0
+    m[body_off + o] = 39
+    o = o + 1
+    mut i: u64 := 0
+    while i < src_len:
+        c := m[src_off + i]
+        if c == 0:
+            return SQL_ERR_INVALID_BYTE
+        if c == 39:
+            if o + 2 >= body_cap:
+                return SQL_ERR_OVERFLOW
+            m[body_off + o] = 39
+            m[body_off + o + 1] = 39
+            o = o + 2
+        else:
+            if o + 1 >= body_cap:
+                return SQL_ERR_OVERFLOW
+            m[body_off + o] = c
+            o = o + 1
+        i = i + 1
+    m[body_off + o] = 39
+    o = o + 1
+    m[dst_off] = (o & 255) as u8
+    m[dst_off + 1] = ((o >> 8) & 255) as u8
+    m[dst_off + 2] = ((o >> 16) & 255) as u8
+    m[dst_off + 3] = ((o >> 24) & 255) as u8
+    m[dst_off + 4] = ((o >> 32) & 255) as u8
+    m[dst_off + 5] = ((o >> 40) & 255) as u8
+    m[dst_off + 6] = ((o >> 48) & 255) as u8
+    m[dst_off + 7] = ((o >> 56) & 255) as u8
+    return SQL_OK
+
+# Explicit transaction state transitions.
+# state_off stores 1 byte: SQL_TX_IDLE / OPEN / COMMITTED / ROLLED_BACK.
+pub fn sql_tx_begin(m: slice<mut u8>, state_off: u64) -> u64:
+    st := m[state_off] as u64
+    if st != SQL_TX_IDLE and st != SQL_TX_COMMITTED and st != SQL_TX_ROLLED_BACK:
+        return SQL_ERR_TX_STATE
+    m[state_off] = SQL_TX_OPEN as u8
+    return SQL_OK
+
+pub fn sql_tx_commit(m: slice<mut u8>, state_off: u64, backend_rc: u64) -> u64:
+    if (m[state_off] as u64) != SQL_TX_OPEN:
+        return SQL_ERR_TX_STATE
+    if backend_rc != 0:
+        m[state_off] = SQL_TX_ROLLED_BACK as u8
+        return SQL_ERR_COMMIT_FAILED
+    m[state_off] = SQL_TX_COMMITTED as u8
+    return SQL_OK
+
+pub fn sql_tx_rollback(m: slice<mut u8>, state_off: u64) -> u64:
+    if (m[state_off] as u64) != SQL_TX_OPEN:
+        return SQL_ERR_TX_STATE
+    m[state_off] = SQL_TX_ROLLED_BACK as u8
+    return SQL_OK
