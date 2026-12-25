@@ -72,6 +72,7 @@ def main() -> int:
         ("imports/main", 42, None),
         ("p11", 42, None),
         ("p16", 42, None),
+        ("p17", 0, b"Halo\n"),
         ("p18", 42, None),
         ("p19", 42, None),
         ("p20", 42, None),
@@ -83,7 +84,6 @@ def main() -> int:
         ("p13", 0, b"some(Laras)\n1\n"),
         ("p14", 0, b"3\nsome(2)\nnone\n"),
         ("p15", 42, None),
-        ("p17", 0, b"Halo\n"),
     ]
     g1_neg = ["n06", "n11"]
 
