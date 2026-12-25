@@ -678,11 +678,11 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
 
 fn send_init_resp(m: slice<mut u8>, blen: u64) -> u64:
     mut pre: [u8; 22] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,105,100,34,58]
-    mut tail: [u8; 143] := [44,34,114,101,115,117,108,116,34,58,123,34,99,97,112,97,98,105,108,105,116,105,101,115,34,58,123,34,116,101,120,116,68,111,99,117,109,101,110,116,83,121,110,99,34,58,49,44,34,100,111,99,117,109,101,110,116,70,111,114,109,97,116,116,105,110,103,80,114,111,118,105,100,101,114,34,58,116,114,117,101,125,44,34,115,101,114,118,101,114,73,110,102,111,34,58,123,34,110,97,109,101,34,58,34,108,97,114,97,115,45,108,115,112,45,110,97,116,105,118,101,34,44,34,118,101,114,115,105,111,110,34,58,34,48,46,49,46,48,34,125,125,125]
+    mut tail: [u8; 144] := [44,34,114,101,115,117,108,116,34,58,123,34,99,97,112,97,98,105,108,105,116,105,101,115,34,58,123,34,116,101,120,116,68,111,99,117,109,101,110,116,83,121,110,99,34,58,49,44,34,100,111,99,117,109,101,110,116,70,111,114,109,97,116,116,105,110,103,80,114,111,118,105,100,101,114,34,58,102,97,108,115,101,125,44,34,115,101,114,118,101,114,73,110,102,111,34,58,123,34,110,97,109,101,34,58,34,108,97,114,97,115,45,108,115,112,45,110,97,116,105,118,101,34,44,34,118,101,114,115,105,111,110,34,58,34,48,46,49,46,48,34,125,125,125]
     mut p: u64 := 0
     p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
     p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 143), 143)
+    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 144), 144)
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_null_resp(m: slice<mut u8>, blen: u64) -> u64:
@@ -692,6 +692,15 @@ fn send_null_resp(m: slice<mut u8>, blen: u64) -> u64:
     p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
     p = p + find_id_digits(m, blen, MSG_OFF + p)
     p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 15), 15)
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_empty_edits_resp(m: slice<mut u8>, blen: u64) -> u64:
+    mut pre: [u8; 22] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,105,100,34,58]
+    mut tail: [u8; 14] := [44,34,114,101,115,117,108,116,34,58,91,93,125,10]
+    mut p: u64 := 0
+    p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 13), 13)
     return send_json_rpc(m, MSG_OFF, p)
 
 pub fn main() -> u64:
@@ -706,6 +715,7 @@ pub fn main() -> u64:
             mut m_open: [u8; 20] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,79,112,101,110]
             mut m_chg: [u8; 22] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,67,104,97,110,103,101]
             mut m_cls: [u8; 21] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,67,108,111,115,101]
+            mut m_fmt: [u8; 23] := [116,101,120,116,68,111,99,117,109,101,110,116,47,102,111,114,109,97,116,116,105,110,103]
             while running == 1:
                 mut hlen: u64 := 0
                 mut done_hdr: u64 := 0
@@ -749,12 +759,15 @@ pub fn main() -> u64:
                                             ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                             emit_publish_empty(m, ulen, 0)
                                         else:
-                                            if buf_has(m, BODY_OFF, blen, slice(m_shut, 0, 10)) == 1:
-                                                shutdown_seen = 1
-                                                send_null_resp(m, blen)
+                                            if buf_has(m, BODY_OFF, blen, slice(m_fmt, 0, 23)) == 1:
+                                                send_empty_edits_resp(m, blen)
                                             else:
-                                                if buf_has(m, BODY_OFF, blen, slice(m_exit, 0, 6)) == 1:
-                                                    running = 0
+                                                if buf_has(m, BODY_OFF, blen, slice(m_shut, 0, 10)) == 1:
+                                                    shutdown_seen = 1
+                                                    send_null_resp(m, blen)
+                                                else:
+                                                    if buf_has(m, BODY_OFF, blen, slice(m_exit, 0, 6)) == 1:
+                                                        running = 0
             match linux.free(hm):
                 ok(z):
                     if shutdown_seen == 1:
