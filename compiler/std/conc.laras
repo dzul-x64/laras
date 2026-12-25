@@ -1,0 +1,95 @@
+# Laras Structured Concurrency Contract Module (Stage 12)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides a cooperative cancellation token, a structured task-group counter,
+# and a bounded single-byte FIFO channel ring buffer over caller-owned memory.
+#
+# Channel header layout (3 u64 LE slots = 24 bytes at ch_off):
+#   0: head (read index)
+#   1: tail (write index)
+#   2: count (current items in buffer)
+# Data ring buffer starts at ch_off + 24 with capacity `cap`.
+
+const CONC_OK: u64 = 0
+const CONC_ERR_FULL: u64 = 1
+const CONC_ERR_EMPTY: u64 = 2
+const CONC_ERR_CANCELLED: u64 = 3
+const CONC_ERR_INVALID_STATE: u64 = 4
+
+fn conc_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn conc_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+# Cooperative cancellation token stored at m[off].
+pub fn cancel_init(m: slice<mut u8>, off: u64) -> u64:
+    m[off] = 0
+    return CONC_OK
+
+pub fn cancel_trigger(m: slice<mut u8>, off: u64) -> u64:
+    m[off] = 1
+    return CONC_OK
+
+pub fn cancel_is_set(m: slice<u8>, off: u64) -> u64:
+    if m[off] != 0:
+        return 1
+    return 0
+
+# Structured task group active-count stored as 8-byte LE u64 at m[off].
+pub fn group_init(m: slice<mut u8>, off: u64) -> u64:
+    return conc_u64_set(m, off, 0)
+
+pub fn group_spawn(m: slice<mut u8>, off: u64) -> u64:
+    return conc_u64_set(m, off, conc_u64_get(m, off) + 1)
+
+pub fn group_done(m: slice<mut u8>, off: u64) -> u64:
+    cur := conc_u64_get(m, off)
+    if cur == 0:
+        return CONC_ERR_INVALID_STATE
+    return conc_u64_set(m, off, cur - 1)
+
+pub fn group_is_joined(m: slice<u8>, off: u64) -> u64:
+    if conc_u64_get(m, off) == 0:
+        return 1
+    return 0
+
+# Bounded FIFO ring-buffer channel.
+pub fn chan_init(m: slice<mut u8>, ch_off: u64) -> u64:
+    conc_u64_set(m, ch_off, 0)
+    conc_u64_set(m, ch_off + 8, 0)
+    conc_u64_set(m, ch_off + 16, 0)
+    return CONC_OK
+
+pub fn chan_send_u8(m: slice<mut u8>, ch_off: u64, cap: u64, val: u8) -> u64:
+    count := conc_u64_get(m, ch_off + 16)
+    if count >= cap:
+        return CONC_ERR_FULL
+    tail := conc_u64_get(m, ch_off + 8)
+    m[ch_off + 24 + tail] = val
+    mut next_tail: u64 := tail + 1
+    if next_tail >= cap:
+        next_tail = 0
+    conc_u64_set(m, ch_off + 8, next_tail)
+    conc_u64_set(m, ch_off + 16, count + 1)
+    return CONC_OK
+
+pub fn chan_recv_u8(m: slice<mut u8>, ch_off: u64, cap: u64, out_off: u64) -> u64:
+    count := conc_u64_get(m, ch_off + 16)
+    if count == 0:
+        return CONC_ERR_EMPTY
+    head := conc_u64_get(m, ch_off)
+    m[out_off] = m[ch_off + 24 + head]
+    mut next_head: u64 := head + 1
+    if next_head >= cap:
+        next_head = 0
+    conc_u64_set(m, ch_off, next_head)
+    conc_u64_set(m, ch_off + 16, count - 1)
+    return CONC_OK
