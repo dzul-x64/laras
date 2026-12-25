@@ -143,6 +143,47 @@ fn emit_slist_rt(src: string, st: u64, ln: u64) -> u64:
     sb.str("_free(l_set_s_")
     _t7 := emit_slice(src, st, ln)
     sb.str("* s){free(s->k);free(s->st);s->k=0;s->st=0;s->n=0;s->c=0;}\n")
+    sb.str("typedef struct{uint64_t* k;s_")
+    _m1 := emit_slice(src, st, ln)
+    sb.str("* v;uint8_t* st;uint64_t n,c;}l_map_s_")
+    _m2 := emit_slice(src, st, ln)
+    sb.str(";\nstatic void l_ms_")
+    _m3 := emit_slice(src, st, ln)
+    sb.str("_grow(l_map_s_")
+    _m4 := emit_slice(src, st, ln)
+    sb.str("* m){uint64_t nc=m->c?m->c*2:16;uint64_t* nk=malloc(nc*8);s_")
+    _m5 := emit_slice(src, st, ln)
+    sb.str("* nv=malloc(nc*sizeof(s_")
+    _m6 := emit_slice(src, st, ln)
+    sb.str("));uint8_t* ns=calloc(nc,1);if(!nk||!nv||!ns)exit(137);for(uint64_t i=0;i<m->c;i++){if(m->st[i]==1){uint64_t h=l_hash_u64(m->k[i])&(nc-1);while(ns[h]==1)h=(h+1)&(nc-1);nk[h]=m->k[i];nv[h]=m->v[i];ns[h]=1;}}free(m->k);free(m->v);free(m->st);m->k=nk;m->v=nv;m->st=ns;m->c=nc;}\nstatic void l_ms_")
+    _m7 := emit_slice(src, st, ln)
+    sb.str("_put(l_map_s_")
+    _m8 := emit_slice(src, st, ln)
+    sb.str("* m,uint64_t k,s_")
+    _m9 := emit_slice(src, st, ln)
+    sb.str(" v){if(m->c==0||m->n*10>=m->c*7)l_ms_")
+    _m10 := emit_slice(src, st, ln)
+    sb.str("_grow(m);uint64_t h=l_hash_u64(k)&(m->c-1),t=m->c;while(m->st[h]!=0){if(m->st[h]==1&&m->k[h]==k){m->v[h]=v;return;}if(m->st[h]==2&&t==m->c)t=h;h=(h+1)&(m->c-1);}if(t<m->c)h=t;m->k[h]=k;m->v[h]=v;m->st[h]=1;m->n++;}\nstatic uint64_t l_ms_")
+    _m11 := emit_slice(src, st, ln)
+    sb.str("_remove(l_map_s_")
+    _m12 := emit_slice(src, st, ln)
+    sb.str("* m,uint64_t k){if(!m->c)return 0;uint64_t h=l_hash_u64(k)&(m->c-1);while(m->st[h]!=0){if(m->st[h]==1&&m->k[h]==k){m->st[h]=2;m->n--;return 1;}h=(h+1)&(m->c-1);}return 0;}\nstatic l_opt_s_")
+    _m13 := emit_slice(src, st, ln)
+    sb.str(" l_ms_")
+    _m14 := emit_slice(src, st, ln)
+    sb.str("_get(l_map_s_")
+    _m15 := emit_slice(src, st, ln)
+    sb.str("* m,uint64_t k){l_opt_s_")
+    _m16 := emit_slice(src, st, ln)
+    sb.str(" o={0};if(!m->c)return o;uint64_t h=l_hash_u64(k)&(m->c-1);while(m->st[h]!=0){if(m->st[h]==1&&m->k[h]==k){o.ok=1;o.v=m->v[h];return o;}h=(h+1)&(m->c-1);}return o;}\nstatic uint64_t l_ms_")
+    _m17 := emit_slice(src, st, ln)
+    sb.str("_len(l_map_s_")
+    _m18 := emit_slice(src, st, ln)
+    sb.str("* m){return m->n;}\nstatic void l_ms_")
+    _m19 := emit_slice(src, st, ln)
+    sb.str("_free(l_map_s_")
+    _m20 := emit_slice(src, st, ln)
+    sb.str("* m){free(m->k);free(m->v);free(m->st);m->k=0;m->v=0;m->st=0;m->n=0;m->c=0;}\n")
     return 0
 
 fn emit_preamble() -> u64:
@@ -709,6 +750,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut sset_lns := List<u64>()
         mut sset_tsts := List<u64>()
         mut sset_tlns := List<u64>()
+        mut smap_sts := List<u64>()
+        mut smap_lns := List<u64>()
+        mut smap_tsts := List<u64>()
+        mut smap_tlns := List<u64>()
         mut imm_sts := List<u64>()
         mut imm_lns := List<u64>()
         mut ens_has := 0
@@ -1278,9 +1323,33 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                 pos = pos + 1
                             continue
                         if kinds.get(pos + 2).or(99) == 63:
-                            map_sts.add(id_st)
-                            map_lns.add(id_ln)
-                            sb.str("l_map_u64 v_")
+                            mut matched_sm := 0
+                            mut msm_st := 0
+                            mut msm_ln := 0
+                            if kinds.get(pos + 6).or(99) == 10:
+                                est_st := sts.get(pos + 6).or(0)
+                                est_ln := lens.get(pos + 6).or(0)
+                                mut smi_m := 0
+                                while smi_m < st_sts.len():
+                                    cst := st_sts.get(smi_m).or(0)
+                                    cln := st_lns.get(smi_m).or(0)
+                                    if cln == est_ln and span_eq(src, cst, est_st, cln) == 1:
+                                        matched_sm = 1
+                                        msm_st = cst
+                                        msm_ln = cln
+                                    smi_m = smi_m + 1
+                            if matched_sm == 1:
+                                smap_sts.add(id_st)
+                                smap_lns.add(id_ln)
+                                smap_tsts.add(msm_st)
+                                smap_tlns.add(msm_ln)
+                                sb.str("l_map_s_")
+                                _smz := emit_slice(src, msm_st, msm_ln)
+                                sb.str(" v_")
+                            else:
+                                map_sts.add(id_st)
+                                map_lns.add(id_ln)
+                                sb.str("l_map_u64 v_")
                             _z := emit_slice(src, id_st, id_ln)
                             sb.str("={0};\n")
                             while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
@@ -1536,6 +1605,18 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         if sln == obj_ln and span_eq(src, sst, obj_st, sln) == 1:
                                             is_set_o = 1
                                         si2 = si2 + 1
+                                    mut is_smap_o := 0
+                                    mut smt_st := 0
+                                    mut smt_ln := 0
+                                    mut smi2 := 0
+                                    while smi2 < smap_sts.len():
+                                        sm_s := smap_sts.get(smi2).or(0)
+                                        sm_l := smap_lns.get(smi2).or(0)
+                                        if sm_l == obj_ln and span_eq(src, sm_s, obj_st, sm_l) == 1:
+                                            is_smap_o = 1
+                                            smt_st = smap_tsts.get(smi2).or(0)
+                                            smt_ln = smap_tlns.get(smi2).or(0)
+                                        smi2 = smi2 + 1
                                     mut is_map_o := 0
                                     mut mi2 := 0
                                     while mi2 < map_sts.len():
@@ -1560,8 +1641,19 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                         paren = paren + 1
                                         prev_val = 0
                                         continue
-                                    if is_put == 1 and is_map_o == 1:
-                                        sb.str("l_mu_put(&v_")
+                                    if is_put == 1 and (is_map_o == 1 or is_smap_o == 1):
+                                        if is_smap_o == 1:
+                                            mut ck := pos + 4
+                                            while ck < kinds.len() and kinds.get(ck).or(99) != 26 and kinds.get(ck).or(99) != 21 and kinds.get(ck).or(99) != 99:
+                                                ck = ck + 1
+                                            if kinds.get(ck + 1).or(99) != 10:
+                                                println("E2_SELF_ERR: type mismatch putting non-struct into Map<u64, Struct>")
+                                                return 8
+                                            sb.str("l_ms_")
+                                            _psz := emit_slice(src, smt_st, smt_ln)
+                                            sb.str("_put(&v_")
+                                        else:
+                                            sb.str("l_mu_put(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
                                         sb.str(",")
                                         pos = pos + 4
@@ -1587,10 +1679,15 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                             _rsz := emit_slice(src, sst_st, sst_ln)
                                             sb.str("_remove(&v_")
                                         else:
-                                            if is_set_o == 1:
-                                                sb.str("l_su_remove(&v_")
+                                            if is_smap_o == 1:
+                                                sb.str("l_ms_")
+                                                _rmz := emit_slice(src, smt_st, smt_ln)
+                                                sb.str("_remove(&v_")
                                             else:
-                                                sb.str("l_mu_remove(&v_")
+                                                if is_set_o == 1:
+                                                    sb.str("l_su_remove(&v_")
+                                                else:
+                                                    sb.str("l_mu_remove(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
                                         sb.str(",")
                                         pos = pos + 4
@@ -1616,16 +1713,21 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                 _sfz := emit_slice(src, sst_st, sst_ln)
                                                 sb.str("_free(&v_")
                                             else:
-                                                if is_nlist_o == 1:
-                                                    sb.str("l_llu_free(&v_")
+                                                if is_smap_o == 1:
+                                                    sb.str("l_ms_")
+                                                    _mfz := emit_slice(src, smt_st, smt_ln)
+                                                    sb.str("_free(&v_")
                                                 else:
-                                                    if is_set_o == 1:
-                                                        sb.str("l_su_free(&v_")
+                                                    if is_nlist_o == 1:
+                                                        sb.str("l_llu_free(&v_")
                                                     else:
-                                                        if is_map_o == 1:
-                                                            sb.str("l_mu_free(&v_")
+                                                        if is_set_o == 1:
+                                                            sb.str("l_su_free(&v_")
                                                         else:
-                                                            sb.str("l_lu_free(&v_")
+                                                            if is_map_o == 1:
+                                                                sb.str("l_mu_free(&v_")
+                                                            else:
+                                                                sb.str("l_lu_free(&v_")
                                         _oz := emit_slice(src, obj_st, obj_ln)
                                         sb.str(")")
                                         pos = pos + 5
@@ -1671,19 +1773,24 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                     _slz := emit_slice(src, sst_st, sst_ln)
                                                     sb.str("_len(&v_")
                                                 else:
-                                                    if is_nlist_o == 1:
-                                                        sb.str("l_llu_len(&v_")
+                                                    if is_smap_o == 1:
+                                                        sb.str("l_ms_")
+                                                        _mlz := emit_slice(src, smt_st, smt_ln)
+                                                        sb.str("_len(&v_")
                                                     else:
-                                                        if is_set_o == 1:
-                                                            sb.str("l_su_len(&v_")
+                                                        if is_nlist_o == 1:
+                                                            sb.str("l_llu_len(&v_")
                                                         else:
-                                                            if is_map_o == 1:
-                                                                sb.str("l_mu_len(&v_")
+                                                            if is_set_o == 1:
+                                                                sb.str("l_su_len(&v_")
                                                             else:
-                                                                if is_str_o == 1:
-                                                                    sb.str("l_ls_len(&v_")
+                                                                if is_map_o == 1:
+                                                                    sb.str("l_mu_len(&v_")
                                                                 else:
-                                                                    sb.str("l_lu_len(&v_")
+                                                                    if is_str_o == 1:
+                                                                        sb.str("l_ls_len(&v_")
+                                                                    else:
+                                                                        sb.str("l_lu_len(&v_")
                                             _oz := emit_slice(src, obj_st, obj_ln)
                                             sb.str(")")
                                             pos = pos + 5
@@ -1719,19 +1826,24 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                                         if is_nlist_o == 1:
                                                             sb.str("l_llu_get(&v_")
                                                         else:
-                                                            if is_map_o == 1:
-                                                                if has_or == 1:
-                                                                    sb.str("l_mu_get_or(&v_")
-                                                                else:
-                                                                    sb.str("l_mu_get(&v_")
+                                                            if is_smap_o == 1:
+                                                                sb.str("l_ms_")
+                                                                _mgz := emit_slice(src, smt_st, smt_ln)
+                                                                sb.str("_get(&v_")
                                                             else:
-                                                                if is_str_o == 1:
-                                                                    sb.str("l_ls_get(&v_")
-                                                                else:
+                                                                if is_map_o == 1:
                                                                     if has_or == 1:
-                                                                        sb.str("l_lu_get_or(&v_")
+                                                                        sb.str("l_mu_get_or(&v_")
                                                                     else:
-                                                                        sb.str("l_lu_get(&v_")
+                                                                        sb.str("l_mu_get(&v_")
+                                                                else:
+                                                                    if is_str_o == 1:
+                                                                        sb.str("l_ls_get(&v_")
+                                                                    else:
+                                                                        if has_or == 1:
+                                                                            sb.str("l_lu_get_or(&v_")
+                                                                        else:
+                                                                            sb.str("l_lu_get(&v_")
                                                     _oz := emit_slice(src, obj_st, obj_ln)
                                                     sb.str(",")
                                                     pos = pos + 4
