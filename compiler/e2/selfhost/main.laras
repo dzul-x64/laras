@@ -313,6 +313,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
     mut ev_sts := List<u64>()
     mut ev_lns := List<u64>()
     mut ev_cnt := 0
+    mut req_fn_sts := List<u64>()
+    mut req_fn_lns := List<u64>()
+    mut req_lim := List<u64>()
     while pos < kinds.len() and kinds.get(pos).or(99) != 99:
         while pos < kinds.len() and kinds.get(pos).or(99) == 90:
             pos = pos + 1
@@ -399,11 +402,15 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut pcnt := 0
         mut fp_st := 0
         mut fp_ln := 0
+        mut def_sts := List<u64>()
+        mut def_lns := List<u64>()
         while pos < kinds.len() and kinds.get(pos).or(99) != 21:
             if pcnt > 0:
                 sb.str(",")
             p_st := sts.get(pos).or(0)
             p_ln := lens.get(pos).or(0)
+            def_sts.add(p_st)
+            def_lns.add(p_ln)
             if pcnt == 0:
                 fp_st = p_st
                 fp_ln = p_ln
@@ -442,6 +449,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         sb.str("){\n")
         if kinds.get(pos).or(99) == 23:
             pos = pos + 2
+            if kinds.get(pos).or(99) == 42:
+                while pos < kinds.len() and kinds.get(pos).or(99) != 44 and kinds.get(pos).or(99) != 99:
+                    pos = pos + 1
+                pos = pos + 1
         if kinds.get(pos).or(99) != 22:
             println("E2_SELF_ERR: expected ':'")
             return 4
@@ -473,6 +484,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut map_lns := List<u64>()
         mut imm_sts := List<u64>()
         mut imm_lns := List<u64>()
+        mut ens_has := 0
+        mut ens_add := 0
 
         while pos < kinds.len() and kinds.get(pos).or(99) != 99 and depth > 0:
             tk := kinds.get(pos).or(99)
@@ -589,18 +602,25 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 depth = depth + 1
                 continue
             if tk == 56:
-                # requires <expr>
+                # requires <param> < <int>
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 42 and kinds.get(pos + 3).or(99) == 11:
+                    req_fn_sts.add(fn_st)
+                    req_fn_lns.add(fn_ln)
+                    req_lim.add(vals.get(pos + 3).or(0))
                 while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
                 continue
             if tk == 57:
-                # ensures <expr> — reject constant false like `1 == 2`
+                # ensures <expr> — reject constant false like `1 == 2`, record `result == <param> + K`
                 if kinds.get(pos + 1).or(99) == 11 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 11:
                     lv := vals.get(pos + 1).or(0)
                     rv := vals.get(pos + 3).or(0)
                     if lv != rv:
                         println("E2_SELF_ERR: ensures postcondition is always false")
                         return 8
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 30 and kinds.get(pos + 5).or(99) == 11:
+                    ens_has = 1
+                    ens_add = vals.get(pos + 5).or(0)
                 while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
                 continue
@@ -609,6 +629,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 2
                 ok_st := sts.get(pos).or(0)
                 ok_ln := lens.get(pos).or(0)
+                def_sts.add(ok_st)
+                def_lns.add(ok_ln)
                 str_sts.add(ok_st)
                 str_lns.add(ok_ln)
                 sb.str("if(_l_ok){\nconst char* v_")
@@ -628,6 +650,16 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 sb.str("else{\n")
                 continue
             if tk == 3:
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 20:
+                    rs_st := sts.get(pos + 1).or(0)
+                    rs_ln := lens.get(pos + 1).or(0)
+                    if str_eq(src, rs_st, rs_ln, "slice") == 1:
+                        println("E2_SELF_ERR: cannot return slice of local storage")
+                        return 8
+                if ens_has == 1 and kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 30 and kinds.get(pos + 3).or(99) == 11:
+                    if vals.get(pos + 3).or(0) != ens_add:
+                        println("E2_SELF_ERR: return value violates ensures postcondition")
+                        return 8
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 20 and kinds.get(pos + 5).or(99) == 2:
                     fm_st := sts.get(pos + 3).or(0)
                     fm_ln := lens.get(pos + 3).or(0)
@@ -863,6 +895,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 cur_fv_st = sts.get(pos).or(0)
                 cur_fv_ln = lens.get(pos).or(0)
+                def_sts.add(cur_fv_st)
+                def_lns.add(cur_fv_ln)
                 pos = pos + 2
                 if kinds.get(pos).or(99) == 46:
                     pos = pos + 1
@@ -906,6 +940,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 pos = pos + 1
                 id_st := sts.get(pos).or(0)
                 id_ln := lens.get(pos).or(0)
+                def_sts.add(id_st)
+                def_lns.add(id_ln)
                 if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 55:
                     # mut name: u8 := <expr>
                     if kinds.get(pos + 4).or(99) == 11 and vals.get(pos + 4).or(0) > 255:
@@ -979,6 +1015,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 else:
                     id_st := sts.get(pos).or(0)
                     id_ln := lens.get(pos).or(0)
+                    if nxk == 24:
+                        def_sts.add(id_st)
+                        def_lns.add(id_ln)
                     if nxk == 24 and kinds.get(pos + 2).or(99) == 60:
                         str_sts.add(id_st)
                         str_lns.add(id_ln)
@@ -1404,8 +1443,45 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                 prev_val = 1
                                 pos = pos + 1
                                 continue
+                            if kinds.get(pos + 2).or(99) == 11 and kinds.get(pos + 3).or(99) == 21:
+                                carg := vals.get(pos + 2).or(0)
+                                mut ri := 0
+                                while ri < req_fn_sts.len():
+                                    rst := req_fn_sts.get(ri).or(0)
+                                    rln := req_fn_lns.get(ri).or(0)
+                                    if rln == cs_ln:
+                                        mut req_eq := 1
+                                        mut rci := 0
+                                        while rci < rln:
+                                            if str.at(src, rst + rci) != str.at(src, cs_st + rci):
+                                                req_eq = 0
+                                            rci = rci + 1
+                                        if req_eq == 1 and carg >= req_lim.get(ri).or(0):
+                                            println("E2_SELF_ERR: call violates requires precondition")
+                                            return 8
+                                    ri = ri + 1
                             sb.str("fn_")
                         else:
+                            uid_st := sts.get(pos).or(0)
+                            uid_ln := lens.get(pos).or(0)
+                            mut is_def := 0
+                            mut di := 0
+                            while di < def_sts.len():
+                                dst := def_sts.get(di).or(0)
+                                dln := def_lns.get(di).or(0)
+                                if dln == uid_ln:
+                                    mut deq := 1
+                                    mut dci := 0
+                                    while dci < dln:
+                                        if str.at(src, dst + dci) != str.at(src, uid_st + dci):
+                                            deq = 0
+                                        dci = dci + 1
+                                    if deq == 1:
+                                        is_def = 1
+                                di = di + 1
+                            if is_def == 0:
+                                println("E2_SELF_ERR: undefined identifier")
+                                return 8
                             sb.str("v_")
                         id_st := sts.get(pos).or(0)
                         id_ln := lens.get(pos).or(0)
