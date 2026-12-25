@@ -2948,57 +2948,32 @@ fn resolve_target_input(m: slice<mut u8>, off: u64, ln: u64) -> u64:
 fn cmd_check(m: slice<mut u8>, target_off: u64, target_len: u64) -> u64:
     if resolve_target_input(m, target_off, target_len) != 0:
         return 1
-    if gg(m, G_E2_LEN) > 0:
-        mut p2: u64 := 0
-        p2 = cmd_append(m, p2, B_E2, gg(m, G_E2_LEN), 1)
-        m[B_NAME] = 99
-        m[B_NAME + 1] = 104
-        m[B_NAME + 2] = 101
-        m[B_NAME + 3] = 99
-        m[B_NAME + 4] = 107
-        p2 = cmd_append(m, p2, B_NAME, 5, 0)
-        p2 = cmd_append(m, p2, B_SRC, gg(m, G_SRC_LEN), 1)
-        rc2 := run_cmd_buf(m, p2)
-        if rc2 == 0:
-            if gg(m, G_JSON) == 1:
-                write_str(linux.stdout(), m, 54)
-            else:
-                write_str(linux.stdout(), m, 42)
-        return rc2
-    if resolve_sysroot(m) == 0:
+    if gg(m, G_E2_LEN) == 0:
         emit_err(m, 18)
         return 98
-    if gg(m, G_E1_LEN) == 0:
-        emit_err(m, 18)
-        return 98
-    mut p: u64 := 0
-    p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
-    p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
+    mut p2: u64 := 0
+    p2 = cmd_append(m, p2, B_E2, gg(m, G_E2_LEN), 1)
     m[B_NAME] = 99
     m[B_NAME + 1] = 104
     m[B_NAME + 2] = 101
     m[B_NAME + 3] = 99
     m[B_NAME + 4] = 107
-    p = cmd_append(m, p, B_NAME, 5, 0)
-    p = cmd_append(m, p, B_SRC, gg(m, G_SRC_LEN), 1)
-    rc := run_cmd_buf(m, p)
-    if rc == 0:
+    p2 = cmd_append(m, p2, B_NAME, 5, 0)
+    p2 = cmd_append(m, p2, B_SRC, gg(m, G_SRC_LEN), 1)
+    rc2 := run_cmd_buf(m, p2)
+    if rc2 == 0:
         if gg(m, G_JSON) == 1:
             write_str(linux.stdout(), m, 54)
         else:
             write_str(linux.stdout(), m, 42)
-    return rc
+    return rc2
 
 fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
     if resolve_target_input(m, src_off, src_len) != 0:
         return 1
     if gg(m, G_E2_LEN) == 0:
-        if resolve_sysroot(m) == 0:
-            emit_err(m, 18)
-            return 98
-        if gg(m, G_E1_LEN) == 0:
-            emit_err(m, 18)
-            return 98
+        emit_err(m, 18)
+        return 98
     # F01: Guard input/output identity BEFORE invoking any child compiler.
     m[B_SRC + gg(m, G_SRC_LEN)] = 0
     m[out_off + out_len] = 0
@@ -3007,25 +2982,10 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
         emit_err(m, 23)
         return 1
     tgt := gg(m, G_TGT)
-    if tgt == 1:
-        # Direct native Linux ELF64 build via sealed E1
-        mut p: u64 := 0
-        p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
-        p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
-        m[B_NAME] = 98
-        m[B_NAME + 1] = 117
-        m[B_NAME + 2] = 105
-        m[B_NAME + 3] = 108
-        m[B_NAME + 4] = 100
-        p = cmd_append(m, p, B_NAME, 5, 0)
-        p = cmd_append(m, p, B_SRC, gg(m, G_SRC_LEN), 1)
-        p = cmd_append(m, p, out_off, out_len, 1)
-        return run_cmd_buf(m, p)
-    # windows-x64 PE32+ build via E1 emit-c + host C compiler (clang on Win, x86_64-w64-mingw32-gcc on Linux)
-    # F01/F05: Stage .c and .meta.json in a unique private TEMP directory with a
-    # constant filename ("module.c") so COFF .file symbols in MinGW/GCC PE output
-    # never contain a random staging UID. Stage executable in unique sibling of
-    # output, link with --no-insert-timestamp, and atomically replace ONLY if bytes differ.
+    # Unified E2 semantic path for both Linux ELF64 and Windows PE32+.
+    # Stage .c in a unique private TEMP directory with constant filename ("module.c"),
+    # compile with the target C toolchain into a staged sibling temp output, clean up
+    # staging, re-check alias, and atomically replace ONLY if bytes differ.
     uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_REV, 64)), 64, 0)
     if uid_len == 0:
         emit_err(m, 23)
@@ -3063,11 +3023,7 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     m[B_NAME + 8] = 0
     cl := path_join(m, B_TMP2, (B_DIR << 16) | sd_len, (B_NAME << 16) | 8)
     mut p: u64 := 0
-    if gg(m, G_E2_LEN) > 0:
-        p = cmd_append(m, p, B_E2, gg(m, G_E2_LEN), 1)
-    else:
-        p = cmd_append(m, p, B_E1, gg(m, G_E1_LEN), 1)
-        p = cmd_append(m, p, B_SYS, gg(m, G_SYS_LEN), 1)
+    p = cmd_append(m, p, B_E2, gg(m, G_E2_LEN), 1)
     m[B_NAME] = 101
     m[B_NAME + 1] = 109
     m[B_NAME + 2] = 105
@@ -3097,66 +3053,86 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     tl = tl + 5
     tl = tl + copy_bytes(m, B_TMP + tl, B_REV, uid_len)
     m[B_TMP + tl] = 0
-    # Compile generated C to staged PE32+ with deterministic timestamp
+    # Compile generated C to staged executable
     mut cp: u64 := 0
-    if gg(m, G_IS_WIN) == 1:
-        m[B_NAME] = 99
-        m[B_NAME + 1] = 108
-        m[B_NAME + 2] = 97
-        m[B_NAME + 3] = 110
-        m[B_NAME + 4] = 103
-        cp = cmd_append(m, cp, B_NAME, 5, 0)
+    if tgt == 1:
+        # linux-x64 ELF64: gcc -std=c11 -O2 -o <tmp> <module.c>
+        m[B_NAME] = 103
+        m[B_NAME + 1] = 99
+        m[B_NAME + 2] = 99
+        cp = cmd_append(m, cp, B_NAME, 3, 0)
+        m[B_NAME] = 45
+        m[B_NAME + 1] = 115
+        m[B_NAME + 2] = 116
+        m[B_NAME + 3] = 100
+        m[B_NAME + 4] = 61
+        m[B_NAME + 5] = 99
+        m[B_NAME + 6] = 49
+        m[B_NAME + 7] = 49
+        cp = cmd_append(m, cp, B_NAME, 8, 0)
+        m[B_NAME] = 45
+        m[B_NAME + 1] = 79
+        m[B_NAME + 2] = 50
+        cp = cmd_append(m, cp, B_NAME, 3, 0)
     else:
-        m[B_NAME] = 120
-        m[B_NAME + 1] = 56
-        m[B_NAME + 2] = 54
-        m[B_NAME + 3] = 95
-        m[B_NAME + 4] = 54
-        m[B_NAME + 5] = 52
-        m[B_NAME + 6] = 45
-        m[B_NAME + 7] = 119
-        m[B_NAME + 8] = 54
-        m[B_NAME + 9] = 52
-        m[B_NAME + 10] = 45
-        m[B_NAME + 11] = 109
-        m[B_NAME + 12] = 105
-        m[B_NAME + 13] = 110
-        m[B_NAME + 14] = 103
-        m[B_NAME + 15] = 119
-        m[B_NAME + 16] = 51
-        m[B_NAME + 17] = 50
-        m[B_NAME + 18] = 45
-        m[B_NAME + 19] = 103
-        m[B_NAME + 20] = 99
-        m[B_NAME + 21] = 99
-        cp = cmd_append(m, cp, B_NAME, 22, 0)
-    # -Wl,--no-insert-timestamp
-    m[B_NAME] = 45
-    m[B_NAME + 1] = 87
-    m[B_NAME + 2] = 108
-    m[B_NAME + 3] = 44
-    m[B_NAME + 4] = 45
-    m[B_NAME + 5] = 45
-    m[B_NAME + 6] = 110
-    m[B_NAME + 7] = 111
-    m[B_NAME + 8] = 45
-    m[B_NAME + 9] = 105
-    m[B_NAME + 10] = 110
-    m[B_NAME + 11] = 115
-    m[B_NAME + 12] = 101
-    m[B_NAME + 13] = 114
-    m[B_NAME + 14] = 116
-    m[B_NAME + 15] = 45
-    m[B_NAME + 16] = 116
-    m[B_NAME + 17] = 105
-    m[B_NAME + 18] = 109
-    m[B_NAME + 19] = 101
-    m[B_NAME + 20] = 115
-    m[B_NAME + 21] = 116
-    m[B_NAME + 22] = 97
-    m[B_NAME + 23] = 109
-    m[B_NAME + 24] = 112
-    cp = cmd_append(m, cp, B_NAME, 25, 0)
+        if gg(m, G_IS_WIN) == 1:
+            m[B_NAME] = 99
+            m[B_NAME + 1] = 108
+            m[B_NAME + 2] = 97
+            m[B_NAME + 3] = 110
+            m[B_NAME + 4] = 103
+            cp = cmd_append(m, cp, B_NAME, 5, 0)
+        else:
+            m[B_NAME] = 120
+            m[B_NAME + 1] = 56
+            m[B_NAME + 2] = 54
+            m[B_NAME + 3] = 95
+            m[B_NAME + 4] = 54
+            m[B_NAME + 5] = 52
+            m[B_NAME + 6] = 45
+            m[B_NAME + 7] = 119
+            m[B_NAME + 8] = 54
+            m[B_NAME + 9] = 52
+            m[B_NAME + 10] = 45
+            m[B_NAME + 11] = 109
+            m[B_NAME + 12] = 105
+            m[B_NAME + 13] = 110
+            m[B_NAME + 14] = 103
+            m[B_NAME + 15] = 119
+            m[B_NAME + 16] = 51
+            m[B_NAME + 17] = 50
+            m[B_NAME + 18] = 45
+            m[B_NAME + 19] = 103
+            m[B_NAME + 20] = 99
+            m[B_NAME + 21] = 99
+            cp = cmd_append(m, cp, B_NAME, 22, 0)
+        # -Wl,--no-insert-timestamp
+        m[B_NAME] = 45
+        m[B_NAME + 1] = 87
+        m[B_NAME + 2] = 108
+        m[B_NAME + 3] = 44
+        m[B_NAME + 4] = 45
+        m[B_NAME + 5] = 45
+        m[B_NAME + 6] = 110
+        m[B_NAME + 7] = 111
+        m[B_NAME + 8] = 45
+        m[B_NAME + 9] = 105
+        m[B_NAME + 10] = 110
+        m[B_NAME + 11] = 115
+        m[B_NAME + 12] = 101
+        m[B_NAME + 13] = 114
+        m[B_NAME + 14] = 116
+        m[B_NAME + 15] = 45
+        m[B_NAME + 16] = 116
+        m[B_NAME + 17] = 105
+        m[B_NAME + 18] = 109
+        m[B_NAME + 19] = 101
+        m[B_NAME + 20] = 115
+        m[B_NAME + 21] = 116
+        m[B_NAME + 22] = 97
+        m[B_NAME + 23] = 109
+        m[B_NAME + 24] = 112
+        cp = cmd_append(m, cp, B_NAME, 25, 0)
     m[B_NAME] = 45
     m[B_NAME + 1] = 111
     cp = cmd_append(m, cp, B_NAME, 2, 0)

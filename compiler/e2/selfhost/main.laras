@@ -186,6 +186,155 @@ fn emit_slist_rt(src: string, st: u64, ln: u64) -> u64:
     sb.str("* m){free(m->k);free(m->v);free(m->st);m->k=0;m->v=0;m->st=0;m->n=0;m->c=0;}\n")
     return 0
 
+fn const_is_digit(c: u64) -> u64:
+    if c >= 48 and c <= 57:
+        return 1
+    return 0
+
+fn eval_const_src(src: string, s: u64, e: u64) -> u64:
+    mut lo := s
+    mut hi := e
+    while lo < hi and (str.at(src, lo) == 32 or str.at(src, lo) == 9):
+        lo = lo + 1
+    while hi > lo and (str.at(src, hi - 1) == 32 or str.at(src, hi - 1) == 9 or str.at(src, hi - 1) == 13):
+        hi = hi - 1
+    if lo >= hi:
+        return 999999999999
+    while hi - lo >= 2 and str.at(src, lo) == 40 and str.at(src, hi - 1) == 41:
+        mut d := 0
+        mut wraps := 1
+        mut k := lo
+        while k < hi - 1:
+            cc := str.at(src, k)
+            if cc == 40:
+                d = d + 1
+            if cc == 41:
+                d = d - 1
+                if d == 0:
+                    wraps = 0
+            k = k + 1
+        if wraps == 1:
+            lo = lo + 1
+            hi = hi - 1
+            while lo < hi and (str.at(src, lo) == 32 or str.at(src, lo) == 9):
+                lo = lo + 1
+            while hi > lo and (str.at(src, hi - 1) == 32 or str.at(src, hi - 1) == 9):
+                hi = hi - 1
+        else:
+            break
+    mut best_k := hi
+    mut best_p := 99
+    mut best_w := 1
+    mut dp := 0
+    mut i := lo
+    while i < hi:
+        ch := str.at(src, i)
+        if ch == 40:
+            dp = dp + 1
+        if ch == 41:
+            dp = dp - 1
+        if dp == 0:
+            mut p := 0
+            mut w := 1
+            if ch == 124:
+                p = 1
+            if ch == 94:
+                p = 2
+            if ch == 38:
+                p = 3
+            if ch == 60 and i + 1 < hi and str.at(src, i + 1) == 60:
+                p = 4
+                w = 2
+            if ch == 62 and i + 1 < hi and str.at(src, i + 1) == 62:
+                p = 4
+                w = 2
+            if ch == 43 or ch == 45:
+                p = 5
+            if ch == 42 or ch == 47 or ch == 37:
+                p = 6
+            if p > 0 and p <= best_p:
+                best_p = p
+                best_k = i
+                best_w = w
+            if w == 2:
+                i = i + 1
+        i = i + 1
+    if best_k == hi:
+        mut all_dig := 1
+        mut j := lo
+        while j < hi:
+            if const_is_digit(str.at(src, j)) == 0:
+                all_dig = 0
+            j = j + 1
+        if all_dig == 1:
+            return parse_uint(src, lo, hi - lo)
+        return 999999999999
+    op := str.at(src, best_k)
+    if best_k == lo and op == 45:
+        rv_u := eval_const_src(src, lo + 1, hi)
+        if rv_u == 0:
+            return 0
+        return 999999999999
+    lv := eval_const_src(src, lo, best_k)
+    rv := eval_const_src(src, best_k + best_w, hi)
+    if lv >= 999999999999 or rv >= 999999999999:
+        return 999999999999
+    if op == 43:
+        if lv > 999999999998 - rv:
+            return 999999999999
+        return lv + rv
+    if op == 45:
+        if rv > lv:
+            return 999999999999
+        return lv - rv
+    if op == 42:
+        if lv > 0 and rv > 999999999998 / lv:
+            return 999999999999
+        return lv * rv
+    if op == 47:
+        if rv == 0:
+            return 999999999999
+        return lv / rv
+    if op == 37:
+        if rv == 0:
+            return 999999999999
+        return lv % rv
+    if op == 60:
+        if rv >= 63:
+            return 999999999999
+        sh := lv << rv
+        if (sh >> rv) != lv or sh >= 999999999999:
+            return 999999999999
+        return sh
+    if op == 62:
+        if rv >= 63:
+            return 0
+        return lv >> rv
+    if op == 38:
+        return lv & rv
+    if op == 124:
+        return lv | rv
+    if op == 94:
+        return (lv | rv) - (lv & rv)
+    return 999999999999
+
+fn check_u8_const(src: string, start_off: u64) -> u64:
+    n := str.len(src)
+    mut e := start_off
+    while e < n:
+        c := str.at(src, e)
+        if c == 10 or c == 13 or c == 35 or c == 58:
+            break
+        if const_is_digit(c) == 0 and c != 32 and c != 9 and c != 40 and c != 41 and c != 43 and c != 45 and c != 42 and c != 47 and c != 37 and c != 60 and c != 62 and c != 38 and c != 124 and c != 94:
+            return 0
+        e = e + 1
+    if e <= start_off:
+        return 0
+    v := eval_const_src(src, start_off, e)
+    if v >= 999999999999 or v > 255:
+        return 1
+    return 0
+
 fn emit_preamble() -> u64:
     sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n")
     sb.str("static char l_fs_buf[262144];static const char* l_cli_in=\"input.laras\";static const char* l_cli_out=\"output.c\";static int l_cli_check=0;\n")
@@ -757,6 +906,8 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut smap_tlns := List<u64>()
         mut imm_sts := List<u64>()
         mut imm_lns := List<u64>()
+        mut u8_sts := List<u64>()
+        mut u8_lns := List<u64>()
         mut ens_has := 0
         mut ens_add := 0
 
@@ -1218,9 +1369,12 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 def_lns.add(id_ln)
                 if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 55:
                     # mut name: u8 := <expr>
-                    if kinds.get(pos + 4).or(99) == 11 and vals.get(pos + 4).or(0) > 255:
+                    off_u8_decl := sts.get(pos + 4).or(0)
+                    if check_u8_const(src, off_u8_decl) == 1:
                         println("E2_SELF_ERR: u8 literal out of range")
                         return 8
+                    u8_sts.add(id_st)
+                    u8_lns.add(id_ln)
                     sb.str("uint8_t v_")
                     _z := emit_slice(src, id_st, id_ln)
                     sb.str("=")
@@ -1494,6 +1648,18 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     ii = ii + 1
                                 if is_imm == 1:
                                     println("E2_SELF_ERR: cannot assign to immutable variable")
+                                    return 8
+                                mut is_u8v := 0
+                                mut ui := 0
+                                while ui < u8_sts.len():
+                                    ust := u8_sts.get(ui).or(0)
+                                    uln := u8_lns.get(ui).or(0)
+                                    if uln == id_ln and span_eq(src, ust, id_st, uln) == 1:
+                                        is_u8v = 1
+                                    ui = ui + 1
+                                off_u8_asg := sts.get(pos + 2).or(0)
+                                if is_u8v == 1 and check_u8_const(src, off_u8_asg) == 1:
+                                    println("E2_SELF_ERR: u8 literal out of range")
                                     return 8
                             if nxk == 24:
                                 imm_sts.add(id_st)
