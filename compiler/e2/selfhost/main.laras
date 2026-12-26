@@ -1651,6 +1651,36 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                         pos = pos + 2
                         mode = 3
             if tk == 10:
+                if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 21 and kinds.get(pos + 4).or(99) == 22:
+                    arm_st := sts.get(pos).or(0)
+                    arm_ln := lens.get(pos).or(0)
+                    if str_eq(src, arm_st, arm_ln, "some") == 1:
+                        bv_st := sts.get(pos + 2).or(0)
+                        bv_ln := lens.get(pos + 2).or(0)
+                        def_sts.add(bv_st)
+                        def_lns.add(bv_ln)
+                        sb.str("if(_l_ok){\nuint64_t v_")
+                        _bvz := emit_slice(src, bv_st, bv_ln)
+                        sb.str("=1ULL;\n")
+                        pos = pos + 5
+                        while pos < kinds.len() and kinds.get(pos).or(99) == 90:
+                            pos = pos + 1
+                        if kinds.get(pos).or(99) == 91:
+                            pos = pos + 1
+                            depth = depth + 1
+                        continue
+                if kinds.get(pos + 1).or(99) == 22:
+                    arm_st2 := sts.get(pos).or(0)
+                    arm_ln2 := lens.get(pos).or(0)
+                    if str_eq(src, arm_st2, arm_ln2, "none") == 1:
+                        sb.str("else{\n")
+                        pos = pos + 2
+                        while pos < kinds.len() and kinds.get(pos).or(99) == 90:
+                            pos = pos + 1
+                        if kinds.get(pos).or(99) == 91:
+                            pos = pos + 1
+                            depth = depth + 1
+                        continue
                 nxk := kinds.get(pos + 1).or(99)
                 if nxk == 27 or nxk == 46 or nxk == 20:
                     # Standalone method/module/fn call or slice index assignment: sb.reset(), fn(x), s[i] = v
@@ -1843,32 +1873,53 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                 pos = pos + 4
                                 mode = 3
                             else:
-                                if nxk == 24:
-                                    imm_sts.add(id_st)
-                                    imm_lns.add(id_ln)
-                                    cv_opt := eval_u8_const_opt(src, sts.get(pos + 2).or(0))
-                                    if cv_opt < 999999999999:
-                                        cv_sts.add(id_st)
-                                        cv_lns.add(id_ln)
-                                        cv_vals.add(cv_opt)
-                                    mut is_lbytes := 0
-                                    if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10:
-                                        lb_o_st := sts.get(pos + 2).or(0)
-                                        lb_o_ln := lens.get(pos + 2).or(0)
-                                        lb_m_st := sts.get(pos + 4).or(0)
-                                        lb_m_ln := lens.get(pos + 4).or(0)
-                                        if str_eq(src, lb_o_st, lb_o_ln, "linux") == 1 and str_eq(src, lb_m_st, lb_m_ln, "bytes") == 1:
-                                            is_lbytes = 1
-                                    if is_lbytes == 1:
-                                        sb.str("uint8_t* v_")
-                                    else:
+                                if nxk == 22 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 42:
+                                    mut tgp := pos + 4
+                                    mut tgd := 1
+                                    while tgp < kinds.len() and tgd > 0 and kinds.get(tgp).or(99) != 99:
+                                        tgt := kinds.get(tgp).or(99)
+                                        if tgt == 42:
+                                            tgd = tgd + 1
+                                        if tgt == 44:
+                                            tgd = tgd - 1
+                                        tgp = tgp + 1
+                                    if tgd == 0 and kinds.get(tgp).or(99) == 24:
+                                        imm_sts.add(id_st)
+                                        imm_lns.add(id_ln)
+                                        def_sts.add(id_st)
+                                        def_lns.add(id_ln)
                                         sb.str("uint64_t v_")
-                                else:
-                                    sb.str("v_")
-                                _z := emit_slice(src, id_st, id_ln)
-                                sb.str("=")
-                                pos = pos + 2
-                                mode = 3
+                                        _z := emit_slice(src, id_st, id_ln)
+                                        sb.str("=")
+                                        pos = tgp + 1
+                                        mode = 3
+                                if mode == 0:
+                                    if nxk == 24:
+                                        imm_sts.add(id_st)
+                                        imm_lns.add(id_ln)
+                                        cv_opt := eval_u8_const_opt(src, sts.get(pos + 2).or(0))
+                                        if cv_opt < 999999999999:
+                                            cv_sts.add(id_st)
+                                            cv_lns.add(id_ln)
+                                            cv_vals.add(cv_opt)
+                                        mut is_lbytes := 0
+                                        if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10:
+                                            lb_o_st := sts.get(pos + 2).or(0)
+                                            lb_o_ln := lens.get(pos + 2).or(0)
+                                            lb_m_st := sts.get(pos + 4).or(0)
+                                            lb_m_ln := lens.get(pos + 4).or(0)
+                                            if str_eq(src, lb_o_st, lb_o_ln, "linux") == 1 and str_eq(src, lb_m_st, lb_m_ln, "bytes") == 1:
+                                                is_lbytes = 1
+                                        if is_lbytes == 1:
+                                            sb.str("uint8_t* v_")
+                                        else:
+                                            sb.str("uint64_t v_")
+                                    else:
+                                        sb.str("v_")
+                                    _z := emit_slice(src, id_st, id_ln)
+                                    sb.str("=")
+                                    pos = pos + 2
+                                    mode = 3
             if mode == 0:
                 println("E2_SELF_ERR: unexpected statement")
                 return 7
@@ -2374,7 +2425,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                 sb.str("1ULL")
                                 pos = pos + 1
                                 continue
-                            if str_eq(src, uid_st, uid_ln, "false") == 1:
+                            if str_eq(src, uid_st, uid_ln, "false") == 1 or str_eq(src, uid_st, uid_ln, "none") == 1:
                                 sb.str("0ULL")
                                 pos = pos + 1
                                 continue
