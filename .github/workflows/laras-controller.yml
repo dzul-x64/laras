@@ -1,0 +1,95 @@
+name: Laras independent controller
+on:
+  workflow_run:
+    workflows: ['Laras candidate']
+    branches: [laras-independent]
+    types: [completed]
+  check_run:
+    types: [completed]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/laras-controller.yml']
+permissions:
+  contents: read
+  checks: read
+  statuses: write
+concurrency:
+  group: laras-independent-admission
+  cancel-in-progress: false
+jobs:
+  control:
+    if: >-
+      github.ref == 'refs/heads/main' && github.repository == 'dzul-x64/laras' &&
+      (github.event_name != 'check_run' || (vars.LARAS_REVIEW_APP_ID != '' && github.event.check_run.app.id == fromJSON(vars.LARAS_REVIEW_APP_ID || '0')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate independent evidence and consecutive stage receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ vars.LARAS_REVIEW_APP_ID }}
+        run: |
+          python3 -I - <<'PY'
+          import os, json, re, urllib.request, sys
+          env = os.environ
+          root = 'https://api.github.com/repos/dzul-x64/laras/'
+          branch = 'laras-independent'
+          contract = '7534240dd139fd40278372cca7870d2177ffffcb4963ce2fab48e4ae0480d66c'
+          base = '6ecf783aea1330959cc1d511d9230fd49039fa33'
+          def api(path, data=None):
+              req = urllib.request.Request(root + path, data=json.dumps(data).encode() if data else None,
+                  headers={'Authorization':'Bearer ' + env['GH_TOKEN'], 'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.load(r)
+          def head(): return api('branches/'+branch)['commit']['sha']
+          sha = head()
+          event = json.load(open(env['GITHUB_EVENT_PATH']))
+          kind = env['GITHUB_EVENT_NAME']
+          if kind in ('workflow_run','check_run') and event[kind]['head_sha'] != sha:
+              sys.exit('Obsolete candidate. No promotion.')
+          def status(state, text):
+              print(text, sha)
+              with open(env['GITHUB_STEP_SUMMARY'],'a') as f:
+                  print('**'+text+'**',sha,'Production HOLD',file=f)
+              api('statuses/'+sha,dict(state=state,context='Laras / independent admission',description=text,
+                  target_url='https://github.com/dzul-x64/laras/actions/runs/'+env['GITHUB_RUN_ID']))
+          def require(ok, reason):
+              if not ok:
+                  status('error','BLOCKED '+reason)
+                  sys.exit(1)
+          status('pending','Validating candidate and independent receipts')
+          require(api('compare/'+base+'...'+sha)['status'] in ('ahead','identical'),'candidate diverged from frozen base')
+          app = env.get('APP_ID','')
+          require(app.isdigit() and int(app)>0 and int(app)!=15368,'S00 requires a dedicated independent reviewer App')
+          require(api('branches/main')['protected'],'controller branch protection missing')
+          runs = api('commits/'+sha+'/check-runs?app_id='+str(int(app))+'&filter=latest&per_page=100')
+          eligible = [r for r in runs['check_runs'] if str(r['app']['id'])==app and r['head_sha']==sha and r['name']=='Laras independent evidence']
+          require(len(eligible)==1,'missing or ambiguous reviewer decision')
+          run = eligible[0]
+          require(run['status']=='completed' and run['conclusion']=='success','reviewer did not approve candidate')
+          doc = json.loads(run['output']['summary'])
+          require(doc['contract']==contract and doc['candidate']==sha and doc['repository']=='dzul-x64/laras','contract or target mismatch')
+          rows = doc['accepted']
+          require(0<len(rows)<=21,'invalid stage count')
+          chain=[]
+          for i,row in enumerate(rows):
+              stage = 'S%02d'%i
+              require(row['stage']==stage and row['decision']=='PASS' and row['parent']==base and row['prior']==chain,'sequence mismatch '+stage)
+              rev=row['commit']
+              require(re.fullmatch('[0-9a-f]{40}',rev) and re.fullmatch('[0-9a-f]{64}',row['receipt']) and row['receipt'] not in chain,'invalid receipt '+stage)
+              if rev!=base: require(api('compare/'+base+'...'+rev)['status']=='ahead','ancestry mismatch '+stage)
+              keys={'result','negative','human_source','dependency_impact','inherited'}
+              if i!=1: keys.update(['linux_x64','windows_x64'])
+              if i in (9,10,13,20): keys.update(['linux_to_windows','windows_to_linux'])
+              if i>=9: keys.add('isolation')
+              if i in (15,20): keys.add('zed_ui')
+              if i>=19: keys.add('arm64_qemu')
+              if i==20: keys.update(['ledger78','clean_reinstall'])
+              require(set(row['checks'])==keys and all(re.fullmatch('[0-9a-f]{64}',v) for v in row['checks'].values()),'missing evidence '+stage)
+              require(set(row['impact'])=={'S%02d'%j for j in range(i)} and all(v in ('UNCHANGED','REPLAYED_PASS') for v in row['impact'].values()),'invalidated predecessor '+stage)
+              chain.append(row['receipt'])
+              base=rev
+          require(base==sha and head()==sha,'stale decision')
+          status('success','Accepted through '+stage+('. Next S%02d'%len(rows) if len(rows)<21 else '. S20 complete')+' / production HOLD')
+          PY
