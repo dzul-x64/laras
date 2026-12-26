@@ -724,7 +724,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 ims := sts.get(pos).or(0)
                 iml := lens.get(pos).or(0)
                 if str_eq(src, ims, iml, "linux") == 1:
-                    sb.str("#include <fcntl.h>\n#include <sys/stat.h>\n#ifdef _WIN32\n#include <io.h>\n#include <direct.h>\n#else\n#include <unistd.h>\n#endif\n")
+                    sb.str("#include <fcntl.h>\n#include <sys/stat.h>\n#ifdef _WIN32\n#include <io.h>\n#include <direct.h>\n#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n#else\n#include <unistd.h>\n#include <sys/wait.h>\n#endif\n")
                     sb.str("extern uint64_t l_host_op(uint64_t n,uint64_t a1,uint64_t a2,uint64_t a3);\n")
                     sb.str("static uint64_t l_linux_host_op(uint64_t op,uint64_t a1,uint64_t a2,uint64_t a3){return l_host_op(op,a1,a2,a3);}\n")
                     sb.str("static uint64_t l_linux_alloc(uint64_t n){return (uint64_t)(uintptr_t)calloc(1,n?n:1);}\n")
@@ -742,8 +742,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     sb.str("static uint64_t l_linux_write_all(uint64_t fd,const void* p){uint64_t n=l_linux_len(p),off=0;while(off<n){int w=(int)write((int)fd,(const uint8_t*)p+off,(unsigned int)(n-off));if(w<=0)return (uint64_t)-1;off+=(uint64_t)w;}return off;}\n")
                     sb.str("static uint64_t l_linux_close(uint64_t fd){return close((int)fd)==0?0:(uint64_t)-1;}\n")
                     sb.str("static uint64_t l_linux_unlink_at(const void* p){return unlink(l_cpath(p))==0?0:(uint64_t)-1;}\n")
-                    sb.str("static uint64_t l_linux_stat_path(const void* p,uint64_t fl,void* out){(void)fl;(void)out;struct stat st;return stat(l_cpath(p),&st)==0?0:(uint64_t)-1;}\n")
+                    sb.str("static uint64_t l_linux_stat_path(const void* p,uint64_t fl,void* out){(void)fl;struct stat st;if(stat(l_cpath(p),&st)!=0)return (uint64_t)-1;if(out){memset(out,0,64);uint64_t md=(uint64_t)st.st_mode;uint64_t sz=(uint64_t)st.st_size;memcpy((uint8_t*)out+24,&md,8);memcpy((uint8_t*)out+48,&sz,8);}return 0;}\n")
                     sb.str("static uint64_t l_linux_make_dir(const void* p){\n#ifdef _WIN32\nreturn _mkdir(l_cpath(p))==0?0:(uint64_t)-1;\n#else\nreturn mkdir(l_cpath(p),0755)==0?0:(uint64_t)-1;\n#endif\n}\n")
+                    sb.str("static uint64_t l_linux_run_cmd(const void* p,uint64_t f,uint64_t n){(void)f;(void)n;if(!p)return 127;\n#ifdef _WIN32\nint wl=MultiByteToWideChar(CP_UTF8,0,(const char*)p,-1,0,0);if(wl<=0)return 127;WCHAR* wc=(WCHAR*)malloc((size_t)wl*sizeof(WCHAR));if(!wc)return 127;MultiByteToWideChar(CP_UTF8,0,(const char*)p,-1,wc,wl);STARTUPINFOW si;PROCESS_INFORMATION pi;memset(&si,0,sizeof(si));si.cb=sizeof(si);memset(&pi,0,sizeof(pi));if(!CreateProcessW(0,wc,0,0,TRUE,0,0,0,&si,&pi)){free(wc);return 127;}WaitForSingleObject(pi.hProcess,INFINITE);DWORD ec=1;GetExitCodeProcess(pi.hProcess,&ec);CloseHandle(pi.hProcess);CloseHandle(pi.hThread);free(wc);return (uint64_t)ec;\n#else\nint r=system((const char*)p);if(r==-1)return 127;if(WIFEXITED(r))return (uint64_t)WEXITSTATUS(r);return 128+(uint64_t)(r&127);\n#endif\n}\n")
                 else:
                     imp_sts.add(ims)
                     imp_lns.add(iml)
@@ -1758,20 +1759,26 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                                     _ed := emit_diag_span(src, id_st, 40)
                                     println("E2_SELF_ERR: u8 literal out of range")
                                     return 1
-                            if nxk == 22 and kinds.get(pos + 2).or(99) == 55:
-                                # name: u8 := <expr>
-                                off_u8_imm := sts.get(pos + 4).or(0)
-                                if check_u8_const(src, off_u8_imm) == 1:
-                                    _ed := emit_diag_span(src, id_st, 40)
-                                    println("E2_SELF_ERR: u8 literal out of range")
-                                    return 1
+                            if nxk == 22 and (kinds.get(pos + 2).or(99) == 55 or kinds.get(pos + 2).or(99) == 4):
+                                # name: u8|u64 := <expr>
+                                mut is_u8_imm := 0
+                                if kinds.get(pos + 2).or(99) == 55:
+                                    is_u8_imm = 1
+                                if is_u8_imm == 1:
+                                    off_u8_imm := sts.get(pos + 4).or(0)
+                                    if check_u8_const(src, off_u8_imm) == 1:
+                                        _ed := emit_diag_span(src, id_st, 40)
+                                        println("E2_SELF_ERR: u8 literal out of range")
+                                        return 1
+                                    u8_sts.add(id_st)
+                                    u8_lns.add(id_ln)
+                                    sb.str("uint8_t v_")
+                                else:
+                                    sb.str("uint64_t v_")
                                 imm_sts.add(id_st)
                                 imm_lns.add(id_ln)
                                 def_sts.add(id_st)
                                 def_lns.add(id_ln)
-                                u8_sts.add(id_st)
-                                u8_lns.add(id_ln)
-                                sb.str("uint8_t v_")
                                 _z := emit_slice(src, id_st, id_ln)
                                 sb.str("=")
                                 pos = pos + 4
