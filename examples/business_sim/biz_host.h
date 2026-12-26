@@ -26,6 +26,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 #define SQLITE_ROW 100
 
 static HMODULE g_sq_dll = NULL;
+static int sqlite_ready = 0;
 static int (*p_sqlite3_open)(const char *, sqlite3 **) = NULL;
 static int (*p_sqlite3_close)(sqlite3 *) = NULL;
 static int (*p_sqlite3_busy_timeout)(sqlite3 *, int) = NULL;
@@ -39,8 +40,9 @@ static int (*p_sqlite3_finalize)(sqlite3_stmt *) = NULL;
 static int g_wsa_ready = 0;
 
 static int l_biz_load_sqlite(void) {
-    if (p_sqlite3_open) return 1;
-    g_sq_dll = LoadLibraryA("sqlite3.dll");
+    /* Only use the system SQLite ABI. Do not inherit DLLs from the toolchain. */
+    if (g_sq_dll) return sqlite_ready;
+    g_sq_dll = LoadLibraryExW(L"winsqlite3.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!g_sq_dll) return 0;
     p_sqlite3_open = (int (*)(const char *, sqlite3 **))(void *)GetProcAddress(g_sq_dll, "sqlite3_open");
     p_sqlite3_close = (int (*)(sqlite3 *))(void *)GetProcAddress(g_sq_dll, "sqlite3_close");
@@ -52,9 +54,10 @@ static int l_biz_load_sqlite(void) {
     p_sqlite3_column_count = (int (*)(sqlite3_stmt *))(void *)GetProcAddress(g_sq_dll, "sqlite3_column_count");
     p_sqlite3_column_text = (const unsigned char *(*)(sqlite3_stmt *, int))(void *)GetProcAddress(g_sq_dll, "sqlite3_column_text");
     p_sqlite3_finalize = (int (*)(sqlite3_stmt *))(void *)GetProcAddress(g_sq_dll, "sqlite3_finalize");
-    return (p_sqlite3_open && p_sqlite3_close && p_sqlite3_busy_timeout && p_sqlite3_exec &&
+    sqlite_ready = (p_sqlite3_open && p_sqlite3_close && p_sqlite3_busy_timeout && p_sqlite3_exec &&
             p_sqlite3_free && p_sqlite3_prepare_v2 && p_sqlite3_step && p_sqlite3_column_count &&
             p_sqlite3_column_text && p_sqlite3_finalize) ? 1 : 0;
+    return sqlite_ready;
 }
 
 static sqlite3 *g_biz_db = NULL;
@@ -120,8 +123,8 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         int port = (int)a1;
         SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd == INVALID_SOCKET) return 0;
-        char one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        BOOL one = TRUE;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
