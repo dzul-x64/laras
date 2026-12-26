@@ -185,15 +185,31 @@ fn read_source(m: slice<mut u8>, path_len: u64) -> u64:
                         else:
                             total = total + k
                     err(e):
+                        total = SRC_CAP + 1
                         reading = 0
+            if total == SRC_CAP:
+                match linux.read(fd, slice(m, OUT_OFF, 1)):
+                    ok(extra):
+                        if extra > 0:
+                            total = SRC_CAP + 1
+                    err(e):
+                        total = SRC_CAP + 1
             match linux.close(fd):
                 ok(z):
                     return total
                 err(e):
-                    return total
+                    return SRC_CAP + 1
         err(e):
             return SRC_CAP + 1
     return SRC_CAP + 1
+
+# Accept only a complete decimal token in the conservative arithmetic fragment.
+# At most 19 digits fit without overflow for every possible spelling.
+fn decimal_token(m: slice<u8>, start: u64, end: u64) -> u64:
+    stop := skip_digits(m, start, end)
+    if stop == start or stop - start > 19 or skip_ws(m, stop, end) != end:
+        return 0
+    return 1
 
 fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
     mut const_count: u64 := 0
@@ -284,13 +300,16 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                                 print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (named u8 narrowing overflow)\n")
                                 return 10
 
+            if eq_slice_str(m, ls, 7, "ensures") == 1 and eq_slice_str(m, ls, 8, "ensures ") == 0:
+                print_msg(m, "PROOF_STATUS: UNKNOWN (unrecognized ensures)\n")
+                return 20
             # 3. Check `requires <param> < <bound>`
             if eq_slice_str(m, ls, 9, "requires ") == 1:
                 checked_contracts = checked_contracts + 1
                 ltp := find_in_line(m, ls + 9, end, " < ")
                 if ltp < end:
                     bp := skip_ws(m, ltp + 3, end)
-                    if bp < end and is_digit(m[bp] as u64) == 1:
+                    if bp < end and decimal_token(m, bp, end) == 1:
                         has_req = 1
                         req_bound = parse_u64(m, bp, end)
                     else:
@@ -309,7 +328,13 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                     lp := ep
                     rp := skip_ws(m, eqp + 4, end)
                     # Literal ensures `A == B` (e.g. n14: `ensures 1 == 2`)
+                    if lp >= eqp or rp >= end:
+                        print_msg(m, "PROOF_STATUS: UNKNOWN (empty operand)\n")
+                        return 20
                     if is_digit(m[lp] as u64) == 1 and is_digit(m[rp] as u64) == 1:
+                        if decimal_token(m, lp, eqp) == 0 or decimal_token(m, rp, end) == 0:
+                            print_msg(m, "PROOF_STATUS: UNKNOWN (nonliteral equality)\n")
+                            return 20
                         lv := parse_u64(m, lp, end)
                         rv := parse_u64(m, rp, end)
                         if lv != rv:
@@ -322,7 +347,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                             if kp < end and is_digit(m[kp] as u64) == 1:
                                 operand = rp
                                 operand_len = pl - rp
-                                if has_ens_plus == 1 or eqp != ep + 6 or parameter_len == 0 or eq_slices(m, operand, operand_len, parameter, parameter_len) == 0 or skip_ws(m, skip_digits(m, kp, end), end) != end:
+                                if has_ens_plus == 1 or eqp != ep + 6 or parameter_len == 0 or eq_slices(m, operand, operand_len, parameter, parameter_len) == 0 or decimal_token(m, kp, end) == 0:
                                     print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported postcondition)\n")
                                     return 20
                                 has_ens_plus = 1
@@ -346,7 +371,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                         print_msg(m, "PROOF_STATUS: UNKNOWN (return operand differs from contract)\n")
                         return 20
                     kp2 := skip_ws(m, pl2 + 3, end)
-                    if kp2 >= end or is_digit(m[kp2] as u64) == 0 or skip_ws(m, skip_digits(m, kp2, end), end) != end:
+                    if kp2 >= end or is_digit(m[kp2] as u64) == 0 or decimal_token(m, kp2, end) == 0:
                         print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported return expression)\n")
                         return 20
                     if kp2 < end and is_digit(m[kp2] as u64) == 1:
