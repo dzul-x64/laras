@@ -1,0 +1,79 @@
+#! Name resolution, module visibility, and cyclic import detection.
+#!
+#! Status: Proposed target Laras syntax.
+#! Visiting markers are released on every exit path (normal or error) via
+#! scoped cleanup so a failed import never leaves stale cycle state.
+
+import types
+import parser
+
+## Visibility of a top-level symbol.
+pub enum Visibility:
+    Public
+    Private
+
+## Resolved symbol table entry.
+pub struct Symbol:
+    pub id: SymbolId
+    pub name: String
+    pub module_id: FileId
+    pub visibility: Visibility
+    pub is_mut: bool
+    pub def_span: Span
+
+## State of a module during DFS import traversal.
+pub enum VisitState:
+    Unvisited
+    Visiting
+    Done
+
+## Resolver holding module scopes and visiting states.
+pub struct Resolver:
+    pub symbols: List<Symbol>
+    pub by_module: Map<FileId, Map<String, SymbolId>>
+    pub visit_state: Map<FileId, VisitState>
+    pub diagnostics: List<Diagnostic>
+
+## Resolves an imported module graph while guarding against cycles and
+## duplicate root names.
+##
+## # Counterexamples
+## - Two roots with the same module name emit `DiagCode::DuplicateModule`.
+## - Accessing a private symbol across module boundaries emits `DiagCode::PrivateSymbol`.
+## - A cycle `A -> B -> A` emits `DiagCode::CyclicImport` and still resets the
+##   `Visiting` marker before returning.
+pub fn resolve_module(
+    r: &mut Resolver,
+    file_id: FileId,
+    deps: slice<FileId>,
+) -> Result<(), Diagnostic>:
+    state := r.visit_state.get(file_id).unwrap_or(VisitState::Unvisited)
+    match state:
+        VisitState::Done:
+            return Ok(())
+        VisitState::Visiting:
+            span := Span(file_id: file_id, start: 0, end: 0)
+            return Err(diag_error(DiagCode::CyclicImport, span, String::from("cyclic import detected")))
+        VisitState::Unvisited:
+            r.visit_state.insert(file_id, VisitState::Visiting)
+            defer r.visit_state.insert(file_id, VisitState::Done)
+            for dep in deps:
+                resolve_module(r, dep, &[])?
+            return Ok(())
+
+## Looks up a symbol from `caller_module` inside `target_module`.
+pub fn lookup_symbol(
+    r: &Resolver,
+    caller_module: FileId,
+    target_module: FileId,
+    name: str,
+    use_span: Span,
+) -> Result<SymbolId, Diagnostic>:
+    table := r.by_module.get(target_module)
+        .ok_or_else(|| diag_error(DiagCode::UnresolvedSymbol, use_span, String::from("module not loaded")))?
+    id := table.get(name)
+        .ok_or_else(|| diag_error(DiagCode::UnresolvedSymbol, use_span, String::from("undefined symbol")))?
+    sym := &r.symbols[id.0 as usize]
+    if target_module != caller_module and sym.visibility == Visibility::Private:
+        return Err(diag_error(DiagCode::PrivateSymbol, use_span, String::from("symbol is private")))
+    return Ok(id)

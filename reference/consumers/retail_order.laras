@@ -1,0 +1,50 @@
+#! Consumer scenario: retail order with distinct IDs, exact money, rollback, and state transitions.
+#!
+#! Status: Proposed target Laras syntax.
+
+pub struct OrderId(pub u64)
+pub struct SkuId(pub u64)
+pub struct MoneyCents(pub i64)
+
+pub enum OrderState:
+    Created
+    Paid
+    Shipped
+    Cancelled
+
+pub enum OrderError:
+    DuplicateIdempotencyKey
+    InvalidTransition
+    PaymentDeclined
+    InsufficientStock
+
+pub struct Order:
+    pub id: OrderId
+    pub sku: SkuId
+    pub qty: u32
+    pub total: MoneyCents
+    pub state: OrderState
+
+## Transitions an order from `Created` to `Paid`, or `Paid` to `Shipped`.
+##
+## # Failure case
+## Attempting to ship an unpaid order (`Created -> Shipped`) returns
+## `OrderError::InvalidTransition` without mutating the order.
+pub fn transition_ship(order: &mut Order) -> Result<(), OrderError>:
+    match order.state:
+        OrderState::Paid:
+            order.state = OrderState::Shipped
+            return Ok(())
+        _:
+            return Err(OrderError::InvalidTransition)
+
+## Charges payment and rolls back stock if payment is declined.
+pub fn charge_order(stock: &mut u32, qty: u32, payment_ok: bool) -> Result<(), OrderError>:
+    if *stock < qty:
+        return Err(OrderError::InsufficientStock)
+    *stock -= qty
+    if !payment_ok:
+        # Roll back reservation atomically on declined payment.
+        *stock += qty
+        return Err(OrderError::PaymentDeclined)
+    return Ok(())

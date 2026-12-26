@@ -1,0 +1,137 @@
+#! Command-line parsing, source loading, and diagnostic presentation.
+#!
+#! Status: Proposed target Laras syntax.
+#! The presentation layer owns stderr/stdout formatting; semantic code never
+#! prints directly.
+
+import types
+
+## Parsed CLI subcommand.
+pub enum Command:
+    Check(path: Path)
+    Build(path: Path, out: Path, target: TargetKind)
+    Run(path: Path, args: List<String>)
+    EmitC(path: Path, out: Path)
+    Verify(path: Path, cert: Option<Path>)
+    Doc(path: Path, check_only: bool, open: bool)
+    Repl
+
+## Configured toolchain locations resolved from explicit flags or sibling bin.
+pub struct ToolchainConfig:
+    pub compiler_path: Option<Path>
+    pub max_source_bytes: usize
+
+## Parses raw process arguments into a structured [Command].
+##
+## # Errors
+## Returns `Err(Diagnostic)` if the command is unknown, missing required flags,
+## or names an unsupported target.
+pub fn parse_args(args: slice<str>) -> Result<Command, Diagnostic>:
+    empty_span := Span(file_id: FileId(0), start: 0, end: 0)
+    if args.len() == 0:
+        return Ok(Command::Repl)
+    match args[0]:
+        "check":
+            if args.len() != 2:
+                return Err(diag_error(DiagCode::UnexpectedToken, empty_span, "usage: laras check <file.laras>"))
+            return Ok(Command::Check(path: Path::from(args[1])))
+        "build":
+            if args.len() < 2:
+                return Err(diag_error(DiagCode::UnexpectedToken, empty_span, "usage: laras build <file.laras> [-o <out>] [--target <win-x64|linux-x64>]"))
+            src := Path::from(args[1])
+            mut out := default_output_path(src, TargetKind::LinuxX64)
+            mut target := TargetKind::LinuxX64
+            mut i: usize := 2
+            while i < args.len():
+                if args[i] == "-o" and i + 1 < args.len():
+                    out = Path::from(args[i + 1])
+                    i += 2
+                else if args[i] == "--target" and i + 1 < args.len():
+                    target = parse_target(args[i + 1], empty_span)?
+                    i += 2
+                else:
+                    return Err(diag_error(DiagCode::UnexpectedToken, empty_span, "unknown build option"))
+            return Ok(Command::Build(path: src, out: out, target: target))
+        "doc":
+            mut check_only := false
+            mut open := false
+            mut path := Path::from(".")
+            mut i: usize := 1
+            while i < args.len():
+                if args[i] == "--check":
+                    check_only = true
+                else if args[i] == "--open":
+                    open = true
+                else:
+                    path = Path::from(args[i])
+                i += 1
+            return Ok(Command::Doc(path: path, check_only: check_only, open: open))
+        "repl":
+            return Ok(Command::Repl)
+        _:
+            return Err(diag_error(DiagCode::UnexpectedToken, empty_span, "unknown command"))
+
+fn parse_target(name: str, span: Span) -> Result<TargetKind, Diagnostic>:
+    match name:
+        "windows-x64":
+            return Ok(TargetKind::WindowsX64)
+        "linux-x64":
+            return Ok(TargetKind::LinuxX64)
+        _:
+            return Err(diag_error(DiagCode::UnexpectedToken, span, "unsupported target"))
+
+fn default_output_path(src: Path, target: TargetKind) -> Path:
+    stem := src.file_stem().unwrap_or("a.out")
+    layout := target_layout(target)
+    return src.with_file_name(stem + layout.exe_suffix)
+
+## Resolves the active compiler binary without falling back to sealed E1
+## or requiring a sysroot.
+##
+## # Counterexample
+## When `cfg.compiler_path` is `None`, returns `DiagCode::MissingCompiler`
+## rather than reporting a missing sysroot or activating a legacy compiler.
+pub fn require_compiler(cfg: &ToolchainConfig) -> Result<Path, Diagnostic>:
+    empty_span := Span(file_id: FileId(0), start: 0, end: 0)
+    match &cfg.compiler_path:
+        Some(path):
+            if !std.fs.exists(path):
+                return Err(diag_error(
+                    DiagCode::MissingCompiler,
+                    empty_span,
+                    "configured E2 compiler does not exist; no E1 fallback is permitted",
+                ))
+            return Ok(path.clone())
+        None:
+            return Err(diag_error(
+                DiagCode::MissingCompiler,
+                empty_span,
+                "E2 compiler not found; set LARAS_E2 or install alongside laras",
+            ))
+
+## Loads a UTF-8 source file into caller-owned storage with explicit size bounds.
+##
+## # Errors
+## Distinguishes missing file (`MissingInput`), size overflow (`InputTooLarge`),
+## and invalid UTF-8. Never truncates input before parsing.
+pub fn load_source(file_id: FileId, path: &Path, max_bytes: usize) -> Result<String, Diagnostic>:
+    span := Span(file_id: file_id, start: 0, end: 0)
+    meta := std.fs.stat(path).map_err(|_| diag_error(DiagCode::MissingInput, span, "cannot stat source file"))?
+    if meta.is_dir():
+        return Err(diag_error(DiagCode::MissingInput, span, "source path is a directory"))
+    if meta.size > max_bytes as u64:
+        return Err(diag_error(DiagCode::InputTooLarge, span, "source file exceeds explicit size limit"))
+    bytes := std.fs.read_all_limited(path, max_bytes).map_err(|_| diag_error(DiagCode::MissingInput, span, "cannot read source file"))?
+    return String::from_utf8(bytes).map_err(|_| diag_error(DiagCode::InvalidEscape, span, "source file is not valid UTF-8"))
+
+## Formats a single diagnostic for human-readable terminal output.
+pub fn format_diagnostic(diag: &Diagnostic, source: &SourceBuffer, out: &mut String):
+    (line, col) := line_col(source.text, diag.span.start)
+    out.push_str(source.name)
+    out.push_str(":")
+    out.push_u32(line)
+    out.push_str(":")
+    out.push_u32(col)
+    out.push_str(": error: ")
+    out.push_str(&diag.message)
+    out.push_str("\n")

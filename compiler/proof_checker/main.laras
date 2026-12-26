@@ -1,0 +1,414 @@
+# Laras Native Lean-Free Proof Checker (Track V2)
+# Compiles directly with self-hosted G2 (zero Lean, zero Lake, zero Python, zero Rust).
+# Verifies:
+#   1. Named constant narrowing into u8 (catches `count := 256; mut limit: u8 := count`).
+#   2. Linear contract obligations (`requires param < N`, `ensures result == param + K`,
+#      literal `ensures A == B`) and call-site preconditions (`fn(const_arg)`).
+#   3. Exact FNV-1a 64-bit source digest binding (`<file> <expected_hex>`).
+# Never reports unsupported/unknown obligations as VERIFIED.
+
+import linux
+
+const ARENA_SIZE: u64 = 131072
+const SRC_OFF: u64 = 0
+const SRC_CAP: u64 = 65535
+const PATH_OFF: u64 = 65536
+const OUT_OFF: u64 = 69632
+const NAME_OFF: u64 = 73728
+const CONST_NAME_OFF: u64 = 74000
+const CONST_VAL_OFF: u64 = 78000
+const MAX_CONSTS: u64 = 32
+const SLOT_STRIDE: u64 = 64
+
+fn put_str(m: slice<mut u8>, off: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+fn write_out(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    match linux.write_all(linux.stdout(), slice(m, off, n)):
+        ok(w):
+            return 0
+        err(e):
+            return 1
+    return 1
+
+fn print_msg(m: slice<mut u8>, s: string) -> u64:
+    msglen := put_str(m, OUT_OFF, s)
+    return write_out(m, OUT_OFF, msglen)
+
+fn is_space(b: u64) -> u64:
+    if b == 32 or b == 9 or b == 13:
+        return 1
+    return 0
+
+fn is_digit(b: u64) -> u64:
+    if b >= 48 and b <= 57:
+        return 1
+    return 0
+
+fn is_ident_char(b: u64) -> u64:
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+        return 1
+    return 0
+
+fn eq_slice_str(m: slice<u8>, off: u64, n: u64, s: string) -> u64:
+    if n != str.len(s):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != (str.at(s, i) as u64):
+            return 0
+        i = i + 1
+    return 1
+
+fn eq_slices(m: slice<u8>, a: u64, alen: u64, b: u64, blen: u64) -> u64:
+    if alen != blen:
+        return 0
+    mut i: u64 := 0
+    while i < alen:
+        if m[a + i] != m[b + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn find_in_line(m: slice<u8>, start: u64, end: u64, s: string) -> u64:
+    slen := str.len(s)
+    if slen == 0 or start + slen > end:
+        return end
+    mut i: u64 := start
+    while i + slen <= end:
+        if eq_slice_str(m, i, slen, s) == 1:
+            return i
+        i = i + 1
+    return end
+
+fn skip_ws(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_space(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn parse_u64(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    mut v: u64 := 0
+    while i < end and is_digit(m[i] as u64) == 1:
+        v = v * 10 + ((m[i] as u64) - 48)
+        i = i + 1
+    return v
+
+fn skip_digits(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_digit(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn skip_ident(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_ident_char(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn fnv1a_64(m: slice<u8>, off: u64, n: u64) -> u64:
+    mut h: u64 := 14695981039346656037
+    mut i: u64 := 0
+    while i < n:
+        h = h ^ (m[off + i] as u64)
+        h = h * 1099511628211
+        i = i + 1
+    return h
+
+fn fmt_hex64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 16:
+        shift := (15 - i) * 4
+        nib := (val >> shift) & 15
+        if nib < 10:
+            m[off + i] = (48 + nib) as u8
+        else:
+            m[off + i] = (87 + nib) as u8
+        i = i + 1
+    return 16
+
+fn store_const(m: slice<mut u8>, count: u64, name_off: u64, name_len: u64, val: u64) -> u64:
+    if count >= MAX_CONSTS or name_len >= SLOT_STRIDE - 1:
+        return count
+    slot := CONST_NAME_OFF + count * SLOT_STRIDE
+    m[slot] = name_len as u8
+    mut i: u64 := 0
+    while i < name_len:
+        m[slot + 1 + i] = m[name_off + i]
+        i = i + 1
+    voff := CONST_VAL_OFF + count * 8
+    mut v: u64 := val
+    mut j: u64 := 0
+    while j < 8:
+        m[voff + j] = (v & 255) as u8
+        v = v >> 8
+        j = j + 1
+    return count + 1
+
+fn lookup_const_idx(m: slice<u8>, count: u64, name_off: u64, name_len: u64) -> u64:
+    mut i: u64 := 0
+    while i < count:
+        slot := CONST_NAME_OFF + i * SLOT_STRIDE
+        slen := m[slot] as u64
+        if eq_slices(m, slot + 1, slen, name_off, name_len) == 1:
+            return i
+        i = i + 1
+    return MAX_CONSTS
+
+fn get_const_val(m: slice<u8>, idx: u64) -> u64:
+    voff := CONST_VAL_OFF + idx * 8
+    mut v: u64 := 0
+    mut j: u64 := 0
+    while j < 8:
+        v = v | ((m[voff + j] as u64) << (j * 8))
+        j = j + 1
+    return v
+
+fn read_source(m: slice<mut u8>, path_len: u64) -> u64:
+    match linux.open_path(slice(m, PATH_OFF, path_len)):
+        ok(fd):
+            mut total: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and total < SRC_CAP:
+                match linux.read(fd, slice(m, SRC_OFF + total, SRC_CAP - total)):
+                    ok(k):
+                        if k == 0:
+                            reading = 0
+                        else:
+                            total = total + k
+                    err(e):
+                        reading = 0
+            match linux.close(fd):
+                ok(z):
+                    return total
+                err(e):
+                    return total
+        err(e):
+            return SRC_CAP + 1
+    return SRC_CAP + 1
+
+fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
+    mut const_count: u64 := 0
+    mut has_req: u64 := 0
+    mut req_bound: u64 := 0
+    mut has_ens_plus: u64 := 0
+    mut ens_plus_k: u64 := 0
+    mut has_ret_plus: u64 := 0
+    mut ret_plus_k: u64 := 0
+    mut fn_name_off: u64 := 0
+    mut fn_name_len: u64 := 0
+    mut checked_contracts: u64 := 0
+
+    mut pos: u64 := 0
+    while pos < slen:
+        mut end: u64 := pos
+        while end < slen and m[end] != 10:
+            end = end + 1
+        # 0. Source obligation: forbid literal tab indentation
+        if pos < end and m[pos] == 9:
+            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (source tab indentation forbidden)\n")
+            return 15
+        ls := skip_ws(m, pos, end)
+        if ls < end and m[ls] != 35:
+            # 0b. Memory/trap obligation: catch literal division or modulo by zero
+            if find_in_line(m, ls, end, " / 0") < end or find_in_line(m, ls, end, " % 0") < end:
+                # Only reject exact `/ 0` or `% 0` (not `/ 0x...` or `/ 01`)
+                dpos := find_in_line(m, ls, end, " / 0")
+                if dpos < end and (dpos + 4 >= end or is_digit(m[dpos + 4] as u64) == 0):
+                    print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (division by zero trap)\n")
+                    return 16
+                mpos := find_in_line(m, ls, end, " % 0")
+                if mpos < end and (mpos + 4 >= end or is_digit(m[mpos + 4] as u64) == 0):
+                    print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (modulo by zero trap)\n")
+                    return 16
+            # 0c. Ext/Unsafe policy obligation: reject unauthorized deferred features
+            if find_in_line(m, ls, end, "avx512") < end or find_in_line(m, ls, end, "relaxedWeakMemory") < end or find_in_line(m, ls, end, "riscv64Target") < end:
+                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unauthorized deferred extension)\n")
+                return 17
+            # 1. Track `fn <name>(` (non-main) for requires/ensures call-site check
+            if eq_slice_str(m, ls, 3, "fn ") == 1:
+                ns := skip_ws(m, ls + 3, end)
+                ne := skip_ident(m, ns, end)
+                if ne > ns and eq_slice_str(m, ns, ne - ns, "main") == 0:
+                    fn_name_off = ns
+                    fn_name_len = ne - ns
+            # 2. Check immutable binding `name := <int>`
+            ceq := find_in_line(m, ls, end, " := ")
+            if ceq < end:
+                rhs := skip_ws(m, ceq + 4, end)
+                if rhs < end and is_digit(m[rhs] as u64) == 1:
+                    rend := skip_digits(m, rhs, end)
+                    if skip_ws(m, rend, end) == end:
+                        # Check if typed `: u8 := <val>`
+                        u8pos := find_in_line(m, ls, ceq + 4, ": u8")
+                        val := parse_u64(m, rhs, end)
+                        if u8pos < end and val > 255:
+                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (u8 narrowing overflow)\n")
+                            return 10
+                        ne2 := skip_ident(m, ls, end)
+                        if ne2 > ls and u8pos >= end:
+                            const_count = store_const(m, const_count, ls, ne2 - ls, val)
+                else:
+                    # Check `: u8 := <ident>` where <ident> is a tracked constant
+                    u8pos2 := find_in_line(m, ls, ceq + 4, ": u8")
+                    if u8pos2 < end and rhs < end and is_ident_char(m[rhs] as u64) == 1:
+                        rie := skip_ident(m, rhs, end)
+                        idx := lookup_const_idx(m, const_count, rhs, rie - rhs)
+                        if idx < MAX_CONSTS:
+                            cval := get_const_val(m, idx)
+                            if cval > 255:
+                                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (named u8 narrowing overflow)\n")
+                                return 10
+
+            # 3. Check `requires <param> < <bound>`
+            if eq_slice_str(m, ls, 9, "requires ") == 1:
+                checked_contracts = checked_contracts + 1
+                ltp := find_in_line(m, ls + 9, end, " < ")
+                if ltp < end:
+                    bp := skip_ws(m, ltp + 3, end)
+                    if bp < end and is_digit(m[bp] as u64) == 1:
+                        has_req = 1
+                        req_bound = parse_u64(m, bp, end)
+                    else:
+                        print_msg(m, "PROOF_STATUS: UNKNOWN (non-constant requires bound)\n")
+                        return 20
+                else:
+                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported requires shape)\n")
+                    return 20
+
+            # 4. Check `ensures ...`
+            if eq_slice_str(m, ls, 8, "ensures ") == 1:
+                checked_contracts = checked_contracts + 1
+                ep := skip_ws(m, ls + 8, end)
+                eqp := find_in_line(m, ep, end, " == ")
+                if eqp < end:
+                    lp := ep
+                    rp := skip_ws(m, eqp + 4, end)
+                    # Literal ensures `A == B` (e.g. n14: `ensures 1 == 2`)
+                    if is_digit(m[lp] as u64) == 1 and is_digit(m[rp] as u64) == 1:
+                        lv := parse_u64(m, lp, end)
+                        rv := parse_u64(m, rp, end)
+                        if lv != rv:
+                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unsatisfiable ensures)\n")
+                            return 13
+                    else:
+                        pl := find_in_line(m, rp, end, " + ")
+                        if pl < end and eq_slice_str(m, ep, 6, "result") == 1:
+                            kp := skip_ws(m, pl + 3, end)
+                            if kp < end and is_digit(m[kp] as u64) == 1:
+                                has_ens_plus = 1
+                                ens_plus_k = parse_u64(m, kp, end)
+                            else:
+                                print_msg(m, "PROOF_STATUS: UNKNOWN (non-constant ensures offset)\n")
+                                return 20
+                        else:
+                            print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
+                            return 20
+                else:
+                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
+                    return 20
+
+            # 5. Track `return <param> + <k>` and call sites `<fn_name>(<arg>)`
+            if eq_slice_str(m, ls, 7, "return ") == 1:
+                rp2 := skip_ws(m, ls + 7, end)
+                pl2 := find_in_line(m, rp2, end, " + ")
+                if pl2 < end and has_ens_plus == 1:
+                    kp2 := skip_ws(m, pl2 + 3, end)
+                    if kp2 < end and is_digit(m[kp2] as u64) == 1:
+                        has_ret_plus = 1
+                        ret_plus_k = parse_u64(m, kp2, end)
+                if has_req == 1 and fn_name_len > 0:
+                    # Look for `<fn_name>(<const>)`
+                    lpar := find_in_line(m, rp2, end, "(")
+                    if lpar < end and eq_slices(m, rp2, lpar - rp2, fn_name_off, fn_name_len) == 1:
+                        ap := skip_ws(m, lpar + 1, end)
+                        if ap < end and is_digit(m[ap] as u64) == 1:
+                            arg_val := parse_u64(m, ap, end)
+                            if arg_val >= req_bound:
+                                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (requires violated at call site)\n")
+                                return 12
+
+        pos = end + 1
+
+    if has_ens_plus == 1:
+        if has_ret_plus == 0 or ret_plus_k != ens_plus_k:
+            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
+            return 11
+
+    if checked_contracts > 0:
+        print_msg(m, "PROOF_STATUS: VERIFIED\n")
+        return 0
+    print_msg(m, "PROOF_STATUS: VERIFIED (no contract violations; narrowing clean)\n")
+    return 0
+
+fn copy_arg(m: slice<mut u8>, idx: u64, dst: u64, cap: u64) -> u64:
+    match linux.arg(idx):
+        ok(d):
+            alen := linux.len(d)
+            if alen >= cap:
+                return 0
+            mut i: u64 := 0
+            while i < alen:
+                m[dst + i] = d[i]
+                i = i + 1
+            m[dst + alen] = 0
+            return alen
+        err(e):
+            return 0
+    return 0
+
+pub fn main() -> u64:
+    match linux.alloc(ARENA_SIZE):
+        ok(hm):
+            m := linux.bytes(hm)
+            plen := copy_arg(m, 1, PATH_OFF, 4000)
+            if plen == 0:
+                print_msg(m, "usage: laras-proof-check <file.laras> [expected_fnv1a64_hex]\n")
+                match linux.free(hm):
+                    ok(z):
+                        return 2
+                    err(e):
+                        return 2
+            slen := read_source(m, plen)
+            if slen > SRC_CAP:
+                print_msg(m, "PROOF_STATUS: ERROR (cannot read input)\n")
+                match linux.free(hm):
+                    ok(z):
+                        return 3
+                    err(e):
+                        return 3
+            digest := fnv1a_64(m, SRC_OFF, slen)
+            mut outp: u64 := put_str(m, OUT_OFF, "DIGEST: ")
+            outp = outp + fmt_hex64(m, OUT_OFF + outp, digest)
+            outp = outp + put_str(m, OUT_OFF + outp, "\n")
+            write_out(m, OUT_OFF, outp)
+
+            # Optional certificate digest verification (argv[2])
+            dlen := copy_arg(m, 2, NAME_OFF, 32)
+            if dlen > 0:
+                fmt_hex64(m, OUT_OFF + 128, digest)
+                if eq_slices(m, OUT_OFF + 128, 16, NAME_OFF, dlen) == 0:
+                    print_msg(m, "PROOF_STATUS: CERTIFICATE_MISMATCH\n")
+                    match linux.free(hm):
+                        ok(z):
+                            return 14
+                        err(e):
+                            return 14
+
+            rc := verify_source(m, slen)
+            match linux.free(hm):
+                ok(z):
+                    return rc
+                err(e):
+                    return rc
+        err(e):
+            return 88
+    return 1

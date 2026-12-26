@@ -32,6 +32,8 @@ const VER_OFF: u64 = 181632
 const CODE_OFF: u64 = 181760
 const META_OFF: u64 = 181900
 const BYTE_OFF: u64 = 182000
+const NEWNAME_OFF: u64 = 182100
+const FMT_BUF_OFF: u64 = 183000
 
 const TEXT_CAP: u64 = 65535
 const URI_CAP: u64 = 2000
@@ -603,7 +605,165 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
 fn send_init_resp(m: slice<mut u8>, blen: u64) -> u64:
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":false},\"serverInfo\":{\"name\":\"laras-lsp-native\",\"version\":\"0.1.0\"}}}")
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeActionProvider\":true,\"completionProvider\":{},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"laras-lsp-native\",\"version\":\"0.1.0\"}}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn parse_pos_into_meta(m: slice<mut u8>, blen: u64) -> u64:
+    end := BODY_OFF + blen
+    mut ln0: u64 := 0
+    mut col0: u64 := 0
+    prel := find_str(m, BODY_OFF, blen, "\"position\"")
+    if prel < blen:
+        sub := BODY_OFF + prel
+        slen := end - sub
+        lrel := find_str(m, sub, slen, "\"line\"")
+        if lrel < slen:
+            mut p: u64 := sub + lrel + 6
+            while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
+                p = p + 1
+            ln0 = parse_u64_at(m, p, end)
+        crel := find_str(m, sub, slen, "\"character\"")
+        if crel < slen:
+            mut p2: u64 := sub + crel + 11
+            while p2 < end and (m[p2] == 32 or m[p2] == 9 or m[p2] == 58):
+                p2 = p2 + 1
+            col0 = parse_u64_at(m, p2, end)
+    meta_set(m, 4, ln0)
+    meta_set(m, 5, col0)
+    return 0
+
+fn is_ident_b(b: u64) -> u64:
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+        return 1
+    return 0
+
+fn extract_word_at_cursor(m: slice<mut u8>, tlen: u64, ln0: u64, col0: u64, dst: u64) -> u64:
+    mut i: u64 := 0
+    mut cur_ln: u64 := 0
+    while i < tlen and cur_ln < ln0:
+        if m[TEXT_OFF + i] == 10:
+            cur_ln = cur_ln + 1
+        i = i + 1
+    mut cur_col: u64 := 0
+    while i < tlen and cur_col < col0 and m[TEXT_OFF + i] != 10:
+        i = i + 1
+        cur_col = cur_col + 1
+    if i >= tlen:
+        return 0
+    mut ws: u64 := i
+    while ws > 0 and is_ident_b(m[TEXT_OFF + ws - 1] as u64) == 1:
+        ws = ws - 1
+    mut we: u64 := i
+    while we < tlen and is_ident_b(m[TEXT_OFF + we] as u64) == 1:
+        we = we + 1
+    if we <= ws or (we - ws) > 120:
+        return 0
+    return copy_mem(m, dst, TEXT_OFF + ws, we - ws)
+
+fn find_fn_def_line(m: slice<mut u8>, tlen: u64, woff: u64, wlen: u64) -> u64:
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    while pos < tlen:
+        mut end: u64 := pos
+        while end < tlen and m[TEXT_OFF + end] != 10:
+            end = end + 1
+        mut ls: u64 := pos
+        while ls < end and (m[TEXT_OFF + ls] == 32 or m[TEXT_OFF + ls] == 9):
+            ls = ls + 1
+        if ls + 4 <= end and m[TEXT_OFF + ls] == 112 and m[TEXT_OFF + ls + 1] == 117 and m[TEXT_OFF + ls + 2] == 98 and m[TEXT_OFF + ls + 3] == 32:
+            ls = ls + 4
+        if ls + 3 <= end and m[TEXT_OFF + ls] == 102 and m[TEXT_OFF + ls + 1] == 110 and m[TEXT_OFF + ls + 2] == 32:
+            ns := ls + 3
+            mut ne: u64 := ns
+            while ne < end and is_ident_b(m[TEXT_OFF + ne] as u64) == 1:
+                ne = ne + 1
+            if (ne - ns) == wlen:
+                mut matched: u64 := 1
+                mut k: u64 := 0
+                while k < wlen:
+                    if m[TEXT_OFF + ns + k] != m[woff + k]:
+                        matched = 0
+                        k = wlen
+                    else:
+                        k = k + 1
+                if matched == 1:
+                    meta_set(m, 6, ln)
+                    meta_set(m, 7, ns - pos)
+                    meta_set(m, 8, pos)
+                    meta_set(m, 9, end - pos)
+                    return 1
+        ln = ln + 1
+        pos = end + 1
+    return 0
+
+fn send_hover_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    parse_pos_into_meta(m, blen)
+    wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
+    if wlen == 0 or find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
+        return send_null_resp(m, blen)
+    sig_off := TEXT_OFF + meta_get(m, 8)
+    sig_len := meta_get(m, 9)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
+    p = p + put_json_escaped(m, MSG_OFF + p, sig_off, sig_len, 256)
+    p = p + put_str(m, MSG_OFF + p, "\\n```\"}}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_definition_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
+    parse_pos_into_meta(m, blen)
+    wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
+    if wlen == 0 or find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
+        return send_null_resp(m, blen)
+    dln := meta_get(m, 6)
+    dcol := meta_get(m, 7)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"uri\":\"")
+    p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, ulen, 512)
+    p = p + put_str(m, MSG_OFF + p, "\",\"range\":{\"start\":{\"line\":")
+    p = p + fmt_u64(m, MSG_OFF + p, dln)
+    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+    p = p + fmt_u64(m, MSG_OFF + p, dcol)
+    p = p + put_str(m, MSG_OFF + p, "},\"end\":{\"line\":")
+    p = p + fmt_u64(m, MSG_OFF + p, dln)
+    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+    p = p + fmt_u64(m, MSG_OFF + p, dcol + wlen)
+    p = p + put_str(m, MSG_OFF + p, "}}}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_completion_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"fn\",\"kind\":14},{\"label\":\"pub\",\"kind\":14},{\"label\":\"mut\",\"kind\":14},{\"label\":\"return\",\"kind\":14},{\"label\":\"if\",\"kind\":14},{\"label\":\"else\",\"kind\":14},{\"label\":\"while\",\"kind\":14},{\"label\":\"match\",\"kind\":14},{\"label\":\"import\",\"kind\":14},{\"label\":\"requires\",\"kind\":14},{\"label\":\"ensures\",\"kind\":14}")
+    # Append user-defined functions from the current unsaved buffer
+    mut pos: u64 := 0
+    mut added: u64 := 0
+    while pos < tlen and added < 64:
+        mut end: u64 := pos
+        while end < tlen and m[TEXT_OFF + end] != 10:
+            end = end + 1
+        mut ls: u64 := pos
+        while ls < end and (m[TEXT_OFF + ls] == 32 or m[TEXT_OFF + ls] == 9):
+            ls = ls + 1
+        if ls + 4 <= end and m[TEXT_OFF + ls] == 112 and m[TEXT_OFF + ls + 1] == 117 and m[TEXT_OFF + ls + 2] == 98 and m[TEXT_OFF + ls + 3] == 32:
+            ls = ls + 4
+        if ls + 3 <= end and m[TEXT_OFF + ls] == 102 and m[TEXT_OFF + ls + 1] == 110 and m[TEXT_OFF + ls + 2] == 32:
+            ns := ls + 3
+            mut ne: u64 := ns
+            while ne < end and is_ident_b(m[TEXT_OFF + ne] as u64) == 1:
+                ne = ne + 1
+            if ne > ns:
+                p = p + put_str(m, MSG_OFF + p, ",{\"label\":\"")
+                p = p + put_json_escaped(m, MSG_OFF + p, TEXT_OFF + ns, ne - ns, 64)
+                p = p + put_str(m, MSG_OFF + p, "\",\"kind\":3}")
+                added = added + 1
+        pos = end + 1
+    p = p + put_str(m, MSG_OFF + p, "]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_null_resp(m: slice<mut u8>, blen: u64) -> u64:
@@ -616,6 +776,248 @@ fn send_empty_edits_resp(m: slice<mut u8>, blen: u64) -> u64:
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
     p = p + put_str(m, MSG_OFF + p, ",\"result\":[]}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_error_resp(m: slice<mut u8>, blen: u64, msg: string) -> u64:
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"error\":{\"code\":-32602,\"message\":\"")
+    p = p + put_str(m, MSG_OFF + p, msg)
+    p = p + put_str(m, MSG_OFF + p, "\"}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn extract_new_name(m: slice<mut u8>, blen: u64) -> u64:
+    rel := find_str(m, BODY_OFF, blen, "\"newName\"")
+    if rel >= blen:
+        return 0
+    end := BODY_OFF + blen
+    mut p: u64 := BODY_OFF + rel + 9
+    while p < end and m[p] != 34:
+        p = p + 1
+    if p >= end:
+        return 0
+    p = p + 1
+    mut k: u64 := 0
+    while p < end and m[p] != 34 and k < 120:
+        m[NEWNAME_OFF + k] = m[p]
+        k = k + 1
+        p = p + 1
+    return k
+
+fn send_references_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
+    parse_pos_into_meta(m, blen)
+    wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
+    if wlen == 0:
+        return send_empty_edits_resp(m, blen)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":[")
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    mut col: u64 := 0
+    mut count: u64 := 0
+    while pos < tlen and count < 64:
+        c := m[TEXT_OFF + pos] as u64
+        if c == 10:
+            ln = ln + 1
+            col = 0
+            pos = pos + 1
+        else:
+            mut prev_ok: u64 := 1
+            if pos > 0 and is_ident_b(m[TEXT_OFF + pos - 1] as u64) == 1:
+                prev_ok = 0
+            mut next_ok: u64 := 1
+            if pos + wlen < tlen and is_ident_b(m[TEXT_OFF + pos + wlen] as u64) == 1:
+                next_ok = 0
+            if prev_ok == 1 and next_ok == 1 and pos + wlen <= tlen:
+                mut matched: u64 := 1
+                mut k: u64 := 0
+                while k < wlen:
+                    if m[TEXT_OFF + pos + k] != m[NAME_OFF + k]:
+                        matched = 0
+                        k = wlen
+                    else:
+                        k = k + 1
+                if matched == 1:
+                    if count > 0:
+                        p = p + put_str(m, MSG_OFF + p, ",")
+                    p = p + put_str(m, MSG_OFF + p, "{\"uri\":\"")
+                    p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, ulen, 512)
+                    p = p + put_str(m, MSG_OFF + p, "\",\"range\":{\"start\":{\"line\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, ln)
+                    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, col)
+                    p = p + put_str(m, MSG_OFF + p, "},\"end\":{\"line\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, ln)
+                    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, col + wlen)
+                    p = p + put_str(m, MSG_OFF + p, "}}}")
+                    count = count + 1
+            col = col + 1
+            pos = pos + 1
+    p = p + put_str(m, MSG_OFF + p, "]}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_rename_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
+    parse_pos_into_meta(m, blen)
+    wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
+    nnlen := extract_new_name(m, blen)
+    if wlen == 0 or nnlen == 0:
+        return send_error_resp(m, blen, "invalid rename target or name")
+    # Reject collision with an existing function definition of the new name
+    if find_fn_def_line(m, tlen, NEWNAME_OFF, nnlen) == 1:
+        return send_error_resp(m, blen, "rename collision: symbol already exists")
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"changes\":{\"")
+    p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, ulen, 512)
+    p = p + put_str(m, MSG_OFF + p, "\":[")
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    mut col: u64 := 0
+    mut count: u64 := 0
+    while pos < tlen and count < 64:
+        c := m[TEXT_OFF + pos] as u64
+        if c == 10:
+            ln = ln + 1
+            col = 0
+            pos = pos + 1
+        else:
+            mut prev_ok: u64 := 1
+            if pos > 0 and is_ident_b(m[TEXT_OFF + pos - 1] as u64) == 1:
+                prev_ok = 0
+            mut next_ok: u64 := 1
+            if pos + wlen < tlen and is_ident_b(m[TEXT_OFF + pos + wlen] as u64) == 1:
+                next_ok = 0
+            if prev_ok == 1 and next_ok == 1 and pos + wlen <= tlen:
+                mut matched: u64 := 1
+                mut k: u64 := 0
+                while k < wlen:
+                    if m[TEXT_OFF + pos + k] != m[NAME_OFF + k]:
+                        matched = 0
+                        k = wlen
+                    else:
+                        k = k + 1
+                if matched == 1:
+                    if count > 0:
+                        p = p + put_str(m, MSG_OFF + p, ",")
+                    p = p + put_str(m, MSG_OFF + p, "{\"range\":{\"start\":{\"line\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, ln)
+                    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, col)
+                    p = p + put_str(m, MSG_OFF + p, "},\"end\":{\"line\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, ln)
+                    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
+                    p = p + fmt_u64(m, MSG_OFF + p, col + wlen)
+                    p = p + put_str(m, MSG_OFF + p, "}},\"newText\":\"")
+                    p = p + put_json_escaped(m, MSG_OFF + p, NEWNAME_OFF, nnlen, 120)
+                    p = p + put_str(m, MSG_OFF + p, "\"}")
+                    count = count + 1
+            col = col + 1
+            pos = pos + 1
+    p = p + put_str(m, MSG_OFF + p, "]}}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_signature_help_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    parse_pos_into_meta(m, blen)
+    ln0 := meta_get(m, 4)
+    col0 := meta_get(m, 5)
+    mut i: u64 := 0
+    mut cur_ln: u64 := 0
+    while i < tlen and cur_ln < ln0:
+        if m[TEXT_OFF + i] == 10:
+            cur_ln = cur_ln + 1
+        i = i + 1
+    mut cur: u64 := i + col0
+    if cur > tlen:
+        cur = tlen
+    # Scan backwards on line for '('
+    mut lp: u64 := cur
+    mut found_lp: u64 := 0
+    while lp > i and found_lp == 0:
+        lp = lp - 1
+        if m[TEXT_OFF + lp] == 40:
+            found_lp = 1
+    if found_lp == 0:
+        return send_null_resp(m, blen)
+    mut we: u64 := lp
+    mut ws: u64 := we
+    while ws > i and is_ident_b(m[TEXT_OFF + ws - 1] as u64) == 1:
+        ws = ws - 1
+    if we <= ws:
+        return send_null_resp(m, blen)
+    wlen := copy_mem(m, NAME_OFF, TEXT_OFF + ws, we - ws)
+    if find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
+        return send_null_resp(m, blen)
+    sig_off := TEXT_OFF + meta_get(m, 8)
+    sig_len := meta_get(m, 9)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"signatures\":[{\"label\":\"")
+    p = p + put_json_escaped(m, MSG_OFF + p, sig_off, sig_len, 256)
+    p = p + put_str(m, MSG_OFF + p, "\"}],\"activeSignature\":0,\"activeParameter\":0}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn send_code_action_resp(m: slice<mut u8>, blen: u64) -> u64:
+    if has_str(m, BODY_OFF, blen, "E2_ERR 41") == 1:
+        mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        p = p + find_id_digits(m, blen, MSG_OFF + p)
+        p = p + put_str(m, MSG_OFF + p, ",\"result\":[{\"title\":\"Make binding mutable (add mut)\",\"kind\":\"quickfix\"}]}")
+        return send_json_rpc(m, MSG_OFF, p)
+    return send_empty_edits_resp(m, blen)
+
+fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
+    tlen := meta_get(m, 3)
+    if tlen == 0:
+        return send_empty_edits_resp(m, blen)
+    # Deterministic idempotent format: normalize CRLF->LF, strip trailing spaces/tabs, single trailing LF
+    mut out_len: u64 := 0
+    mut pos: u64 := 0
+    mut total_lines: u64 := 0
+    while pos < tlen:
+        mut end: u64 := pos
+        while end < tlen and m[TEXT_OFF + end] != 10:
+            end = end + 1
+        mut trim_end: u64 := end
+        while trim_end > pos and (m[TEXT_OFF + trim_end - 1] == 32 or m[TEXT_OFF + trim_end - 1] == 9 or m[TEXT_OFF + trim_end - 1] == 13):
+            trim_end = trim_end - 1
+        mut j: u64 := pos
+        while j < trim_end and out_len < 65000:
+            m[FMT_BUF_OFF + out_len] = m[TEXT_OFF + j]
+            out_len = out_len + 1
+            j = j + 1
+        if out_len < 65000:
+            m[FMT_BUF_OFF + out_len] = 10
+            out_len = out_len + 1
+        total_lines = total_lines + 1
+        if end < tlen:
+            pos = end + 1
+        else:
+            pos = tlen
+    # Idempotence: return [] if already formatted identically
+    if out_len == tlen:
+        mut same: u64 := 1
+        mut k: u64 := 0
+        while k < tlen:
+            if m[FMT_BUF_OFF + k] != m[TEXT_OFF + k]:
+                same = 0
+                k = tlen
+            else:
+                k = k + 1
+        if same == 1:
+            return send_empty_edits_resp(m, blen)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
+    p = p + fmt_u64(m, MSG_OFF + p, total_lines + 1)
+    p = p + put_str(m, MSG_OFF + p, ",\"character\":0}},\"newText\":\"")
+    p = p + put_json_escaped(m, MSG_OFF + p, FMT_BUF_OFF, out_len, 24000)
+    p = p + put_str(m, MSG_OFF + p, "\"}]}")
     return send_json_rpc(m, MSG_OFF, p)
 
 pub fn main() -> u64:
@@ -655,27 +1057,51 @@ pub fn main() -> u64:
                                     ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                     vlen := find_version_digits(m, blen, VER_OFF)
                                     tlen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 1)
+                                    meta_set(m, 3, tlen)
                                     check_and_publish(m, ulen, vlen, tlen)
                                 else:
                                     if has_str(m, BODY_OFF, blen, "textDocument/didChange") == 1:
                                         ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                         vlen := find_version_digits(m, blen, VER_OFF)
                                         tlen := extract_last_text(m, blen)
+                                        meta_set(m, 3, tlen)
                                         check_and_publish(m, ulen, vlen, tlen)
                                     else:
                                         if has_str(m, BODY_OFF, blen, "textDocument/didClose") == 1:
                                             ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
+                                            meta_set(m, 3, 0)
                                             emit_publish_empty(m, ulen, 0)
                                         else:
-                                            if has_str(m, BODY_OFF, blen, "textDocument/formatting") == 1:
-                                                send_empty_edits_resp(m, blen)
+                                            if has_str(m, BODY_OFF, blen, "textDocument/hover") == 1:
+                                                send_hover_resp(m, blen)
                                             else:
-                                                if has_str(m, BODY_OFF, blen, "\"shutdown\"") == 1:
-                                                    shutdown_seen = 1
-                                                    send_null_resp(m, blen)
+                                                if has_str(m, BODY_OFF, blen, "textDocument/definition") == 1:
+                                                    send_definition_resp(m, blen)
                                                 else:
-                                                    if has_str(m, BODY_OFF, blen, "\"exit\"") == 1:
-                                                        running = 0
+                                                    if has_str(m, BODY_OFF, blen, "textDocument/completion") == 1:
+                                                        send_completion_resp(m, blen)
+                                                    else:
+                                                        if has_str(m, BODY_OFF, blen, "textDocument/references") == 1:
+                                                            send_references_resp(m, blen)
+                                                        else:
+                                                            if has_str(m, BODY_OFF, blen, "textDocument/rename") == 1:
+                                                                send_rename_resp(m, blen)
+                                                            else:
+                                                                if has_str(m, BODY_OFF, blen, "textDocument/signatureHelp") == 1:
+                                                                    send_signature_help_resp(m, blen)
+                                                                else:
+                                                                    if has_str(m, BODY_OFF, blen, "textDocument/codeAction") == 1:
+                                                                        send_code_action_resp(m, blen)
+                                                                    else:
+                                                                        if has_str(m, BODY_OFF, blen, "textDocument/formatting") == 1:
+                                                                            send_formatting_resp(m, blen)
+                                                                        else:
+                                                                            if has_str(m, BODY_OFF, blen, "\"shutdown\"") == 1:
+                                                                                shutdown_seen = 1
+                                                                                send_null_resp(m, blen)
+                                                                            else:
+                                                                                if has_str(m, BODY_OFF, blen, "\"exit\"") == 1:
+                                                                                    running = 0
             match linux.free(hm):
                 ok(z):
                     if shutdown_seen == 1:

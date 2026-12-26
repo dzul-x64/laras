@@ -1,0 +1,52 @@
+#! Native contract lowering (`requires` / `ensures`) and certificate checks.
+#!
+#! Status: Proposed target Laras syntax.
+#! Failed, unknown, uncheckable, or mismatched certificates are never reported
+#! as proven.
+
+import types
+
+## Verification outcome for a single contract obligation.
+pub enum ProofStatus:
+    Verified
+    Counterexample(witness: String)
+    Unknown(reason: String)
+    Uncheckable(reason: String)
+
+## Kind of contract clause.
+pub enum ClauseKind:
+    Requires
+    Ensures
+
+## Obligation derived from a checked function body and bound to exact IR hash.
+pub struct Obligation:
+    pub id: u64
+    pub kind: ClauseKind
+    pub fn_name: String
+    pub ir_digest: [u8; 32]
+    pub target: TargetKind
+    pub span: Span
+
+## External certificate presented to the trusted checker.
+pub struct Certificate:
+    pub obligation_id: u64
+    pub ir_digest: [u8; 32]
+    pub target: TargetKind
+    pub rule_name: String
+    pub payload_ok: bool
+
+## Validates a certificate against an exact [Obligation].
+##
+## # Counterexamples
+## A certificate compiled for a different IR digest or target layout is
+## rejected with `DiagCode::CertificateMismatch`.
+pub fn check_certificate(obl: &Obligation, cert: &Certificate) -> Result<ProofStatus, Diagnostic>:
+    if cert.obligation_id != obl.id:
+        return Err(diag_error(DiagCode::CertificateMismatch, obl.span, String::from("certificate obligation ID mismatch")))
+    if cert.ir_digest != obl.ir_digest:
+        return Err(diag_error(DiagCode::CertificateMismatch, obl.span, String::from("certificate IR digest does not match current program")))
+    if cert.target != obl.target:
+        return Err(diag_error(DiagCode::CertificateMismatch, obl.span, String::from("certificate target layout mismatch")))
+    if !cert.payload_ok:
+        return Ok(ProofStatus::Unknown(reason: String::from("certificate rule did not establish obligation")))
+    return Ok(ProofStatus::Verified)

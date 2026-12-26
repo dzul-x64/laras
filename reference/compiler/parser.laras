@@ -1,0 +1,314 @@
+#! Recursive-descent parser building an arena-indexed syntax tree.
+#!
+#! Status: Proposed target Laras syntax.
+#! Recovery always advances by at least one token so malformed input cannot
+#! cause an infinite loop.
+
+import types
+import lexer
+
+## Binary operator kinds in expression precedence order.
+pub enum BinOp:
+    Or
+    And
+    Eq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+
+## Expression nodes stored inside [SyntaxStore].
+pub enum Expr:
+    IntLit(value: u128)
+    StringLit(span: Span)
+    Name(span: Span)
+    Binary(op: BinOp, lhs: NodeId, rhs: NodeId)
+    Call(callee: NodeId, args: List<NodeId>)
+    Field(base: NodeId, name: Span)
+    Try(inner: NodeId)
+    Error
+
+## Statement nodes stored inside [SyntaxStore].
+pub enum Stmt:
+    Let(is_mut: bool, name: Span, ty: Option<TypeName>, value: NodeId)
+    Assign(target: NodeId, value: NodeId)
+    Return(value: Option<NodeId>)
+    If(cond: NodeId, then_body: List<NodeId>, else_body: List<NodeId>)
+    While(cond: NodeId, body: List<NodeId>)
+    Expr(value: NodeId)
+    Requires(cond: NodeId)
+    Ensures(cond: NodeId)
+
+## Syntactic type annotation prior to name resolution.
+pub struct TypeName:
+    pub name: Span
+    pub args: List<TypeName>
+
+## One function parameter declaration.
+pub struct Param:
+    pub name: Span
+    pub ty: TypeName
+
+## Top-level declaration.
+pub enum Decl:
+    Import(module_name: Span)
+    Fn(is_pub: bool, name: Span, params: List<Param>, ret_ty: Option<TypeName>, body: List<NodeId>)
+
+## Arena owning all parsed AST nodes for one module.
+pub struct SyntaxStore:
+    pub exprs: List<(Expr, Span)>
+    pub stmts: List<(Stmt, Span)>
+    pub decls: List<(Decl, Span)>
+    pub diagnostics: List<Diagnostic>
+
+pub struct Parser<'a>:
+    source: &'a SourceBuffer
+    tokens: slice<Token>
+    cursor: usize
+    store: SyntaxStore
+
+## Parses `tokens` into a [SyntaxStore] containing declarations and diagnostics.
+##
+## # Counterexamples
+## Missing `)`, trailing tokens, or nested broken expressions record one
+## diagnostic with the exact offending span and synchronize to the next
+## newline or dedent.
+pub fn parse(source: &SourceBuffer, tokens: slice<Token>) -> SyntaxStore:
+    mut p := Parser(
+        source: source,
+        tokens: tokens,
+        cursor: 0,
+        store: SyntaxStore(
+            exprs: List::new(),
+            stmts: List::new(),
+            decls: List::new(),
+            diagnostics: List::new(),
+        ),
+    )
+    while !p.at(TokenKind::Eof):
+        if p.at(TokenKind::Newline):
+            p.advance()
+            continue
+        start_cursor := p.cursor
+        p.parse_decl()
+        if p.cursor == start_cursor and !p.at(TokenKind::Eof):
+            # Guarantee strict forward progress on every error path.
+            p.recover_to_newline()
+    return p.store
+
+fn (p: &Parser<'a>) peek() -> Token:
+    return p.tokens[core.min(p.cursor, p.tokens.len() - 1)]
+
+fn (p: &Parser<'a>) at(kind: TokenKind) -> bool:
+    return p.peek().kind == kind
+
+fn (p: &mut Parser<'a>) advance() -> Token:
+    tok := p.peek()
+    if p.cursor + 1 < p.tokens.len():
+        p.cursor += 1
+    return tok
+
+fn (p: &mut Parser<'a>) expect(kind: TokenKind, message: str) -> Result<Token, ()>:
+    if p.at(kind):
+        return Ok(p.advance())
+    p.store.diagnostics.push(diag_error(DiagCode::MissingDelimiter, p.peek().span, String::from(message)))
+    return Err(())
+
+fn (p: &mut Parser<'a>) recover_to_newline():
+    if p.at(TokenKind::Eof):
+        return
+    p.advance()
+    while !p.at(TokenKind::Newline) and !p.at(TokenKind::Dedent) and !p.at(TokenKind::Eof):
+        p.advance()
+
+fn (p: &mut Parser<'a>) add_expr(expr: Expr, span: Span) -> NodeId:
+    id := NodeId(p.store.exprs.len() as u32)
+    p.store.exprs.push((expr, span))
+    return id
+
+fn (p: &mut Parser<'a>) add_stmt(stmt: Stmt, span: Span) -> NodeId:
+    id := NodeId(p.store.stmts.len() as u32)
+    p.store.stmts.push((stmt, span))
+    return id
+
+fn (p: &mut Parser<'a>) parse_decl():
+    start := p.peek().span
+    if p.at(TokenKind::KwImport):
+        p.advance()
+        match p.expect(TokenKind::Ident, "expected module name after import"):
+            Ok(name):
+                p.store.decls.push((Decl::Import(module_name: name.span), start))
+            Err(()):
+                p.recover_to_newline()
+        return
+    mut is_pub := false
+    if p.at(TokenKind::KwPub):
+        is_pub = true
+        p.advance()
+    if p.at(TokenKind::KwFn):
+        p.advance()
+        p.parse_fn_decl(is_pub, start)
+        return
+    p.store.diagnostics.push(diag_error(DiagCode::UnexpectedToken, p.peek().span, String::from("expected declaration")))
+    p.recover_to_newline()
+
+fn (p: &mut Parser<'a>) parse_fn_decl(is_pub: bool, start: Span):
+    name := match p.expect(TokenKind::Ident, "expected function name"):
+        Ok(t): t.span
+        Err(()):
+            p.recover_to_newline()
+            return
+    if p.expect(TokenKind::LParen, "expected '('").is_err():
+        p.recover_to_newline()
+        return
+    mut params := List::new()
+    while !p.at(TokenKind::RParen) and !p.at(TokenKind::Eof):
+        pname := match p.expect(TokenKind::Ident, "expected parameter name"):
+            Ok(t): t.span
+            Err(()): break
+        if p.expect(TokenKind::Colon, "expected ':' after parameter name").is_err():
+            break
+        pty := p.parse_type_name()
+        params.push(Param(name: pname, ty: pty))
+        if p.at(TokenKind::Comma):
+            p.advance()
+        else:
+            break
+    let _ = p.expect(TokenKind::RParen, "expected ')'")
+    mut ret_ty := Option::None
+    if p.at(TokenKind::Arrow):
+        p.advance()
+        ret_ty = Some(p.parse_type_name())
+    let _ = p.expect(TokenKind::Colon, "expected ':' before function body")
+    body := p.parse_block()
+    p.store.decls.push((Decl::Fn(is_pub: is_pub, name: name, params: params, ret_ty: ret_ty, body: body), start))
+
+fn (p: &mut Parser<'a>) parse_type_name() -> TypeName:
+    base := p.advance().span
+    return TypeName(name: base, args: List::new())
+
+fn (p: &mut Parser<'a>) parse_block() -> List<NodeId>:
+    mut stmts := List::new()
+    if p.at(TokenKind::Newline):
+        p.advance()
+    if !p.at(TokenKind::Indent):
+        p.store.diagnostics.push(diag_error(DiagCode::MissingDelimiter, p.peek().span, String::from("expected indented block")))
+        return stmts
+    p.advance()
+    while !p.at(TokenKind::Dedent) and !p.at(TokenKind::Eof):
+        if p.at(TokenKind::Newline):
+            p.advance()
+            continue
+        stmts.push(p.parse_stmt())
+    if p.at(TokenKind::Dedent):
+        p.advance()
+    return stmts
+
+fn (p: &mut Parser<'a>) parse_stmt() -> NodeId:
+    start := p.peek().span
+    if p.at(TokenKind::KwReturn):
+        p.advance()
+        if p.at(TokenKind::Newline) or p.at(TokenKind::Dedent) or p.at(TokenKind::Eof):
+            return p.add_stmt(Stmt::Return(value: None), start)
+        expr := p.parse_expr(0)
+        return p.add_stmt(Stmt::Return(value: Some(expr)), start)
+    if p.at(TokenKind::KwRequires):
+        p.advance()
+        cond := p.parse_expr(0)
+        return p.add_stmt(Stmt::Requires(cond: cond), start)
+    if p.at(TokenKind::KwEnsures):
+        p.advance()
+        cond := p.parse_expr(0)
+        return p.add_stmt(Stmt::Ensures(cond: cond), start)
+    if p.at(TokenKind::KwMut):
+        p.advance()
+        name := p.advance().span
+        mut ty := Option::None
+        if p.at(TokenKind::Colon):
+            p.advance()
+            ty = Some(p.parse_type_name())
+        let _ = p.expect(TokenKind::Eq, "expected '=' in mutable binding")
+        val := p.parse_expr(0)
+        return p.add_stmt(Stmt::Let(is_mut: true, name: name, ty: ty, value: val), start)
+    lhs := p.parse_expr(0)
+    if p.at(TokenKind::ColonEq):
+        p.advance()
+        rhs := p.parse_expr(0)
+        return p.add_stmt(Stmt::Let(is_mut: false, name: start, ty: None, value: rhs), start)
+    if p.at(TokenKind::Eq):
+        p.advance()
+        rhs := p.parse_expr(0)
+        return p.add_stmt(Stmt::Assign(target: lhs, value: rhs), start)
+    return p.add_stmt(Stmt::Expr(value: lhs), start)
+
+## Precedence-climbing expression parser.
+fn (p: &mut Parser<'a>) parse_expr(min_prec: u8) -> NodeId:
+    mut lhs := p.parse_primary()
+    while true:
+        (op, prec) := match binop_prec(p.peek().kind):
+            Some(pair): pair
+            None: break
+        if prec < min_prec:
+            break
+        op_span := p.advance().span
+        rhs := p.parse_expr(prec + 1)
+        lhs = p.add_expr(Expr::Binary(op: op, lhs: lhs, rhs: rhs), op_span)
+    return lhs
+
+fn (p: &mut Parser<'a>) parse_primary() -> NodeId:
+    tok := p.peek()
+    match tok.kind:
+        TokenKind::IntLit:
+            p.advance()
+            text := p.source.text.slice_bytes(tok.span.start, tok.span.end)
+            val := core.parse_u128_dec(text).unwrap_or(0)
+            return p.add_expr(Expr::IntLit(value: val), tok.span)
+        TokenKind::StringLit:
+            p.advance()
+            return p.add_expr(Expr::StringLit(span: tok.span), tok.span)
+        TokenKind::Ident:
+            p.advance()
+            mut node := p.add_expr(Expr::Name(span: tok.span), tok.span)
+            while p.at(TokenKind::LParen):
+                p.advance()
+                mut args := List::new()
+                while !p.at(TokenKind::RParen) and !p.at(TokenKind::Eof):
+                    args.push(p.parse_expr(0))
+                    if p.at(TokenKind::Comma): p.advance() else: break
+                let _ = p.expect(TokenKind::RParen, "expected ')' after call arguments")
+                node = p.add_expr(Expr::Call(callee: node, args: args), tok.span)
+            if p.at(TokenKind::Question):
+                q := p.advance().span
+                node = p.add_expr(Expr::Try(inner: node), q)
+            return node
+        TokenKind::LParen:
+            p.advance()
+            inner := p.parse_expr(0)
+            let _ = p.expect(TokenKind::RParen, "expected ')'")
+            return inner
+        _:
+            p.store.diagnostics.push(diag_error(DiagCode::UnexpectedToken, tok.span, String::from("expected expression")))
+            return p.add_expr(Expr::Error, tok.span)
+
+fn binop_prec(kind: TokenKind) -> Option<(BinOp, u8)>:
+    match kind:
+        TokenKind::KwOr: return Some((BinOp::Or, 1))
+        TokenKind::KwAnd: return Some((BinOp::And, 2))
+        TokenKind::EqEq: return Some((BinOp::Eq, 3))
+        TokenKind::NotEq: return Some((BinOp::NotEq, 3))
+        TokenKind::Lt: return Some((BinOp::Lt, 4))
+        TokenKind::LtEq: return Some((BinOp::LtEq, 4))
+        TokenKind::Gt: return Some((BinOp::Gt, 4))
+        TokenKind::GtEq: return Some((BinOp::GtEq, 4))
+        TokenKind::Plus: return Some((BinOp::Add, 5))
+        TokenKind::Minus: return Some((BinOp::Sub, 5))
+        TokenKind::Star: return Some((BinOp::Mul, 6))
+        TokenKind::Slash: return Some((BinOp::Div, 6))
+        TokenKind::Percent: return Some((BinOp::Rem, 6))
+        _: return None

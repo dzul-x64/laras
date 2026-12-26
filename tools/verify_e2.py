@@ -14,8 +14,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-KIT_PROGRAMS = ROOT / "uncompressed" / "authority" / "programs"
-KIT_NEGATIVE = ROOT / "uncompressed" / "authority" / "negative"
+_AUTH = ROOT / "uncompressed" / "baseline" / "authority"
+if not _AUTH.is_dir():
+    _AUTH = ROOT / "uncompressed" / "authority"
+KIT_PROGRAMS = _AUTH / "programs"
+KIT_NEGATIVE = _AUTH / "negative"
 
 
 def find_cc() -> str:

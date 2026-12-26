@@ -1,0 +1,71 @@
+#! Typed IR lowering with explicit overflow, division-trap, and short-circuit edges.
+#!
+#! Status: Proposed target Laras syntax.
+
+import types
+import semantics
+
+## Checked arithmetic operator in lowered IR.
+pub enum IrArithOp:
+    AddChecked
+    SubChecked
+    MulChecked
+    DivChecked
+    RemChecked
+
+## One lowered IR instruction carrying its originating source span.
+pub enum IrInst:
+    ConstU64(dst: ValueId, value: u64, span: Span)
+    Arith(dst: ValueId, op: IrArithOp, lhs: ValueId, rhs: ValueId, trap_block: BlockId, span: Span)
+    BranchIf(cond: ValueId, then_bb: BlockId, else_bb: BlockId, span: Span)
+    Jump(target: BlockId, span: Span)
+    Trap(code: u32, span: Span)
+    Return(value: ValueId, span: Span)
+
+## Basic block in a lowered function.
+pub struct BasicBlock:
+    pub id: BlockId
+    pub insts: List<IrInst>
+
+## Lowered function ready for backend emission.
+pub struct IrFunction:
+    pub name: String
+    pub blocks: List<BasicBlock>
+    pub next_value: u32
+
+## Lowers a short-circuit `cond and (lhs / rhs)` sequence so the division RHS
+## is placed in a guarded block and never executes when `cond` is false.
+##
+## # Counterexamples
+## Evaluating `false and (1 / 0)` still resolves all names during semantics,
+## but `else_bb` skips the trap block and returns `0`.
+pub fn lower_guarded_div(
+    f: &mut IrFunction,
+    cond: ValueId,
+    lhs: ValueId,
+    rhs: ValueId,
+    span: Span,
+) -> BlockId:
+    rhs_bb := BlockId(f.blocks.len() as u32)
+    trap_bb := BlockId(rhs_bb.0 + 1)
+    join_bb := BlockId(rhs_bb.0 + 2)
+    q := ValueId(f.next_value)
+    f.next_value += 1
+
+    f.blocks[0].insts.push(IrInst::BranchIf(cond: cond, then_bb: rhs_bb, else_bb: join_bb, span: span))
+    f.blocks.push(BasicBlock(
+        id: rhs_bb,
+        insts: [
+            IrInst::Arith(dst: q, op: IrArithOp::DivChecked, lhs: lhs, rhs: rhs, trap_block: trap_bb, span: span),
+            IrInst::Jump(target: join_bb, span: span),
+        ],
+    ))
+    f.blocks.push(BasicBlock(
+        id: trap_bb,
+        insts: [IrInst::Trap(code: 136, span: span)],
+    ))
+    f.blocks.push(BasicBlock(
+        id: join_bb,
+        insts: [IrInst::Return(value: q, span: span)],
+    ))
+    return join_bb
