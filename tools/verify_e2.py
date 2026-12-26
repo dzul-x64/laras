@@ -14,7 +14,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-_AUTH = ROOT / "uncompressed" / "baseline" / "authority"
+_AUTH = ROOT / "uncompressed" / "contract" / "baseline" / "authority"
+if not _AUTH.is_dir():
+    _AUTH = ROOT / "uncompressed" / "baseline" / "authority"
 if not _AUTH.is_dir():
     _AUTH = ROOT / "uncompressed" / "authority"
 KIT_PROGRAMS = _AUTH / "programs"
