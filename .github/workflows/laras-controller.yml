@@ -4,92 +4,205 @@ on:
     workflows: ['Laras candidate']
     branches: [laras-independent]
     types: [completed]
-  check_run:
-    types: [completed]
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/laras-controller.yml']
-permissions:
-  contents: read
-  checks: read
-  statuses: write
+    paths: ['.github/workflows/laras-controller.yml', '.github/acceptance/**']
+permissions: {}
 concurrency:
   group: laras-independent-admission
   cancel-in-progress: false
 jobs:
-  control:
-    if: >-
-      github.ref == 'refs/heads/main' && github.repository == 'dzul-x64/laras' &&
-      (github.event_name != 'check_run' || (vars.LARAS_REVIEW_APP_ID != '' && github.event.check_run.app.id == fromJSON(vars.LARAS_REVIEW_APP_ID || '0')))
+  resolve:
+    if: github.ref == 'refs/heads/main' && github.repository == 'dzul-x64/laras'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
     steps:
-      - name: Validate independent evidence and consecutive stage receipts
+      - id: pin
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_ID: ${{ vars.LARAS_REVIEW_APP_ID }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          python3 -I - <<'PY'
-          import os, json, re, urllib.request, sys
-          env = os.environ
-          root = 'https://api.github.com/repos/dzul-x64/laras/'
-          branch = 'laras-independent'
-          contract = '7534240dd139fd40278372cca7870d2177ffffcb4963ce2fab48e4ae0480d66c'
-          base = '6ecf783aea1330959cc1d511d9230fd49039fa33'
-          def api(path, data=None):
-              req = urllib.request.Request(root + path, data=json.dumps(data).encode() if data else None,
-                  headers={'Authorization':'Bearer ' + env['GH_TOKEN'], 'Accept':'application/vnd.github+json'})
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  return json.load(r)
-          def head(): return api('branches/'+branch)['commit']['sha']
-          sha = head()
-          event = json.load(open(env['GITHUB_EVENT_PATH']))
-          kind = env['GITHUB_EVENT_NAME']
-          if kind in ('workflow_run','check_run') and event[kind]['head_sha'] != sha:
-              sys.exit('Obsolete candidate. No promotion.')
-          def status(state, text):
-              print(text, sha)
-              with open(env['GITHUB_STEP_SUMMARY'],'a') as f:
-                  print('**'+text+'**',sha,'Production HOLD',file=f)
-              api('statuses/'+sha,dict(state=state,context='Laras / independent admission',description=text,
-                  target_url='https://github.com/dzul-x64/laras/actions/runs/'+env['GITHUB_RUN_ID']))
-          def require(ok, reason):
-              if not ok:
-                  status('error','BLOCKED '+reason)
-                  sys.exit(1)
-          status('pending','Validating candidate and independent receipts')
-          require(api('compare/'+base+'...'+sha)['status'] in ('ahead','identical'),'candidate diverged from frozen base')
-          app = env.get('APP_ID','')
-          require(app.isdigit() and int(app)>0 and int(app)!=15368,'S00 requires a dedicated independent reviewer App')
-          require(api('branches/main')['protected'],'controller branch protection missing')
-          runs = api('commits/'+sha+'/check-runs?app_id='+str(int(app))+'&filter=latest&per_page=100')
-          eligible = [r for r in runs['check_runs'] if str(r['app']['id'])==app and r['head_sha']==sha and r['name']=='Laras independent evidence']
-          require(len(eligible)==1,'missing or ambiguous reviewer decision')
-          run = eligible[0]
-          require(run['status']=='completed' and run['conclusion']=='success','reviewer did not approve candidate')
-          doc = json.loads(run['output']['summary'])
-          require(doc['contract']==contract and doc['candidate']==sha and doc['repository']=='dzul-x64/laras','contract or target mismatch')
-          rows = doc['accepted']
-          require(0<len(rows)<=21,'invalid stage count')
-          chain=[]
-          for i,row in enumerate(rows):
-              stage = 'S%02d'%i
-              require(row['stage']==stage and row['decision']=='PASS' and row['parent']==base and row['prior']==chain,'sequence mismatch '+stage)
-              rev=row['commit']
-              require(re.fullmatch('[0-9a-f]{40}',rev) and re.fullmatch('[0-9a-f]{64}',row['receipt']) and row['receipt'] not in chain,'invalid receipt '+stage)
-              if rev!=base: require(api('compare/'+base+'...'+rev)['status']=='ahead','ancestry mismatch '+stage)
-              keys={'result','negative','human_source','dependency_impact','inherited'}
-              if i!=1: keys.update(['linux_x64','windows_x64'])
-              if i in (9,10,13,20): keys.update(['linux_to_windows','windows_to_linux'])
-              if i>=9: keys.add('isolation')
-              if i in (15,20): keys.add('zed_ui')
-              if i>=19: keys.add('arm64_qemu')
-              if i==20: keys.update(['ledger78','clean_reinstall'])
-              require(set(row['checks'])==keys and all(re.fullmatch('[0-9a-f]{64}',v) for v in row['checks'].values()),'missing evidence '+stage)
-              require(set(row['impact'])=={'S%02d'%j for j in range(i)} and all(v in ('UNCHANGED','REPLAYED_PASS') for v in row['impact'].values()),'invalidated predecessor '+stage)
-              chain.append(row['receipt'])
-              base=rev
-          require(base==sha and head()==sha,'stale decision')
-          status('success','Accepted through '+stage+('. Next S%02d'%len(rows) if len(rows)<21 else '. S20 complete')+' / production HOLD')
+          sha=$(gh api repos/$GITHUB_REPOSITORY/commits/laras-independent --jq .sha)
+          [[ $sha =~ ^[a-f0-9]{40}$ ]]
+          if [[ $GITHUB_EVENT_NAME == workflow_run ]]; then
+            test "$EVENT_SHA" = "$sha"
+            jq -e '.workflow_run | .event=="push" and .head_repository.full_name=="dzul-x64/laras" and .conclusion=="success"' "$GITHUB_EVENT_PATH"
+          fi
+          base=6ecf783aea1330959cc1d511d9230fd49039fa33
+          test "$(gh api repos/$GITHUB_REPOSITORY/compare/$base...$sha --jq .merge_base_commit.sha)" = "$base"
+          echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+  native:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      SHA: ${{ needs.resolve.outputs.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch immutable inputs without credentials
+        run: |
+          git init store
+          for rev in "$GITHUB_SHA" "$SHA" 8d310d54b07d002665717d12d74bc98d458425f9 93791a982cb2ec205230f35ff1e99de9946cb9f6; do
+            git -C store fetch --quiet --no-tags --depth=1 https://github.com/dzul-x64/laras.git "$rev"
+          done
+          git -C store archive "$GITHUB_SHA" --prefix=policy/ | tar xf -
+          git -C store archive "$SHA" --prefix=candidate/ | tar xf -
+          git -C store archive 8d310d54b07d002665717d12d74bc98d458425f9 --prefix=bridge/ | tar xf -
+          git -C store show 93791a982cb2ec205230f35ff1e99de9946cb9f6:compiler/e2/selfhost/main.laras > input.laras
+          echo "4d8ee912eca408164f7082e4498bbd7c9cd411c869ea9f1a12d2d792c1146a73  input.laras" | sha256sum -c -
+      - name: Build diagnostic bridge and execute candidate S00 probes
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then ulimit -s 65536; fi
+          python -I -u - <<'PY'
+          import os, subprocess, secrets, json, platform
+          from pathlib import Path as P
+          win=os.name=='nt'
+          print(platform.platform(),platform.machine())
+          assert platform.machine().lower() in ('amd64','x86_64')
+          env={k:v for k,v in os.environ.items() if not k.startswith(('GITHUB_','ACTIONS_','GH_'))}
+          def run(*args,check=True,data=b''):
+              r=subprocess.run(args,capture_output=True,input=data,timeout=75,env=env)
+              if check and r.returncode:
+                  raise RuntimeError(args,r.returncode,(r.stderr+r.stdout)[:320])
+              return r
+          def exe(n): return str(P.cwd()/(n+('.exe' if win else '')))
+          def cc(n,*files):
+              flags=['-Wl,--stack,67108864'] if win else []
+              run('gcc','-std=gnu11','-w',*flags,*files,'-o',exe(n))
+          def copy(root):
+              for f in ('main.laras','tokens.laras'):
+                  P(f).write_bytes((P(root)/'compiler/e2/selfhost'/f).read_bytes())
+          print(run('gcc','-dumpmachine').stdout)
+          cc('seed','bridge/bootstrap/C/snapshot.c')
+          run(exe('seed'),'bridge/compiler/sysroot/linux','emit-c','bridge/compiler/e2/main.laras','g0.c')
+          cc('g0','g0.c')
+          copy('bridge')
+          run(exe('g0'),'emit-c',P('main.laras').resolve().as_posix(),'g1.c')
+          cc('g1','g1.c')
+          run(exe('g1'))
+          cc('mid','output.c')
+          print('Candidate',os.environ['SHA'])
+          copy('candidate')
+          for a,b in [('mid','first'),('first','e2'),('e2','next')]:
+              run(exe(a),'emit-c','main.laras',b+'.c')
+              cc(b,b+'.c')
+          assert P('e2.c').read_bytes()==P('next.c').read_bytes(), 'unstable generated C'
+          failed=[]
+          def probe(name,f,*args):
+              try:
+                  f(*args)
+                  print('Observed',name)
+              except Exception as e:
+                  print('Mismatch or unavailable',name,repr(e))
+                  failed.append(name)
+          def src(n): return f'pub fn main() -> u64:\n    return {n}\n'
+          def valid():
+              n=secrets.randbelow(60)+15
+              P('valid.laras').write_bytes(src(n).encode())
+              run(exe('e2'),'emit-c','valid.laras','valid.c')
+              cc('valid','valid.c')
+              assert run(exe('valid'),check=False).returncode==n
+          probe('execution',valid)
+          def writer(k):
+              s=P(k+'.laras')
+              s.write_bytes(src(42).encode())
+              o=P(k+'.c')
+              path=o
+              if k=='hard': os.link(s,o)
+              if k=='symbolic': o.symlink_to(s)
+              if k=='alternate': path='./'+str(s)
+              if k=='existing': o.write_bytes(P('valid.c').read_bytes())
+              if k=='directory': o.mkdir()
+              def snapshot(): return [(p.read_bytes(),p.stat().st_mode,p.stat().st_ino) for p in (s,o) if p.is_file()]
+              before=snapshot()
+              r=run(exe('e2'),'emit-c','absent.laras' if k=='existing' else s,path,check=False)
+              assert before==snapshot(),'protected file changed'
+              assert 0<r.returncode<128 and (r.stdout or r.stderr),'expected safe rejection'
+          for k in ('hard','symbolic','alternate','existing','directory'): probe(k,writer,k)
+          def build(name,file):
+              run(exe('e2'),'emit-c','candidate/compiler/'+file,name+'.c')
+              cc(name,name+'.c','candidate/compiler/laras_cli/laras_host.c')
+          def proof():
+              build('proof','proof_checker/main.laras')
+              for term in ('value','0'):
+                  P('claim.laras').write_bytes(('fn increment(value: u64) -> u64:\n    requires value < 100\n    ensures result == value + 1\n    return '+term+' + 1\n\npub fn main() -> u64:\n    return increment(41)\n').encode())
+                  r=run(exe('proof'),'claim.laras',check=False)
+                  print(term,r.returncode,repr(r.stdout[:150]))
+                  if term=='0': assert b'VERIFIED' not in r.stdout+r.stderr and 0<r.returncode<128,'false postcondition or abnormal exit'
+          probe('postcondition',proof)
+          def lsp():
+              build('server','laras_lsp/main.laras')
+              packets=[]
+              def send(method,params,i=None):
+                  d=dict(jsonrpc='2.0',method=method,params=params)
+                  if i is not None: d['id']=i
+                  b=json.dumps(d,separators=(',',':')).encode()
+                  packets.append(f'Content-Length: {len(b)}\r\n\r\n'.encode()+b)
+              send('initialize',dict(processId=None,rootUri=None,capabilities={}),1)
+              send('initialized',{})
+              a=P('Alpha.laras').resolve().as_uri()
+              for uri,n,i in [(a,17,2),(P('Beta.laras').resolve().as_uri(),83,3)]:
+                  send('textDocument/didOpen',dict(textDocument=dict(uri=uri,languageId='laras',version=1,text=src(n).rstrip()+'   ')))
+                  send('textDocument/formatting',dict(textDocument=dict(uri=a),options=dict(tabSize=4,insertSpaces=True)),i)
+              send('shutdown',None,4)
+              send('exit',None)
+              buf=run(exe('server'),data=b''.join(packets)).stdout
+              replies={}
+              while buf:
+                  h,buf=buf.split(b'\r\n\r\n',1)
+                  size=int(h.split(b':')[1].split()[0])
+                  msg=json.loads(buf[:size])
+                  buf=buf[size:]
+                  if 'id' in msg: replies[msg['id']]=msg['result']
+              for i in (2,3):
+                  text=replies[i][0]['newText']
+                  print('Alpha',i,repr(text[:120]))
+                  assert text==src(17),'unexpected Alpha edit'
+          probe('LSP isolation',lsp)
+          if failed: raise SystemExit('S00 unresolved: '+', '.join(failed))
           PY
+      - name: Require full independent contracts in order
+        run: |
+          for stage in S{00..20}; do
+            evaluator="policy/.github/acceptance/$stage.py"
+            if [[ ! -s $evaluator ]]; then echo "::error::BLOCKED $stage incomplete independent coverage"; exit 2; fi
+            python -I "$evaluator" "$SHA" candidate
+          done
+  admission:
+    needs: [resolve,native]
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Bind decision to current candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RESULT: ${{ needs.native.result }}
+        run: |
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/laras-independent --jq .sha)" = "$SHA"
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
+          state=error
+          desc='Admission withheld. See both native logs for counterexamples or incomplete evidence.'
+          if [[ $RESULT == success ]]; then
+            for stage in S{00..20}; do
+              gh api "repos/$GITHUB_REPOSITORY/contents/.github/acceptance/$stage.py?ref=$GITHUB_SHA" --jq .type | grep -qx file
+            done
+            state=success
+            desc='Both native lanes completed all independent stage contracts.'
+          fi
+          echo "$SHA $desc" >> "$GITHUB_STEP_SUMMARY"
+          gh api repos/$GITHUB_REPOSITORY/statuses/$SHA -f state="$state" -f context='Laras / independent admission' -f description="$desc" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          test "$state" = success
