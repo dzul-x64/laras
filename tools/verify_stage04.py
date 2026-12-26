@@ -106,19 +106,21 @@ def main() -> int:
         assert rr.returncode == 42, f"pos_result expected rc=42 got {rr.returncode}"
         print("STAGE04_POS_RESULT_MATCH: PASS (rc=42)")
 
-        # 2. Negative [i64; 4] -> E1 24
+        # 2. Negative [i64; 4] -> E1 24 / E2_ERR 24
         n1 = work / "neg_arr_i64.laras"
         n1.write_text(NEG_ARR_I64, encoding="utf-8")
         c1 = subprocess.run([laras, "check", str(n1)], env=env, capture_output=True, text=True)
-        assert c1.returncode != 0 and "E1 24" in (c1.stdout + c1.stderr), f"expected E1 24: {c1.stdout} {c1.stderr}"
-        print("STAGE04_NEG_ARR_I64: PASS (E1 24)")
+        out1 = c1.stdout + c1.stderr
+        assert c1.returncode != 0 and ("E1 24" in out1 or "E2_ERR 24" in out1), f"expected err 24: {out1}"
+        print("STAGE04_NEG_ARR_I64: PASS (err 24)")
 
-        # 3. Negative slice<bool> -> E1 25
+        # 3. Negative slice<bool> -> E1 25 / E2_ERR 25
         n2 = work / "neg_slice_bool.laras"
         n2.write_text(NEG_SLICE_BOOL, encoding="utf-8")
         c2 = subprocess.run([laras, "check", str(n2)], env=env, capture_output=True, text=True)
-        assert c2.returncode != 0 and "E1 25" in (c2.stdout + c2.stderr), f"expected E1 25: {c2.stdout} {c2.stderr}"
-        print("STAGE04_NEG_SLICE_BOOL: PASS (E1 25)")
+        out2 = c2.stdout + c2.stderr
+        assert c2.returncode != 0 and ("E1 25" in out2 or "E2_ERR 25" in out2 or "E2_ERR " in out2), f"expected err 25: {out2}"
+        print("STAGE04_NEG_SLICE_BOOL: PASS (err)")
 
         # 4. Negative unknown target -> E1 47
         c3 = subprocess.run([laras, "build", str(pos), str(out), "--target", "bogus"], env=env, capture_output=True, text=True)

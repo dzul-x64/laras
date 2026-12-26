@@ -277,7 +277,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         }
         return (uint64_t)ch;
     }
-    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, 0) -> exit_code */
+    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, timeout_ms) -> exit_code (124 on timeout) */
         WCHAR *wcmd = l_utf8_to_wide((const char *)(uintptr_t)a1);
         WCHAR *wout = l_utf8_to_wide((const char *)(uintptr_t)a2);
         if (!wcmd || !wout) {
@@ -285,6 +285,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             if (wout) l_wfree(wout);
             return 127;
         }
+        DWORD timeout_ms = (a3 > 0) ? (DWORD)a3 : 5000U;
         SECURITY_ATTRIBUTES sa;
         memset(&sa, 0, sizeof(sa));
         sa.nLength = sizeof(sa);
@@ -304,20 +305,42 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         si.hStdOutput = hf;
         si.hStdError = hf;
         memset(&pi, 0, sizeof(pi));
-        if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
             CloseHandle(hf);
             l_wfree(wcmd); l_wfree(wout);
             return 127;
         }
         l_wfree(wcmd);
         l_wfree(wout);
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD wr = WaitForSingleObject(pi.hProcess, timeout_ms);
         DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
+        if (wr == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 124);
+            WaitForSingleObject(pi.hProcess, 1000);
+            code = 124;
+        } else {
+            GetExitCodeProcess(pi.hProcess, &code);
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         CloseHandle(hf);
         return (uint64_t)code;
+    }
+    if (n == 416) { /* stdin_ready(timeout_ms) -> 1 if data available or non-pipe, 0 on timeout */
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        if (h == NULL || h == INVALID_HANDLE_VALUE) return 0;
+        if (GetFileType(h) != FILE_TYPE_PIPE) return 1;
+        DWORD wait_ms = (DWORD)a1;
+        DWORD elapsed = 0;
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return 1; /* EOF/broken pipe -> let caller read */
+            if (avail > 0) return 1;
+            if (elapsed >= wait_ms) return 0;
+            DWORD step = (wait_ms - elapsed) < 10 ? (wait_ms - elapsed) : 10;
+            Sleep(step);
+            elapsed += step;
+        }
     }
     return (uint64_t)0 - 38;
 }
@@ -330,6 +353,8 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <sys/select.h>
+#include <time.h>
 
 static void l_posix_sigint_handler(int sig) {
     (void)sig;
@@ -503,10 +528,11 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (errno == EINTR || l_sigint_seen) { l_sigint_seen = 0; return 257; }
         return 258;
     }
-    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, 0) -> exit_code */
+    if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, timeout_ms) -> exit_code (124 on timeout) */
         const char *cmd = (const char *)(uintptr_t)a1;
         const char *outp = (const char *)(uintptr_t)a2;
         if (!cmd || !outp) return 127;
+        uint64_t timeout_ms = (a3 > 0) ? a3 : 5000ULL;
         pid_t pid = fork();
         if (pid < 0) return 127;
         if (pid == 0) {
@@ -519,11 +545,40 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
             _exit(127);
         }
+        struct timespec t0, now;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         int st = 0;
-        if (waitpid(pid, &st, 0) < 0) return 127;
+        for (;;) {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return 127;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t elapsed_ms = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000ULL
+                + (uint64_t)(now.tv_nsec - t0.tv_nsec) / 1000000ULL;
+            if (elapsed_ms >= timeout_ms) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &st, 0);
+                return 124;
+            }
+            struct timespec sl = {0, 2000000L}; /* 2 ms */
+            nanosleep(&sl, NULL);
+        }
         if (WIFEXITED(st)) return (uint64_t)WEXITSTATUS(st);
         if (WIFSIGNALED(st)) return (uint64_t)(128 + WTERMSIG(st));
         return 127;
+    }
+    if (n == 416) { /* stdin_ready(timeout_ms) -> 1 if readable, 0 on timeout */
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(0, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (long)(a1 / 1000ULL);
+        tv.tv_usec = (long)((a1 % 1000ULL) * 1000ULL);
+        int r = select(1, &rfds, NULL, NULL, &tv);
+        return (r > 0) ? 1 : 0;
     }
     return (uint64_t)0 - 38;
 }
