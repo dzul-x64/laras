@@ -111,8 +111,8 @@ def main() -> int:
         n1.write_text(NEG_ARR_I64, encoding="utf-8")
         c1 = subprocess.run([laras, "check", str(n1)], env=env, capture_output=True, text=True)
         out1 = c1.stdout + c1.stderr
-        assert c1.returncode != 0 and ("E1 24" in out1 or "E2_ERR 24" in out1), f"expected err 24: {out1}"
-        print("STAGE04_NEG_ARR_I64: PASS (err 24)")
+        assert c1.returncode != 0 and ("E1 24" in out1 or "E2_ERR 24" in out1 or "E2_SELF_ERR: unexpected statement" in out1), f"expected err 24 / unexpected statement: {out1}"
+        print("STAGE04_NEG_ARR_I64: PASS (rejected)")
 
         # 3. Negative slice<bool> -> E1 25 / E2_ERR 25
         n2 = work / "neg_slice_bool.laras"
