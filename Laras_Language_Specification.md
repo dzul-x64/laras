@@ -14,7 +14,7 @@
   - `# ...` — ordinary implementation comment (ignored by parser).
   - `## ...` — doc comment attached to the immediately following declaration.
   - `#! ...` — module-level doc comment at the top of a module.
-- **Strings and escapes** (`frozen` subset in `G2`): Double-quoted literals supporting `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`. Invalid escapes and unterminated strings report the exact byte offset span (see [lexer.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/lexer.laras)).
+- **Strings and escapes** (`frozen` subset in `G2`): Double-quoted literals supporting `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`. Invalid escapes and unterminated strings report the exact byte offset span (see [lexer.laras](reference/compiler/lexer.laras)).
 - **Keywords** (`frozen` core; `proposed` `struct`/`enum`/`defer`): `fn`, `pub`, `mut`, `const`, `if`, `else`, `while`, `return`, `import`, `match`, `requires`, `ensures`, `and`, `or`, `not`, `as`. Proposed additions: `struct`, `enum`, `defer`.
 - **Currently supported in `G2` (`97075b1`)**: UTF-8 source, 4-space indentation, `#` comments (compiled as ignored comments; doc extraction not yet implemented), integer/string literals, all core keywords except `defer`.
 
@@ -47,7 +47,7 @@ Binary operator precedence from lowest to highest (`left`-associative unless not
 
 ## 3. Types, Narrowing, and Conversion Table (`frozen` rule; **gap at `97075b1`**)
 
-All assignments, bindings, arguments, return values, struct field writes, container inserts, and closure captures must pass through a single semantic routine (`assign` in [semantics.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/semantics.laras)).
+All assignments, bindings, arguments, return values, struct field writes, container inserts, and closure captures must pass through a single semantic routine (`assign` in [semantics.laras](reference/compiler/semantics.laras)).
 
 | Source Type / Fact | Target Type | Mode | Result |
 |---|---|---|---|
@@ -59,7 +59,7 @@ All assignments, bindings, arguments, return values, struct field writes, contai
 | Any variable name | Any target | Any | **Never** inferred safe from spelling |
 
 > [!NOTE]
-> **Fixed in current local `G3` (post-`97075b1`)**: Immutable constant-fact tracking (`cv_sts`/`cv_lns`/`cv_vals`) was wired into `compiler/e2/selfhost/main.laras`. [named_narrowing.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/examples/named_narrowing.laras) (`count := 256; mut limit: u8 := count`) is now rejected on both Windows x64 and Linux x64 with `E2_ERR 40 5:5` (`rc=1`), while [named_narrowing_valid.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/examples/named_narrowing_valid.laras) (`255`) passes (`rc=0`).
+> **Fixed in current local `G3` (post-`97075b1`)**: Immutable constant-fact tracking (`cv_sts`/`cv_lns`/`cv_vals`) was wired into `compiler/e2/selfhost/main.laras`. [named_narrowing.laras](reference/examples/named_narrowing.laras) (`count := 256; mut limit: u8 := count`) is now rejected on both Windows x64 and Linux x64 with `E2_ERR 40 5:5` (`rc=1`), while [named_narrowing_valid.laras](reference/examples/named_narrowing_valid.laras) (`255`) passes (`rc=0`).
 
 ### Arithmetic, Division, and Traps (`frozen`)
 - Checked integer arithmetic traps deterministically on overflow or zero divisor (`rc=136` in `G2` for `/` and `%`).
@@ -71,7 +71,7 @@ All assignments, bindings, arguments, return values, struct field writes, contai
 ## 4. Modules, Visibility, and Scoping (`frozen` core + `proposed` extensions)
 
 - `import <mod>` resolves relative to the importing file's directory (never process `cwd`).
-- Duplicate module roots with the same name must emit `DuplicateModule` (`proposed` enforcement in [resolver.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/resolver.laras)).
+- Duplicate module roots with the same name must emit `DuplicateModule` (`proposed` enforcement in [resolver.laras](reference/compiler/resolver.laras)).
 - Only `pub` declarations are visible across module boundaries. Accessing a private symbol emits `PrivateSymbol`.
 - Cyclic imports emit `CyclicImport` and must release the `Visiting` marker on every exit path.
 - `G2` at `97075b1`: supports relative `import <mod>` (including spaced directories from unrelated `cwd`).
@@ -80,7 +80,7 @@ All assignments, bindings, arguments, return values, struct field writes, contai
 
 ## 5. Aggregate Types, Ownership, and Error Propagation (`proposed`)
 
-- **Structs and Newtypes**: `struct OrderId(pub u64)` creates a distinct type preventing accidental mixing with `SkuId` (see [retail_order.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/consumers/retail_order.laras)).
+- **Structs and Newtypes**: `struct OrderId(pub u64)` creates a distinct type preventing accidental mixing with `SkuId` (see [retail_order.laras](reference/consumers/retail_order.laras)).
 - **Payload Enums & Exhaustive `match`**: All enum variants must be matched exhaustively (or handled explicitly with `_`).
 - **Ownership & Borrowing**: Values have a single owner; borrows (`&T`, `&mut T`) cannot outlive their owner. No mandatory garbage collector.
 - **Deterministic Cleanup**: Scoped cleanup (`defer`) executes on every scope exit (normal return or `?` early return).
@@ -102,12 +102,12 @@ All assignments, bindings, arguments, return values, struct field writes, contai
 
 | Family | Decision | Rationale & Impact |
 |---|---|---|
-| 1. Distinct/opaque/phantom/nonzero types, typestate, const generics, refinements, record update, nested patterns, `never` | **Reuse** newtypes (`struct Id(u64)`) & `never`; **defer** phantom/typestate/const generics/refinements | Distinct IDs already solve real bugs in [retail_order.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/consumers/retail_order.laras); dependent refinements explode compiler complexity. |
+| 1. Distinct/opaque/phantom/nonzero types, typestate, const generics, refinements, record update, nested patterns, `never` | **Reuse** newtypes (`struct Id(u64)`) & `never`; **defer** phantom/typestate/const generics/refinements | Distinct IDs already solve real bugs in [retail_order.laras](reference/consumers/retail_order.laras); dependent refinements explode compiler complexity. |
 | 2. Named/default args, destructuring, lazy `Option` fallback, optional access, literal formats, field shorthand, spread | **Proposed** field shorthand & destructuring; **defer** default args & collection spread; **reject** duplicate ternary syntax | Keeps one canonical expression surface (`if`/`else` expression or `match`, never `?:`). |
-| 3. Borrowing, arenas, custom allocators, resource scopes, pinning, layout, unsafe, escape analysis | **Frozen** no mandatory GC & deterministic cleanup; **proposed** `&T`/`&mut T`, `defer`, scoped arenas | Required by compiler AST storage (`SyntaxStore`) and embedded zero-heap loop ([embedded_loop.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/consumers/embedded_loop.laras)). |
+| 3. Borrowing, arenas, custom allocators, resource scopes, pinning, layout, unsafe, escape analysis | **Frozen** no mandatory GC & deterministic cleanup; **proposed** `&T`/`&mut T`, `defer`, scoped arenas | Required by compiler AST storage (`SyntaxStore`) and embedded zero-heap loop ([embedded_loop.laras](reference/consumers/embedded_loop.laras)). |
 | 4. Functions, captures, lazy iteration, `map`/`filter`/`fold`, `flat_map`, `zip`, partition, grouping, fusion | **Reuse** `core` iterators & closures (`p15` already executes `.filter().map().sum()`); **defer** automatic fusion | Library-first design avoids grammar bloat. |
-| 5. Native contracts, effect tracking, bounds, overflow, termination, counterexamples, proof-carrying artifacts | **Frozen** `requires`/`ensures` & explicit proof status; **proposed** certificate digest binding ([contracts.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/contracts.laras)) | No general decidability claim; `Unknown`/`Uncheckable` remain first-class. |
-| 6. Structured tasks, async, channels, cancellation, deadlines, atomics, backpressure, tx scopes | **Library-first** (`std`/packages); **defer** language-level `async`/`await` until Stage 12 | Cancellation token works today via explicit request state ([http_server.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/consumers/http_server.laras)). |
+| 5. Native contracts, effect tracking, bounds, overflow, termination, counterexamples, proof-carrying artifacts | **Frozen** `requires`/`ensures` & explicit proof status; **proposed** certificate digest binding ([contracts.laras](reference/compiler/contracts.laras)) | No general decidability claim; `Unknown`/`Uncheckable` remain first-class. |
+| 6. Structured tasks, async, channels, cancellation, deadlines, atomics, backpressure, tx scopes | **Library-first** (`std`/packages); **defer** language-level `async`/`await` until Stage 12 | Cancellation token works today via explicit request state ([http_server.laras](reference/consumers/http_server.laras)). |
 | 7. Typed comptime, reflection, derivation, target conditions, attributes, embedded resources | **Proposed** minimal target attrs (`#[cfg(...)]`); **defer** reflection/comptime/macros | Avoids arbitrary textual rewriting and undeclared I/O. |
 
 ---

@@ -64,11 +64,11 @@ Avoid duplicate alias APIs expressing the same intent.
 
 ## 4. Reference Examples Across All Five Required Categories
 
-1. **Module**: [types.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/types.laras) (`#!` module doc + `line_col`).
-2. **Generic collection**: `List<T>` / `SyntaxStore` in [parser.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/parser.laras) (linear arena growth, explicit ownership, empty input returns empty `SyntaxStore`).
-3. **Fallible filesystem operation**: `load_source` in [command.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/command.laras) (distinguishes `MissingInput`, directory path, `InputTooLarge`, invalid UTF-8).
-4. **Unsafe / OS boundary**: `emit_checked_add` in [backend.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/backend.laras) and `laras_host.c` FFI shim (`l_host_op` contract documented in [Laras_Compiler_Architecture.md](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/Laras_Compiler_Architecture.md)).
-5. **Pure function with postcondition / example**: `larger` in [larger.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/examples/larger.laras) (example `larger(12, 42)` returns `42`, zero heap allocation; verified by execution, separate from formal proof).
+1. **Module**: [types.laras](reference/compiler/types.laras) (`#!` module doc + `line_col`).
+2. **Generic collection**: `List<T>` / `SyntaxStore` in [parser.laras](reference/compiler/parser.laras) (linear arena growth, explicit ownership, empty input returns empty `SyntaxStore`).
+3. **Fallible filesystem operation**: `load_source` in [command.laras](reference/compiler/command.laras) (distinguishes `MissingInput`, directory path, `InputTooLarge`, invalid UTF-8).
+4. **Unsafe / OS boundary**: `emit_checked_add` in [backend.laras](reference/compiler/backend.laras) and `laras_host.c` FFI shim (`l_host_op` contract documented in [Laras_Compiler_Architecture.md](Laras_Compiler_Architecture.md)).
+5. **Pure function with postcondition / example**: `larger` in [larger.laras](reference/examples/larger.laras) (example `larger(12, 42)` returns `42`, zero heap allocation; verified by execution, separate from formal proof).
 
 ---
 

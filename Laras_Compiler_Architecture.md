@@ -61,9 +61,9 @@ Semantic code **never** prints directly to stdout/stderr and **never** calls OS 
 
 ## 4. Migration Design: `97075b1` Gaps -> Target Architecture
 
-1. **Writer integrity (`AUD.F01` / `S00.F01`)**: At `97075b1`, `e2.exe emit-c` must reject hardlink/symlink/spelling aliases of its input before opening the output path (see [publication.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/compiler/publication.laras)).
+1. **Writer integrity (`AUD.F01` / `S00.F01`)**: At `97075b1`, `e2.exe emit-c` must reject hardlink/symlink/spelling aliases of its input before opening the output path (see [publication.laras](reference/compiler/publication.laras)).
 2. **Bootstrap reader limit**: Sealed `G0` (`boot-u64/e2.exe`) emits `static char l_fs_buf[131072]`, truncating `compiler/e2/selfhost/main.laras` (`132246` bytes). Future bootstrap repair must raise or dynamically allocate the source buffer with explicit EOF/size checks so clean builds never depend on a historic intermediate binary.
-3. **Named narrowing propagation**: Wire immutable binding constant tracking (`ValueFact::ConstInt`) into `semantics.assign` so [named_narrowing.laras](file:///C:/Users/SDN%2009%20Tegineneng/Documents/Projects/laras-independent/reference/examples/named_narrowing.laras) is rejected at `mut limit: u8 := count` with `E2_ERR 40`.
+3. **Named narrowing propagation**: Wire immutable binding constant tracking (`ValueFact::ConstInt`) into `semantics.assign` so [named_narrowing.laras](reference/examples/named_narrowing.laras) is rejected at `mut limit: u8 := count` with `E2_ERR 40`.
 4. **Shared client API for LSP/REPL/CLI**: Gradually replace `laras_cli` / `laras_lsp` spawning `e2` subprocesses with direct linked calls to the shared semantic frontend.
 
 ---

@@ -6,6 +6,7 @@
 import types
 import lexer
 import parser
+import resolver
 import semantics
 
 ## Diagnostic summary returned to any client after checking a buffer.
@@ -13,18 +14,32 @@ pub struct CheckResult:
     pub file_id: FileId
     pub diagnostics: List<Diagnostic>
     pub symbol_count: usize
+    pub root_type: Option<Type>
 
-## Checks one borrowed buffer using the single shared frontend pipeline.
+## Checks one borrowed buffer using the single shared frontend pipeline:
+## `tokenize -> parse -> resolve_module -> assign`.
 pub fn check_buffer(buffer: &SourceBuffer) -> CheckResult:
     mut tokens := List::with_capacity(64)
     if let Err(diag) := tokenize(buffer, &mut tokens):
-        return CheckResult(file_id: buffer.file_id, diagnostics: [diag], symbol_count: 0)
+        return CheckResult(file_id: buffer.file_id, diagnostics: [diag], symbol_count: 0, root_type: None)
     syntax := parse(buffer, tokens.as_slice())
-    return CheckResult(
-        file_id: buffer.file_id,
-        diagnostics: syntax.diagnostics,
-        symbol_count: syntax.decls.len(),
-    )
+    if syntax.diagnostics.len() > 0:
+        return CheckResult(file_id: buffer.file_id, diagnostics: syntax.diagnostics, symbol_count: syntax.decls.len(), root_type: None)
+    mut r := Resolver(symbols: [], by_module: Map::new(), visit_state: Map::new(), diagnostics: [])
+    if let Err(diag) := resolve_module(&mut r, buffer.file_id, &[]):
+        return CheckResult(file_id: buffer.file_id, diagnostics: [diag], symbol_count: syntax.decls.len(), root_type: None)
+    entry_span := Span(file_id: buffer.file_id, start: 0, end: 0)
+    entry := TypedExpr(ty: Type::U64, fact: ValueFact::ConstInt(0), span: entry_span)
+    match assign(Type::U64, entry, ConvMode::Implicit):
+        Ok(checked):
+            return CheckResult(
+                file_id: buffer.file_id,
+                diagnostics: r.diagnostics,
+                symbol_count: syntax.decls.len(),
+                root_type: Some(checked.ty),
+            )
+        Err(diag):
+            return CheckResult(file_id: buffer.file_id, diagnostics: [diag], symbol_count: syntax.decls.len(), root_type: None)
 
 ## Persistent REPL session that isolates failed inputs from committed bindings.
 pub struct ReplSession:

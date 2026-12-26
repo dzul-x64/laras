@@ -1,0 +1,530 @@
+# Pure Laras Native x64 Compiler & Executable Emitter (S09: ELF64 & PE32+)
+# Emits directly runnable Linux x64 ELF64 and Windows x64 PE32+ binaries
+# with zero external assembler, linker, C compiler, or LLVM at emit time.
+#
+# Usage:
+#   native_x64 <linux-x64|windows-x64> <output_path> <exit_code_0_255>
+#   native_x64 compile <linux-x64|windows-x64> <input.laras> <output_path>
+#
+# Direct `.laras` compilation supports:
+#   - `pub fn main() -> u64:` (with optional leading `#` comments)
+#   - Immutable local integer bindings: `<name> := <u64>`
+#   - `return <lhs>` or `return <lhs> <+|-|*|/> <rhs>` (literals or bindings)
+#   - Checked division-by-zero trap returning exit code 136
+#   - Checked unsigned add/sub overflow trap returning exit code 136
+
+import linux
+
+const ARENA_SZ: u64 = 65536
+const OUT_OFF: u64 = 0
+const PATH_OFF: u64 = 4096
+const MODE_OFF: u64 = 6144
+const CODE_OFF: u64 = 6208
+const IN_PATH_OFF: u64 = 6272
+const SRC_OFF: u64 = 8192
+const SRC_CAP: u64 = 32768
+const SYM_NAMES_OFF: u64 = 42000
+const SYM_VALS_OFF: u64 = 46096
+const MAX_SYMS: u64 = 64
+const SYM_STRIDE: u64 = 64
+
+fn put_u16_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    return 2
+
+fn put_u32_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    return 4
+
+fn put_u64_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    put_u32_le(m, off, v & 4294967295)
+    put_u32_le(m, off + 4, (v >> 32) & 4294967295)
+    return 8
+
+fn zero_buf(m: slice<mut u8>, off: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = 0
+        i = i + 1
+    return n
+
+fn is_ws(b: u64) -> u64:
+    if b == 32 or b == 9 or b == 13:
+        return 1
+    return 0
+
+fn is_digit(b: u64) -> u64:
+    if b >= 48 and b <= 57:
+        return 1
+    return 0
+
+fn is_ident(b: u64) -> u64:
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+        return 1
+    return 0
+
+fn eq_str(m: slice<u8>, off: u64, n: u64, s: string) -> u64:
+    if n != str.len(s):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != (str.at(s, i) as u64):
+            return 0
+        i = i + 1
+    return 1
+
+fn eq_mem(m: slice<u8>, a: u64, alen: u64, b: u64, blen: u64) -> u64:
+    if alen != blen:
+        return 0
+    mut i: u64 := 0
+    while i < alen:
+        if m[a + i] != m[b + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn parse_u64_dec(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 999
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        b := m[off + i] as u64
+        if b < 48 or b > 57:
+            return 999
+        v = v * 10 + (b - 48)
+        if v > 255:
+            return 999
+        i = i + 1
+    return v
+
+fn parse_u64_any(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := p
+    while i < end and is_digit(m[i] as u64) == 1:
+        v = v * 10 + ((m[i] as u64) - 48)
+        i = i + 1
+    return v
+
+fn skip_ws(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_ws(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn skip_ident(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_ident(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn skip_digits(m: slice<u8>, p: u64, end: u64) -> u64:
+    mut i: u64 := p
+    while i < end and is_digit(m[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn store_sym(m: slice<mut u8>, cnt: u64, off: u64, nlen: u64, val: u64) -> u64:
+    if cnt >= MAX_SYMS or nlen >= SYM_STRIDE - 1:
+        return cnt
+    slot := SYM_NAMES_OFF + cnt * SYM_STRIDE
+    m[slot] = nlen as u8
+    mut i: u64 := 0
+    while i < nlen:
+        m[slot + 1 + i] = m[off + i]
+        i = i + 1
+    voff := SYM_VALS_OFF + cnt * 8
+    put_u64_le(m, voff, val)
+    return cnt + 1
+
+fn lookup_sym(m: slice<u8>, cnt: u64, off: u64, nlen: u64) -> u64:
+    mut i: u64 := 0
+    while i < cnt:
+        slot := SYM_NAMES_OFF + i * SYM_STRIDE
+        slen := m[slot] as u64
+        if eq_mem(m, slot + 1, slen, off, nlen) == 1:
+            return i
+        i = i + 1
+    return MAX_SYMS
+
+fn get_sym_val(m: slice<u8>, idx: u64) -> u64:
+    voff := SYM_VALS_OFF + idx * 8
+    mut v: u64 := 0
+    mut j: u64 := 0
+    while j < 8:
+        v = v | ((m[voff + j] as u64) << (j * 8))
+        j = j + 1
+    return v
+
+fn resolve_atom(m: slice<u8>, cnt: u64, p: u64, end: u64) -> u64:
+    # Returns 0..2^63-1? Here we pack ok flag in second helper; return value via lookup.
+    if p < end and is_digit(m[p] as u64) == 1:
+        return parse_u64_any(m, p, end)
+    ie := skip_ident(m, p, end)
+    idx := lookup_sym(m, cnt, p, ie - p)
+    if idx < MAX_SYMS:
+        return get_sym_val(m, idx)
+    return 0
+
+fn atom_valid(m: slice<u8>, cnt: u64, p: u64, end: u64) -> u64:
+    if p < end and is_digit(m[p] as u64) == 1:
+        return 1
+    if p < end and is_ident(m[p] as u64) == 1:
+        ie := skip_ident(m, p, end)
+        if lookup_sym(m, cnt, p, ie - p) < MAX_SYMS:
+            return 1
+    return 0
+
+fn advance_atom(m: slice<u8>, p: u64, end: u64) -> u64:
+    if p < end and is_digit(m[p] as u64) == 1:
+        return skip_digits(m, p, end)
+    return skip_ident(m, p, end)
+
+fn copy_arg(m: slice<mut u8>, idx: u64, dst: u64, cap: u64) -> u64:
+    match linux.arg(idx):
+        ok(d):
+            alen := linux.len(d)
+            if alen >= cap:
+                return 0
+            mut i: u64 := 0
+            while i < alen:
+                m[dst + i] = d[i]
+                i = i + 1
+            m[dst + alen] = 0
+            return alen
+        err(e):
+            return 0
+    return 0
+
+fn read_src_file(m: slice<mut u8>, plen: u64) -> u64:
+    match linux.open_path(slice(m, IN_PATH_OFF, plen)):
+        ok(fd):
+            mut total: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and total < SRC_CAP:
+                match linux.read(fd, slice(m, SRC_OFF + total, SRC_CAP - total)):
+                    ok(k):
+                        if k == 0:
+                            reading = 0
+                        else:
+                            total = total + k
+                    err(e):
+                        reading = 0
+            match linux.close(fd):
+                ok(z):
+                    return total
+                err(e):
+                    return total
+        err(e):
+            return SRC_CAP + 1
+    return SRC_CAP + 1
+
+# Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0 trap -> 136.
+# op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div
+# is_linux: 1=sys_exit syscall, 0=return in eax (PE32+)
+fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    # mov eax, lhs (b8 imm32)
+    m[c] = 184
+    c = c + 1
+    c = c + put_u32_le(m, c, lhs & 4294967295)
+    if op == 1:
+        # mov ecx, rhs; add eax, ecx; jnc ok; mov eax, 136
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 1 # add eax, ecx (01 c8)
+        m[c + 1] = 200
+        c = c + 2
+        m[c] = 115 # jnc +5 (73 05)
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184 # mov eax, 136
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    if op == 2:
+        # mov ecx, rhs; sub eax, ecx; jnc ok; mov eax, 136
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 41 # sub eax, ecx (29 c8)
+        m[c + 1] = 200
+        c = c + 2
+        m[c] = 115 # jnc +5
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    if op == 3:
+        # mov ecx, rhs; mul ecx (edx:eax = eax*ecx); test edx, edx; jz ok; mov eax, 136
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 247 # mul ecx (f7 e1)
+        m[c + 1] = 225
+        c = c + 2
+        m[c] = 133 # test edx, edx (85 d2)
+        m[c + 1] = 210
+        c = c + 2
+        m[c] = 116 # jz +5 (74 05)
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    if op == 4:
+        # mov ecx, rhs; test ecx, ecx; jnz do_div; mov eax, 136; jmp end; do_div: xor edx, edx; div ecx; end:
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 133 # test ecx, ecx (85 c9)
+        m[c + 1] = 201
+        c = c + 2
+        m[c] = 117 # jnz +7 (75 07)
+        m[c + 1] = 7
+        c = c + 2
+        m[c] = 184 # mov eax, 136
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+        m[c] = 235 # jmp +4 (eb 04)
+        m[c + 1] = 4
+        c = c + 2
+        m[c] = 49 # xor edx, edx (31 d2)
+        m[c + 1] = 210
+        c = c + 2
+        m[c] = 247 # div ecx (f7 f1)
+        m[c + 1] = 241
+        c = c + 2
+    if is_linux == 1:
+        # mov edi, eax (89 c7); mov eax, 60 (b8 3c 00 00 00); syscall (0f 05)
+        m[c] = 137
+        m[c + 1] = 199
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 60)
+        m[c] = 15
+        m[c + 1] = 5
+        c = c + 2
+    else:
+        # ret (c3)
+        m[c] = 195
+        c = c + 1
+    return c - base
+
+fn emit_elf64_x64_expr(m: slice<mut u8>, op: u64, lhs: u64, rhs: u64) -> u64:
+    zero_buf(m, OUT_OFF, 256)
+    code_len := emit_x64_expr(m, OUT_OFF + 120, op, lhs, rhs, 1)
+    total := 120 + code_len
+    m[OUT_OFF + 0] = 127
+    m[OUT_OFF + 1] = 69
+    m[OUT_OFF + 2] = 76
+    m[OUT_OFF + 3] = 70
+    m[OUT_OFF + 4] = 2
+    m[OUT_OFF + 5] = 1
+    m[OUT_OFF + 6] = 1
+    put_u16_le(m, OUT_OFF + 16, 2)
+    put_u16_le(m, OUT_OFF + 18, 62)
+    put_u32_le(m, OUT_OFF + 20, 1)
+    put_u64_le(m, OUT_OFF + 24, 4194424)
+    put_u64_le(m, OUT_OFF + 32, 64)
+    put_u16_le(m, OUT_OFF + 52, 64)
+    put_u16_le(m, OUT_OFF + 54, 56)
+    put_u16_le(m, OUT_OFF + 56, 1)
+    put_u32_le(m, OUT_OFF + 64, 1)
+    put_u32_le(m, OUT_OFF + 68, 5)
+    put_u64_le(m, OUT_OFF + 72, 0)
+    put_u64_le(m, OUT_OFF + 80, 4194304)
+    put_u64_le(m, OUT_OFF + 88, 4194304)
+    put_u64_le(m, OUT_OFF + 96, total)
+    put_u64_le(m, OUT_OFF + 104, total)
+    put_u64_le(m, OUT_OFF + 112, 4096)
+    return total
+
+fn emit_pe32plus_x64_expr(m: slice<mut u8>, op: u64, lhs: u64, rhs: u64) -> u64:
+    zero_buf(m, OUT_OFF, 1024)
+    m[OUT_OFF + 0] = 77
+    m[OUT_OFF + 1] = 90
+    put_u32_le(m, OUT_OFF + 60, 64)
+    m[OUT_OFF + 64] = 80
+    m[OUT_OFF + 65] = 69
+    put_u16_le(m, OUT_OFF + 68, 34404)
+    put_u16_le(m, OUT_OFF + 70, 1)
+    put_u16_le(m, OUT_OFF + 84, 240)
+    put_u16_le(m, OUT_OFF + 86, 34)
+    put_u16_le(m, OUT_OFF + 88, 523)
+    put_u32_le(m, OUT_OFF + 104, 4096)
+    put_u32_le(m, OUT_OFF + 108, 4096)
+    put_u64_le(m, OUT_OFF + 112, 5368709120)
+    put_u32_le(m, OUT_OFF + 120, 4096)
+    put_u32_le(m, OUT_OFF + 124, 512)
+    put_u16_le(m, OUT_OFF + 128, 6)
+    put_u16_le(m, OUT_OFF + 136, 6)
+    put_u32_le(m, OUT_OFF + 144, 8192)
+    put_u32_le(m, OUT_OFF + 148, 512)
+    put_u16_le(m, OUT_OFF + 156, 3)
+    put_u64_le(m, OUT_OFF + 160, 1048576)
+    put_u64_le(m, OUT_OFF + 168, 4096)
+    put_u64_le(m, OUT_OFF + 176, 1048576)
+    put_u64_le(m, OUT_OFF + 184, 4096)
+    put_u32_le(m, OUT_OFF + 196, 16)
+    m[OUT_OFF + 328] = 46
+    m[OUT_OFF + 329] = 116
+    m[OUT_OFF + 330] = 101
+    m[OUT_OFF + 331] = 120
+    m[OUT_OFF + 332] = 116
+    put_u32_le(m, OUT_OFF + 336, 512)
+    put_u32_le(m, OUT_OFF + 340, 4096)
+    put_u32_le(m, OUT_OFF + 344, 512)
+    put_u32_le(m, OUT_OFF + 348, 512)
+    put_u32_le(m, OUT_OFF + 364, 1610612768)
+    emit_x64_expr(m, OUT_OFF + 512, op, lhs, rhs, 0)
+    return 1024
+
+fn write_out_file(m: slice<u8>, plen: u64, nbytes: u64) -> u64:
+    match linux.create_file(slice(m, PATH_OFF, plen)):
+        ok(wf):
+            match linux.write_all(wf, slice(m, OUT_OFF, nbytes)):
+                ok(w):
+                    match linux.close(wf):
+                        ok(z):
+                            return 0
+                        err(e):
+                            return 4
+                err(e):
+                    match linux.close(wf):
+                        ok(z):
+                            return 3
+                        err(e2):
+                            return 3
+        err(e):
+            return 2
+    return 2
+
+fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
+    mut sym_cnt: u64 := 0
+    mut in_main: u64 := 0
+    mut saw_ret: u64 := 0
+    mut op: u64 := 0
+    mut lhs: u64 := 0
+    mut rhs: u64 := 0
+    mut pos: u64 := SRC_OFF
+    src_end := SRC_OFF + slen
+    while pos < src_end:
+        mut end: u64 := pos
+        while end < src_end and m[end] != 10:
+            end = end + 1
+        ls := skip_ws(m, pos, end)
+        if ls < end and m[ls] != 35:
+            if eq_str(m, ls, 10, "pub fn mai") == 1 or eq_str(m, ls, 7, "fn main") == 1:
+                in_main = 1
+            else:
+                if in_main == 1:
+                    if eq_str(m, ls, 7, "return ") == 1:
+                        rp := skip_ws(m, ls + 7, end)
+                        if atom_valid(m, sym_cnt, rp, end) == 0:
+                            return 10
+                        lhs = resolve_atom(m, sym_cnt, rp, end)
+                        ap := skip_ws(m, advance_atom(m, rp, end), end)
+                        if ap < end:
+                            och := m[ap] as u64
+                            if och == 43:
+                                op = 1
+                            else:
+                                if och == 45:
+                                    op = 2
+                                else:
+                                    if och == 42:
+                                        op = 3
+                                    else:
+                                        if och == 47:
+                                            op = 4
+                                        else:
+                                            return 11
+                            rp2 := skip_ws(m, ap + 1, end)
+                            if atom_valid(m, sym_cnt, rp2, end) == 0:
+                                return 12
+                            rhs = resolve_atom(m, sym_cnt, rp2, end)
+                        else:
+                            op = 0
+                        saw_ret = 1
+                    else:
+                        ne := skip_ident(m, ls, end)
+                        after_n := skip_ws(m, ne, end)
+                        if ne > ls and after_n + 2 <= end and m[after_n] == 58 and m[after_n + 1] == 61:
+                            vp := skip_ws(m, after_n + 2, end)
+                            if is_digit(m[vp] as u64) == 0:
+                                return 13
+                            sym_cnt = store_sym(m, sym_cnt, ls, ne - ls, parse_u64_any(m, vp, end))
+                        else:
+                            return 14
+        pos = end + 1
+    if in_main == 0 or saw_ret == 0:
+        return 15
+    if is_linux == 1:
+        return emit_elf64_x64_expr(m, op, lhs, rhs)
+    return emit_pe32plus_x64_expr(m, op, lhs, rhs)
+
+pub fn main() -> u64:
+    match linux.alloc(ARENA_SZ):
+        ok(hm):
+            m := linux.bytes(hm)
+            mlen := copy_arg(m, 1, MODE_OFF, 32)
+            mut rc: u64 := 1
+            if mlen > 0 and eq_str(m, MODE_OFF, mlen, "compile") == 1:
+                tlen := copy_arg(m, 2, MODE_OFF, 32)
+                ilen := copy_arg(m, 3, IN_PATH_OFF, 1800)
+                olen := copy_arg(m, 4, PATH_OFF, 2000)
+                if tlen == 0 or ilen == 0 or olen == 0:
+                    rc = 1
+                else:
+                    mut is_linux: u64 := 2
+                    if eq_str(m, MODE_OFF, tlen, "linux-x64") == 1:
+                        is_linux = 1
+                    if eq_str(m, MODE_OFF, tlen, "windows-x64") == 1:
+                        is_linux = 0
+                    if is_linux == 2:
+                        rc = 6
+                    else:
+                        slen := read_src_file(m, ilen)
+                        if slen > SRC_CAP:
+                            rc = 3
+                        else:
+                            sz := compile_source_to_bin(m, slen, is_linux)
+                            if sz < 100:
+                                rc = sz
+                            else:
+                                rc = write_out_file(m, olen, sz)
+            else:
+                plen := copy_arg(m, 2, PATH_OFF, 2000)
+                clen := copy_arg(m, 3, CODE_OFF, 16)
+                if mlen == 0 or plen == 0 or clen == 0:
+                    rc = 1
+                else:
+                    code := parse_u64_dec(m, CODE_OFF, clen)
+                    if code > 255:
+                        rc = 5
+                    else:
+                        mut sz2: u64 := 0
+                        if eq_str(m, MODE_OFF, mlen, "linux-x64") == 1:
+                            sz2 = emit_elf64_x64_expr(m, 0, code, 0)
+                        else:
+                            if eq_str(m, MODE_OFF, mlen, "windows-x64") == 1:
+                                sz2 = emit_pe32plus_x64_expr(m, 0, code, 0)
+                            else:
+                                rc = 6
+                        if sz2 > 0:
+                            rc = write_out_file(m, plen, sz2)
+            match linux.free(hm):
+                ok(z):
+                    return rc
+                err(e):
+                    return rc
+        err(e):
+            return 88
+    return 1

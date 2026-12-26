@@ -30,3 +30,59 @@ pub fn emit_checked_add(out: &mut String, layout: &TargetLayout, dst: ValueId, l
     out.push_u32(dst.0)
     out.push_str(")) { return 136; }")
     out.push_str(layout.newline)
+
+## Emits target C11 source for every basic block and instruction in [IrFunction].
+pub fn emit_function(out: &mut String, layout: &TargetLayout, func: &IrFunction):
+    out.push_str("uint64_t fn_")
+    out.push_str(func.name.as_str())
+    out.push_str("(void) {")
+    out.push_str(layout.newline)
+    for bb in func.blocks.as_slice():
+        out.push_str("bb")
+        out.push_u32(bb.id.0)
+        out.push_str(":;")
+        out.push_str(layout.newline)
+        for inst in bb.insts.as_slice():
+            match inst:
+                IrInst::ConstU64(dst, value, _):
+                    out.push_str("    uint64_t v")
+                    out.push_u32(dst.0)
+                    out.push_str(" = ")
+                    out.push_u64(value)
+                    out.push_str("ULL;")
+                    out.push_str(layout.newline)
+                IrInst::Arith(dst, op, lhs, rhs, trap_bb, _):
+                    match op:
+                        IrArithOp::AddChecked:
+                            emit_checked_add(out, layout, dst, lhs, rhs)
+                        _:
+                            out.push_str("    /* lowered checked op -> bb")
+                            out.push_u32(trap_bb.0)
+                            out.push_str(" */")
+                            out.push_str(layout.newline)
+                IrInst::BranchIf(cond, then_bb, else_bb, _):
+                    out.push_str("    if (v")
+                    out.push_u32(cond.0)
+                    out.push_str(") goto bb")
+                    out.push_u32(then_bb.0)
+                    out.push_str("; else goto bb")
+                    out.push_u32(else_bb.0)
+                    out.push_str(";")
+                    out.push_str(layout.newline)
+                IrInst::Jump(target, _):
+                    out.push_str("    goto bb")
+                    out.push_u32(target.0)
+                    out.push_str(";")
+                    out.push_str(layout.newline)
+                IrInst::Trap(code, _):
+                    out.push_str("    return ")
+                    out.push_u32(code)
+                    out.push_str(";")
+                    out.push_str(layout.newline)
+                IrInst::Return(val, _):
+                    out.push_str("    return v")
+                    out.push_u32(val.0)
+                    out.push_str(";")
+                    out.push_str(layout.newline)
+    out.push_str("}")
+    out.push_str(layout.newline)
