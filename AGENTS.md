@@ -7,25 +7,27 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Reviewed product `97075b1` on `laras-independent` plus current local verified changes (design docs, `reference/`, `compiler/e2/selfhost/main.laras`, `compiler/laras_lsp/main.laras`, `compiler/proof_checker/main.laras`, `extensions/zed-laras/`, `tools/verify_e2.py`). **Production remains HOLD.** No cumulative level (`AUD.F01–F08`, `S00.F01–07`, `L0–L6`) is self-certified `DONE` by this note; independent replay remains pending.
-- **Named narrowing propagation & hardlink alias guard in self-hosted `G3` (verified Win x64 & Linux x64)**:
-  - `compiler/e2/selfhost/main.laras`: added `eval_u8_const_opt` + `cv_sts`/`cv_lns`/`cv_vals` constant tracking for immutable bindings (`count := 256; mut limit: u8 := count` now rejected with **`E2_ERR 40 5:5`**, `rc=1`; valid `255` passes `rc=0`) and cross-platform `l_same_file_path` (`GetFileInformationByHandle` on Windows, `stat` dev/ino on POSIX) rejecting hardlink/alias outputs with **`E2_ERR 96 0:0`**, `rc=4`, preserving input intact.
-  - Verified **`G3.c == G4.c` = `108714 bytes`**, SHA-256 **`5326c9c72d1afefd2b5892cd96df42050ebb463269b227dea55d5d382d135b39`** byte-identical across **Windows x64** and **Linux x64** (`CROSS_PLAT_G3_EQ_G4: PASS`), and **`tools/verify_e2.py`: `E2_VERIFY: PASS (passed=47 failed=0)`** on **both** hosts (auto-detecting `uncompressed/baseline/authority`).
-  - Rebuilt & installed all 4 Windows binaries (`%LOCALAPPDATA%\Laras\bin\{e2,laras,laras-lsp,laras-proof-check}.exe`) and Linux x64 binaries: **`tools/verify_std.py`: `ALL_CHECKS: PASS`** on **both** hosts (`LARAS_E1`/`LARAS_E2`/`LARAS_SYSROOT` unset).
-- **Design deliverables (`DESIGN COMPLETE` for `97075b1` kit)**:
-  - Created `reference/` (12 compiler slices + 5 consumer scenarios + 3 runnable/counterexample programs + `reference/README.md` traceability table; proposed syntax isolated from release builds), `Laras_Language_Specification.md`, `Laras_API_Guidelines.md`, and `Laras_Compiler_Architecture.md` (with dependency graph and `formal/` migration table).
-- **Track E (`EDITOR.md`, `E-INSTALL: READY FOR GUI`)**:
-  - Installed `rustup` (`stable-x86_64-pc-windows-gnullvm`, `rustc 1.101.0`, `cargo 1.101.0`, `wasm32-wasip2`, zero MSVC), `tree-sitter 0.27.3`, and portable `node v22.14.0` under `%LOCALAPPDATA%\Laras\tools`.
-  - Created dedicated Laras Tree-sitter grammar (`extensions/zed-laras/grammars/laras/grammar.js` -> `src/parser.c`, `tree_sitter_laras.dll` `64512 bytes`, valid `TSLanguage` export verified) and updated `languages/laras/{config.toml,highlights.scm}`.
-  - Built minimal Rust/Wasm Zed host adapter (`extensions/zed-laras/extension.wasm` `228065 bytes`, pure host glue with zero compiler logic) alongside `extension.toml` (`https://github.com/dzul-x64/laras`), `README.md`, staged binaries in `%LOCALAPPDATA%\Laras\bin\`, and merged `settings.json` for Zed `1.33.0`.
-  - Upgraded `compiler/laras_lsp/main.laras` with buffer-backed `hover`, `definition`, `completion`, `references`, `rename` (collision rejected `-32602`), `signatureHelp`, `codeAction`, and idempotent `formatting` (alongside `didOpen`/`didChange`/`didClose` publishing `E2_ERR 40` on `named_narrowing.laras`). Verified **`LSP_FULL_E2E: PASS`** (`101376 bytes` Win x64, `shutdown rc=0`, clean stderr).
-  - Remaining external step for `E-INSTALL`: one-time interactive Zed GUI action (`zed: install dev extension` selecting `extensions/zed-laras/`).
-- **Track V (`LEAN.md`, `V-INDEPENDENT: PASS (Opsi A)`, `V-REMOVED: DONE`)**:
-  - Verified private archive of `formal/` (`68/68` files, `0` mismatches, SHA-256 `04a04ed072f369faf8ca1832e320e414074037f34610b3d7cecfdbae72dd7b43`).
-  - Expanded native Lean-free `compiler/proof_checker/main.laras` (`72704 bytes` Win x64) verifying all `13/13` live checks: `p16` (`rc=0`), `n09` (`rc=11`), `n10` (`rc=12`), `n14` (`rc=13`), `named_narrowing` (`rc=10`), `named_narrowing_valid` (`rc=0`), `larger` (`rc=0`), `source_tab` (`rc=15`), `memory_div0` (`rc=16`), `ext_avx512` (`rc=17`), `unknown_honest` (`rc=20`), `CERT_MATCH` (`rc=0`), `CERT_MISMATCH` (`rc=14`).
-  - Per owner-approved **Opsi A** and `LEAN.md` V3, removed `formal/` (`tracked .lean = 0`, `tracked .olean = 0`), documented HOVA-only modules as retired in `Laras_Compiler_Architecture.md`, and verified clean Lean-free replay (`verify_e2.py 47/47`, `verify_std.py ALL_CHECKS: PASS`, `laras-proof-check`).
-- **Previous milestones retained**: `AUD.F08` readable source migration (`fc8db3f`..`dd1916e`), full `G2` toolchain cutover zero sealed E1 / zero `wire_host_linkage` (`0d3ff48`..`d514b23`), `AUD.F01`–`F06` implementation, and `97075b1` historical script cleanup.
-- **Next exact action**: External/independent replay of `AUD.F01–F08`, `S00.F01–07`, and `L0–L6`, plus interactive Zed dev-extension install once `rustc`/`wasm32-wasip2`/`tree-sitter` are available.
+- Reviewed product `bff47a4` on `laras-independent` (above `9c8af84`). **Production remains HOLD.** Independent verification (`Controller.ps1` `S00–S20` receipts) is explicitly deferred by owner policy; no stage or cumulative level is self-certified `DONE` by this note.
+- **S00–S03 verified locally (Windows x64 & Linux x64 / WSL Debian)**:
+  - `9aeaf7e`: added `#define _POSIX_C_SOURCE 200809L` in E2 non-Windows C preamble (fixes Linux `gcc -std=c11` builds for `lstat`/`mkstemp`/`fdopen`/`fchmod`/`fileno`), added `//` line comments in E2 lexer, fixed `compiler/proof_checker/main.laras` regressions (`dyn.laras` `rc=10 COUNTEREXAMPLE`, `find_in_line(..., ceq + 4, ": u8")` so `named_narrowing.laras` returns `rc=10` and `named_narrowing_valid.laras` returns `rc=0`), and updated `tools/verify_e2.py` to auto-detect `uncompressed/contract/baseline/authority`.
+  - `1b51816`: added `elif` keyword (`66`) and `else if(` lowering in `compiler/e2/selfhost/{tokens,main}.laras` (`dx08/branch/input.laras` compiles and runs to `rc=42`).
+  - `bff47a4`: added `union` keyword alias (`59`) and bare variant match arms in `compiler/e2/selfhost/{tokens,main}.laras` (`dx/value/gold.laras` compiles and runs to `rc=42`; `dx/generic/gold.laras` and `dx/nested/gold.laras` pass `rc=0`).
+  - **Cross-platform fixpoint**: `G4.c == G5.c` = **`118741 bytes`**, SHA-256 **`e44216dc79404c8a569a67eeb786e32d4dc4ad90e95ae7041a558ef14afd29b4`** byte-identical on **Windows x64** and **Linux x64**.
+  - **`tools/verify_e2.py`**: **`E2_VERIFY: PASS (passed=47 failed=0)`** on **both** Windows x64 and Linux x64 (`gcc -std=c11`).
+  - **`tools/verify_std.py`**: **`ALL_CHECKS: PASS`** (Windows x64: `business_sim: build=0 run=0`, 12/12 `std/*.laras`, `repl_smoke: rc=0`).
+  - **File safety & LSP**: Linux `ulimit -f 2` 1 KiB file limit rejected with `rc=4 (E2_ERR 96 0:0)`, preserving bytes & mode `0640` with 0 leaked temps and next rewrite `rc=0 mode=640`; Windows hardlink rejected with `rc=4 (E2_ERR 96 0:0)`; Windows `laras-lsp.exe` Alpha/Beta (`17,17,29,29`, closed `[]`, reopen `53`) and `\u0061` vs `u0061` (`11` vs `22`) isolation passed (`shutdown rc=0`, clean stderr).
+  - **Portable links (S01)**: 0 machine-local `file:///C:/Users` or `C:\Users\` links remain in `*.md` outside the external kit.
+  - **Bootstrap (S02)**: `bootstrap/C/bootstrap.sh` from clean pin `9c8af84` passed (`C_BOOTSTRAP: PASS`, `native1 == native2`).
+- **S09–S20 local suite verification**:
+  - `S09` (`native_x64` Linux & Windows-built ELF64): 12/12 passed (`add`/`sub`/`mul`/`div` `rc=42`, `div0`/`underflow` `rc=136`).
+  - `S11` (`laras-proof-check` rebuilt with `bff47a4` on Linux x64 & Windows x64): `p16=0`, `dyn=10`, `wrong=20`, `named_narrowing=10`, `named_narrowing_valid=0`.
+  - `S18–S20`: `verify_http.py` (`HTTP_VERIFY: PASS`), `verify_sqlite.py` (`SQLITE_VERIFY: PASS`, SQLite 3.55.0), `verify_wasm.py` (`WASM_VERIFY: PASS`, wasmtime/node/bun), `verify_business_sim_e2e.py` (`BUSINESS_SIM_12STEP_E2E: PASS`).
+  - `S19` (`native_arm64` under `qemu-aarch64` with `+x`): 6/6 passed (`add`/`sub`/`mul`/`div` `rc=42`, `div0`/`underflow` `rc=136`).
+- **Open items / deferred**:
+  - `verify_stage04.py` targets E1 (`slice<mut u64>` emitted `uint8_t*` in self-hosted E2); typed slice element lowering in E2 remains open for S04.
+  - Independent `Controller.ps1` `S00–S20` run deferred (note: prior `PLAN`-generated `windows.ps1` had a pipe-buffer deadlock calling `WaitForExit()` before async `stdout`/`stderr` reads).
+  - `verify_embed.py` requires an E1 seed argument (`<e1-seed> <sysroot-dir>`).
+- **Next exact action**: Fix typed `slice<mut u64>` parameter lowering in E2 (S04), regenerate clean `PLAN` for `Controller.ps1` when independent replay resumes, and push `63a1462..HEAD` when authorized.
 <!-- progress:end -->
 
 ## Delivery sequence
