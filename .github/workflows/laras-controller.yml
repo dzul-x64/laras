@@ -55,7 +55,6 @@ jobs:
           for rev in "$GITHUB_SHA" "$SHA" 8d310d54b07d002665717d12d74bc98d458425f9 93791a982cb2ec205230f35ff1e99de9946cb9f6; do
             git -C store fetch --quiet --no-tags --depth=1 https://github.com/dzul-x64/laras.git "$rev"
           done
-          git -C store archive "$GITHUB_SHA" --prefix=policy/ | tar xf -
           git -C store archive "$SHA" --prefix=candidate/ | tar xf -
           git -C store archive 8d310d54b07d002665717d12d74bc98d458425f9 --prefix=bridge/ | tar xf -
           git -C store show 93791a982cb2ec205230f35ff1e99de9946cb9f6:compiler/e2/selfhost/main.laras > input.laras
@@ -98,6 +97,7 @@ jobs:
               cc(b,b+'.c')
           assert P('e2.c').read_bytes()==P('next.c').read_bytes(), 'unstable generated C'
           failed=[]
+          assert __debug__, 'assertions disabled'
           def probe(name,f,*args):
               try:
                   f(*args)
@@ -138,7 +138,13 @@ jobs:
                   P('claim.laras').write_bytes(('fn increment(value: u64) -> u64:\n    requires value < 100\n    ensures result == value + 1\n    return '+term+' + 1\n\npub fn main() -> u64:\n    return increment(41)\n').encode())
                   r=run(exe('proof'),'claim.laras',check=False)
                   print(term,r.returncode,repr(r.stdout[:150]))
-                  if term=='0': assert b'VERIFIED' not in r.stdout+r.stderr and 0<r.returncode<128,'false postcondition or abnormal exit'
+                  import re
+                  status=re.findall(rb'(?m)^PROOF_STATUS:\s*([A-Z_]+)\s*$',r.stdout+r.stderr)
+                  if term=='0':
+                      assert b'VERIFIED' not in status and b'VERIFIED' not in (r.stdout+r.stderr).split(), 'false claim marked VERIFIED'
+                      assert 0<r.returncode<128 and (r.stdout or r.stderr),'missing rejection or abnormal exit'
+                  elif r.returncode!=0 or status!=[b'VERIFIED']:
+                      failed.append('proof control unavailable: check containment separately')
           probe('postcondition',proof)
           def lsp():
               build('server','laras_lsp/main.laras')
@@ -154,7 +160,17 @@ jobs:
               for uri,n,i in [(a,17,2),(P('Beta.laras').resolve().as_uri(),83,3)]:
                   send('textDocument/didOpen',dict(textDocument=dict(uri=uri,languageId='laras',version=1,text=src(n).rstrip()+'   ')))
                   send('textDocument/formatting',dict(textDocument=dict(uri=a),options=dict(tabSize=4,insertSpaces=True)),i)
-              send('shutdown',None,4)
+              def change(version,n):
+                  send('textDocument/didChange',dict(textDocument=dict(uri=a,version=version),contentChanges=[dict(text=src(n).rstrip()+'   ')]))
+              def fmt(i):
+                  send('textDocument/formatting',dict(textDocument=dict(uri=a),options=dict(tabSize=4,insertSpaces=True)),i)
+              change(3,29)
+              fmt(4)
+              change(2,71)
+              fmt(5)
+              send('textDocument/didClose',dict(textDocument=dict(uri=uri)))
+              fmt(6)
+              send('shutdown',None,7)
               send('exit',None)
               buf=run(exe('server'),data=b''.join(packets)).stdout
               replies={}
@@ -163,23 +179,73 @@ jobs:
                   size=int(h.split(b':')[1].split()[0])
                   msg=json.loads(buf[:size])
                   buf=buf[size:]
-                  if 'id' in msg: replies[msg['id']]=msg['result']
-              for i in (2,3):
-                  text=replies[i][0]['newText']
-                  print('Alpha',i,repr(text[:120]))
-                  assert text==src(17),'unexpected Alpha edit'
+                  if 'id' in msg:
+                      assert msg['id'] not in replies
+                      replies[msg['id']]=msg.get('result')
+              def apply(i,n):
+                  edits=replies[i]
+                  assert isinstance(edits,list) and len(edits)==1,'unavailable or multiple edits need review'
+                  e=edits[0]
+                  print('Alpha',i,repr(e)[:220])
+                  doc=src(n).rstrip()+'   '
+                  lines=doc.split('\n')
+                  def offset(p):
+                      line,col=p['line'],p['character']
+                      assert type(line)==type(col)==int and min(line,col)>=0
+                      if line>=len(lines): return len(doc)
+                      return sum(len(s)+1 for s in lines[:line])+min(col,len(lines[line]))
+                  start,end=[offset(e['range'][key]) for key in ('start','end')]
+                  assert start<=end and doc[:start]+e['newText']+doc[end:]==src(n),'unexpected document after edit'
+              for i,n in [(2,17),(3,17),(4,29),(5,29),(6,29)]:
+                  probe('Alpha request '+str(i),apply,i,n)
           probe('LSP isolation',lsp)
           if failed: raise SystemExit('S00 unresolved: '+', '.join(failed))
           PY
-      - name: Require full independent contracts in order
-        run: |
-          for stage in S{00..20}; do
-            evaluator="policy/.github/acceptance/$stage.py"
-            if [[ ! -s $evaluator ]]; then echo "::error::BLOCKED $stage incomplete independent coverage"; exit 2; fi
-            python -I "$evaluator" "$SHA" candidate
-          done
-  admission:
+  contracts:
     needs: [resolve,native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - name: Evaluate only trusted policy after both native jobs
+        run: |
+          git init authority
+          git -C authority fetch --no-tags --depth=1 https://github.com/dzul-x64/laras.git "$GITHUB_SHA"
+          git -C authority checkout --detach "$GITHUB_SHA"
+          python3 -I - <<'PY'
+          import json,os,subprocess,sys,hashlib,pathlib
+          parent='6ecf783aea1330959cc1d511d9230fd49039fa33'
+          for ordinal in range(21):
+              stage=f'S{ordinal:02}'
+              path=pathlib.Path('authority/.github/acceptance')/(stage+'.py')
+              if not path.is_file() or path.is_symlink():
+                  sys.exit(f'BLOCKED {stage}: independent evaluator unavailable')
+              ticket=dict(stage=stage,sha=os.environ['SHA'],policy=os.environ['GITHUB_SHA'],parent=parent,run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+              result=subprocess.run([sys.executable,'-I',str(path)],input=json.dumps(ticket),text=True,stdout=subprocess.PIPE,check=True,timeout=600)
+              doc=json.loads(result.stdout)
+              if doc.get('ticket')!=ticket or doc.get('decision')!='PASS': sys.exit(f'BLOCKED {stage}: missing or inconsistent decision')
+              evidence=doc.get('evidence')
+              required={'result','negative','human_source','dependency_impact','inherited'}
+              if ordinal not in (1,): required.update(('linux_x64','windows_x64'))
+              if ordinal>=9: required.add('isolation')
+              if ordinal in (9,10,13,20): required.update(('linux_to_windows','windows_to_linux'))
+              if ordinal in (15,20): required.add('zed_ui')
+              if ordinal in (19,20): required.add('arm64_qemu')
+              if ordinal==20: required.update(('ledger78','clean_reinstall'))
+              if not isinstance(evidence,dict) or not required<=evidence.keys(): sys.exit('incomplete evidence')
+              for key in required:
+                  item=path.parent/'observations'/stage/key
+                  if item.is_symlink(): sys.exit('invalid observation path')
+                  raw=item.read_bytes()
+                  observation=json.loads(raw)
+                  if observation.get('ticket')!=ticket or observation.get('kind')!=key or not observation.get('measurements'): sys.exit('stale or empty observation')
+                  if not raw or hashlib.sha256(raw).hexdigest()!=evidence[key]: sys.exit('missing or changed observation')
+              parent=hashlib.sha256(result.stdout.encode()).hexdigest()
+              print(stage,parent)
+          PY
+  admission:
+    needs: [resolve,native,contracts]
     if: always() && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
@@ -190,18 +256,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          RESULT: ${{ needs.native.result }}
+          RESULT: ${{ needs.contracts.result }}
+          PAIR: ${{ needs.native.result }}
         run: |
           test "$(gh api repos/$GITHUB_REPOSITORY/commits/laras-independent --jq .sha)" = "$SHA"
           test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
           state=error
-          desc='Admission withheld. See both native logs for counterexamples or incomplete evidence.'
-          if [[ $RESULT == success ]]; then
-            for stage in S{00..20}; do
-              gh api "repos/$GITHUB_REPOSITORY/contents/.github/acceptance/$stage.py?ref=$GITHUB_SHA" --jq .type | grep -qx file
-            done
+          desc="Admission withheld. Native pair: $PAIR. Independent contracts: $RESULT."
+          if [[ $RESULT == success && $PAIR == success ]]; then
             state=success
-            desc='Both native lanes completed all independent stage contracts.'
+            desc='Both native jobs and all contracts completed.'
+          fi
+          if [[ $PAIR != success ]]; then
+            echo "Gemini Helium Medium | S00 only | laras-independent@$SHA | inspect both native jobs, repair verified counterexamples, no unchanged retry, no release" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "$SHA $desc" >> "$GITHUB_STEP_SUMMARY"
           gh api repos/$GITHUB_REPOSITORY/statuses/$SHA -f state="$state" -f context='Laras / independent admission' -f description="$desc" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
