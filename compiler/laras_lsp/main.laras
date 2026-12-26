@@ -72,6 +72,8 @@ const OP_TEMP_DIR: u64 = 408
 const OP_UNIQUE_ID: u64 = 411
 const OP_RUN_CAPTURE: u64 = 415
 const OP_STDIN_READY: u64 = 416
+const OP_RUN_STDIN_CAPTURE: u64 = 417
+const OP_READ_CAPTURE: u64 = 418
 const LSP_CHILD_TIMEOUT_MS: u64 = 5000
 const LSP_DEBOUNCE_MS: u64 = 200
 const LSP_MAX_COALESCE: u64 = 80
@@ -868,31 +870,10 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
         meta_set(m, 1, 0)
         meta_set(m, 2, 12)
         return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 12)
-    # Build unique temp source & diag paths
-    tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_SRC_OFF, 512)), 512, 0)
-    ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
-    mut sp: u64 := tdlen + put_str(m, TMP_SRC_OFF + tdlen, "laras_lsp_")
-    sp = sp + copy_mem(m, TMP_SRC_OFF + sp, UID_OFF, ulen)
-    base_len := sp
-    copy_mem(m, TMP_DIAG_OFF, TMP_SRC_OFF, base_len)
-    sp = sp + put_str(m, TMP_SRC_OFF + sp, ".laras")
-    m[TMP_SRC_OFF + sp] = 0
-    dp := base_len + put_str(m, TMP_DIAG_OFF + base_len, ".diag")
-    m[TMP_DIAG_OFF + dp] = 0
-
-    if write_temp_src(m, tlen, sp) == 0:
-        put_str(m, CODE_OFF, "IO_TMP_ERR")
-        meta_set(m, 0, 0)
-        meta_set(m, 1, 0)
-        meta_set(m, 2, 10)
-        return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 10)
-
-    # Build command: "<e2>" check "<tmp_src>" [--mod-dir "<real_dir>"]
+    # Run "<e2>" check - [--mod-dir "<real_dir>"] in-memory via stdin pipe (zero temp files)
     mut cp: u64 := put_str(m, CMD_OFF, "\"")
     cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
-    cp = cp + put_str(m, CMD_OFF + cp, "\" check \"")
-    cp = cp + copy_mem(m, CMD_OFF + cp, TMP_SRC_OFF, sp)
-    cp = cp + put_str(m, CMD_OFF + cp, "\"")
+    cp = cp + put_str(m, CMD_OFF + cp, "\" check -")
     mdlen := uri_to_mod_dir(m, uri_len, DIAG_OFF)
     if mdlen > 0:
         cp = cp + put_str(m, CMD_OFF + cp, " --mod-dir \"")
@@ -900,23 +881,17 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
         cp = cp + put_str(m, CMD_OFF + cp, "\"")
     m[CMD_OFF + cp] = 0
 
-    rc := linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_DIAG_OFF, dp + 1)), LSP_CHILD_TIMEOUT_MS)
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen)
     if rc == 124:
-        unlink_tmp(m, TMP_SRC_OFF, sp)
-        unlink_tmp(m, TMP_DIAG_OFF, dp)
         put_str(m, CODE_OFF, "E2_TIMEOUT")
         meta_set(m, 0, 0)
         meta_set(m, 1, 0)
         meta_set(m, 2, 10)
         return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 10)
     if rc == 0:
-        unlink_tmp(m, TMP_SRC_OFF, sp)
-        unlink_tmp(m, TMP_DIAG_OFF, dp)
         return emit_publish_empty(m, uri_len, ver_len)
 
-    dlen := read_diag_file(m, dp)
-    unlink_tmp(m, TMP_SRC_OFF, sp)
-    unlink_tmp(m, TMP_DIAG_OFF, dp)
+    dlen := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, DIAG_OFF, DIAG_CAP)), DIAG_CAP, 0)
 
     # Extract first non-empty line as message
     mut mlen: u64 := dlen

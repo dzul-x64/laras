@@ -13,6 +13,8 @@
 
 static volatile int l_sigint_seen = 0;
 static uint64_t l_stage_seq = 0;
+static char l_cap_buf[4096];
+static uint64_t l_cap_len = 0;
 
 static uint64_t l_fmt_hex64(uint64_t v, char *out) {
     static const char hex[] = "0123456789abcdef";
@@ -342,6 +344,108 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             elapsed += step;
         }
     }
+    if (n == 417) { /* run_stdin_capture(cmd_utf8, in_buf, in_len) -> exit_code (124 on timeout); output in op 418 */
+        WCHAR *wcmd = l_utf8_to_wide((const char *)(uintptr_t)a1);
+        const char *in_buf = (const char *)(uintptr_t)a2;
+        uint64_t in_len = a3;
+        l_cap_len = 0;
+        l_cap_buf[0] = 0;
+        if (!wcmd) return 127;
+        SECURITY_ATTRIBUTES sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+        if (!CreatePipe(&in_r, &in_w, &sa, 0)) { l_wfree(wcmd); return 127; }
+        SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+        if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+            CloseHandle(in_r); CloseHandle(in_w); l_wfree(wcmd); return 127;
+        }
+        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_r;
+        si.hStdOutput = out_w;
+        si.hStdError = out_w;
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+            l_wfree(wcmd); return 127;
+        }
+        l_wfree(wcmd);
+        CloseHandle(in_r);
+        CloseHandle(out_w);
+        uint64_t sent = 0;
+        while (sent < in_len) {
+            DWORD chunk = (in_len - sent > 4096) ? 4096 : (DWORD)(in_len - sent);
+            DWORD wrote = 0;
+            if (!WriteFile(in_w, in_buf + sent, chunk, &wrote, NULL) || wrote == 0) break;
+            sent += wrote;
+        }
+        CloseHandle(in_w);
+        DWORD start = GetTickCount();
+        DWORD code = 1;
+        int done = 0;
+        while (!done) {
+            DWORD avail = 0;
+            if (PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                char tmp[512];
+                DWORD want = (avail > sizeof(tmp)) ? (DWORD)sizeof(tmp) : avail;
+                DWORD got = 0;
+                if (ReadFile(out_r, tmp, want, &got, NULL) && got > 0) {
+                    uint64_t space = (sizeof(l_cap_buf) - 1) - l_cap_len;
+                    uint64_t cp = (got < space) ? got : space;
+                    if (cp > 0) {
+                        memcpy(l_cap_buf + l_cap_len, tmp, (size_t)cp);
+                        l_cap_len += cp;
+                        l_cap_buf[l_cap_len] = 0;
+                    }
+                }
+                continue;
+            }
+            DWORD wr = WaitForSingleObject(pi.hProcess, 10);
+            if (wr == WAIT_OBJECT_0) {
+                /* Drain remaining output */
+                for (;;) {
+                    DWORD av2 = 0, g2 = 0;
+                    if (!PeekNamedPipe(out_r, NULL, 0, NULL, &av2, NULL) || av2 == 0) break;
+                    char tmp[512];
+                    DWORD w2 = (av2 > sizeof(tmp)) ? (DWORD)sizeof(tmp) : av2;
+                    if (!ReadFile(out_r, tmp, w2, &g2, NULL) || g2 == 0) break;
+                    uint64_t space = (sizeof(l_cap_buf) - 1) - l_cap_len;
+                    uint64_t cp = (g2 < space) ? g2 : space;
+                    if (cp > 0) {
+                        memcpy(l_cap_buf + l_cap_len, tmp, (size_t)cp);
+                        l_cap_len += cp;
+                        l_cap_buf[l_cap_len] = 0;
+                    }
+                }
+                GetExitCodeProcess(pi.hProcess, &code);
+                done = 1;
+            } else if ((DWORD)(GetTickCount() - start) >= 5000U) {
+                TerminateProcess(pi.hProcess, 124);
+                WaitForSingleObject(pi.hProcess, 1000);
+                code = 124;
+                done = 1;
+            }
+        }
+        CloseHandle(out_r);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (uint64_t)code;
+    }
+    if (n == 418) { /* read_capture(dst_buf, cap) -> bytes_copied */
+        char *dst = (char *)(uintptr_t)a1;
+        uint64_t cap = a2;
+        if (!dst || cap == 0) return 0;
+        uint64_t cp = (l_cap_len < cap - 1) ? l_cap_len : cap - 1;
+        if (cp > 0) memcpy(dst, l_cap_buf, (size_t)cp);
+        dst[cp] = 0;
+        return cp;
+    }
     return (uint64_t)0 - 38;
 }
 #else
@@ -579,6 +683,93 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         tv.tv_usec = (long)((a1 % 1000ULL) * 1000ULL);
         int r = select(1, &rfds, NULL, NULL, &tv);
         return (r > 0) ? 1 : 0;
+    }
+    if (n == 417) { /* run_stdin_capture(cmd_utf8, in_buf, in_len) -> exit_code (124 on timeout); output in op 418 */
+        const char *cmd = (const char *)(uintptr_t)a1;
+        const char *in_buf = (const char *)(uintptr_t)a2;
+        uint64_t in_len = a3;
+        l_cap_len = 0;
+        l_cap_buf[0] = 0;
+        if (!cmd) return 127;
+        int ip[2], op[2];
+        if (pipe(ip) != 0) return 127;
+        if (pipe(op) != 0) { close(ip[0]); close(ip[1]); return 127; }
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(ip[0]); close(ip[1]); close(op[0]); close(op[1]);
+            return 127;
+        }
+        if (pid == 0) {
+            dup2(ip[0], 0);
+            dup2(op[1], 1);
+            dup2(op[1], 2);
+            close(ip[0]); close(ip[1]); close(op[0]); close(op[1]);
+            execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
+            _exit(127);
+        }
+        close(ip[0]);
+        close(op[1]);
+        uint64_t sent = 0;
+        while (sent < in_len) {
+            ssize_t w = write(ip[1], in_buf + sent, (size_t)(in_len - sent));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                break;
+            }
+            sent += (uint64_t)w;
+        }
+        close(ip[1]);
+        int fl = fcntl(op[0], F_GETFL, 0);
+        if (fl >= 0) fcntl(op[0], F_SETFL, fl | O_NONBLOCK);
+        struct timespec t0, now;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int st = 0;
+        int exited = 0;
+        for (;;) {
+            char tmp[512];
+            ssize_t g = read(op[0], tmp, sizeof(tmp));
+            if (g > 0) {
+                uint64_t space = (sizeof(l_cap_buf) - 1) - l_cap_len;
+                uint64_t cp = ((uint64_t)g < space) ? (uint64_t)g : space;
+                if (cp > 0) {
+                    memcpy(l_cap_buf + l_cap_len, tmp, (size_t)cp);
+                    l_cap_len += cp;
+                    l_cap_buf[l_cap_len] = 0;
+                }
+                continue;
+            }
+            if (!exited) {
+                pid_t w = waitpid(pid, &st, WNOHANG);
+                if (w == pid) exited = 1;
+                else if (w < 0 && errno != EINTR) { close(op[0]); return 127; }
+            } else {
+                break;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t elapsed_ms = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000ULL
+                + (uint64_t)(now.tv_nsec - t0.tv_nsec) / 1000000ULL;
+            if (elapsed_ms >= 5000ULL) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &st, 0);
+                close(op[0]);
+                return 124;
+            }
+            struct timespec sl = {0, 2000000L};
+            nanosleep(&sl, NULL);
+        }
+        close(op[0]);
+        if (WIFEXITED(st)) return (uint64_t)WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return (uint64_t)(128 + WTERMSIG(st));
+        return 127;
+    }
+    if (n == 418) { /* read_capture(dst_buf, cap) -> bytes_copied */
+        char *dst = (char *)(uintptr_t)a1;
+        uint64_t cap = a2;
+        if (!dst || cap == 0) return 0;
+        uint64_t cp = (l_cap_len < cap - 1) ? l_cap_len : cap - 1;
+        if (cp > 0) memcpy(dst, l_cap_buf, (size_t)cp);
+        dst[cp] = 0;
+        return cp;
     }
     return (uint64_t)0 - 38;
 }
