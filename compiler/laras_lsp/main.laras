@@ -164,8 +164,40 @@ fn put_json_escaped(m: slice<mut u8>, dst: u64, src: u64, n: u64, cap: u64) -> u
         i = i + 1
     return o
 
+fn put_str(m: slice<mut u8>, dst: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[dst + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+fn find_str(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
+    plen := str.len(pat)
+    if plen == 0 or plen > n:
+        return n
+    mut i: u64 := 0
+    while i + plen <= n:
+        mut matched: u64 := 1
+        mut j: u64 := 0
+        while j < plen:
+            if m[off + i + j] != (str.at(pat, j) as u8):
+                matched = 0
+                j = plen
+            else:
+                j = j + 1
+        if matched == 1:
+            return i
+        i = i + 1
+    return n
+
+fn has_str(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
+    if find_str(m, off, n, pat) < n:
+        return 1
+    return 0
+
 fn parse_content_length(m: slice<u8>, hlen: u64) -> u64:
-    mut pat: [u8; 15] := [99,111,110,116,101,110,116,45,108,101,110,103,116,104,58]
+    pat := "content-length:"
     mut i: u64 := 0
     while i + 15 <= hlen:
         mut matched: u64 := 1
@@ -174,7 +206,7 @@ fn parse_content_length(m: slice<u8>, hlen: u64) -> u64:
             mut c: u64 := m[HDR_OFF + i + j] as u64
             if c >= 65 and c <= 90:
                 c = c + 32
-            if c != (pat[j] as u64):
+            if c != str.at(pat, j):
                 matched = 0
                 j = 15
             else:
@@ -195,69 +227,31 @@ fn parse_content_length(m: slice<u8>, hlen: u64) -> u64:
         i = i + 1
     return 0
 
-fn buf_find(m: slice<u8>, off: u64, n: u64, pat: slice<u8>) -> u64:
-    # Returns relative index or n if not found
-    plen := linux.len(pat)
-    if plen == 0 or plen > n:
-        return n
-    mut i: u64 := 0
-    while i + plen <= n:
-        mut matched: u64 := 1
-        mut j: u64 := 0
-        while j < plen:
-            if m[off + i + j] != pat[j]:
-                matched = 0
-                j = plen
-            else:
-                j = j + 1
-        if matched == 1:
-            return i
-        i = i + 1
-    return n
-
-fn buf_has(m: slice<u8>, off: u64, n: u64, pat: slice<u8>) -> u64:
-    if buf_find(m, off, n, pat) < n:
-        return 1
-    return 0
-
 fn send_json_rpc(m: slice<mut u8>, json_off: u64, json_len: u64) -> u64:
-    mut hdr: [u8; 16] := [67,111,110,116,101,110,116,45,76,101,110,103,116,104,58,32]
-    mut p: u64 := 0
-    while p < 16:
-        m[OUT_OFF + p] = hdr[p]
-        p = p + 1
+    mut p: u64 := put_str(m, OUT_OFF, "Content-Length: ")
     p = p + fmt_u64(m, OUT_OFF + p, json_len)
-    m[OUT_OFF + p] = 13
-    m[OUT_OFF + p + 1] = 10
-    m[OUT_OFF + p + 2] = 13
-    m[OUT_OFF + p + 3] = 10
-    p = p + 4
+    p = p + put_str(m, OUT_OFF + p, "\r\n\r\n")
     write_all(linux.stdout(), m, OUT_OFF, p)
     return write_all(linux.stdout(), m, json_off, json_len)
 
 fn find_id_digits(m: slice<mut u8>, blen: u64, dst: u64) -> u64:
-    mut pat: [u8; 5] := [34,105,100,34,58]
-    mut i: u64 := 0
-    while i + 5 <= blen:
-        if m[BODY_OFF + i] == pat[0] and m[BODY_OFF + i + 1] == pat[1] and m[BODY_OFF + i + 2] == pat[2] and m[BODY_OFF + i + 3] == pat[3] and m[BODY_OFF + i + 4] == pat[4]:
-            mut p: u64 := i + 5
-            while p < blen and (m[BODY_OFF + p] == 32 or m[BODY_OFF + p] == 9):
-                p = p + 1
-            mut k: u64 := 0
-            while p < blen and m[BODY_OFF + p] >= 48 and m[BODY_OFF + p] <= 57 and k < 16:
-                m[dst + k] = m[BODY_OFF + p]
-                k = k + 1
-                p = p + 1
-            if k > 0:
-                return k
-        i = i + 1
+    rel := find_str(m, BODY_OFF, blen, "\"id\":")
+    if rel < blen:
+        mut p: u64 := rel + 5
+        while p < blen and (m[BODY_OFF + p] == 32 or m[BODY_OFF + p] == 9):
+            p = p + 1
+        mut k: u64 := 0
+        while p < blen and m[BODY_OFF + p] >= 48 and m[BODY_OFF + p] <= 57 and k < 16:
+            m[dst + k] = m[BODY_OFF + p]
+            k = k + 1
+            p = p + 1
+        if k > 0:
+            return k
     m[dst] = 49
     return 1
 
 fn find_version_digits(m: slice<mut u8>, blen: u64, dst: u64) -> u64:
-    # Scan for "version":<digits>
-    mut pat: [u8; 9] := [34,118,101,114,115,105,111,110,34]
-    rel := buf_find(m, BODY_OFF, blen, slice(pat, 0, 9))
+    rel := find_str(m, BODY_OFF, blen, "\"version\"")
     if rel < blen:
         mut p: u64 := BODY_OFF + rel + 9
         end := BODY_OFF + blen
@@ -276,28 +270,17 @@ fn extract_json_str(m: slice<mut u8>, start: u64, end: u64, dst_kind: u64) -> u6
     mut klen: u64 := 5
     mut dst: u64 := URI_OFF
     mut cap: u64 := URI_CAP
+    mut rel: u64 := end - start
     if dst_kind == 0:
-        m[NAME_OFF] = 34
-        m[NAME_OFF + 1] = 117
-        m[NAME_OFF + 2] = 114
-        m[NAME_OFF + 3] = 105
-        m[NAME_OFF + 4] = 34
+        rel = find_str(m, start, end - start, "\"uri\"")
         klen = 5
         dst = URI_OFF
         cap = URI_CAP
     else:
-        m[NAME_OFF] = 34
-        m[NAME_OFF + 1] = 116
-        m[NAME_OFF + 2] = 101
-        m[NAME_OFF + 3] = 120
-        m[NAME_OFF + 4] = 116
-        m[NAME_OFF + 5] = 34
+        rel = find_str(m, start, end - start, "\"text\"")
         klen = 6
         dst = TEXT_OFF
         cap = TEXT_CAP
-    if start + klen >= end:
-        return 0
-    rel := buf_find(m, start, end - start, slice(m, NAME_OFF, klen))
     if rel >= end - start:
         return 0
     mut p: u64 := start + rel + klen
@@ -343,17 +326,15 @@ fn extract_json_str(m: slice<mut u8>, start: u64, end: u64, dst_kind: u64) -> u6
     return out
 
 fn extract_last_text(m: slice<mut u8>, blen: u64) -> u64:
-    mut k_text: [u8; 6] := [34,116,101,120,116,34]
-    mut k_cc: [u8; 16] := [34,99,111,110,116,101,110,116,67,104,97,110,103,101,115,34]
     mut s: u64 := BODY_OFF
     end := BODY_OFF + blen
-    cc := buf_find(m, BODY_OFF, blen, slice(k_cc, 0, 16))
+    cc := find_str(m, BODY_OFF, blen, "\"contentChanges\"")
     if cc < blen:
         s = BODY_OFF + cc + 16
     mut last_pos: u64 := end
     mut scan: u64 := s
     while scan < end:
-        r := buf_find(m, scan, end - scan, slice(k_text, 0, 6))
+        r := find_str(m, scan, end - scan, "\"text\"")
         if r >= end - scan:
             scan = end
         else:
@@ -412,8 +393,7 @@ fn file_exists(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
 
 fn resolve_e2(m: slice<mut u8>) -> u64:
     # 1. LARAS_E2 env var
-    mut k_env: [u8; 9] := [76,65,82,65,83,95,69,50,0]
-    put_bytes(m, NAME_OFF, slice(k_env, 0, 9), 9)
+    put_str(m, NAME_OFF, "LARAS_E2\0")
     elen := linux.host_op(OP_GETENV, linux.buf_addr(slice(m, NAME_OFF, 16)), linux.buf_addr(slice(m, E2_OFF, PATH_CAP)), PATH_CAP)
     if elen > 0 and file_exists(m, E2_OFF, elen) == 1:
         return elen
@@ -431,15 +411,9 @@ fn resolve_e2(m: slice<mut u8>) -> u64:
             i = i + 1
         if found_sep == 1:
             mut p: u64 := last_sep + 1
-            m[E2_OFF + p] = 101
-            m[E2_OFF + p + 1] = 50
-            p = p + 2
+            p = p + put_str(m, E2_OFF + p, "e2")
             if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
-                m[E2_OFF + p] = 46
-                m[E2_OFF + p + 1] = 101
-                m[E2_OFF + p + 2] = 120
-                m[E2_OFF + p + 3] = 101
-                p = p + 4
+                p = p + put_str(m, E2_OFF + p, ".exe")
             m[E2_OFF + p] = 0
             if file_exists(m, E2_OFF, p) == 1:
                 return p
@@ -498,76 +472,46 @@ fn parse_u64_at(m: slice<u8>, start: u64, end: u64) -> u64:
     return val
 
 fn emit_publish_empty(m: slice<mut u8>, uri_len: u64, ver_len: u64) -> u64:
-    # {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"<uri>","version":<ver>,"diagnostics":[]}}
-    mut p1: [u8; 76] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,109,101,116,104,111,100,34,58,34,116,101,120,116,68,111,99,117,109,101,110,116,47,112,117,98,108,105,115,104,68,105,97,103,110,111,115,116,105,99,115,34,44,34,112,97,114,97,109,115,34,58,123,34,117,114,105,34,58]
-    mut p2: [u8; 11] := [44,34,118,101,114,115,105,111,110,34,58]
-    mut p3: [u8; 19] := [44,34,100,105,97,103,110,111,115,116,105,99,115,34,58,91,93,125,125]
-    mut p: u64 := 0
-    p = p + put_bytes(m, MSG_OFF + p, slice(p1, 0, 76), 76)
-    m[MSG_OFF + p] = 34
-    p = p + 1
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, uri_len, 2048)
     m[MSG_OFF + p] = 34
     p = p + 1
     if ver_len > 0:
-        p = p + put_bytes(m, MSG_OFF + p, slice(p2, 0, 11), 11)
+        p = p + put_str(m, MSG_OFF + p, ",\"version\":")
         p = p + copy_mem(m, MSG_OFF + p, VER_OFF, ver_len)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p3, 0, 19), 19)
+    p = p + put_str(m, MSG_OFF + p, ",\"diagnostics\":[]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn emit_publish_diag(m: slice<mut u8>, uri_len: u64, ver_len: u64, msg_off: u64, msg_len: u64) -> u64:
     ln0 := meta_get(m, 0)
     col0 := meta_get(m, 1)
     code_len := meta_get(m, 2)
-    mut p1: [u8; 76] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,109,101,116,104,111,100,34,58,34,116,101,120,116,68,111,99,117,109,101,110,116,47,112,117,98,108,105,115,104,68,105,97,103,110,111,115,116,105,99,115,34,44,34,112,97,114,97,109,115,34,58,123,34,117,114,105,34,58]
-    mut p2: [u8; 11] := [44,34,118,101,114,115,105,111,110,34,58]
-    mut p3: [u8; 34] := [44,34,100,105,97,103,110,111,115,116,105,99,115,34,58,91,123,34,114,97,110,103,101,34,58,123,34,115,116,97,114,116,34,58]
-    mut p_l: [u8; 8] := [123,34,108,105,110,101,34,58]
-    mut p_c: [u8; 13] := [44,34,99,104,97,114,97,99,116,101,114,34,58]
-    mut p_end: [u8; 8] := [125,44,34,101,110,100,34,58]
-    mut p_mid: [u8; 40] := [125,125,44,34,115,101,118,101,114,105,116,121,34,58,49,44,34,115,111,117,114,99,101,34,58,34,108,97,114,97,115,34,44,34,99,111,100,101,34,58]
-    mut p_msg: [u8; 11] := [44,34,109,101,115,115,97,103,101,34,58]
-    mut p_tail: [u8; 4] := [125,93,125,125]
-    mut p: u64 := 0
-    p = p + put_bytes(m, MSG_OFF + p, slice(p1, 0, 76), 76)
-    m[MSG_OFF + p] = 34
-    p = p + 1
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, uri_len, 2048)
     m[MSG_OFF + p] = 34
     p = p + 1
     if ver_len > 0:
-        p = p + put_bytes(m, MSG_OFF + p, slice(p2, 0, 11), 11)
+        p = p + put_str(m, MSG_OFF + p, ",\"version\":")
         p = p + copy_mem(m, MSG_OFF + p, VER_OFF, ver_len)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p3, 0, 34), 34)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_l, 0, 8), 8)
+    p = p + put_str(m, MSG_OFF + p, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":")
     p = p + fmt_u64(m, MSG_OFF + p, ln0)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_c, 0, 13), 13)
+    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
     p = p + fmt_u64(m, MSG_OFF + p, col0)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_end, 0, 8), 8)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_l, 0, 8), 8)
+    p = p + put_str(m, MSG_OFF + p, "},\"end\":{\"line\":")
     p = p + fmt_u64(m, MSG_OFF + p, ln0)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_c, 0, 13), 13)
+    p = p + put_str(m, MSG_OFF + p, ",\"character\":")
     p = p + fmt_u64(m, MSG_OFF + p, col0 + 1)
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_mid, 0, 40), 40)
-    m[MSG_OFF + p] = 34
-    p = p + 1
+    p = p + put_str(m, MSG_OFF + p, "}},\"severity\":1,\"source\":\"laras\",\"code\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, CODE_OFF, code_len, 64)
-    m[MSG_OFF + p] = 34
-    p = p + 1
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_msg, 0, 11), 11)
-    m[MSG_OFF + p] = 34
-    p = p + 1
+    p = p + put_str(m, MSG_OFF + p, "\",\"message\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, msg_off, msg_len, 1024)
-    m[MSG_OFF + p] = 34
-    p = p + 1
-    p = p + put_bytes(m, MSG_OFF + p, slice(p_tail, 0, 4), 4)
+    p = p + put_str(m, MSG_OFF + p, "\"}]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) -> u64:
     e2len := resolve_e2(m)
     if e2len == 0:
-        mut ec: [u8; 12] := [69,50,95,78,79,84,95,70,79,85,78,68]
-        put_bytes(m, CODE_OFF, slice(ec, 0, 12), 12)
+        put_str(m, CODE_OFF, "E2_NOT_FOUND")
         meta_set(m, 0, 0)
         meta_set(m, 1, 0)
         meta_set(m, 2, 12)
@@ -575,46 +519,28 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
     # Build unique temp source & diag paths
     tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_SRC_OFF, 512)), 512, 0)
     ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
-    mut sp: u64 := tdlen
-    mut pfx: [u8; 10] := [108,97,114,97,115,95,108,115,112,95]
-    mut ext_l: [u8; 6] := [46,108,97,114,97,115]
-    mut ext_d: [u8; 5] := [46,100,105,97,103]
-    sp = sp + put_bytes(m, TMP_SRC_OFF + sp, slice(pfx, 0, 10), 10)
+    mut sp: u64 := tdlen + put_str(m, TMP_SRC_OFF + tdlen, "laras_lsp_")
     sp = sp + copy_mem(m, TMP_SRC_OFF + sp, UID_OFF, ulen)
     base_len := sp
     copy_mem(m, TMP_DIAG_OFF, TMP_SRC_OFF, base_len)
-    sp = sp + put_bytes(m, TMP_SRC_OFF + sp, slice(ext_l, 0, 6), 6)
+    sp = sp + put_str(m, TMP_SRC_OFF + sp, ".laras")
     m[TMP_SRC_OFF + sp] = 0
-    dp := base_len + put_bytes(m, TMP_DIAG_OFF + base_len, slice(ext_d, 0, 5), 5)
+    dp := base_len + put_str(m, TMP_DIAG_OFF + base_len, ".diag")
     m[TMP_DIAG_OFF + dp] = 0
 
     if write_temp_src(m, tlen, sp) == 0:
-        mut ew: [u8; 10] := [73,79,95,84,77,80,95,69,82,82]
-        put_bytes(m, CODE_OFF, slice(ew, 0, 10), 10)
+        put_str(m, CODE_OFF, "IO_TMP_ERR")
         meta_set(m, 0, 0)
         meta_set(m, 1, 0)
         meta_set(m, 2, 10)
         return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 10)
 
     # Build command: "<e2>" check "<tmp_src>"
-    mut cp: u64 := 0
-    m[CMD_OFF + cp] = 34
-    cp = cp + 1
+    mut cp: u64 := put_str(m, CMD_OFF, "\"")
     cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
-    m[CMD_OFF + cp] = 34
-    cp = cp + 1
-    m[CMD_OFF + cp] = 32
-    m[CMD_OFF + cp + 1] = 99
-    m[CMD_OFF + cp + 2] = 104
-    m[CMD_OFF + cp + 3] = 101
-    m[CMD_OFF + cp + 4] = 99
-    m[CMD_OFF + cp + 5] = 107
-    m[CMD_OFF + cp + 6] = 32
-    m[CMD_OFF + cp + 7] = 34
-    cp = cp + 8
+    cp = cp + put_str(m, CMD_OFF + cp, "\" check \"")
     cp = cp + copy_mem(m, CMD_OFF + cp, TMP_SRC_OFF, sp)
-    m[CMD_OFF + cp] = 34
-    cp = cp + 1
+    cp = cp + put_str(m, CMD_OFF + cp, "\"")
     m[CMD_OFF + cp] = 0
 
     rc := linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_DIAG_OFF, dp + 1)), 0)
@@ -638,8 +564,7 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
             li = li + 1
 
     # Parse "E2_ERR <code> <line>:<col>"
-    mut pat_e2: [u8; 7] := [69,50,95,69,82,82,32]
-    rel := buf_find(m, DIAG_OFF, dlen, slice(pat_e2, 0, 7))
+    rel := find_str(m, DIAG_OFF, dlen, "E2_ERR ")
     if rel < dlen:
         mut p: u64 := DIAG_OFF + rel + 7
         end := DIAG_OFF + dlen
@@ -669,38 +594,28 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
         meta_set(m, 2, code_len)
         return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF, mlen)
 
-    mut ef: [u8; 6] := [69,50,95,69,82,82]
-    put_bytes(m, CODE_OFF, slice(ef, 0, 6), 6)
+    put_str(m, CODE_OFF, "E2_ERR")
     meta_set(m, 0, 0)
     meta_set(m, 1, 0)
     meta_set(m, 2, 6)
     return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF, mlen)
 
 fn send_init_resp(m: slice<mut u8>, blen: u64) -> u64:
-    mut pre: [u8; 22] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,105,100,34,58]
-    mut tail: [u8; 144] := [44,34,114,101,115,117,108,116,34,58,123,34,99,97,112,97,98,105,108,105,116,105,101,115,34,58,123,34,116,101,120,116,68,111,99,117,109,101,110,116,83,121,110,99,34,58,49,44,34,100,111,99,117,109,101,110,116,70,111,114,109,97,116,116,105,110,103,80,114,111,118,105,100,101,114,34,58,102,97,108,115,101,125,44,34,115,101,114,118,101,114,73,110,102,111,34,58,123,34,110,97,109,101,34,58,34,108,97,114,97,115,45,108,115,112,45,110,97,116,105,118,101,34,44,34,118,101,114,115,105,111,110,34,58,34,48,46,49,46,48,34,125,125,125]
-    mut p: u64 := 0
-    p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 144), 144)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":false},\"serverInfo\":{\"name\":\"laras-lsp-native\",\"version\":\"0.1.0\"}}}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_null_resp(m: slice<mut u8>, blen: u64) -> u64:
-    mut pre: [u8; 22] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,105,100,34,58]
-    mut tail: [u8; 16] := [44,34,114,101,115,117,108,116,34,58,110,117,108,108,125,10]
-    mut p: u64 := 0
-    p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 15), 15)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":null}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_empty_edits_resp(m: slice<mut u8>, blen: u64) -> u64:
-    mut pre: [u8; 22] := [123,34,106,115,111,110,114,112,99,34,58,34,50,46,48,34,44,34,105,100,34,58]
-    mut tail: [u8; 14] := [44,34,114,101,115,117,108,116,34,58,91,93,125,10]
-    mut p: u64 := 0
-    p = p + put_bytes(m, MSG_OFF + p, slice(pre, 0, 22), 22)
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_bytes(m, MSG_OFF + p, slice(tail, 0, 13), 13)
+    p = p + put_str(m, MSG_OFF + p, ",\"result\":[]}")
     return send_json_rpc(m, MSG_OFF, p)
 
 pub fn main() -> u64:
@@ -709,13 +624,6 @@ pub fn main() -> u64:
             m := linux.bytes(hm)
             mut shutdown_seen: u64 := 0
             mut running: u64 := 1
-            mut m_init: [u8; 12] := [34,105,110,105,116,105,97,108,105,122,101,34]
-            mut m_shut: [u8; 10] := [34,115,104,117,116,100,111,119,110,34]
-            mut m_exit: [u8; 6] := [34,101,120,105,116,34]
-            mut m_open: [u8; 20] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,79,112,101,110]
-            mut m_chg: [u8; 22] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,67,104,97,110,103,101]
-            mut m_cls: [u8; 21] := [116,101,120,116,68,111,99,117,109,101,110,116,47,100,105,100,67,108,111,115,101]
-            mut m_fmt: [u8; 23] := [116,101,120,116,68,111,99,117,109,101,110,116,47,102,111,114,109,97,116,116,105,110,103]
             while running == 1:
                 mut hlen: u64 := 0
                 mut done_hdr: u64 := 0
@@ -740,33 +648,33 @@ pub fn main() -> u64:
                         if read_exact(m, BODY_OFF, blen) != 0:
                             running = 0
                         else:
-                            if buf_has(m, BODY_OFF, blen, slice(m_init, 0, 12)) == 1:
+                            if has_str(m, BODY_OFF, blen, "\"initialize\"") == 1:
                                 send_init_resp(m, blen)
                             else:
-                                if buf_has(m, BODY_OFF, blen, slice(m_open, 0, 20)) == 1:
+                                if has_str(m, BODY_OFF, blen, "textDocument/didOpen") == 1:
                                     ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                     vlen := find_version_digits(m, blen, VER_OFF)
                                     tlen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 1)
                                     check_and_publish(m, ulen, vlen, tlen)
                                 else:
-                                    if buf_has(m, BODY_OFF, blen, slice(m_chg, 0, 22)) == 1:
+                                    if has_str(m, BODY_OFF, blen, "textDocument/didChange") == 1:
                                         ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                         vlen := find_version_digits(m, blen, VER_OFF)
                                         tlen := extract_last_text(m, blen)
                                         check_and_publish(m, ulen, vlen, tlen)
                                     else:
-                                        if buf_has(m, BODY_OFF, blen, slice(m_cls, 0, 21)) == 1:
+                                        if has_str(m, BODY_OFF, blen, "textDocument/didClose") == 1:
                                             ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                             emit_publish_empty(m, ulen, 0)
                                         else:
-                                            if buf_has(m, BODY_OFF, blen, slice(m_fmt, 0, 23)) == 1:
+                                            if has_str(m, BODY_OFF, blen, "textDocument/formatting") == 1:
                                                 send_empty_edits_resp(m, blen)
                                             else:
-                                                if buf_has(m, BODY_OFF, blen, slice(m_shut, 0, 10)) == 1:
+                                                if has_str(m, BODY_OFF, blen, "\"shutdown\"") == 1:
                                                     shutdown_seen = 1
                                                     send_null_resp(m, blen)
                                                 else:
-                                                    if buf_has(m, BODY_OFF, blen, slice(m_exit, 0, 6)) == 1:
+                                                    if has_str(m, BODY_OFF, blen, "\"exit\"") == 1:
                                                         running = 0
             match linux.free(hm):
                 ok(z):
