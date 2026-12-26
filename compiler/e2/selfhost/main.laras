@@ -724,6 +724,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 ims := sts.get(pos).or(0)
                 iml := lens.get(pos).or(0)
                 if str_eq(src, ims, iml, "linux") == 1:
+                    sb.str("#include <fcntl.h>\n#include <sys/stat.h>\n#ifdef _WIN32\n#include <io.h>\n#include <direct.h>\n#else\n#include <unistd.h>\n#endif\n")
                     sb.str("extern uint64_t l_host_op(uint64_t n,uint64_t a1,uint64_t a2,uint64_t a3);\n")
                     sb.str("static uint64_t l_linux_host_op(uint64_t op,uint64_t a1,uint64_t a2,uint64_t a3){return l_host_op(op,a1,a2,a3);}\n")
                     sb.str("static uint64_t l_linux_alloc(uint64_t n){return (uint64_t)(uintptr_t)calloc(1,n?n:1);}\n")
@@ -733,6 +734,16 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     sb.str("static uint64_t l_linux_argc(void){return (uint64_t)l_argc;}\n")
                     sb.str("static uint64_t l_linux_len(const void* p){for(uint64_t i=0;i<64&&i<l_si;i++){uint64_t k=(l_si-1-i)&63;if(l_sp[k]==p)return l_sn[k];}return p?(uint64_t)strlen((const char*)p):0;}\n")
                     sb.str("static const char* l_linux_arg(uint64_t i){return (i<(uint64_t)l_argc)?l_argv[i]:0;}\n")
+                    sb.str("static uint64_t l_linux_stdin(void){\n#ifdef _WIN32\n_setmode(0,O_BINARY);\n#endif\nreturn 0;}\nstatic uint64_t l_linux_stdout(void){\n#ifdef _WIN32\n_setmode(1,O_BINARY);\n#endif\nreturn 1;}\nstatic uint64_t l_linux_stderr(void){return 2;}\n")
+                    sb.str("static char l_pbuf[1024];static const char* l_cpath(const void* p){uint64_t n=l_linux_len(p);if(n>1023)n=1023;if(p&&n)memcpy(l_pbuf,p,n);l_pbuf[n]=0;return l_pbuf;}\n")
+                    sb.str("static uint64_t l_linux_open_path(const void* p){int fd=open(l_cpath(p),O_RDONLY\n#ifdef O_BINARY\n|O_BINARY\n#endif\n);return fd<0?(uint64_t)-1:(uint64_t)fd;}\n")
+                    sb.str("static uint64_t l_linux_create_file(const void* p){int fd=open(l_cpath(p),O_WRONLY|O_CREAT|O_TRUNC\n#ifdef O_BINARY\n|O_BINARY\n#endif\n,0644);return fd<0?(uint64_t)-1:(uint64_t)fd;}\n")
+                    sb.str("static uint64_t l_linux_read(uint64_t fd,uint8_t* p){uint64_t n=l_linux_len(p);int r=(int)read((int)fd,p,(unsigned int)n);return r<0?(uint64_t)-1:(uint64_t)r;}\n")
+                    sb.str("static uint64_t l_linux_write_all(uint64_t fd,const void* p){uint64_t n=l_linux_len(p),off=0;while(off<n){int w=(int)write((int)fd,(const uint8_t*)p+off,(unsigned int)(n-off));if(w<=0)return (uint64_t)-1;off+=(uint64_t)w;}return off;}\n")
+                    sb.str("static uint64_t l_linux_close(uint64_t fd){return close((int)fd)==0?0:(uint64_t)-1;}\n")
+                    sb.str("static uint64_t l_linux_unlink_at(const void* p){return unlink(l_cpath(p))==0?0:(uint64_t)-1;}\n")
+                    sb.str("static uint64_t l_linux_stat_path(const void* p,uint64_t fl,void* out){(void)fl;(void)out;struct stat st;return stat(l_cpath(p),&st)==0?0:(uint64_t)-1;}\n")
+                    sb.str("static uint64_t l_linux_make_dir(const void* p){\n#ifdef _WIN32\nreturn _mkdir(l_cpath(p))==0?0:(uint64_t)-1;\n#else\nreturn mkdir(l_cpath(p),0755)==0?0:(uint64_t)-1;\n#endif\n}\n")
                 else:
                     imp_sts.add(ims)
                     imp_lns.add(iml)
@@ -1050,70 +1061,53 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                     m_fn_st := sts.get(pos + 3).or(0)
                     m_fn_ln := lens.get(pos + 3).or(0)
                     if str_eq(src, m_obj_st, m_obj_ln, "linux") == 1:
-                        pos = pos + 5
+                        pos = pos + 4
                         if str_eq(src, m_fn_st, m_fn_ln, "arg") == 1:
                             cur_match_kind = 2
-                            sb.str("{\nl_lsv=l_linux_arg(")
-                            if kinds.get(pos).or(99) == 11:
-                                sb.u64(vals.get(pos).or(0))
-                                sb.str("ULL")
-                            else:
-                                la_s := sts.get(pos).or(0)
-                                la_l := lens.get(pos).or(0)
-                                sb.str("v_")
-                                _la := emit_slice(src, la_s, la_l)
-                            sb.str(");int _l_ok=(l_lsv!=0);\n")
+                            sb.str("{\nl_lsv=l_linux_arg")
                         else:
                             if str_eq(src, m_fn_st, m_fn_ln, "free") == 1:
-                                cur_match_kind = 1
-                                lf_s := sts.get(pos).or(0)
-                                lf_l := lens.get(pos).or(0)
-                                sb.str("{\nl_lval=l_linux_free(v_")
-                                _lf := emit_slice(src, lf_s, lf_l)
-                                sb.str(");int _l_ok=1;\n")
+                                cur_match_kind = 4
+                                sb.str("{\nl_lval=l_linux_free")
                             else:
-                                cur_match_kind = 1
-                                la2_s := sts.get(pos).or(0)
-                                la2_l := lens.get(pos).or(0)
-                                sb.str("{\nl_lval=l_linux_")
-                                _lfn := emit_slice(src, m_fn_st, m_fn_ln)
-                                sb.str("(v_")
-                                _la2 := emit_slice(src, la2_s, la2_l)
-                                sb.str(");int _l_ok=(l_lval!=0);\n")
-                        while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
-                            pos = pos + 1
+                                if str_eq(src, m_fn_st, m_fn_ln, "alloc") == 1:
+                                    cur_match_kind = 1
+                                    sb.str("{\nl_lval=l_linux_alloc")
+                                else:
+                                    cur_match_kind = 3
+                                    sb.str("{\nl_lval=l_linux_")
+                                    _lfn := emit_slice(src, m_fn_st, m_fn_ln)
+                        mode = 5
+                if mode == 0:
+                    cur_match_kind = 0
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 20 and kinds.get(pos).or(99) != 99:
                         pos = pos + 1
-                        depth = depth + 1
-                        continue
-                cur_match_kind = 0
-                while pos < kinds.len() and kinds.get(pos).or(99) != 20 and kinds.get(pos).or(99) != 99:
                     pos = pos + 1
-                pos = pos + 1
-                sb.str("{\nint _l_ok=l_fs_read(")
-                if kinds.get(pos).or(99) == 10 and kinds.get(pos + 1).or(99) == 27 and kinds.get(pos + 2).or(99) == 10:
-                    sb.str("l_str_mod_path(v_")
-                    ma_s := sts.get(pos + 4).or(0)
-                    ma_l := lens.get(pos + 4).or(0)
-                    _ma := emit_slice(src, ma_s, ma_l)
-                    sb.str(",v_")
-                    mb_s := sts.get(pos + 6).or(0)
-                    mb_l := lens.get(pos + 6).or(0)
-                    _mb := emit_slice(src, mb_s, mb_l)
-                    sb.str(",v_")
-                    mc_s := sts.get(pos + 8).or(0)
-                    mc_l := lens.get(pos + 8).or(0)
-                    _mc := emit_slice(src, mc_s, mc_l)
-                    sb.str(")")
-                else:
-                    path_st := sts.get(pos).or(0)
-                    path_ln := lens.get(pos).or(0)
-                    _mp := emit_slice(src, path_st, path_ln)
-                sb.str(");\n")
-                while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                    sb.str("{\nint _l_ok=l_fs_read(")
+                    if kinds.get(pos).or(99) == 10 and kinds.get(pos + 1).or(99) == 27 and kinds.get(pos + 2).or(99) == 10:
+                        sb.str("l_str_mod_path(v_")
+                        ma_s := sts.get(pos + 4).or(0)
+                        ma_l := lens.get(pos + 4).or(0)
+                        _ma := emit_slice(src, ma_s, ma_l)
+                        sb.str(",v_")
+                        mb_s := sts.get(pos + 6).or(0)
+                        mb_l := lens.get(pos + 6).or(0)
+                        _mb := emit_slice(src, mb_s, mb_l)
+                        sb.str(",v_")
+                        mc_s := sts.get(pos + 8).or(0)
+                        mc_l := lens.get(pos + 8).or(0)
+                        _mc := emit_slice(src, mc_s, mc_l)
+                        sb.str(")")
+                    else:
+                        path_st := sts.get(pos).or(0)
+                        path_ln := lens.get(pos).or(0)
+                        _mp := emit_slice(src, path_st, path_ln)
+                    sb.str(");\n")
+                    while pos < kinds.len() and kinds.get(pos).or(99) != 91 and kinds.get(pos).or(99) != 99:
+                        pos = pos + 1
                     pos = pos + 1
-                pos = pos + 1
-                depth = depth + 1
-                continue
+                    depth = depth + 1
+                    continue
             if tk == 56:
                 # requires <param> < <int>
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 42 and kinds.get(pos + 3).or(99) == 11:
@@ -1146,7 +1140,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 ok_ln := lens.get(pos).or(0)
                 def_sts.add(ok_st)
                 def_lns.add(ok_ln)
-                if cur_match_kind == 1:
+                if cur_match_kind == 1 or cur_match_kind == 3 or cur_match_kind == 4:
                     sb.str("if(_l_ok){\nuint64_t v_")
                     _okz := emit_slice(src, ok_st, ok_ln)
                     sb.str("=l_lval;\n")
@@ -2436,6 +2430,28 @@ fn compile_unit(src: string, is_main: u64) -> u64:
                 sb.str(");v_")
                 _fv3 := emit_slice(src, cur_fv_st, cur_fv_ln)
                 sb.str("++){\n")
+            if mode == 5:
+                if kinds.get(pos).or(99) != 22:
+                    println("E2_SELF_ERR: expected colon")
+                    return 7
+                pos = pos + 1
+                while pos < kinds.len() and kinds.get(pos).or(99) == 90:
+                    pos = pos + 1
+                if kinds.get(pos).or(99) != 91:
+                    println("E2_SELF_ERR: expected indented block")
+                    return 7
+                pos = pos + 1
+                depth = depth + 1
+                if cur_match_kind == 2:
+                    sb.str(";int _l_ok=(l_lsv!=0);\n")
+                else:
+                    if cur_match_kind == 4:
+                        sb.str(";int _l_ok=1;\n")
+                    else:
+                        if cur_match_kind == 3:
+                            sb.str(";int _l_ok=(l_lval!=(uint64_t)-1);\n")
+                        else:
+                            sb.str(";int _l_ok=(l_lval!=0);\n")
         while depth > 0:
             sb.str("}\n")
             depth = depth - 1
