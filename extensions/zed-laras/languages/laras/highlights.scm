@@ -27,7 +27,28 @@
   name: (identifier) @function)
 
 (call_expression
-  function: (identifier) @function.call)
+  function: (expression
+    (identifier) @function.call))
+
+(call_expression
+  function: (expression
+    (member_expression
+      (identifier) @function.call)))
+
+(const_declaration
+  name: (identifier) @constant)
+
+(const_declaration
+  type: (type_expression) @type)
+
+(binding_statement
+  type: (type_expression) @type)
+
+(cast_expression
+  (type_expression) @type)
+
+(generic_type
+  name: (identifier) @type)
 
 (parameter
   name: (identifier) @variable.parameter

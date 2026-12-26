@@ -10,32 +10,37 @@
 
 import linux
 
-const LSP_HDR_CAP: u64 = 1024
-const LSP_BODY_CAP: u64 = 65536
-const LSP_OUT_CAP: u64 = 1024
-const LSP_ARENA: u64 = 262144
+const LSP_HDR_CAP: u64 = 4096
+const LSP_BODY_CAP: u64 = 1048576
+const LSP_OUT_CAP: u64 = 4096
+const LSP_ARENA: u64 = 4354048
 
 const HDR_OFF: u64 = 0
-const BODY_OFF: u64 = 1024
-const OUT_OFF: u64 = 66560
-const MSG_OFF: u64 = 67584
-const TEXT_OFF: u64 = 100352
-const URI_OFF: u64 = 165888
-const DIAG_OFF: u64 = 167936
-const E2_OFF: u64 = 176128
-const TMP_SRC_OFF: u64 = 177152
-const TMP_DIAG_OFF: u64 = 178176
-const CMD_OFF: u64 = 179200
-const NAME_OFF: u64 = 181248
-const UID_OFF: u64 = 181504
-const VER_OFF: u64 = 181632
-const CODE_OFF: u64 = 181760
-const META_OFF: u64 = 181900
-const BYTE_OFF: u64 = 182000
-const NEWNAME_OFF: u64 = 182100
-const FMT_BUF_OFF: u64 = 183000
+const BODY_OFF: u64 = 4096
+const OUT_OFF: u64 = 1052672
+const MSG_OFF: u64 = 1056768
+const TEXT_OFF: u64 = 3153920
+const FMT_BUF_OFF: u64 = 3678208
+const URI_OFF: u64 = 4202496
+const DIAG_OFF: u64 = 4204544
+const E2_OFF: u64 = 4212736
+const TMP_SRC_OFF: u64 = 4213760
+const TMP_DIAG_OFF: u64 = 4214784
+const CMD_OFF: u64 = 4215808
+const NAME_OFF: u64 = 4217856
+const UID_OFF: u64 = 4218112
+const VER_OFF: u64 = 4218240
+const CODE_OFF: u64 = 4218368
+const META_OFF: u64 = 4218496
+const BYTE_OFF: u64 = 4218624
+const NEWNAME_OFF: u64 = 4218640
+const ROOT_OFF: u64 = 4218896
+const DISK_OFF: u64 = 4219920
+const TMP_LIST_OFF: u64 = 4220944
+const SCAN_OFF: u64 = 4221968
+const SCAN_CAP: u64 = 130000
 
-const TEXT_CAP: u64 = 65535
+const TEXT_CAP: u64 = 524280
 const URI_CAP: u64 = 2000
 const DIAG_CAP: u64 = 8000
 const PATH_CAP: u64 = 1000
@@ -510,6 +515,323 @@ fn emit_publish_diag(m: slice<mut u8>, uri_len: u64, ver_len: u64, msg_off: u64,
     p = p + put_str(m, MSG_OFF + p, "\"}]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
+fn put_human_diag_msg(m: slice<mut u8>, code_num: u64, ln1: u64, col1: u64, fallback_off: u64, fallback_len: u64, dst: u64) -> u64:
+    mut o: u64 := 0
+    if code_num == 14:
+        o = put_str(m, dst, "Invalid escape sequence or unterminated string literal")
+    if code_num == 24:
+        o = put_str(m, dst, "Undefined identifier")
+    if code_num == 30:
+        o = put_str(m, dst, "Unexpected trailing token")
+    if code_num == 40:
+        o = put_str(m, dst, "Value out of range for target type (e.g. u8 requires 0..255)")
+    if code_num == 41:
+        o = put_str(m, dst, "Cannot assign to immutable variable (declare with 'mut')")
+    if code_num == 45:
+        o = put_str(m, dst, "Cannot return slice of local storage (would dangle)")
+    if code_num == 46:
+        o = put_str(m, dst, "Non-exhaustive match expression")
+    if code_num == 50:
+        o = put_str(m, dst, "Type mismatch in collection operation")
+    if code_num == 51:
+        o = put_str(m, dst, "Uncaptured outer variable used inside closure")
+    if code_num == 61:
+        o = put_str(m, dst, "ensures postcondition is always false")
+    if code_num == 62:
+        o = put_str(m, dst, "Return value violates ensures postcondition")
+    if code_num == 63:
+        o = put_str(m, dst, "Call violates requires precondition")
+    if code_num == 95:
+        o = put_str(m, dst, "Cannot open or read source file")
+    if code_num == 96:
+        o = put_str(m, dst, "Cannot write output file (or output aliases input)")
+    if code_num == 97:
+        o = put_str(m, dst, "Source file exceeds compiler buffer limit (256 KB)")
+    if o == 0:
+        return copy_mem(m, dst, fallback_off, fallback_len)
+    if ln1 > 0:
+        o = o + put_str(m, dst + o, " (line ")
+        o = o + fmt_u64(m, dst + o, ln1)
+        o = o + put_str(m, dst + o, ", col ")
+        o = o + fmt_u64(m, dst + o, col1)
+        o = o + put_str(m, dst + o, ")")
+    return o
+
+fn hex_val(b: u64) -> u64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    return 16
+
+fn uri_to_mod_dir(m: slice<mut u8>, uri_len: u64, dst: u64) -> u64:
+    if uri_len < 8:
+        return 0
+    # Require "file://"
+    if m[URI_OFF] != 102 or m[URI_OFF + 1] != 105 or m[URI_OFF + 2] != 108 or m[URI_OFF + 3] != 101 or m[URI_OFF + 4] != 58 or m[URI_OFF + 5] != 47 or m[URI_OFF + 6] != 47:
+        return 0
+    mut i: u64 := 7
+    # On Windows file:///C:/... strip the leading '/'
+    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1 and i < uri_len and m[URI_OFF + i] == 47:
+        i = i + 1
+    mut o: u64 := 0
+    mut last_sep: u64 := 0
+    mut has_sep: u64 := 0
+    while i < uri_len and o < 500:
+        c := m[URI_OFF + i] as u64
+        if c == 37 and i + 2 < uri_len:
+            hi := hex_val(m[URI_OFF + i + 1] as u64)
+            lo := hex_val(m[URI_OFF + i + 2] as u64)
+            if hi < 16 and lo < 16:
+                dec := (hi << 4) | lo
+                m[dst + o] = dec as u8
+                if dec == 47 or dec == 92:
+                    last_sep = o
+                    has_sep = 1
+                o = o + 1
+                i = i + 3
+            else:
+                m[dst + o] = c as u8
+                o = o + 1
+                i = i + 1
+        else:
+            m[dst + o] = c as u8
+            if c == 47 or c == 92:
+                last_sep = o
+                has_sep = 1
+            o = o + 1
+            i = i + 1
+    if has_sep == 0:
+        return 0
+    return last_sep + 1
+
+fn uri_to_disk_path(m: slice<mut u8>, uri_off: u64, uri_len: u64, dst: u64) -> u64:
+    if uri_len < 8:
+        return 0
+    if m[uri_off] != 102 or m[uri_off + 1] != 105 or m[uri_off + 2] != 108 or m[uri_off + 3] != 101 or m[uri_off + 4] != 58 or m[uri_off + 5] != 47 or m[uri_off + 6] != 47:
+        return 0
+    mut i: u64 := 7
+    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1 and i < uri_len and m[uri_off + i] == 47:
+        i = i + 1
+    mut o: u64 := 0
+    while i < uri_len and o < 900:
+        c := m[uri_off + i] as u64
+        if c == 37 and i + 2 < uri_len:
+            hi := hex_val(m[uri_off + i + 1] as u64)
+            lo := hex_val(m[uri_off + i + 2] as u64)
+            if hi < 16 and lo < 16:
+                m[dst + o] = ((hi << 4) | lo) as u8
+                o = o + 1
+                i = i + 3
+            else:
+                m[dst + o] = c as u8
+                o = o + 1
+                i = i + 1
+        else:
+            m[dst + o] = c as u8
+            o = o + 1
+            i = i + 1
+    m[dst + o] = 0
+    return o
+
+fn disk_path_to_uri(m: slice<mut u8>, path_off: u64, path_len: u64, dst: u64) -> u64:
+    mut o: u64 := put_str(m, dst, "file://")
+    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
+        m[dst + o] = 47
+        o = o + 1
+    mut i: u64 := 0
+    while i < path_len and o < 1900:
+        c := m[path_off + i] as u64
+        if c == 92:
+            m[dst + o] = 47
+            o = o + 1
+        else:
+            if c == 32:
+                m[dst + o] = 37
+                m[dst + o + 1] = 50
+                m[dst + o + 2] = 48
+                o = o + 3
+            else:
+                m[dst + o] = c as u8
+                o = o + 1
+        i = i + 1
+    return o
+
+fn extract_root_dir(m: slice<mut u8>, blen: u64) -> u64:
+    rel := find_str(m, BODY_OFF, blen, "\"rootUri\"")
+    if rel >= blen:
+        return 0
+    end := BODY_OFF + blen
+    mut p: u64 := BODY_OFF + rel + 9
+    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
+        p = p + 1
+    if p >= end or m[p] != 34:
+        return 0
+    p = p + 1
+    mut ulen: u64 := 0
+    while p < end and m[p] != 34 and ulen < URI_CAP:
+        m[URI_OFF + ulen] = m[p]
+        ulen = ulen + 1
+        p = p + 1
+    return uri_to_disk_path(m, URI_OFF, ulen, ROOT_OFF)
+
+fn check_disk_and_publish(m: slice<mut u8>, path_off: u64, path_len: u64, uri_len: u64) -> u64:
+    e2len := resolve_e2(m)
+    if e2len == 0:
+        return 0
+    tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_DIAG_OFF, 512)), 512, 0)
+    ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
+    mut dp: u64 := tdlen + put_str(m, TMP_DIAG_OFF + tdlen, "laras_ws_")
+    dp = dp + copy_mem(m, TMP_DIAG_OFF + dp, UID_OFF, ulen)
+    dp = dp + put_str(m, TMP_DIAG_OFF + dp, ".diag")
+    m[TMP_DIAG_OFF + dp] = 0
+
+    mut cp: u64 := put_str(m, CMD_OFF, "\"")
+    cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
+    cp = cp + put_str(m, CMD_OFF + cp, "\" check \"")
+    cp = cp + copy_mem(m, CMD_OFF + cp, path_off, path_len)
+    cp = cp + put_str(m, CMD_OFF + cp, "\"")
+    m[CMD_OFF + cp] = 0
+
+    rc := linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_DIAG_OFF, dp + 1)), 0)
+    if rc == 0:
+        unlink_tmp(m, TMP_DIAG_OFF, dp)
+        return emit_publish_empty(m, uri_len, 0)
+
+    dlen := read_diag_file(m, dp)
+    unlink_tmp(m, TMP_DIAG_OFF, dp)
+    mut mlen: u64 := dlen
+    mut li: u64 := 0
+    while li < dlen:
+        if m[DIAG_OFF + li] == 10 or m[DIAG_OFF + li] == 13:
+            mlen = li
+            li = dlen
+        else:
+            li = li + 1
+    rel := find_str(m, DIAG_OFF, dlen, "E2_ERR ")
+    if rel < dlen:
+        mut p: u64 := DIAG_OFF + rel + 7
+        end := DIAG_OFF + dlen
+        code_num := parse_u64_at(m, p, end)
+        code_start := DIAG_OFF + rel
+        mut cnum_end: u64 := p
+        while cnum_end < end and m[cnum_end] >= 48 and m[cnum_end] <= 57:
+            cnum_end = cnum_end + 1
+        code_len := copy_mem(m, CODE_OFF, code_start, cnum_end - code_start)
+        p = cnum_end
+        while p < end and (m[p] == 32 or m[p] == 9):
+            p = p + 1
+        ln1 := parse_u64_at(m, p, end)
+        while p < end and m[p] >= 48 and m[p] <= 57:
+            p = p + 1
+        mut col1: u64 := 1
+        if p < end and m[p] == 58:
+            p = p + 1
+            col1 = parse_u64_at(m, p, end)
+        mut ln0: u64 := 0
+        if ln1 > 0:
+            ln0 = ln1 - 1
+        mut col0: u64 := 0
+        if col1 > 0:
+            col0 = col1 - 1
+        meta_set(m, 0, ln0)
+        meta_set(m, 1, col0)
+        meta_set(m, 2, code_len)
+        hlen := put_human_diag_msg(m, code_num, ln1, col1, DIAG_OFF, mlen, DIAG_OFF + 4096)
+        return emit_publish_diag(m, uri_len, 0, DIAG_OFF + 4096, hlen)
+    put_str(m, CODE_OFF, "E2_ERR")
+    meta_set(m, 0, 0)
+    meta_set(m, 1, 0)
+    meta_set(m, 2, 6)
+    return emit_publish_diag(m, uri_len, 0, DIAG_OFF, mlen)
+
+fn should_skip_ws_path(m: slice<u8>, off: u64, n: u64) -> u64:
+    if has_str(m, off, n, "\\uncompressed\\") == 1 or has_str(m, off, n, "/uncompressed/") == 1:
+        return 1
+    if has_str(m, off, n, "\\.git\\") == 1 or has_str(m, off, n, "/.git/") == 1:
+        return 1
+    if has_str(m, off, n, "\\target\\") == 1 or has_str(m, off, n, "/target/") == 1:
+        return 1
+    if has_str(m, off, n, "\\node_modules\\") == 1 or has_str(m, off, n, "/node_modules/") == 1:
+        return 1
+    return 0
+
+fn read_list_file(m: slice<mut u8>, lplen: u64) -> u64:
+    match linux.open_path(slice(m, TMP_LIST_OFF, lplen)):
+        ok(rf):
+            mut got: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and got < SCAN_CAP:
+                match linux.read(rf, slice(m, SCAN_OFF + got, SCAN_CAP - got)):
+                    ok(k):
+                        if k == 0:
+                            reading = 0
+                        else:
+                            got = got + k
+                    err(e):
+                        reading = 0
+            match linux.close(rf):
+                ok(z):
+                    return got
+                err(e):
+                    return got
+        err(e):
+            return 0
+    return 0
+
+fn scan_workspace_and_publish(m: slice<mut u8>, rlen: u64) -> u64:
+    if rlen == 0:
+        return 0
+    tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_LIST_OFF, 512)), 512, 0)
+    ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
+    mut lp: u64 := tdlen + put_str(m, TMP_LIST_OFF + tdlen, "laras_list_")
+    lp = lp + copy_mem(m, TMP_LIST_OFF + lp, UID_OFF, ulen)
+    lp = lp + put_str(m, TMP_LIST_OFF + lp, ".txt")
+    m[TMP_LIST_OFF + lp] = 0
+
+    mut cp: u64 := 0
+    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
+        cp = put_str(m, CMD_OFF, "cmd.exe /c \"dir /s /b \"")
+        mut ri: u64 := 0
+        while ri < rlen:
+            ch := m[ROOT_OFF + ri]
+            if ch == 47:
+                m[CMD_OFF + cp] = 92
+            else:
+                m[CMD_OFF + cp] = ch
+            cp = cp + 1
+            ri = ri + 1
+        cp = cp + put_str(m, CMD_OFF + cp, "\\*.laras\"\"")
+    else:
+        cp = put_str(m, CMD_OFF, "find '")
+        cp = cp + copy_mem(m, CMD_OFF + cp, ROOT_OFF, rlen)
+        cp = cp + put_str(m, CMD_OFF + cp, "' -name '*.laras'")
+    m[CMD_OFF + cp] = 0
+
+    linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_LIST_OFF, lp + 1)), 0)
+    slen := read_list_file(m, lp)
+    unlink_tmp(m, TMP_LIST_OFF, lp)
+    if slen == 0:
+        return 0
+
+    mut pos: u64 := 0
+    while pos < slen:
+        mut end: u64 := pos
+        while end < slen and m[SCAN_OFF + end] != 10 and m[SCAN_OFF + end] != 13:
+            end = end + 1
+        plen := end - pos
+        if plen > 6 and should_skip_ws_path(m, SCAN_OFF + pos, plen) == 0:
+            dplen := copy_mem(m, DISK_OFF, SCAN_OFF + pos, plen)
+            m[DISK_OFF + dplen] = 0
+            furi_len := disk_path_to_uri(m, DISK_OFF, dplen, URI_OFF)
+            check_disk_and_publish(m, DISK_OFF, dplen, furi_len)
+        while end < slen and (m[SCAN_OFF + end] == 10 or m[SCAN_OFF + end] == 13):
+            end = end + 1
+        pos = end
+    return 0
+
 fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) -> u64:
     e2len := resolve_e2(m)
     if e2len == 0:
@@ -537,12 +859,17 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
         meta_set(m, 2, 10)
         return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 10)
 
-    # Build command: "<e2>" check "<tmp_src>"
+    # Build command: "<e2>" check "<tmp_src>" [--mod-dir "<real_dir>"]
     mut cp: u64 := put_str(m, CMD_OFF, "\"")
     cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
     cp = cp + put_str(m, CMD_OFF + cp, "\" check \"")
     cp = cp + copy_mem(m, CMD_OFF + cp, TMP_SRC_OFF, sp)
     cp = cp + put_str(m, CMD_OFF + cp, "\"")
+    mdlen := uri_to_mod_dir(m, uri_len, DIAG_OFF)
+    if mdlen > 0:
+        cp = cp + put_str(m, CMD_OFF + cp, " --mod-dir \"")
+        cp = cp + copy_mem(m, CMD_OFF + cp, DIAG_OFF, mdlen)
+        cp = cp + put_str(m, CMD_OFF + cp, "\"")
     m[CMD_OFF + cp] = 0
 
     rc := linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_DIAG_OFF, dp + 1)), 0)
@@ -570,6 +897,7 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
     if rel < dlen:
         mut p: u64 := DIAG_OFF + rel + 7
         end := DIAG_OFF + dlen
+        code_num := parse_u64_at(m, p, end)
         code_start := DIAG_OFF + rel
         mut cnum_end: u64 := p
         while cnum_end < end and m[cnum_end] >= 48 and m[cnum_end] <= 57:
@@ -594,7 +922,8 @@ fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) ->
         meta_set(m, 0, ln0)
         meta_set(m, 1, col0)
         meta_set(m, 2, code_len)
-        return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF, mlen)
+        hlen := put_human_diag_msg(m, code_num, ln1, col1, DIAG_OFF, mlen, DIAG_OFF + 4096)
+        return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF + 4096, hlen)
 
     put_str(m, CODE_OFF, "E2_ERR")
     meta_set(m, 0, 0)
@@ -987,11 +1316,11 @@ fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
         while trim_end > pos and (m[TEXT_OFF + trim_end - 1] == 32 or m[TEXT_OFF + trim_end - 1] == 9 or m[TEXT_OFF + trim_end - 1] == 13):
             trim_end = trim_end - 1
         mut j: u64 := pos
-        while j < trim_end and out_len < 65000:
+        while j < trim_end and out_len < 520000:
             m[FMT_BUF_OFF + out_len] = m[TEXT_OFF + j]
             out_len = out_len + 1
             j = j + 1
-        if out_len < 65000:
+        if out_len < 520000:
             m[FMT_BUF_OFF + out_len] = 10
             out_len = out_len + 1
         total_lines = total_lines + 1
@@ -1016,7 +1345,7 @@ fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
     p = p + put_str(m, MSG_OFF + p, ",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
     p = p + fmt_u64(m, MSG_OFF + p, total_lines + 1)
     p = p + put_str(m, MSG_OFF + p, ",\"character\":0}},\"newText\":\"")
-    p = p + put_json_escaped(m, MSG_OFF + p, FMT_BUF_OFF, out_len, 24000)
+    p = p + put_json_escaped(m, MSG_OFF + p, FMT_BUF_OFF, out_len, 2000000)
     p = p + put_str(m, MSG_OFF + p, "\"}]}")
     return send_json_rpc(m, MSG_OFF, p)
 
@@ -1051,8 +1380,12 @@ pub fn main() -> u64:
                             running = 0
                         else:
                             if has_str(m, BODY_OFF, blen, "\"initialize\"") == 1:
+                                rlen := extract_root_dir(m, blen)
+                                meta_set(m, 10, rlen)
                                 send_init_resp(m, blen)
                             else:
+                                if has_str(m, BODY_OFF, blen, "\"initialized\"") == 1:
+                                    scan_workspace_and_publish(m, meta_get(m, 10))
                                 if has_str(m, BODY_OFF, blen, "textDocument/didOpen") == 1:
                                     ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                     vlen := find_version_digits(m, blen, VER_OFF)
@@ -1070,7 +1403,11 @@ pub fn main() -> u64:
                                         if has_str(m, BODY_OFF, blen, "textDocument/didClose") == 1:
                                             ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
                                             meta_set(m, 3, 0)
-                                            emit_publish_empty(m, ulen, 0)
+                                            dplen := uri_to_disk_path(m, URI_OFF, ulen, DISK_OFF)
+                                            if dplen > 0:
+                                                check_disk_and_publish(m, DISK_OFF, dplen, ulen)
+                                            else:
+                                                emit_publish_empty(m, ulen, 0)
                                         else:
                                             if has_str(m, BODY_OFF, blen, "textDocument/hover") == 1:
                                                 send_hover_resp(m, blen)
