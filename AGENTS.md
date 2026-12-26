@@ -10,20 +10,23 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 - Reviewed product `b0e5815` + verified P0/P1 E2 fixes on `laras-independent`. **Production remains HOLD.** Local self-run evidence only; no independent reviewer promotion or blanket compiler correctness claim.
 - **Closed & verified locally (Windows x64 & Linux x64 / WSL Debian)**:
   - **LSP containment (`b0e5815`)**: `OP_RUN_CAPTURE` (`415`) bounded timeout (`5000 ms` default, `rc=124` on kill+reap) + `CREATE_NO_WINDOW` + `OP_STDIN_READY` (`416`); removed startup recursive workspace scan (`startup_publish_count 122 -> 0`); 50-edit burst coalescing (`88 -> 1` publish, `2994.5 -> 2019.4 ms`); `didClose` clears diagnostics with 0 spawns; UTF-16/CRLF + hover/def/completion(13)/refs(2)/rename/format isolation verified (`shutdown_rc=0`, `stderr_len=0`).
-  - **E2 safety & correctness (this batch)**:
-    - Added `loop_mask` tracking rejecting `break`/`continue` outside loops with `E2_ERR 46` (`06_break_outside_loop.laras` `rc=1` on both Windows & Linux).
-    - Tightened identifier-statement fallback to require `=` (`nxk == 25`), rejecting invalid statements like `jump missing_label` (`05_invalid_branch_target.laras` `rc=7`) and unsupported `i64`/`bool` typed declarations instead of silently emitting `v_ident=;`.
+  - **E2 safety & correctness (`e5430b3` + this batch)**:
+    - **`helium_corpus/negative/` 6/6 real code defects rejected** on both Windows & Linux:
+      - `01_wrong_type_add.laras`: `E2_ERR 40 2:14` (`mixed signed/unsigned arithmetic`)
+      - `02_non_bool_branch_cond.laras`: `E2_ERR 41 2:8` (`non-bool branch condition`)
+      - `03_use_before_init.laras`: `E2_ERR 41 2:5` (`uninitialized local declaration`)
+      - `04_branch_join_uninit.laras`: `E2_ERR 41 2:5` (`uninitialized local declaration`)
+      - `05_invalid_branch_target.laras`: `rc=7` (`unexpected statement`)
+      - `06_break_outside_loop.laras`: `E2_ERR 46 2:5` (`break outside loop`)
     - Added Windows UTF-8/wide-path support (`l_wpath`, `l_win_init_argv`, `_wfopen`, `CreateFileW`, `GetFileAttributesW`, `MoveFileExW`, `DeleteFileW`) in E2 preamble: **`B_FILE_SAFETY: 9/9`** (including **`e2_emit_c_space_unicode rc=0`** with `αβ`!).
-    - **Cross-platform fixpoint**: `G2.c == G3.c` (Windows) and `G1.c == G2.c` (Linux) = **`124280 bytes`**, SHA-256 **`88fb6302e28391d708e30bd0423fc21e6773f47745298df6fd0ccd02e564ad9e`** byte-identical on both hosts.
+    - **Cross-platform fixpoint**: `G1.c == G2.c` (Windows & Linux) = **`127752 bytes`**, SHA-256 **`4f6c8e3325e27d1855613d3a998f5c02823f95c0fbf959de6e3716815c9ef310`** byte-identical on both hosts.
     - **`tools/verify_e2.py`**: **`E2_VERIFY: PASS (passed=47 failed=0)`** on both Windows x64 and Linux x64.
-    - **`tools/verify_stage04.py`**: **`STAGE04_VERIFY: PASS`** (accepting `unexpected statement` for `[i64; 4]`).
+    - **`tools/verify_stage04.py`**: **`STAGE04_VERIFY: PASS`**.
     - **`tools/verify_std.py`**: **`ALL_CHECKS: PASS`** (12/12 `std/*.laras`, `business_sim`, `repl_smoke`).
     - **Linux `ulimit -f 2`**: `rc=4`, `mode=640`, `leaked=0`, bytes preserved.
   - **M3–M5 local evidence**: `S09` `native_x64` ELF64 **`6/6`** + Linux-cross-PE32+ on Windows **`6/6`**; `S19` `native_arm64` QEMU **`6/6`**; `HTTP_VERIFY`, `SQLITE_VERIFY` (3.55.0), `WASM_VERIFY`, `BUSINESS_SIM_12STEP_E2E` all **`PASS`**; `laras-proof-check` `PC_MATRIX: 7/7`; `97075b1` `formal/` recovered to private scratch (`64` files, `239` theorems); `clean_root2` offline install/uninstall verified (`post_uninstall_rc=42`); `laras repl` pipe `:quit` verified (`rc=0`, `42`).
 - **Remaining open items (honest boundaries)**:
-  - `helium_corpus` semantic debt (`01_wrong_type_add`, `02_non_bool_branch_cond`, `03_use_before_init`, `04_branch_join_uninit`, `bool`/`i64` builtin typing in E2).
-  - Atomic single-point `pair_activate` redesign in `bootstrap/E1/src/app/main.laras`.
-  - Modularizing `compile_unit` (`S01`/`S03`/`S04`), shared Typed IR (`S05`–`S08`), pure-Laras `S10` rebuild without C11/Python (`L2`/`L4`/`L5`), typed-IR kernel proof checker (`S11`), live Zed UI capture (`ZED`), and independent 78-row promotion (`L6`).
+  - Remaining architectural work: atomic single-point `pair_activate` redesign in `bootstrap/E1/src/app/main.laras`, modularizing `compile_unit` (`S01`/`S03`/`S04`), shared Typed IR (`S05`–`S08`), pure-Laras `S10` rebuild without C11/Python (`L2`/`L4`/`L5`), typed-IR kernel proof checker (`S11`), live Zed UI capture (`ZED`), and independent 78-row promotion (`L6`).
   - Preserved uncommitted user work in `bootstrap/E1/src/app/main.laras`, `extensions/zed-laras/`, and untracked `uncompressed/`.
 - **Next exact action**: Commit the P0/P1 E2 + `verify_stage04.py` + `AGENTS.md` changes; continue migrating `bool`/`i64` typing and definite-init checks onto the shared typed frontend/IR pipeline.
 <!-- progress:end -->
