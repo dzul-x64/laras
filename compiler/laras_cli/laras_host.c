@@ -470,6 +470,24 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             unlink(pt);
             return 1;
         }
+        /* Keep private source private. Refuse links and non-regular targets. */
+        struct stat dst, tmp;
+        int exists = lstat(pd, &dst) == 0;
+        if ((!exists && errno != ENOENT) || (exists && !S_ISREG(dst.st_mode))) {
+            unlink(pt);
+            return 2;
+        }
+        if (exists) {
+            int fd = open(pt, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            int safe = fd >= 0 && fstat(fd, &tmp) == 0 && S_ISREG(tmp.st_mode)
+                && tmp.st_nlink == 1 && tmp.st_uid == geteuid()
+                && fchmod(fd, dst.st_mode & 0777) == 0;
+            if (fd >= 0 && close(fd) != 0) safe = 0;
+            if (!safe) {
+                unlink(pt);
+                return 2;
+            }
+        }
         if (rename(pt, pd) != 0) {
             unlink(pt);
             return 2;
