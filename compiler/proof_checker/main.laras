@@ -202,6 +202,10 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
     mut has_ens_plus: u64 := 0
     mut ens_plus_k: u64 := 0
     mut has_ret_plus: u64 := 0
+    mut operand: u64 := 0
+    mut operand_len: u64 := 0
+    mut parameter: u64 := 0
+    mut parameter_len: u64 := 0
     mut ret_plus_k: u64 := 0
     mut fn_name_off: u64 := 0
     mut fn_name_len: u64 := 0
@@ -233,6 +237,18 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
             if find_in_line(m, ls, end, "avx512") < end or find_in_line(m, ls, end, "relaxedWeakMemory") < end or find_in_line(m, ls, end, "riscv64Target") < end:
                 print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unauthorized deferred extension)\n")
                 return 17
+            # Close each obligation before looking at another function's returns.
+            if eq_slice_str(m, ls, 3, "fn ") == 1 or eq_slice_str(m, ls, 7, "pub fn ") == 1:
+                if has_ens_plus == 1 and has_ret_plus == 0:
+                    print_msg(m, "PROOF_STATUS: UNKNOWN (missing return)\n")
+                    return 20
+                has_ens_plus = 0
+                has_ret_plus = 0
+                parameter_len = 0
+                paren := find_in_line(m, ls, end, "(")
+                if paren < end:
+                    parameter = skip_ws(m, paren + 1, end)
+                    parameter_len = skip_ident(m, parameter, end) - parameter
             # 1. Track `fn <name>(` (non-main) for requires/ensures call-site check
             if eq_slice_str(m, ls, 3, "fn ") == 1:
                 ns := skip_ws(m, ls + 3, end)
@@ -304,6 +320,11 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                         if pl < end and eq_slice_str(m, ep, 6, "result") == 1:
                             kp := skip_ws(m, pl + 3, end)
                             if kp < end and is_digit(m[kp] as u64) == 1:
+                                operand = rp
+                                operand_len = pl - rp
+                                if has_ens_plus == 1 or eqp != ep + 6 or parameter_len == 0 or eq_slices(m, operand, operand_len, parameter, parameter_len) == 0 or skip_ws(m, skip_digits(m, kp, end), end) != end:
+                                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported postcondition)\n")
+                                    return 20
                                 has_ens_plus = 1
                                 ens_plus_k = parse_u64(m, kp, end)
                             else:
@@ -320,11 +341,20 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
             if eq_slice_str(m, ls, 7, "return ") == 1:
                 rp2 := skip_ws(m, ls + 7, end)
                 pl2 := find_in_line(m, rp2, end, " + ")
-                if pl2 < end and has_ens_plus == 1:
+                if has_ens_plus == 1:
+                    if pl2 >= end or eq_slices(m, rp2, pl2 - rp2, operand, operand_len) == 0:
+                        print_msg(m, "PROOF_STATUS: UNKNOWN (return operand differs from contract)\n")
+                        return 20
                     kp2 := skip_ws(m, pl2 + 3, end)
+                    if kp2 >= end or is_digit(m[kp2] as u64) == 0 or skip_ws(m, skip_digits(m, kp2, end), end) != end:
+                        print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported return expression)\n")
+                        return 20
                     if kp2 < end and is_digit(m[kp2] as u64) == 1:
                         has_ret_plus = 1
                         ret_plus_k = parse_u64(m, kp2, end)
+                        if ret_plus_k != ens_plus_k:
+                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
+                            return 11
                 if has_req == 1 and fn_name_len > 0:
                     # Look for `<fn_name>(<const>)`
                     lpar := find_in_line(m, rp2, end, "(")
