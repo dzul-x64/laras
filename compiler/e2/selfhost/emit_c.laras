@@ -1,7 +1,20 @@
-# Stateless C11 operator and delimiter emission helpers for E2 (S01/E2.12).
+#! Stateless C11 operator and delimiter emission helpers for E2 (S01/E2.12).
 
-# Emit C11 loop for `return <obj>.filter(fn[cap](x) => ...)[.map(fn(y) => ...)].sum()`.
-# Returns `pos` after the line, or 0 on uncaptured outer variable error (E2_SELF_ERR 51).
+## Token kind constants used by declaration and emission helpers.
+const TOK_IDENT: u64 = 10
+const TOK_ASSIGN: u64 = 25
+const TOK_NL: u64 = 90
+const TOK_INDENT: u64 = 91
+const TOK_DEDENT: u64 = 92
+const TOK_EOF: u64 = 99
+
+## Diagnostic codes emitted for const declarations.
+const DIAG_CONST_NAME: u64 = 26
+const DIAG_CONST_EQ: u64 = 27
+const DIAG_CONST_VAL: u64 = 28
+
+## Emits a C11 loop for `return <obj>.filter(fn[cap](x) => ...)[.map(fn(y) => ...)].sum()`.
+## Returns `pos` after the line, or 0 on uncaptured outer variable error (E2_SELF_ERR 51).
 pub fn emit_filter_map_closure(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start_pos: u64) -> u64:
     mut pos := start_pos
     cl_obj_st := sts.get(pos + 1).or(0)
@@ -45,7 +58,6 @@ pub fn emit_filter_map_closure(src: string, kinds: List<u64>, vals: List<u64>, s
                     is_c = 1
                 if is_p == 0 and is_c == 0:
                     _ed := consts.emit_diag_span(src, id_s, 51)
-                    println("E2_SELF_ERR: uncaptured outer variable in closure")
                     return 0
             cp = cp + 1
     f_body_e := cp
@@ -146,7 +158,6 @@ pub fn check_mixed_sign_arith(src: string, p_i64_sts: List<u64>, p_i64_lns: List
         rb_u = 1
     if (la_i64 == 1 and rb_u == 1) or (la_u == 1 and rb_i64 == 1):
         _emix := consts.emit_diag_span(src, op_off, 40)
-        println("E2_SELF_ERR: mixed signed/unsigned arithmetic")
         return 1
     return 0
 
@@ -222,32 +233,28 @@ pub fn emit_enum_match(src: string, kinds: List<u64>, vals: List<u64>, sts: List
         sb.str("}\n")
     if ev_cnt > 0 and arm_cnt < ev_cnt:
         _ed := consts.emit_diag_span(src, match_off, 46)
-        println("E2_SELF_ERR: non-exhaustive match")
         return 0
     return pos + 1
 
-# Emit C11 `static const uint64_t v_<NAME>=<VALUE>ULL;` and return `pos` after the line, or 0 on error.
+## Emits C11 `static const uint64_t v_<NAME>=<VALUE>ULL;` and returns `pos` after the line, or 0 on error.
 pub fn emit_const_decl(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start_pos: u64) -> u64:
     mut pos := start_pos
-    if kinds.get(pos).or(99) != 10:
-        _ecn := consts.emit_diag_span(src, sts.get(pos).or(0), 26)
-        println("E2_SELF_ERR: expected constant name after 'const'")
+    if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
+        _ecn := consts.emit_diag_span(src, sts.get(pos).or(0), DIAG_CONST_NAME)
         return 0
     cn_st := sts.get(pos).or(0)
     cn_ln := lens.get(pos).or(0)
     pos = pos + 1
-    while pos < kinds.len() and kinds.get(pos).or(99) != 25 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+    while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_ASSIGN and kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
         pos = pos + 1
-    if kinds.get(pos).or(99) != 25:
-        _ece := consts.emit_diag_span(src, sts.get(pos).or(0), 27)
-        println("E2_SELF_ERR: expected '=' in const declaration")
+    if kinds.get(pos).or(TOK_EOF) != TOK_ASSIGN:
+        _ece := consts.emit_diag_span(src, sts.get(pos).or(0), DIAG_CONST_EQ)
         return 0
     eq_off := sts.get(pos).or(0)
     pos = pos + 1
-    vtk := kinds.get(pos).or(99)
-    if vtk == 90 or vtk == 99 or vtk == 91 or vtk == 92:
-        _ecv := consts.emit_diag_span(src, eq_off, 28)
-        println("E2_SELF_ERR: expected constant value after '='")
+    vtk := kinds.get(pos).or(TOK_EOF)
+    if vtk == TOK_NL or vtk == TOK_EOF or vtk == TOK_INDENT or vtk == TOK_DEDENT:
+        _ecv := consts.emit_diag_span(src, eq_off, DIAG_CONST_VAL)
         return 0
     cval := vals.get(pos).or(0)
     sb.str("static const uint64_t v_")
@@ -255,7 +262,7 @@ pub fn emit_const_decl(src: string, kinds: List<u64>, vals: List<u64>, sts: List
     sb.str("=")
     sb.u64(cval)
     sb.str("ULL;\n")
-    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+    while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
         pos = pos + 1
     return pos
 
@@ -354,7 +361,6 @@ pub fn emit_fn_fwd_decls(src: string, kinds: List<u64>, sts: List<u64>, lens: Li
                                                 fp_u8 = 1
                                             fp = fp + 1
                                         if consts.str_eq(src, fp_tok_st, fp_tok_ln, "slice") == 1 and fp_u64 == 0 and fp_u8 == 0:
-                                            println("E2_SELF_ERR: unsupported slice element type")
                                             _es := consts.emit_diag_span(src, fp_tok_st, 25)
                                             return 1
                                         if fp_u64 == 1:
@@ -865,7 +871,6 @@ pub fn emit_col_mut_call(src: string, col_op: u64, col_kind: u64, type_st: u64, 
 pub fn emit_col_add_call(src: string, kinds: List<u64>, sts: List<u64>, col_kind: u64, type_st: u64, type_ln: u64, obj_st: u64, obj_ln: u64, start_pos: u64) -> u64:
     if col_kind == 1:
         if kinds.get(start_pos + 4).or(99) != 10:
-            println("E2_SELF_ERR: type mismatch adding non-struct to List<Struct>")
             return 8
         sb.str("l_ls_")
         _az := consts.emit_slice(src, type_st, type_ln)
@@ -873,8 +878,7 @@ pub fn emit_col_add_call(src: string, kinds: List<u64>, sts: List<u64>, col_kind
     else:
         if col_kind == 4:
             if kinds.get(start_pos + 4).or(99) != 10:
-                println("E2_SELF_ERR: type mismatch adding non-list to List<List<u64>>")
-                return 8
+                return 9
             sb.str("l_llu_add(&v_")
         else:
             if col_kind == 7:
@@ -883,7 +887,6 @@ pub fn emit_col_add_call(src: string, kinds: List<u64>, sts: List<u64>, col_kind
                 if kinds.get(start_pos + 4).or(99) == 60:
                     err_off_50 := sts.get(start_pos).or(0)
                     _ed := consts.emit_diag_span(src, err_off_50, 50)
-                    println("E2_SELF_ERR: type mismatch adding string to List<u64>")
                     return 1
                 sb.str("l_lu_add(&v_")
     _oz := consts.emit_slice(src, obj_st, obj_ln)
@@ -996,7 +999,6 @@ pub fn emit_fn_params(src: string, kinds: List<u64>, sts: List<u64>, lens: List<
                                 is_slice_u8_p = 1
                             pos = pos + 1
                         if consts.str_eq(src, p_tok_st, p_tok_ln, "slice") == 1 and is_slice_u64_p == 0 and is_slice_u8_p == 0:
-                            println("E2_SELF_ERR: unsupported slice element type")
                             _es2 := consts.emit_diag_span(src, p_tok_st, 25)
                             return 0
                         pos = pos + 1

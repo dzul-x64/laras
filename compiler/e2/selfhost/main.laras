@@ -1,7 +1,7 @@
-# Modular Readable E2 Compiler (E2.12).
-# Compiled by e2.exe (G0) + host C compiler -> g1.exe, which compiles
-# compiler/e2/selfhost/ itself to prove G2 == G3 fixed-point identity.
-# Emits clean portable C11 to "output.c". Writes NO output file on error.
+#! Modular Readable E2 Compiler (E2.12).
+#! Compiled by e2.exe (G0) + host C compiler -> g1.exe, which compiles
+#! compiler/e2/selfhost/ itself to prove G2 == G3 fixed-point identity.
+#! Emits clean portable C11 to "output.c". Writes NO output file on error.
 
 import std.fs
 import alloc.list
@@ -19,6 +19,16 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
     mut lens := List<u64>()
     trc := lexer.tokenize(src, kinds, vals, sts, lens)
     if trc != 0:
+        if trc == 11:
+            println("E2_SELF_ERR: unterminated char")
+            return 1
+        if trc == 12:
+            println("E2_SELF_ERR: expected closing quote")
+            return 1
+        if trc == 13:
+            println("E2_SELF_ERR: illegal character")
+            return 1
+        println("E2_SELF_ERR: invalid string literal")
         return trc
 
     if kinds.len() < 2:
@@ -26,6 +36,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         return 2
 
     if emit_c.emit_fn_fwd_decls(src, kinds, sts, lens) != 0:
+        println("E2_SELF_ERR: unsupported slice element type")
         return 1
 
     _mlc := lexer.scan_mut_list_fns(src, kinds, sts, lens, ml_fn_hashes, ml_fn_masks)
@@ -68,6 +79,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             gconst_lns.add(lens.get(pos).or(0))
             pos = emit_c.emit_const_decl(src, kinds, vals, sts, lens, pos)
             if pos == 0:
+                println("E2_SELF_ERR: invalid const declaration")
                 return 1
             continue
         if kinds.get(pos).or(99) == 58:
@@ -121,6 +133,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         mut ml_p_lns := List<u64>()
         pos = emit_c.emit_fn_params(src, kinds, sts, lens, def_sts, def_lns, p_u8_sts, p_u8_lns, p_u64_sts, p_u64_lns, p_i64_sts, p_i64_lns, ml_p_sts, ml_p_lns, pos)
         if pos == 0:
+            println("E2_SELF_ERR: unsupported slice element type")
             return 1
         if def_sts.len() > 0:
             fp_st = def_sts.get(0).or(0)
@@ -233,6 +246,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                 if kinds.get(pos + 2).or(99) == 22:
                     em_pos := emit_c.emit_enum_match(src, kinds, vals, sts, lens, ev_sts, ev_lns, ev_cnt, pos)
                     if em_pos == 0:
+                        println("E2_SELF_ERR: non-exhaustive match")
                         return 1
                     pos = em_pos
                     continue
@@ -321,6 +335,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             if tk == 3:
                 if kinds.get(pos + 1).or(99) == 10 and (kinds.get(pos + 2).or(99) == 30 or kinds.get(pos + 2).or(99) == 31 or kinds.get(pos + 2).or(99) == 32 or kinds.get(pos + 2).or(99) == 33) and kinds.get(pos + 3).or(99) == 10:
                     if emit_c.check_mixed_sign_arith(src, p_i64_sts, p_i64_lns, p_u64_sts, p_u64_lns, p_u8_sts, p_u8_lns, sts.get(pos + 1).or(0), lens.get(pos + 1).or(0), sts.get(pos + 3).or(0), lens.get(pos + 3).or(0), sts.get(pos + 2).or(0)) != 0:
+                        println("E2_SELF_ERR: mixed signed/unsigned arithmetic")
                         return 1
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 20:
                     rs_st := sts.get(pos + 1).or(0)
@@ -341,6 +356,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     if consts.str_eq(src, fm_st, fm_ln, "filter") == 1:
                         fm_pos := emit_c.emit_filter_map_closure(src, kinds, vals, sts, lens, pos)
                         if fm_pos == 0:
+                            println("E2_SELF_ERR: uncaptured outer variable in closure")
                             return 1
                         pos = fm_pos
                         continue
@@ -409,6 +425,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                 if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 55:
                     # mut name: u8 := <expr>
                     if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 4, mut_st) == 1:
+                        println("E2_SELF_ERR: u8 literal out of range")
                         return 1
                     u8_sts.add(id_st)
                     u8_lns.add(id_ln)
@@ -560,6 +577,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     return 1
                                 if consts.has_span(src, u8_sts, u8_lns, id_st, id_ln) == 1:
                                     if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 2, id_st) == 1:
+                                        println("E2_SELF_ERR: u8 literal out of range")
                                         return 1
                             if nxk == 22 and (kinds.get(pos + 2).or(99) == 55 or kinds.get(pos + 2).or(99) == 4):
                                 # name: u8|u64 := <expr>
@@ -572,6 +590,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     is_u8_imm = 1
                                 if is_u8_imm == 1:
                                     if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 4, id_st) == 1:
+                                        println("E2_SELF_ERR: u8 literal out of range")
                                         return 1
                                     u8_sts.add(id_st)
                                     u8_lns.add(id_ln)
@@ -772,6 +791,13 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     if is_add == 1:
                                         add_rc := emit_c.emit_col_add_call(src, kinds, sts, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
                                         if add_rc != 0:
+                                            if add_rc == 8:
+                                                println("E2_SELF_ERR: type mismatch adding non-struct to List<Struct>")
+                                                return 8
+                                            if add_rc == 9:
+                                                println("E2_SELF_ERR: type mismatch adding non-list to List<List<u64>>")
+                                                return 8
+                                            println("E2_SELF_ERR: type mismatch adding string to List<u64>")
                                             return add_rc
                                         pos = pos + 4
                                         paren = paren + 1
