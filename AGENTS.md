@@ -7,6 +7,12 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
+- **E2 self-host decomposition & `diag` stderr boundary (`7e694dc`, DONE & STAGED)**:
+  - Extracted `compiler/e2/selfhost/diag.laras` (`27L`, sole `E2_ERR` `stderr` writer via `sb.write("stderr")`), leaving `consts.laras` (`477L`) pure (`println=0`, `sb.write=0`).
+  - Extracted `compiler/e2/selfhost/emit_col.laras` (`176L`, `##=7`, `println=0`, `sb.write=0`) and `compiler/e2/selfhost/emit_decl.laras` (`290L`, `##=14`, `println=0`, `sb.write=0`), shrinking `emit_c.laras` from **`1023 -> 582L`** (`println=0`, `sb.write=0`).
+  - Placed `import diag` before `import consts` in `main.laras` to satisfy C11 forward-declaration emission order.
+  - Verified `G2==G3` (`147644B`, SHA-256 `71A55D2562CC518580AFEAF9E395FC2E4D969B5DAD6FD1855BC0A66D242D9289`), `E2_VERIFY: PASS (passed=47 failed=0)`, staged `e2.exe`/`laras-lsp.exe`, live LSP returning `E2_ERR 28` at line 1 col 18.
+  - Remaining architectural work: decomposing `e2/selfhost/main.laras` (`1056L`) statement lowering and unifying `laras_cli`/`laras_lsp` onto a Shared Client API (currently separated by `laras_host.c` byte-arena runtime vs `e2` `preamble.laras` `List<u64>`/`string` runtime).
 - **Readability & I/O boundary cleanup (`17067bc`, DONE & STAGED)**:
   - Replaced ASCII/token/diag magic numbers in `laras_lsp/main.laras` (`CH_*`, `FMT_MAX_OUT`, `FMT_SAFE_OUT`) and `e2/selfhost/emit_c.laras` (`TOK_*`, `DIAG_CONST_*`) with named constants.
   - Added `#!` module doc headers across all 6 `compiler/e2/selfhost/*.laras`, `compiler/laras_lsp/main.laras`, and `compiler/typed_ir/rules.laras`, plus `##` declaration docs on `emit_c.laras` (5) and `laras_lsp/main.laras` (6).
