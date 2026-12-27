@@ -7,9 +7,10 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
-- Reviewed product `4c8efc1` + verified cross-platform (`Windows x64` & `Linux x64 / WSL Debian`). **Production remains HOLD.** Local self-run evidence only; no independent reviewer promotion or blanket compiler correctness claim.
+- Reviewed product `d0ffb4e` + verified cross-platform (`Windows x64` & `Linux x64 / WSL Debian`). **Production remains HOLD.** Local self-run evidence only; no independent reviewer promotion or blanket compiler correctness claim.
 - **Closed & verified locally (Windows x64 & Linux x64 / WSL Debian)**:
-  - **S09/S10 `native_x64` modulo & checked binary bindings (`4c8efc1`)**: added `%` (`op=5`) with checked div/mod-by-zero trap (`136`), `parse_op_byte`, `eval_u32_checked`, and binary/copy expressions in `:=` bindings inside `compiler/laras_native/native_x64.laras`. Verified **`NATIVE_X64_ELF64: PASS (10/10)`** on Linux x64 and **`NATIVE_X64_PE32PLUS: PASS (10/10)`** on Windows x64 (incl. `let_add`, `let_mul_sub`, `let_mod`, `div_zero_trap`, `mod_zero_trap`, `bind_mod_zero_trap`, `bind_sub_underflow`, `bind_add_overflow`, `bind_copy`).
+  - **S09/S10 `native_x64` real x86-64 conditional branches (`d0ffb4e`)**: added `inv_jcc_opcode`, `emit_x64_branch` (`cmp eax, ecx; jcc +7; mov eax, then_v; jmp +5; mov eax, else_v`), `emit_elf64_x64_branch`, `emit_pe32plus_x64_branch`, and `if <lhs> <==|!=|<|<=|>|>=> <rhs>: return ...` parsing in `compiler/laras_native/native_x64.laras`. Verified **`NATIVE_X64_ELF64: PASS (22/22)`** (Linux x64) and **`NATIVE_X64_PE32PLUS: PASS (22/22)`** (Windows x64).
+  - **S09/S10 `native_x64` modulo & checked binary bindings (`4c8efc1`)**: added `%` (`op=5`) with checked div/mod-by-zero trap (`136`), `parse_op_byte`, `eval_u32_checked`, and binary/copy expressions in `:=` bindings. Verified `10/10` on both hosts prior to branch expansion.
   - **S05–S08/S11 shared Typed IR single semantic authority (`d419f1c`)**: extracted `compiler/typed_ir/rules.laras`; wired both `compiler/typed_ir/main.laras` and `compiler/proof_checker/main.laras` to `import rules`; added `--mod-dir` support to `e2 emit-c` in `compiler/e2/selfhost/preamble.laras`. Cross-platform fixpoint `G2.c == G3.c` = **`128940 bytes`**, SHA-256 **`7031c77384e7904802c9ccfd985bba0fb3d2696f3963cd527d53813dd7b1bc2f`** (Windows & Linux). **`TYPED_IR_VERIFY: PASS (25/25)`** (Win+Lin); **`S11_PROOF_CHECK_WIN: PASS (9/9)`**; **`PC_S11_LIN: PASS (4/4)`**. Installed `%LOCALAPPDATA%\Laras\bin\{e2.exe,laras-proof-check.exe}` updated.
   - **S01/E2.12 runtime emitter extraction (`2ec352c`)**: moved `emit_linux_rt` and `emit_main_stub` from `main.laras` into `compiler/e2/selfhost/preamble.laras`. Cross-platform fixpoint `G2.c == G3.c` = **`128480 bytes`**, SHA-256 **`3dab37678abbd1a22915e80e6a9fb831daf34302a19a69b364c4f55d21f0015d`**. **`tools/verify_e2.py`**: **`PASS (passed=47 failed=0)`** (Win+Lin); **`STAGE04_VERIFY: PASS`**; **`ALL_CHECKS: PASS`** (`verify_std.py`).
   - **S15 zero-temp-file stdin LSP frontend (`92deca8`)**: `e2 check -` (`OP_RUN_STDIN_CAPTURE=417`, `OP_READ_CAPTURE=418`), **0 temp files** on Windows (`3/3, rc=0`) & Linux (`rc=0`), strict escape/reopen isolation (`\u0061.laras` `17`, `u0061.laras` `29`, reopen `53`, `stderr_len=0`).
@@ -20,7 +21,7 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
   - Pure-Laras `S10` rebuild of the full compiler via `compiler/laras_native/` without C11/Python (`L2`/`L4`/`L5`).
   - External boundaries: live Zed desktop UI capture (`ZED`) and independent 78-row promotion (`L6`).
   - Preserved uncommitted user work in `extensions/zed-laras/` and untracked `uncompressed/`.
-- **Next exact action**: Extract the next stateless block from `compiler/e2/selfhost/main.laras` (`compile_unit`) or extend `compiler/laras_native/native_x64.laras` with conditional branches (`if <lhs> <cmp> <rhs>: return ...`) and real stack/register codegen.
+- **Next exact action**: Continue `S01`/`E2.12` `compile_unit` decomposition or extend `native_x64.laras` with `while` loops and real multi-register x86-64 codegen (`S09`/`S10`).
 <!-- progress:end -->
 
 ## Delivery sequence
