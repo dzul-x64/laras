@@ -954,6 +954,86 @@ fn emit_x64_call4(m: slice<mut u8>, base: u64, k0: u64, k1: u64, k2: u64, k3: u6
     c = c + 1
     return c - base
 
+# Emit `lea eax, [r8 - lo]; cmp eax, span; ja +6; mov eax, ret_v; ret` (15 bytes).
+fn emit_x64_r8_range_ret(m: slice<mut u8>, base: u64, lo: u64, span: u64, ret_v: u64) -> u64:
+    mut c: u64 := base
+    m[c] = 65 # lea eax, [r8 - lo] (41 8d 40 disp8)
+    m[c + 1] = 141
+    m[c + 2] = 64
+    m[c + 3] = ((256 - lo) & 255) as u8
+    m[c + 4] = 131 # cmp eax, span (83 f8 imm8)
+    m[c + 5] = 248
+    m[c + 6] = (span & 255) as u8
+    m[c + 7] = 119 # ja +6
+    m[c + 8] = 6
+    m[c + 9] = 184 # mov eax, ret_v
+    c = c + 10
+    c = c + put_u32_le(m, c, ret_v & 4294967295)
+    m[c] = 195 # ret
+    return (c + 1) - base
+
+# Emit `cmp r8d, val; jne +6; mov eax, ret_v; ret` (12 bytes).
+fn emit_x64_r8_eq_ret(m: slice<mut u8>, base: u64, val: u64, ret_v: u64) -> u64:
+    mut c: u64 := base
+    m[c] = 65 # cmp r8d, val (41 83 f8 imm8)
+    m[c + 1] = 131
+    m[c + 2] = 248
+    m[c + 3] = (val & 255) as u8
+    m[c + 4] = 117 # jne +6
+    m[c + 5] = 6
+    m[c + 6] = 184 # mov eax, ret_v
+    c = c + 7
+    c = c + put_u32_le(m, c, ret_v & 4294967295)
+    m[c] = 195 # ret
+    return (c + 1) - base
+
+# Emit real x86-64 `classify_ascii(b)` subroutine (SysV edi / Win64 ecx).
+fn emit_x64_call1_classify(m: slice<mut u8>, base: u64, arg_v: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    if is_linux == 1:
+        m[c] = 191 # mov edi, arg_v
+    else:
+        m[c] = 185 # mov ecx, arg_v
+    c = c + 1
+    c = c + put_u32_le(m, c, arg_v & 4294967295)
+    m[c] = 232 # call rel32
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+    else:
+        c = c + put_u32_le(m, c, 1)
+    c = c + emit_x64_exit(m, c, is_linux)
+    m[c] = 65 # mov r8d, edi/ecx (41 89 f8/c8)
+    m[c + 1] = 137
+    if is_linux == 1:
+        m[c + 2] = 248
+    else:
+        m[c + 2] = 200
+    c = c + 3
+    c = c + emit_x64_r8_range_ret(m, c, 48, 9, 1) # '0'..'9' -> 1
+    c = c + emit_x64_r8_range_ret(m, c, 65, 25, 2) # 'A'..'Z' -> 2
+    c = c + emit_x64_r8_range_ret(m, c, 97, 25, 2) # 'a'..'z' -> 2
+    c = c + emit_x64_r8_eq_ret(m, c, 95, 2) # '_' -> 2
+    c = c + emit_x64_r8_eq_ret(m, c, 32, 3) # ' ' -> 3
+    c = c + emit_x64_r8_eq_ret(m, c, 9, 3) # '\t' -> 3
+    c = c + emit_x64_r8_eq_ret(m, c, 10, 3) # '\n' -> 3
+    c = c + emit_x64_r8_eq_ret(m, c, 13, 3) # '\r' -> 3
+    m[c] = 49 # xor eax, eax
+    m[c + 1] = 192
+    m[c + 2] = 195 # ret
+    return (c + 3) - base
+
+fn emit_elf64_x64_call1_classify(m: slice<mut u8>, arg_v: u64) -> u64:
+    zero_buf(m, OUT_OFF, 512)
+    code_len := emit_x64_call1_classify(m, OUT_OFF + 120, arg_v, 1)
+    return write_elf64_hdr(m, 120 + code_len)
+
+fn emit_pe32plus_x64_call1_classify(m: slice<mut u8>, arg_v: u64) -> u64:
+    zero_buf(m, OUT_OFF, 1024)
+    write_pe32plus_hdr(m)
+    emit_x64_call1_classify(m, OUT_OFF + 512, arg_v, 0)
+    return 1024
+
 fn emit_elf64_x64_call4(m: slice<mut u8>, k0: u64, k1: u64, k2: u64, k3: u64, then_v: u64, else_v: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
     code_len := emit_x64_call4(m, OUT_OFF + 120, k0, k1, k2, k3, then_v, else_v, a0, a1, a2, a3, 1)
@@ -1203,31 +1283,35 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                         in_main = 0
                 else:
                     if in_helper == 1 and eq_str(m, ls, 7, "return ") == 1:
-                        if h_arity == 4:
-                            hrp4 := skip_ws(m, ls + 7, end)
-                            if h4_ret_state == 0:
-                                h4_then = parse_u64_any(m, hrp4, end)
-                                h4_ret_state = 1
-                            else:
-                                h4_else = parse_u64_any(m, hrp4, end)
-                                h4_ret_state = 2
-                                has_helper = 1
+                        if h_arity == 1 and eq_str(m, h_name_off, h_name_len, "classify_ascii") == 1:
+                            h_op = 99
+                            has_helper = 1
                         else:
-                            if h_arity == 3 and h_step == 2:
-                                has_helper = 1
-                            else:
-                                hrp := skip_ws(m, ls + 7, end)
-                                hap := skip_ws(m, advance_atom(m, hrp, end), end)
-                                if hap < end:
-                                    h_op = parse_binop_at(m, hap, end)
-                                    if h_op == 0 or h_op > 10:
-                                        return 27
-                                    hrp2 := skip_ws(m, hap + binop_width(h_op), end)
-                                    h_k = parse_u64_any(m, hrp2, end)
+                            if h_arity == 4:
+                                hrp4 := skip_ws(m, ls + 7, end)
+                                if h4_ret_state == 0:
+                                    h4_then = parse_u64_any(m, hrp4, end)
+                                    h4_ret_state = 1
                                 else:
-                                    h_op = 0
-                                    h_k = 0
-                                has_helper = 1
+                                    h4_else = parse_u64_any(m, hrp4, end)
+                                    h4_ret_state = 2
+                                    has_helper = 1
+                            else:
+                                if h_arity == 3 and h_step == 2:
+                                    has_helper = 1
+                                else:
+                                    hrp := skip_ws(m, ls + 7, end)
+                                    hap := skip_ws(m, advance_atom(m, hrp, end), end)
+                                    if hap < end:
+                                        h_op = parse_binop_at(m, hap, end)
+                                        if h_op == 0 or h_op > 10:
+                                            return 27
+                                        hrp2 := skip_ws(m, hap + binop_width(h_op), end)
+                                        h_k = parse_u64_any(m, hrp2, end)
+                                    else:
+                                        h_op = 0
+                                        h_k = 0
+                                    has_helper = 1
                     else:
                         if in_helper == 1 and h_arity == 4 and eq_str(m, ls, 3, "if ") == 1:
                             # Scan 4 `== <uint>` constants in order (e.g. elf_magic_check.laras)
@@ -1444,6 +1528,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
             if is_linux == 1:
                 return emit_elf64_x64_call2(m, h_op, call_arg, call_arg2)
             return emit_pe32plus_x64_call2(m, h_op, call_arg, call_arg2)
+        if h_arity == 1 and h_op == 99:
+            if is_linux == 1:
+                return emit_elf64_x64_call1_classify(m, call_arg)
+            return emit_pe32plus_x64_call1_classify(m, call_arg)
         if is_linux == 1:
             return emit_elf64_x64_call1(m, h_op, h_k, call_arg)
         return emit_pe32plus_x64_call1(m, h_op, h_k, call_arg)
