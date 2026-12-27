@@ -7,10 +7,13 @@ import std.fs
 import alloc.list
 import tokens
 import rules
+import diag
 import consts
 import lexer
 import preamble
 import emit_c
+import emit_col
+import emit_decl
 
 fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_fn_masks: List<u64>) -> u64:
     mut kinds := List<u64>()
@@ -35,7 +38,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         println("E2_SELF_ERR: truncated source")
         return 2
 
-    if emit_c.emit_fn_fwd_decls(src, kinds, sts, lens) != 0:
+    if emit_decl.emit_fn_fwd_decls(src, kinds, sts, lens) != 0:
         println("E2_SELF_ERR: unsupported slice element type")
         return 1
 
@@ -77,7 +80,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             pos = pos + 1
             gconst_sts.add(sts.get(pos).or(0))
             gconst_lns.add(lens.get(pos).or(0))
-            pos = emit_c.emit_const_decl(src, kinds, vals, sts, lens, pos)
+            pos = emit_decl.emit_const_decl(src, kinds, vals, sts, lens, pos)
             if pos == 0:
                 println("E2_SELF_ERR: invalid const declaration")
                 return 1
@@ -87,12 +90,12 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             pos = pos + 1
             st_sts.add(sts.get(pos).or(0))
             st_lns.add(lens.get(pos).or(0))
-            pos = emit_c.emit_struct_decl(src, kinds, sts, lens, pos)
+            pos = emit_decl.emit_struct_decl(src, kinds, sts, lens, pos)
             continue
         if kinds.get(pos).or(99) == 59:
             # enum Name:
             ev_prev := ev_sts.len()
-            pos = emit_c.collect_enum_decl(kinds, sts, lens, en_sts, en_lns, ev_sts, ev_lns, pos)
+            pos = emit_decl.collect_enum_decl(kinds, sts, lens, en_sts, en_lns, ev_sts, ev_lns, pos)
             ev_cnt = ev_sts.len() - ev_prev
             continue
         if kinds.get(pos).or(99) == 1:
@@ -131,7 +134,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         mut p_i64_lns := List<u64>()
         mut ml_p_sts := List<u64>()
         mut ml_p_lns := List<u64>()
-        pos = emit_c.emit_fn_params(src, kinds, sts, lens, def_sts, def_lns, p_u8_sts, p_u8_lns, p_u64_sts, p_u64_lns, p_i64_sts, p_i64_lns, ml_p_sts, ml_p_lns, pos)
+        pos = emit_decl.emit_fn_params(src, kinds, sts, lens, def_sts, def_lns, p_u8_sts, p_u8_lns, p_u64_sts, p_u64_lns, p_i64_sts, p_i64_lns, ml_p_sts, ml_p_lns, pos)
         if pos == 0:
             println("E2_SELF_ERR: unsupported slice element type")
             return 1
@@ -139,7 +142,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             fp_st = def_sts.get(0).or(0)
             fp_ln = def_lns.get(0).or(0)
         if kinds.get(pos).or(99) != 21:
-            _ep := consts.emit_diag_span(src, sts.get(pos).or(0), 22)
+            _ep := diag.emit_span(src, sts.get(pos).or(0), 22)
             println("E2_SELF_ERR: expected ')'")
             return 4
         pos = pos + 1
@@ -148,7 +151,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             pos = pos + 1
             rt_tk := kinds.get(pos).or(99)
             if rt_tk == 22 or rt_tk == 90 or rt_tk == 99:
-                _er := consts.emit_diag_span(src, sts.get(pos).or(0), 20)
+                _er := diag.emit_span(src, sts.get(pos).or(0), 20)
                 println("E2_SELF_ERR: expected return type after '->'")
                 return 4
             pos = pos + 1
@@ -156,19 +159,19 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                 pos = consts.skip_to_tok(kinds, pos, 44)
                 pos = pos + 1
         if kinds.get(pos).or(99) != 22:
-            _ec := consts.emit_diag_span(src, sts.get(pos).or(0), 21)
+            _ec := diag.emit_span(src, sts.get(pos).or(0), 21)
             println("E2_SELF_ERR: expected ':'")
             return 4
         pos = consts.skip_nl(kinds, pos + 1)
         if kinds.get(pos).or(99) != 91:
-            _eb := consts.emit_diag_span(src, sts.get(pos).or(0), 23)
+            _eb := diag.emit_span(src, sts.get(pos).or(0), 23)
             println("E2_SELF_ERR: expected indented body")
             return 5
         pos = pos + 1
         if is_gen_fn == 1:
-            pos = emit_c.emit_gen_fn_stub(src, kinds, fn_st, fn_ln, fp_st, fp_ln, pos)
+            pos = emit_decl.emit_gen_fn_stub(src, kinds, fn_st, fn_ln, fp_st, fp_ln, pos)
             continue
-        _mld := emit_c.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 0)
+        _mld := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 0)
         mut pending_ml_mask := 0
         mut cur_ml_mask := 0
         mut cur_ml_arg := 0
@@ -224,7 +227,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             if tk == 15:
                 if loop_mask == 0:
                     println("E2_SELF_ERR: break outside loop")
-                    _eb := consts.emit_diag_span(src, sts.get(pos).or(0), 46)
+                    _eb := diag.emit_span(src, sts.get(pos).or(0), 46)
                     return 1
                 sb.str("break;\n")
                 pos = pos + 1
@@ -232,7 +235,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             if tk == 16:
                 if loop_mask == 0:
                     println("E2_SELF_ERR: continue outside loop")
-                    _ec := consts.emit_diag_span(src, sts.get(pos).or(0), 46)
+                    _ec := diag.emit_span(src, sts.get(pos).or(0), 46)
                     return 1
                 sb.str("continue;\n")
                 pos = pos + 1
@@ -293,7 +296,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     rv := vals.get(pos + 3).or(0)
                     if rules.ir_verify_obligation(rules.obl_lit_eq(), lv, rv, 1) != rules.proof_verified():
                         err_off_61 := sts.get(pos).or(0)
-                        _ed := consts.emit_diag_span(src, err_off_61, 61)
+                        _ed := diag.emit_span(src, err_off_61, 61)
                         println("E2_SELF_ERR: ensures postcondition is always false")
                         return 1
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 30 and kinds.get(pos + 5).or(99) == 11:
@@ -341,13 +344,13 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     rs_st := sts.get(pos + 1).or(0)
                     rs_ln := lens.get(pos + 1).or(0)
                     if consts.str_eq(src, rs_st, rs_ln, "slice") == 1:
-                        _ed := consts.emit_diag_span(src, rs_st, 45)
+                        _ed := diag.emit_span(src, rs_st, 45)
                         println("E2_SELF_ERR: cannot return slice of local storage")
                         return 1
                 if ens_has == 1 and kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 30 and kinds.get(pos + 3).or(99) == 11:
                     if rules.ir_verify_obligation(rules.obl_ensures_add(), vals.get(pos + 3).or(0), ens_add, 1) != rules.proof_verified():
                         err_off_62 := sts.get(pos).or(0)
-                        _ed := consts.emit_diag_span(src, err_off_62, 62)
+                        _ed := diag.emit_span(src, err_off_62, 62)
                         println("E2_SELF_ERR: return value violates ensures postcondition")
                         return 1
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 20 and kinds.get(pos + 5).or(99) == 2:
@@ -373,7 +376,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     cs_ln := lens.get(pos + 1).or(0)
                     if consts.has_span(src, p_u8_sts, p_u8_lns, cs_st, cs_ln) == 1 or consts.has_span(src, u8_sts, u8_lns, cs_st, cs_ln) == 1:
                         if rules.ir_check_branch_cond(rules.ty_u8()) != rules.code_ok():
-                            _enb := consts.emit_diag_span(src, cs_st, rules.err_non_bool_cond())
+                            _enb := diag.emit_span(src, cs_st, rules.err_non_bool_cond())
                             println("E2_SELF_ERR: non-bool branch condition")
                             return 1
                 sb.str("if(")
@@ -502,7 +505,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     map_sts.add(id_st)
                                     map_lns.add(id_ln)
                                     sb.str("l_map_u64 v_")
-                            pos = emit_c.emit_col_var_tail(src, kinds, id_st, id_ln, pos)
+                            pos = emit_col.emit_col_var_tail(src, kinds, id_st, id_ln, pos)
                             continue
                         sb.str("uint64_t v_")
                         _z := consts.emit_slice(src, id_st, id_ln)
@@ -518,7 +521,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                         bv_ln := lens.get(pos + 2).or(0)
                         def_sts.add(bv_st)
                         def_lns.add(bv_ln)
-                        _soz := emit_c.emit_some_arm(src, bv_st, bv_ln)
+                        _soz := emit_col.emit_some_arm(src, bv_st, bv_ln)
                         pos = consts.skip_nl(kinds, pos + 5)
                         if kinds.get(pos).or(99) == 91:
                             pos = pos + 1
@@ -528,7 +531,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     arm_st2 := sts.get(pos).or(0)
                     arm_ln2 := lens.get(pos).or(0)
                     if consts.str_eq(src, arm_st2, arm_ln2, "none") == 1:
-                        pos = emit_c.emit_none_arm(kinds, pos)
+                        pos = emit_col.emit_none_arm(kinds, pos)
                         if kinds.get(pos).or(99) == 91:
                             pos = pos + 1
                             depth = depth + 1
@@ -572,7 +575,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     continue
                             if nxk == 25:
                                 if consts.has_span(src, imm_sts, imm_lns, id_st, id_ln) == 1:
-                                    _ed := consts.emit_diag_span(src, id_st, 41)
+                                    _ed := diag.emit_span(src, id_st, 41)
                                     println("E2_SELF_ERR: cannot assign to immutable variable")
                                     return 1
                                 if consts.has_span(src, u8_sts, u8_lns, id_st, id_ln) == 1:
@@ -582,7 +585,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                             if nxk == 22 and (kinds.get(pos + 2).or(99) == 55 or kinds.get(pos + 2).or(99) == 4):
                                 # name: u8|u64 := <expr>
                                 if kinds.get(pos + 3).or(99) != 24:
-                                    _eui := consts.emit_diag_span(src, id_st, 41)
+                                    _eui := diag.emit_span(src, id_st, 41)
                                     println("E2_SELF_ERR: uninitialized local declaration")
                                     return 1
                                 mut is_u8_imm := 0
@@ -666,7 +669,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     cur_val = 1
                 if prev_val == 1 and cur_val == 1 and mode == 3:
                     err_off_30 := sts.get(pos).or(0)
-                    _ed := consts.emit_diag_span(src, err_off_30, 30)
+                    _ed := diag.emit_span(src, err_off_30, 30)
                     println("E2_SELF_ERR: unexpected trailing token")
                     return 1
                 prev_val = cur_val
@@ -778,18 +781,18 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     if consts.str_eq(src, mem_st, mem_ln, "remove") == 1:
                                         col_op = 4
                                     if col_op != 0:
-                                        _cmz := emit_c.emit_col_mut_call(src, col_op, col_kind, col_tst, col_tln, obj_st, obj_ln)
+                                        _cmz := emit_col.emit_col_mut_call(src, col_op, col_kind, col_tst, col_tln, obj_st, obj_ln)
                                         pos = pos + 4
                                         paren = paren + 1
                                         prev_val = 0
                                         continue
                                     if is_free == 1:
-                                        _frz := emit_c.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 0)
+                                        _frz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 0)
                                         pos = pos + 5
                                         prev_val = 1
                                         continue
                                     if is_add == 1:
-                                        add_rc := emit_c.emit_col_add_call(src, kinds, sts, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
+                                        add_rc := emit_col.emit_col_add_call(src, kinds, sts, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
                                         if add_rc != 0:
                                             if add_rc == 8:
                                                 println("E2_SELF_ERR: type mismatch adding non-struct to List<Struct>")
@@ -805,7 +808,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                         continue
                                     else:
                                         if is_len == 1:
-                                            _lnz := emit_c.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 1)
+                                            _lnz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 1)
                                             pos = pos + 5
                                             prev_val = 1
                                             continue
@@ -819,7 +822,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                                 continue
                                             else:
                                                 if is_get == 1:
-                                                    pos = emit_c.emit_col_get_call(src, kinds, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
+                                                    pos = emit_col.emit_col_get_call(src, kinds, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
                                                     paren = paren + 1
                                                     prev_val = 0
                                                     continue
@@ -863,7 +866,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                 rf := consts.find_span(src, req_fn_sts, req_fn_lns, cs_st, cs_ln)
                                 if rf != 0 and rules.ir_verify_obligation(rules.obl_requires_lt(), carg, req_lim.get(rf - 1).or(0), 1) != rules.proof_verified():
                                     err_off_63 := sts.get(pos).or(0)
-                                    _ed := consts.emit_diag_span(src, err_off_63, 63)
+                                    _ed := diag.emit_span(src, err_off_63, 63)
                                     println("E2_SELF_ERR: call violates requires precondition")
                                     return 1
                             csh := consts.hash_span(src, cs_st, cs_ln)
@@ -891,7 +894,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     continue
                             if consts.has_span(src, def_sts, def_lns, uid_st, uid_ln) == 0 and consts.has_span(src, gconst_sts, gconst_lns, uid_st, uid_ln) == 0:
                                 err_off_24 := sts.get(pos).or(0)
-                                _ed := consts.emit_diag_span(src, err_off_24, 24)
+                                _ed := diag.emit_span(src, err_off_24, 24)
                                 println("E2_SELF_ERR: undefined identifier")
                                 return 1
                             if cur_ml_mask != 0 and paren == cur_ml_par and cur_ml_arg < 63 and (cur_ml_mask & (1 << cur_ml_arg)) != 0:
@@ -1007,7 +1010,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         while depth > 0:
             sb.str("}\n")
             depth = depth - 1
-        _mlu := emit_c.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 1)
+        _mlu := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 1)
 
     if is_main == 1:
         _msz := preamble.emit_main_stub()
