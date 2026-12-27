@@ -12,41 +12,6 @@ import lexer
 import preamble
 import emit_c
 
-fn scan_mut_list_fns(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut ml_fn_hashes: List<u64>, mut ml_fn_masks: List<u64>) -> u64:
-    mut msi := 0
-    while msi < kinds.len():
-        if kinds.get(msi).or(99) == 2 and kinds.get(msi + 1).or(99) == 10 and kinds.get(msi + 2).or(99) == 20:
-            mut msp := msi + 3
-            mut ms_mask := 0
-            mut ms_idx := 0
-            while msp < kinds.len() and kinds.get(msp).or(99) != 21 and kinds.get(msp).or(99) != 99:
-                mut ms_mut := 0
-                if kinds.get(msp).or(99) == 5:
-                    ms_mut = 1
-                    msp = msp + 1
-                msp = msp + 1
-                if kinds.get(msp).or(99) == 22:
-                    msp = msp + 1
-                    if kinds.get(msp).or(99) == 54:
-                        if ms_mut == 1 and ms_idx < 63:
-                            ms_mask = ms_mask | (1 << ms_idx)
-                        msp = msp + 4
-                    else:
-                        if kinds.get(msp).or(99) == 10 and kinds.get(msp + 1).or(99) == 42:
-                            msp = consts.skip_to_tok(kinds, msp, 44)
-                        msp = msp + 1
-                if kinds.get(msp).or(99) == 25:
-                    msp = msp + 2
-                if kinds.get(msp).or(99) == 26:
-                    msp = msp + 1
-                ms_idx = ms_idx + 1
-            if ms_mask != 0:
-                mh := consts.hash_span(src, sts.get(msi + 1).or(0), lens.get(msi + 1).or(0))
-                ml_fn_hashes.add(mh)
-                ml_fn_masks.add(ms_mask)
-        msi = msi + 1
-    return ml_fn_hashes.len()
-
 fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_fn_masks: List<u64>) -> u64:
     mut kinds := List<u64>()
     mut vals := List<u64>()
@@ -63,7 +28,7 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
     if emit_c.emit_fn_fwd_decls(src, kinds, sts, lens) != 0:
         return 1
 
-    _mlc := scan_mut_list_fns(src, kinds, sts, lens, ml_fn_hashes, ml_fn_masks)
+    _mlc := lexer.scan_mut_list_fns(src, kinds, sts, lens, ml_fn_hashes, ml_fn_masks)
 
     mut pos := 0
     mut st_sts := List<u64>()
@@ -1079,32 +1044,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             return 4
     return 0
 
-fn scan_imports(src0: string, mut imp_st: List<u64>, mut imp_ln: List<u64>) -> u64:
-    n := str.len(src0)
-    mut i := 0
-    while i < n:
-        mut sp := 0
-        while i < n and (str.at(src0, i) == 32 or str.at(src0, i) == 9):
-            sp = sp + 1
-            i = i + 1
-        if sp == 0 and i + 7 < n:
-            if consts.str_eq(src0, i, 7, "import ") == 1:
-                mut ms := i + 7
-                while ms < n and str.at(src0, ms) == 32:
-                    ms = ms + 1
-                mut me := ms
-                while me < n and tokens.is_ident_char(str.at(src0, me)) == 1:
-                    me = me + 1
-                ml := me - ms
-                if ml > 0 and consts.str_eq(src0, ms, ml, "std") == 0 and consts.str_eq(src0, ms, ml, "alloc") == 0 and consts.str_eq(src0, ms, ml, "linux") == 0:
-                    imp_st.add(ms)
-                    imp_ln.add(ml)
-        while i < n and str.at(src0, i) != 10:
-            i = i + 1
-        if i < n:
-            i = i + 1
-    return imp_st.len()
-
 pub fn main() -> u64:
     mut imp_st := List<u64>()
     mut imp_ln := List<u64>()
@@ -1114,7 +1053,7 @@ pub fn main() -> u64:
     _pz := preamble.emit_preamble()
     match fs.read_text("input.laras"):
         ok(src0):
-            if scan_imports(src0, imp_st, imp_ln) == 0:
+            if lexer.scan_imports(src0, imp_st, imp_ln) == 0:
                 return compile_unit(src0, 1, ml_fn_hashes, ml_fn_masks)
         err(e):
             return 3
