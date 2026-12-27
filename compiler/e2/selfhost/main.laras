@@ -3,17 +3,18 @@
 #! compiler/e2/selfhost/ itself to prove G2 == G3 fixed-point identity.
 #! Emits clean portable C11 to "output.c". Writes NO output file on error.
 
-import std.fs
-import alloc.list
-import tokens
-import rules
-import diag
-import consts
-import lexer
-import preamble
-import emit_c
-import emit_col
-import emit_decl
+use:
+    std.fs
+    alloc.list
+    tokens
+    rules
+    diag
+    consts
+    lexer
+    preamble
+    emit_c
+    emit_col
+    emit_decl
 
 fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_fn_masks: List<u64>) -> u64:
     mut kinds := List<u64>()
@@ -61,6 +62,24 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
     mut req_lim := List<u64>()
     mut gconst_sts := List<u64>()
     mut gconst_lns := List<u64>()
+    mut gconst_vals := List<u64>()
+    mut cfn_sts := List<u64>()
+    mut cfn_lns := List<u64>()
+    mut cfn_ops := List<u64>()
+    mut cfn_rhs := List<u64>()
+    mut cfn_rmode := List<u64>()
+    mut ex_sts := List<u64>()
+    mut ex_lns := List<u64>()
+    mut tr_sts := List<u64>()
+    mut tr_lns := List<u64>()
+    mut tm_tr_sts := List<u64>()
+    mut tm_tr_lns := List<u64>()
+    mut tm_m_sts := List<u64>()
+    mut tm_m_lns := List<u64>()
+    mut impl_tr_sts := List<u64>()
+    mut impl_tr_lns := List<u64>()
+    mut impl_ty_sts := List<u64>()
+    mut impl_ty_lns := List<u64>()
     mut imp_sts := List<u64>()
     mut imp_lns := List<u64>()
     while pos < kinds.len() and kinds.get(pos).or(99) != 99:
@@ -79,16 +98,136 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     imp_lns.add(iml)
             pos = consts.skip_to_nl(kinds, pos)
             continue
-        if kinds.get(pos).or(99) == 64:
-            # const NAME: TYPE = VALUE
+        if kinds.get(pos).or(99) == 67:
+            # H13/H21 canonical `use:` indented block with real module registration
             pos = pos + 1
-            gconst_sts.add(sts.get(pos).or(0))
-            gconst_lns.add(lens.get(pos).or(0))
-            pos = emit_decl.emit_const_decl(src, kinds, vals, sts, lens, pos)
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after use")
+                return 3
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented use block")
+                return 5
+            pos = pos + 1
+            if kinds.get(pos).or(99) == 92:
+                println("E2_SELF_ERR: empty use block")
+                return 5
+            mut saw_linux := List<u64>()
+            pos = emit_decl.parse_use_block(src, kinds, sts, lens, imp_sts, imp_lns, saw_linux, pos)
             if pos == 0:
-                println("E2_SELF_ERR: invalid const declaration")
-                return 1
+                println("E2_SELF_ERR: invalid use block entry")
+                return 5
+            if saw_linux.len() > 0:
+                _lrz := preamble.emit_linux_rt()
             continue
+        if kinds.get(pos).or(99) == 68:
+            # H14/H19 nominal `trait Name:` block validation & method recording
+            pos = pos + 1
+            if kinds.get(pos).or(99) != 10:
+                println("E2_SELF_ERR: expected trait name")
+                return 3
+            cur_tr_st := sts.get(pos).or(0)
+            cur_tr_ln := lens.get(pos).or(0)
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after trait header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented trait block")
+                return 5
+            pos = pos + 1
+            pos = emit_decl.parse_trait_block(src, kinds, sts, lens, cur_tr_st, cur_tr_ln, tm_tr_sts, tm_tr_lns, tm_m_sts, tm_m_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: invalid or empty trait block")
+                return 5
+            tr_sts.add(cur_tr_st)
+            tr_lns.add(cur_tr_ln)
+            continue
+        if kinds.get(pos).or(99) == 69:
+            # H14/H19 nominal `impl Trait for Type:` contract & coherence check
+            pos = pos + 1
+            if kinds.get(pos).or(99) != 10:
+                println("E2_SELF_ERR: expected impl target")
+                return 3
+            im_tr_st := sts.get(pos).or(0)
+            im_tr_ln := lens.get(pos).or(0)
+            pos = pos + 1
+            mut im_ty_st := im_tr_st
+            mut im_ty_ln := im_tr_ln
+            mut has_for := 0
+            if kinds.get(pos).or(99) == 18 and kinds.get(pos + 1).or(99) == 10:
+                has_for = 1
+                im_ty_st = sts.get(pos + 1).or(0)
+                im_ty_ln = lens.get(pos + 1).or(0)
+                pos = pos + 2
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after impl header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented impl block")
+                return 5
+            if has_for == 1:
+                if consts.has_span(src, tr_sts, tr_lns, im_tr_st, im_tr_ln) == 0:
+                    println("E2_SELF_ERR: impl references unknown trait")
+                    return 6
+                mut ovi := 0
+                while ovi < impl_tr_sts.len():
+                    ov_tr_ln := impl_tr_lns.get(ovi).or(0)
+                    ov_ty_ln := impl_ty_lns.get(ovi).or(0)
+                    if ov_tr_ln == im_tr_ln and ov_ty_ln == im_ty_ln and consts.span_eq(src, impl_tr_sts.get(ovi).or(0), im_tr_st, im_tr_ln) == 1 and consts.span_eq(src, impl_ty_sts.get(ovi).or(0), im_ty_st, im_ty_ln) == 1:
+                        println("E2_SELF_ERR: duplicate overlapping impl")
+                        return 6
+                    ovi = ovi + 1
+            pos = pos + 1
+            pos = emit_decl.parse_impl_block(src, kinds, sts, lens, im_tr_st, im_tr_ln, tm_tr_sts, tm_tr_lns, tm_m_sts, tm_m_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: impl missing required trait method")
+                return 6
+            if has_for == 1:
+                impl_tr_sts.add(im_tr_st)
+                impl_tr_lns.add(im_tr_ln)
+                impl_ty_sts.add(im_ty_st)
+                impl_ty_lns.add(im_ty_ln)
+            continue
+        if kinds.get(pos).or(99) == 72:
+            # M11 F01 `extern "C":` / `extern:` C11 prototype emission + call tracking
+            pos = pos + 1
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after extern header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented extern block")
+                return 5
+            pos = pos + 1
+            if kinds.get(pos).or(99) == 92:
+                println("E2_SELF_ERR: empty extern block")
+                return 5
+            pos = emit_decl.emit_extern_block(src, kinds, sts, lens, ex_sts, ex_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: invalid extern declaration")
+                return 5
+            continue
+        if kinds.get(pos).or(99) == 64:
+            # H15/H18/H20 `const fn` OR `const NAME: TYPE = VALUE` (prior-const & const-fn folding)
+            if kinds.get(pos + 1).or(99) != 2:
+                pos = pos + 1
+                cn_s := sts.get(pos).or(0)
+                cn_l := lens.get(pos).or(0)
+                pos = emit_decl.emit_const_decl(src, kinds, vals, sts, lens, gconst_sts, gconst_lns, gconst_vals, cfn_sts, cfn_lns, cfn_ops, cfn_rhs, cfn_rmode, pos)
+                if pos == 0:
+                    println("E2_SELF_ERR: invalid const declaration")
+                    return 1
+                gconst_sts.add(cn_s)
+                gconst_lns.add(cn_l)
+                continue
         if kinds.get(pos).or(99) == 58:
             # struct Name:
             pos = pos + 1
@@ -119,6 +258,10 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             ev_cnt = ev_sts.len() - ev_prev
             continue
         if kinds.get(pos).or(99) == 1:
+            pos = pos + 1
+        mut is_const_fn := 0
+        if kinds.get(pos).or(99) == 64 and kinds.get(pos + 1).or(99) == 2:
+            is_const_fn = 1
             pos = pos + 1
         if kinds.get(pos).or(99) != 2:
             println("E2_SELF_ERR: expected fn")
@@ -188,9 +331,8 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             println("E2_SELF_ERR: expected indented body")
             return 5
         pos = pos + 1
-        if is_gen_fn == 1:
-            pos = emit_decl.emit_gen_fn_stub(src, kinds, fn_st, fn_ln, fp_st, fp_ln, pos)
-            continue
+        if is_const_fn == 1 and def_sts.len() == 1:
+            _cfz := emit_decl.record_const_fn(src, kinds, vals, sts, lens, fn_st, fn_ln, fp_st, fp_ln, pos, cfn_sts, cfn_lns, cfn_ops, cfn_rhs, cfn_rmode)
         _mld := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 0)
         mut pending_ml_mask := 0
         mut cur_ml_mask := 0
@@ -310,11 +452,51 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     depth = depth + 1
                     continue
             if tk == 56:
-                # requires <param> < <int>
+                # requires <param> < <int> OR H14 `requires:` block
+                if kinds.get(pos + 1).or(99) == 22:
+                    pos = consts.skip_nl(kinds, pos + 2)
+                    if kinds.get(pos).or(99) != 91:
+                        println("E2_SELF_ERR: expected indented requires block")
+                        return 5
+                    pos = pos + 1
+                    if kinds.get(pos).or(99) == 92:
+                        println("E2_SELF_ERR: empty requires block")
+                        return 5
+                    mut rq_d := 1
+                    while pos < kinds.len() and rq_d > 0 and kinds.get(pos).or(99) != 99:
+                        rq_tk := kinds.get(pos).or(99)
+                        if rq_tk == 91:
+                            rq_d = rq_d + 1
+                        if rq_tk == 92:
+                            rq_d = rq_d - 1
+                        pos = pos + 1
+                    continue
                 if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 42 and kinds.get(pos + 3).or(99) == 11:
                     req_fn_sts.add(fn_st)
                     req_fn_lns.add(fn_ln)
                     req_lim.add(vals.get(pos + 3).or(0))
+                pos = consts.skip_to_nl(kinds, pos)
+                continue
+            if tk == 70 or tk == 71:
+                # H14 `forbid` / `invariant` block or clause
+                if kinds.get(pos + 1).or(99) == 22:
+                    pos = consts.skip_nl(kinds, pos + 2)
+                    if kinds.get(pos).or(99) != 91:
+                        println("E2_SELF_ERR: expected indented contract block")
+                        return 5
+                    pos = pos + 1
+                    if kinds.get(pos).or(99) == 92:
+                        println("E2_SELF_ERR: empty contract block")
+                        return 5
+                    mut ct_d := 1
+                    while pos < kinds.len() and ct_d > 0 and kinds.get(pos).or(99) != 99:
+                        ct_tk := kinds.get(pos).or(99)
+                        if ct_tk == 91:
+                            ct_d = ct_d + 1
+                        if ct_tk == 92:
+                            ct_d = ct_d - 1
+                        pos = pos + 1
+                    continue
                 pos = consts.skip_to_nl(kinds, pos)
                 continue
             if tk == 57:
@@ -1043,7 +1225,8 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                             mlf := consts.find_u64(ml_fn_hashes, csh)
                             if mlf != 0:
                                 pending_ml_mask = ml_fn_masks.get(mlf - 1).or(0)
-                            sb.str("fn_")
+                            if consts.has_span(src, ex_sts, ex_lns, cs_st, cs_ln) == 0:
+                                sb.str("fn_")
                         else:
                             uid_st := sts.get(pos).or(0)
                             uid_ln := lens.get(pos).or(0)
@@ -1181,6 +1364,10 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
             sb.str("}\n")
             depth = depth - 1
         _mlu := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 1)
+        if is_gen_fn == 1 and def_sts.len() == 1:
+            sb.str("static const char* fn_")
+            _gfs := consts.emit_slice(src, fn_st, fn_ln)
+            sb.str("_s(const char* v){return v;}\n")
 
     if is_main == 1:
         _msz := preamble.emit_main_stub()

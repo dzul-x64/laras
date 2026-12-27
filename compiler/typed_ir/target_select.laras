@@ -1,0 +1,64 @@
+#! Cross-target module selection model (H15 / M6 L02).
+#! Pure Laras: zero OS imports, zero heap allocation.
+#! Selects exactly ONE winning implementation matching (os_id, arch_id, abi_id, feat_mask).
+#! Zero winners -> TS_ERR_NO_MATCH; >=2 winners -> TS_ERR_AMBIGUOUS.
+#!
+#! Candidate layout (5 x u64 LE = 40 bytes per entry):
+#!   0: os_id     (1=linux, 2=windows, 0=any)
+#!   1: arch_id   (1=x64, 2=aarch64, 0=any)
+#!   2: abi_id    (1=sysv, 2=win64, 0=any)
+#!   3: req_feats (bitmask of required target features)
+#!   4: mod_id    (returned module identifier)
+
+const TS_OK: u64 = 0
+const TS_ERR_NO_MATCH: u64 = 1
+const TS_ERR_AMBIGUOUS: u64 = 2
+
+fn ts_get(b: slice<u8>, idx: u64, field: u64) -> u64:
+    off := (idx * 5 + field) * 8
+    return (b[off] as u64) + ((b[off + 1] as u64) << 8) + ((b[off + 2] as u64) << 16) + ((b[off + 3] as u64) << 24) + ((b[off + 4] as u64) << 32) + ((b[off + 5] as u64) << 40) + ((b[off + 6] as u64) << 48) + ((b[off + 7] as u64) << 56)
+
+fn ts_set(b: slice<mut u8>, idx: u64, field: u64, v: u64) -> u64:
+    off := (idx * 5 + field) * 8
+    b[off] = (v & 255) as u8
+    b[off + 1] = ((v >> 8) & 255) as u8
+    b[off + 2] = ((v >> 16) & 255) as u8
+    b[off + 3] = ((v >> 24) & 255) as u8
+    b[off + 4] = ((v >> 32) & 255) as u8
+    b[off + 5] = ((v >> 40) & 255) as u8
+    b[off + 6] = ((v >> 48) & 255) as u8
+    b[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn ts_add_candidate(b: slice<mut u8>, idx: u64, os_id: u64, arch_id: u64, abi_id: u64, req_feats: u64, mod_id: u64) -> u64:
+    ts_set(b, idx, 0, os_id)
+    ts_set(b, idx, 1, arch_id)
+    ts_set(b, idx, 2, abi_id)
+    ts_set(b, idx, 3, req_feats)
+    ts_set(b, idx, 4, mod_id)
+    return TS_OK
+
+## Resolves exactly one matching candidate; writes winning mod_id to out[0..8].
+pub fn ts_select(b: slice<u8>, count: u64, os_id: u64, arch_id: u64, abi_id: u64, feat_mask: u64, out: slice<mut u8>) -> u64:
+    mut hits: u64 := 0
+    mut winner: u64 := 0
+    mut i: u64 := 0
+    while i < count:
+        co := ts_get(b, i, 0)
+        ca := ts_get(b, i, 1)
+        cb := ts_get(b, i, 2)
+        cf := ts_get(b, i, 3)
+        ok_o := (co == 0 or co == os_id)
+        ok_a := (ca == 0 or ca == arch_id)
+        ok_b := (cb == 0 or cb == abi_id)
+        ok_f := ((feat_mask & cf) == cf)
+        if ok_o and ok_a and ok_b and ok_f:
+            hits = hits + 1
+            winner = ts_get(b, i, 4)
+        i = i + 1
+    if hits == 0:
+        return TS_ERR_NO_MATCH
+    if hits > 1:
+        return TS_ERR_AMBIGUOUS
+    ts_set(out, 0, 0, winner)
+    return TS_OK

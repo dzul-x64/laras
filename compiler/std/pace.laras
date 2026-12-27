@@ -1,0 +1,178 @@
+#! Native Laras PACE local budget ledger (H16 / M7 K02).
+#! Design reference: civitas-project/pace (Apache-2.0). Zero Rust dependency.
+#! Pure integer accounting over caller-owned slice<mut u8> (zero heap allocation).
+#! Maintains exact conservation law: U + C + R + A = L (all nonnegative).
+#!
+#! Layout in caller-owned buffer (5 x u64 little-endian = 40 bytes):
+#!   slot 0: U (available unreserved bytes)
+#!   slot 1: C (outstanding unspent credit bytes; 0 when credits unused)
+#!   slot 2: R (accepted reservation bytes)
+#!   slot 3: A (active charged bytes)
+#!   slot 4: L (configured limit bytes)
+
+const PACE_OK: u64 = 0
+const PACE_ERR_OVERFLOW: u64 = 1
+const PACE_ERR_INSUFFICIENT: u64 = 2
+const PACE_ERR_BAD_ALIGN: u64 = 3
+const PACE_ERR_INVARIANT: u64 = 4
+const U64_MAX: u64 = 18446744073709551615
+
+fn get_slot(b: slice<u8>, slot: u64) -> u64:
+    off := slot * 8
+    return (b[off] as u64) + ((b[off + 1] as u64) << 8) + ((b[off + 2] as u64) << 16) + ((b[off + 3] as u64) << 24) + ((b[off + 4] as u64) << 32) + ((b[off + 5] as u64) << 40) + ((b[off + 6] as u64) << 48) + ((b[off + 7] as u64) << 56)
+
+fn set_slot(b: slice<mut u8>, slot: u64, v: u64) -> u64:
+    off := slot * 8
+    b[off] = (v & 255) as u8
+    b[off + 1] = ((v >> 8) & 255) as u8
+    b[off + 2] = ((v >> 16) & 255) as u8
+    b[off + 3] = ((v >> 24) & 255) as u8
+    b[off + 4] = ((v >> 32) & 255) as u8
+    b[off + 5] = ((v >> 40) & 255) as u8
+    b[off + 6] = ((v >> 48) & 255) as u8
+    b[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+## Initializes a local PACE budget ledger with limit `limit`.
+## Sets U = L = limit, C = R = A = 0.
+pub fn pace_init(b: slice<mut u8>, limit: u64) -> u64:
+    set_slot(b, 0, limit)
+    set_slot(b, 1, 0)
+    set_slot(b, 2, 0)
+    set_slot(b, 3, 0)
+    set_slot(b, 4, limit)
+    return PACE_OK
+
+pub fn pace_u(b: slice<u8>) -> u64:
+    return get_slot(b, 0)
+
+pub fn pace_c(b: slice<u8>) -> u64:
+    return get_slot(b, 1)
+
+pub fn pace_r(b: slice<u8>) -> u64:
+    return get_slot(b, 2)
+
+pub fn pace_a(b: slice<u8>) -> u64:
+    return get_slot(b, 3)
+
+pub fn pace_l(b: slice<u8>) -> u64:
+    return get_slot(b, 4)
+
+## Verifies exact conservation U + C + R + A == L without u64 wrap.
+pub fn pace_check_invariant(b: slice<u8>) -> u64:
+    u := get_slot(b, 0)
+    c := get_slot(b, 1)
+    r := get_slot(b, 2)
+    a := get_slot(b, 3)
+    l := get_slot(b, 4)
+    if u > l:
+        return PACE_ERR_INVARIANT
+    if c > l - u:
+        return PACE_ERR_INVARIANT
+    if r > l - u - c:
+        return PACE_ERR_INVARIANT
+    if a != l - u - c - r:
+        return PACE_ERR_INVARIANT
+    return PACE_OK
+
+## Checked layout calculation: computes aligned byte size for `count * elem_size`.
+## Rejects non-power-of-two/zero alignment, multiply overflow, and rounding overflow.
+pub fn pace_checked_layout(count: u64, elem_size: u64, align: u64, out: slice<mut u8>) -> u64:
+    if align == 0 or (align & (align - 1)) != 0:
+        return PACE_ERR_BAD_ALIGN
+    if count != 0 and elem_size > U64_MAX / count:
+        return PACE_ERR_OVERFLOW
+    raw := count * elem_size
+    if raw == 0:
+        set_slot(out, 0, 0)
+        return PACE_OK
+    mask := align - 1
+    if raw > U64_MAX - mask:
+        return PACE_ERR_OVERFLOW
+    aligned := (raw + mask) & (U64_MAX - mask)
+    set_slot(out, 0, aligned)
+    return PACE_OK
+
+## Reserves `bytes` from available (U -> R). Leaves state unchanged on rejection.
+pub fn pace_reserve(b: slice<mut u8>, bytes: u64) -> u64:
+    u := get_slot(b, 0)
+    if bytes > u:
+        return PACE_ERR_INSUFFICIENT
+    r := get_slot(b, 2)
+    if r > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 0, u - bytes)
+    set_slot(b, 2, r + bytes)
+    return PACE_OK
+
+## Commits reserved `bytes` into active charge (R -> A).
+pub fn pace_commit(b: slice<mut u8>, bytes: u64) -> u64:
+    r := get_slot(b, 2)
+    if bytes > r:
+        return PACE_ERR_INSUFFICIENT
+    a := get_slot(b, 3)
+    if a > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 2, r - bytes)
+    set_slot(b, 3, a + bytes)
+    return PACE_OK
+
+## Cancels reserved `bytes` back to available (R -> U).
+pub fn pace_cancel(b: slice<mut u8>, bytes: u64) -> u64:
+    r := get_slot(b, 2)
+    if bytes > r:
+        return PACE_ERR_INSUFFICIENT
+    u := get_slot(b, 0)
+    if u > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 2, r - bytes)
+    set_slot(b, 0, u + bytes)
+    return PACE_OK
+
+## Releases active charged `bytes` back to available (A -> U).
+pub fn pace_release(b: slice<mut u8>, bytes: u64) -> u64:
+    a := get_slot(b, 3)
+    if bytes > a:
+        return PACE_ERR_INSUFFICIENT
+    u := get_slot(b, 0)
+    if u > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 3, a - bytes)
+    set_slot(b, 0, u + bytes)
+    return PACE_OK
+
+## Credit model: refills `bytes` from available into credits (U -> C).
+pub fn pace_refill(b: slice<mut u8>, bytes: u64) -> u64:
+    u := get_slot(b, 0)
+    if bytes > u:
+        return PACE_ERR_INSUFFICIENT
+    c := get_slot(b, 1)
+    if c > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 0, u - bytes)
+    set_slot(b, 1, c + bytes)
+    return PACE_OK
+
+## Credit model: reserves `bytes` from credits (C -> R).
+pub fn pace_from_credit(b: slice<mut u8>, bytes: u64) -> u64:
+    c := get_slot(b, 1)
+    if bytes > c:
+        return PACE_ERR_INSUFFICIENT
+    r := get_slot(b, 2)
+    if r > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 1, c - bytes)
+    set_slot(b, 2, r + bytes)
+    return PACE_OK
+
+## Credit model: drains unused `bytes` from credits back to available (C -> U).
+pub fn pace_drain(b: slice<mut u8>, bytes: u64) -> u64:
+    c := get_slot(b, 1)
+    if bytes > c:
+        return PACE_ERR_INSUFFICIENT
+    u := get_slot(b, 0)
+    if u > U64_MAX - bytes:
+        return PACE_ERR_OVERFLOW
+    set_slot(b, 1, c - bytes)
+    set_slot(b, 0, u + bytes)
+    return PACE_OK

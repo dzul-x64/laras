@@ -1,0 +1,54 @@
+#! Verification suite for H14 / M6 L01 nominal trait & impl resolution model.
+
+use:
+    linux
+    traits
+
+fn run_tr(b: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    # Trait 1=Reader (req method bit 1, max eff bit 1=IO)
+    # Trait 2=Seekable (req method bit 2, max eff bit 1=IO)
+    # Type 10=File, Type 20=Buffer, Type 30=Unbound
+    if traits.tr_register_impl(b, 0, 8, 1, 10, 1, 1, 1, 1, 0) == 0:
+        p = p + 1
+    if traits.tr_register_impl(b, 1, 8, 2, 10, 2, 2, 1, 1, 0) == 0:
+        p = p + 1
+    if traits.tr_register_impl(b, 2, 8, 1, 20, 1, 1, 1, 0, 0) == 0:
+        p = p + 1
+    if traits.tr_register_impl(b, 3, 8, 2, 20, 2, 2, 1, 0, 0) == 0:
+        p = p + 1
+    # Missing required method rejected
+    if traits.tr_register_impl(b, 4, 8, 1, 30, 1, 0, 1, 0, 0) == 3:
+        p = p + 1
+    # Effect exceeded (bit 2 outside allowed bit 1) rejected
+    if traits.tr_register_impl(b, 4, 8, 1, 30, 1, 1, 1, 2, 0) == 4:
+        p = p + 1
+    # T=File, U=Buffer: Reader, Seekable -> all 4 obligations satisfied
+    if traits.tr_check_pair_bounds(b, 4, 10, 20, 1, 2) == 0:
+        p = p + 1
+    # Remove U:Seekable (count=3) -> missing impl detected
+    if traits.tr_check_pair_bounds(b, 3, 10, 20, 1, 2) == 1:
+        p = p + 1
+    # Register overlapping impl for (Reader, File) at slot 4 -> rejected as overlap
+    if traits.tr_register_impl(b, 4, 8, 1, 10, 1, 1, 1, 0, 0) == 0:
+        if traits.tr_resolve_impl(b, 5, 1, 10) == 2:
+            p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(512):
+        ok(h):
+            b := linux.bytes(h)
+            p := run_tr(b)
+            match linux.free(h):
+                ok(z):
+                    if p == 9:
+                        println(9)
+                        return 0
+                    println(p)
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3
+    return 4

@@ -1,8 +1,9 @@
 #! Top-level declaration and function signature C11 emitters for E2 (S01/E2.12).
 #! Pure emission module: zero println calls and zero direct filesystem/stderr I/O.
 
-import consts
-import diag
+use:
+    consts
+    diag
 
 ## Token kind constants used by declaration and signature emitters.
 const TOK_IDENT: u64 = 10
@@ -17,8 +18,101 @@ const DIAG_CONST_NAME: u64 = 26
 const DIAG_CONST_EQ: u64 = 27
 const DIAG_CONST_VAL: u64 = 28
 
+## Evaluates a checked binary u64 op (`opk` in 30..39). Appends 1 on success or 0 on overflow/div0/shift>=64 to `status`.
+pub fn eval_checked_op(opk: u64, lhs: u64, rhs: u64, mut status: List<u64>) -> u64:
+    max_u64 := 18446744073709551615
+    if opk == 30:
+        if lhs > max_u64 - rhs:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs + rhs
+    if opk == 31:
+        if lhs < rhs:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs - rhs
+    if opk == 32:
+        if rhs != 0 and lhs > max_u64 / rhs:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs * rhs
+    if opk == 33:
+        if rhs == 0:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs / rhs
+    if opk == 34:
+        if rhs == 0:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs % rhs
+    if opk == 35:
+        if rhs >= 64:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs << rhs
+    if opk == 36:
+        if rhs >= 64:
+            status.add(0)
+            return 0
+        status.add(1)
+        return lhs >> rhs
+    if opk == 37:
+        status.add(1)
+        return lhs & rhs
+    if opk == 38:
+        status.add(1)
+        return lhs | rhs
+    if opk == 39:
+        status.add(1)
+        return lhs ^ rhs
+    status.add(0)
+    return 0
+
+## Records a single-expression `const fn name(p: T) -> R:` for compile-time evaluation.
+## Supports `return p <op> p` (mode=0), `return p <op> lit` (mode=1), `return lit <op> p` (mode=2).
+pub fn record_const_fn(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_st: u64, fn_ln: u64, p_st: u64, p_ln: u64, body_pos: u64, mut cfn_sts: List<u64>, mut cfn_lns: List<u64>, mut cfn_ops: List<u64>, mut cfn_rhs: List<u64>, mut cfn_rmode: List<u64>) -> u64:
+    mut bp := consts.skip_nl(kinds, body_pos)
+    if kinds.get(bp).or(TOK_EOF) != 3:
+        return 0
+    bp = bp + 1
+    ltk := kinds.get(bp).or(TOK_EOF)
+    opk := kinds.get(bp + 1).or(TOK_EOF)
+    rtk := kinds.get(bp + 2).or(TOK_EOF)
+    if opk < 30 or opk > 39:
+        return 0
+    mut mode := 99
+    mut rhs_val := 0
+    if ltk == TOK_IDENT and lens.get(bp).or(0) == p_ln and consts.span_eq(src, sts.get(bp).or(0), p_st, p_ln) == 1:
+        if rtk == TOK_IDENT and lens.get(bp + 2).or(0) == p_ln and consts.span_eq(src, sts.get(bp + 2).or(0), p_st, p_ln) == 1:
+            mode = 0
+        else:
+            if rtk == 11:
+                mode = 1
+                rhs_val = vals.get(bp + 2).or(0)
+    else:
+        if ltk == 11 and rtk == TOK_IDENT and lens.get(bp + 2).or(0) == p_ln and consts.span_eq(src, sts.get(bp + 2).or(0), p_st, p_ln) == 1:
+            mode = 2
+            rhs_val = vals.get(bp).or(0)
+    if mode == 99:
+        return 0
+    cfn_sts.add(fn_st)
+    cfn_lns.add(fn_ln)
+    cfn_ops.add(opk)
+    cfn_rhs.add(rhs_val)
+    cfn_rmode.add(mode)
+    return 1
+
 ## Emits C11 `static const uint64_t v_<NAME>=<VALUE>ULL;` and returns `pos` after the line, or 0 on error.
-pub fn emit_const_decl(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start_pos: u64) -> u64:
+## Evaluates optional checked compile-time binary integer expressions (+ - * / % << >> & | ^)
+## over integer literals, previously declared `const` identifiers, and single-arg `const fn` calls.
+pub fn emit_const_decl(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, gconst_sts: List<u64>, gconst_lns: List<u64>, mut gconst_vals: List<u64>, cfn_sts: List<u64>, cfn_lns: List<u64>, cfn_ops: List<u64>, cfn_rhs: List<u64>, cfn_rmode: List<u64>, start_pos: u64) -> u64:
     mut pos := start_pos
     if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
         _ecn := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_NAME)
@@ -34,10 +128,86 @@ pub fn emit_const_decl(src: string, kinds: List<u64>, vals: List<u64>, sts: List
     eq_off := sts.get(pos).or(0)
     pos = pos + 1
     vtk := kinds.get(pos).or(TOK_EOF)
-    if vtk == TOK_NL or vtk == TOK_EOF or vtk == TOK_INDENT or vtk == TOK_DEDENT:
-        _ecv := diag.emit_span(src, eq_off, DIAG_CONST_VAL)
-        return 0
-    cval := vals.get(pos).or(0)
+    mut cval := 0
+    if vtk == 11:
+        cval = vals.get(pos).or(0)
+        pos = pos + 1
+    else:
+        if vtk == TOK_IDENT and kinds.get(pos + 1).or(TOK_EOF) == 20:
+            cfi := consts.find_span(src, cfn_sts, cfn_lns, sts.get(pos).or(0), lens.get(pos).or(0))
+            if cfi == 0:
+                _ecf := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                return 0
+            pos = pos + 2
+            atk := kinds.get(pos).or(TOK_EOF)
+            mut aval := 0
+            if atk == 11:
+                aval = vals.get(pos).or(0)
+            else:
+                if atk == TOK_IDENT:
+                    aci := consts.find_span(src, gconst_sts, gconst_lns, sts.get(pos).or(0), lens.get(pos).or(0))
+                    if aci == 0:
+                        _eca := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                        return 0
+                    aval = gconst_vals.get(aci - 1).or(0)
+                else:
+                    _eca := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                    return 0
+            pos = pos + 1
+            if kinds.get(pos).or(TOK_EOF) != 21:
+                _ecp := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                return 0
+            pos = pos + 1
+            cmode := cfn_rmode.get(cfi - 1).or(0)
+            cop := cfn_ops.get(cfi - 1).or(0)
+            crhs := cfn_rhs.get(cfi - 1).or(0)
+            mut c_stat := List<u64>()
+            if cmode == 0:
+                cval = eval_checked_op(cop, aval, aval, c_stat)
+            if cmode == 1:
+                cval = eval_checked_op(cop, aval, crhs, c_stat)
+            if cmode == 2:
+                cval = eval_checked_op(cop, crhs, aval, c_stat)
+            if c_stat.get(0).or(0) != 1:
+                _ece := diag.emit_span(src, eq_off, DIAG_CONST_VAL)
+                return 0
+        else:
+            if vtk == TOK_IDENT:
+                lci := consts.find_span(src, gconst_sts, gconst_lns, sts.get(pos).or(0), lens.get(pos).or(0))
+                if lci == 0:
+                    _ecv := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                    return 0
+                cval = gconst_vals.get(lci - 1).or(0)
+                pos = pos + 1
+            else:
+                _ecv := diag.emit_span(src, eq_off, DIAG_CONST_VAL)
+                return 0
+    while pos < kinds.len():
+        opk := kinds.get(pos).or(TOK_EOF)
+        if opk < 30 or opk > 39:
+            break
+        pos = pos + 1
+        rtk := kinds.get(pos).or(TOK_EOF)
+        mut rval := 0
+        if rtk == 11:
+            rval = vals.get(pos).or(0)
+        else:
+            if rtk == TOK_IDENT:
+                rci := consts.find_span(src, gconst_sts, gconst_lns, sts.get(pos).or(0), lens.get(pos).or(0))
+                if rci == 0:
+                    _ecr := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                    return 0
+                rval = gconst_vals.get(rci - 1).or(0)
+            else:
+                _ecr := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+                return 0
+        mut b_stat := List<u64>()
+        cval = eval_checked_op(opk, cval, rval, b_stat)
+        if b_stat.get(0).or(0) != 1:
+            _eco := diag.emit_span(src, sts.get(pos).or(0), DIAG_CONST_VAL)
+            return 0
+        pos = pos + 1
+    gconst_vals.add(cval)
     sb.str("static const uint64_t v_")
     _cnz := consts.emit_slice(src, cn_st, cn_ln)
     sb.str("=")
@@ -359,4 +529,233 @@ pub fn emit_fn_params(src: string, kinds: List<u64>, sts: List<u64>, lens: List<
         if kinds.get(pos).or(TOK_EOF) == 26:
             pos = pos + 1
         pcnt = pcnt + 1
+    return pos
+
+## Emits a single C11 ABI type token for `extern "C":` prototypes.
+pub fn emit_extern_ctype(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    tk := kinds.get(pos).or(TOK_EOF)
+    if tk == 53:
+        sb.str("const char*")
+        return pos + 1
+    if tk == 55:
+        sb.str("uint8_t")
+        return pos + 1
+    if tk == 4:
+        sb.str("uint64_t")
+        return pos + 1
+    if tk == TOK_IDENT and kinds.get(pos + 1).or(TOK_EOF) == 42:
+        p_tok_st := sts.get(pos).or(0)
+        p_tok_ln := lens.get(pos).or(0)
+        mut is_u64 := 0
+        mut is_u8 := 0
+        while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != 44 and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+            if kinds.get(pos).or(TOK_EOF) == 4:
+                is_u64 = 1
+            if kinds.get(pos).or(TOK_EOF) == 55:
+                is_u8 = 1
+            pos = pos + 1
+        if consts.str_eq(src, p_tok_st, p_tok_ln, "slice") == 1 and is_u64 == 0 and is_u8 == 0:
+            _es := diag.emit_span(src, p_tok_st, 25)
+            return 0
+        if is_u64 == 1:
+            sb.str("uint64_t*")
+        else:
+            sb.str("uint8_t*")
+        return pos + 1
+    if tk == TOK_IDENT:
+        t_st := sts.get(pos).or(0)
+        t_ln := lens.get(pos).or(0)
+        if consts.str_eq(src, t_st, t_ln, "i64") == 1:
+            sb.str("int64_t")
+            return pos + 1
+        if consts.str_eq(src, t_st, t_ln, "i32") == 1:
+            sb.str("int32_t")
+            return pos + 1
+        if consts.str_eq(src, t_st, t_ln, "u32") == 1:
+            sb.str("uint32_t")
+            return pos + 1
+        if consts.str_eq(src, t_st, t_ln, "u8") == 1:
+            sb.str("uint8_t")
+            return pos + 1
+        if consts.str_eq(src, t_st, t_ln, "void") == 1:
+            sb.str("void")
+            return pos + 1
+    sb.str("uint64_t")
+    return pos + 1
+
+## Emits C11 `extern` prototypes from an `extern "C":` block and records names in `ex_sts`/`ex_lns`.
+## `start_pos` points at the first token inside the indented block; returns `pos` after dedent, or 0 on error.
+pub fn emit_extern_block(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut ex_sts: List<u64>, mut ex_lns: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    mut count := 0
+    while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+        if kinds.get(pos).or(TOK_EOF) == TOK_NL:
+            pos = pos + 1
+            continue
+        if kinds.get(pos).or(TOK_EOF) != 2:
+            return 0
+        pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
+            return 0
+        fn_st := sts.get(pos).or(0)
+        fn_ln := lens.get(pos).or(0)
+        pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != 20:
+            return 0
+        pos = pos + 1
+        mut p_start := pos
+        while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != 21 and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+            pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != 21:
+            return 0
+        p_end := pos
+        pos = pos + 1
+        mut r_pos := 0
+        if kinds.get(pos).or(TOK_EOF) == 23:
+            pos = pos + 1
+            r_pos = pos
+            if kinds.get(pos).or(TOK_EOF) == TOK_NL or kinds.get(pos).or(TOK_EOF) == TOK_DEDENT or kinds.get(pos).or(TOK_EOF) == TOK_EOF:
+                return 0
+            if kinds.get(pos).or(TOK_EOF) == TOK_IDENT and kinds.get(pos + 1).or(TOK_EOF) == 42:
+                while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != 44 and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+                    pos = pos + 1
+            pos = pos + 1
+        sb.str("extern ")
+        if r_pos != 0:
+            _rt := emit_extern_ctype(src, kinds, sts, lens, r_pos)
+            if _rt == 0:
+                return 0
+        else:
+            sb.str("void")
+        sb.str(" ")
+        _en := consts.emit_slice(src, fn_st, fn_ln)
+        sb.str("(")
+        ex_sts.add(fn_st)
+        ex_lns.add(fn_ln)
+        mut ep := p_start
+        mut epc := 0
+        while ep < p_end:
+            if epc > 0:
+                sb.str(",")
+            if kinds.get(ep).or(TOK_EOF) == 5:
+                ep = ep + 1
+            ep = ep + 1
+            if kinds.get(ep).or(TOK_EOF) == 22:
+                ep = emit_extern_ctype(src, kinds, sts, lens, ep + 1)
+                if ep == 0:
+                    return 0
+            else:
+                sb.str("uint64_t")
+            if kinds.get(ep).or(TOK_EOF) == 26:
+                ep = ep + 1
+            epc = epc + 1
+        if epc == 0:
+            sb.str("void")
+        sb.str(");\n")
+        count = count + 1
+        while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+            pos = pos + 1
+    if count == 0:
+        return 0
+    if kinds.get(pos).or(TOK_EOF) == TOK_DEDENT:
+        pos = pos + 1
+    return pos
+
+## Parses a `trait Name:` indented block, recording required method names in `tm_tr_sts`/`tm_tr_lns`/`tm_m_sts`/`tm_m_lns`.
+## Returns `pos` after closing dedent, or 0 on empty/malformed block.
+pub fn parse_trait_block(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, tr_st: u64, tr_ln: u64, mut tm_tr_sts: List<u64>, mut tm_tr_lns: List<u64>, mut tm_m_sts: List<u64>, mut tm_m_lns: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    mut count := 0
+    while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+        if kinds.get(pos).or(TOK_EOF) == TOK_NL:
+            pos = pos + 1
+            continue
+        if kinds.get(pos).or(TOK_EOF) == 1:
+            pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != 2:
+            return 0
+        pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
+            return 0
+        tm_tr_sts.add(tr_st)
+        tm_tr_lns.add(tr_ln)
+        tm_m_sts.add(sts.get(pos).or(0))
+        tm_m_lns.add(lens.get(pos).or(0))
+        count = count + 1
+        while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+            pos = pos + 1
+    if count == 0:
+        return 0
+    if kinds.get(pos).or(TOK_EOF) == TOK_DEDENT:
+        pos = pos + 1
+    return pos
+
+## Validates a canonical `use:` indented block and appends imported module spans.
+## Sets `saw_linux` (by appending 1) when `linux` appears in the block.
+## Returns `pos` after closing dedent, or 0 on empty/malformed entry.
+pub fn parse_use_block(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut imp_sts: List<u64>, mut imp_lns: List<u64>, mut saw_linux: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    mut count := 0
+    while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+        if kinds.get(pos).or(TOK_EOF) == TOK_NL:
+            pos = pos + 1
+            continue
+        if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
+            return 0
+        us := sts.get(pos).or(0)
+        ul := lens.get(pos).or(0)
+        if consts.str_eq(src, us, ul, "linux") == 1:
+            saw_linux.add(1)
+        else:
+            imp_sts.add(us)
+            imp_lns.add(ul)
+        pos = pos + 1
+        while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) == 27:
+            pos = pos + 1
+            if kinds.get(pos).or(TOK_EOF) != TOK_IDENT:
+                return 0
+            pos = pos + 1
+        if kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+            return 0
+        count = count + 1
+    if count == 0:
+        return 0
+    if kinds.get(pos).or(TOK_EOF) == TOK_DEDENT:
+        pos = pos + 1
+    return pos
+
+## Validates an `impl Trait for Type:` indented block against recorded trait methods.
+## Checks: (1) block is non-empty, (2) every required trait method is present.
+## Returns `pos` after closing dedent, or 0 on error.
+pub fn parse_impl_block(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, tr_st: u64, tr_ln: u64, tm_tr_sts: List<u64>, tm_tr_lns: List<u64>, tm_m_sts: List<u64>, tm_m_lns: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    mut im_sts := List<u64>()
+    mut im_lns := List<u64>()
+    mut depth := 1
+    while pos < kinds.len() and depth > 0 and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
+        tk := kinds.get(pos).or(TOK_EOF)
+        if tk == TOK_INDENT:
+            depth = depth + 1
+            pos = pos + 1
+            continue
+        if tk == TOK_DEDENT:
+            depth = depth - 1
+            pos = pos + 1
+            continue
+        if depth == 1 and tk == 2 and kinds.get(pos + 1).or(TOK_EOF) == TOK_IDENT:
+            im_sts.add(sts.get(pos + 1).or(0))
+            im_lns.add(lens.get(pos + 1).or(0))
+        pos = pos + 1
+    if im_sts.len() == 0:
+        return 0
+    mut i := 0
+    while i < tm_tr_sts.len():
+        cur_tr_ln := tm_tr_lns.get(i).or(0)
+        if cur_tr_ln == tr_ln and consts.span_eq(src, tm_tr_sts.get(i).or(0), tr_st, tr_ln) == 1:
+            req_st := tm_m_sts.get(i).or(0)
+            req_ln := tm_m_lns.get(i).or(0)
+            if consts.has_span(src, im_sts, im_lns, req_st, req_ln) == 0:
+                return 0
+        i = i + 1
     return pos

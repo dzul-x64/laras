@@ -1,0 +1,136 @@
+#! Verification suite for M13 N01 HTTP/1.1 protocol contracts (`compiler/std/http.laras`).
+#! Pure Laras: caller-owned buffer, deterministic `linux.free` cleanup.
+#! Verifies method classification, path safety (`..`/CRLF/NUL/backslash rejection),
+#! and bounded Content-Length parsing including `d > max_len` underflow guard.
+
+use:
+    linux
+    http
+
+fn read_u64_le(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn run_http(m: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+
+    # 1. GET
+    m[0] = 71
+    m[1] = 69
+    m[2] = 84
+    if http.http_parse_method(m, 0, 3) == 1:
+        p = p + 1
+
+    # 2. POST
+    m[0] = 80
+    m[1] = 79
+    m[2] = 83
+    m[3] = 84
+    if http.http_parse_method(m, 0, 4) == 2:
+        p = p + 1
+
+    # 3. PUT
+    m[0] = 80
+    m[1] = 85
+    m[2] = 84
+    if http.http_parse_method(m, 0, 3) == 3:
+        p = p + 1
+
+    # 4. DELETE
+    m[0] = 68
+    m[1] = 69
+    m[2] = 76
+    m[3] = 69
+    m[4] = 84
+    m[5] = 69
+    if http.http_parse_method(m, 0, 6) == 4:
+        p = p + 1
+
+    # 5. Unknown method "BAD"
+    m[0] = 66
+    m[1] = 65
+    m[2] = 68
+    if http.http_parse_method(m, 0, 3) == 0:
+        p = p + 1
+
+    # 6. Safe path "/health"
+    m[0] = 47
+    m[1] = 104
+    m[2] = 101
+    m[3] = 97
+    m[4] = 108
+    m[5] = 116
+    m[6] = 104
+    if http.http_safe_path(m, 0, 7) == 1:
+        p = p + 1
+
+    # 7. Reject traversal "/a/../b" and backslash "/a\b"
+    m[0] = 47
+    m[1] = 97
+    m[2] = 47
+    m[3] = 46
+    m[4] = 46
+    m[5] = 47
+    m[6] = 98
+    mut bad_ok: u64 := 0
+    if http.http_safe_path(m, 0, 7) == 0:
+        bad_ok = bad_ok + 1
+    m[2] = 92
+    m[3] = 98
+    if http.http_safe_path(m, 0, 4) == 0:
+        bad_ok = bad_ok + 1
+    # CRLF injection "/a\r\n"
+    m[2] = 13
+    m[3] = 10
+    if http.http_safe_path(m, 0, 4) == 0:
+        bad_ok = bad_ok + 1
+    # Missing leading '/'
+    m[0] = 97
+    if http.http_safe_path(m, 0, 2) == 0:
+        bad_ok = bad_ok + 1
+    if bad_ok == 4:
+        p = p + 1
+
+    # 8. Valid Content-Length "128" <= 1024
+    m[0] = 49
+    m[1] = 50
+    m[2] = 56
+    if http.http_parse_content_length(m, 0, 3, 1024, 32) == 0 and read_u64_le(m, 32) == 128:
+        p = p + 1
+
+    # 9. Reject empty / non-digit Content-Length
+    m[0] = 49
+    m[1] = 120
+    if http.http_parse_content_length(m, 0, 0, 1024, 32) == 3 and http.http_parse_content_length(m, 0, 2, 1024, 32) == 3:
+        p = p + 1
+
+    # 10. Reject overflow including d > max_len ("9" with max_len=5)
+    m[0] = 57
+    mut ovf_ok: u64 := 0
+    if http.http_parse_content_length(m, 0, 1, 5, 32) == 4:
+        ovf_ok = ovf_ok + 1
+    m[0] = 50
+    m[1] = 48
+    m[2] = 48
+    m[3] = 48
+    if http.http_parse_content_length(m, 0, 4, 1024, 32) == 4:
+        ovf_ok = ovf_ok + 1
+    if ovf_ok == 2:
+        p = p + 1
+
+    return p
+
+fn main() -> u64:
+    match linux.alloc(64):
+        ok(hb):
+            m := linux.bytes(hb)
+            passed := run_http(m)
+            match linux.free(hb):
+                ok(z0):
+                    println(passed)
+                    if passed == 10:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

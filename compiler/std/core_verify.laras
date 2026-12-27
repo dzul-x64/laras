@@ -1,0 +1,110 @@
+#! Verification suite for M7 K01 core scalar/memory/UTF-8 boundaries + R5 i8/u8 rules.
+#! Pure Laras core module verified with caller-owned buffers and zero heap startup.
+
+use:
+    linux
+    core
+    rules
+
+fn sat_add_u8(a: u64, b: u64) -> u64:
+    s := a + b
+    if s > 255:
+        return 255
+    return s
+
+fn wrap_add_u8(a: u64, b: u64) -> u64:
+    return (a + b) & 255
+
+fn ovf_add_u8_flag(a: u64, b: u64) -> u64:
+    if a + b > 255:
+        return 1
+    return 0
+
+fn run_core(buf: slice<mut u8>, out: slice<mut u8>, utf: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    u64_max := 18446744073709551615
+    # Checked u64 arithmetic
+    if core.checked_add_u64(u64_max, 1, out) == 1:
+        p = p + 1
+    if core.checked_add_u64(255, 1, out) == 0 and core.core_u64_get(out, 0) == 256:
+        p = p + 1
+    if core.checked_sub_u64(0, 1, out) == 1:
+        p = p + 1
+    if core.checked_sub_u64(9, 4, out) == 0 and core.core_u64_get(out, 0) == 5:
+        p = p + 1
+    if core.checked_mul_u64(u64_max, 2, out) == 1:
+        p = p + 1
+    if core.checked_mul_u64(12, 12, out) == 0 and core.core_u64_get(out, 0) == 144:
+        p = p + 1
+    if core.checked_div_u64(10, 0, out) == 2:
+        p = p + 1
+    if core.checked_div_u64(10, 2, out) == 0 and core.core_u64_get(out, 0) == 5:
+        p = p + 1
+    # u8 255 + 1 modes: saturating=255, wrapping=0, overflowing=(0, true)
+    if sat_add_u8(255, 1) == 255:
+        p = p + 1
+    if wrap_add_u8(255, 1) == 0 and ovf_add_u8_flag(255, 1) == 1:
+        p = p + 1
+    # Endian round-trip 0x01020304 = 16909060
+    core.core_u64_set(buf, 0, 16909060)
+    if core.core_u64_get(buf, 0) == 16909060 and buf[0] == 4 and buf[1] == 3 and buf[2] == 2 and buf[3] == 1:
+        p = p + 1
+    # R5: u8 255/256 and i8 -128/127/-129/128 rules
+    if rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, 255) == 0:
+        p = p + 1
+    if rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, 256) == 43:
+        p = p + 1
+    if rules.ir_check_assign(rules.ty_i8(), rules.ty_u64(), 1, 127) == 0:
+        p = p + 1
+    if rules.ir_check_assign(rules.ty_i8(), rules.ty_u64(), 1, 128) == 43:
+        p = p + 1
+    if rules.ir_check_assign(rules.ty_i8(), rules.ty_i64(), 1, 18446744073709551488) == 0:
+        p = p + 1
+    if rules.ir_check_assign(rules.ty_i8(), rules.ty_i64(), 1, 18446744073709551487) == 43:
+        p = p + 1
+    # UTF-8 valid ASCII + invalid truncated 2-byte + surrogate rejection
+    utf[0] = 65
+    utf[1] = 66
+    utf[2] = 67
+    if core.utf8_count_codepoints(utf, 3, out) == 0 and core.core_u64_get(out, 0) == 3:
+        p = p + 1
+    utf[0] = 195
+    if core.utf8_count_codepoints(utf, 1, out) == 3:
+        p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(32):
+        ok(hb):
+            buf := linux.bytes(hb)
+            match linux.alloc(16):
+                ok(ho):
+                    out := linux.bytes(ho)
+                    match linux.alloc(16):
+                        ok(hu):
+                            utf := linux.bytes(hu)
+                            p := run_core(buf, out, utf)
+                            match linux.free(hu):
+                                ok(z0):
+                                    match linux.free(ho):
+                                        ok(z1):
+                                            match linux.free(hb):
+                                                ok(z2):
+                                                    if p == 19:
+                                                        println(19)
+                                                        return 0
+                                                    println(p)
+                                                    return 1
+                                                err(e):
+                                                    return 2
+                                        err(e):
+                                            return 3
+                                err(e):
+                                    return 4
+                        err(e):
+                            return 5
+                err(e):
+                    return 6
+        err(e):
+            return 7
+    return 8

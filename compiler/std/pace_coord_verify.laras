@@ -1,0 +1,71 @@
+#! Verification harness for M12 P01 concurrent PACE coordination layer.
+#! Tests stale handle rejection, wrong-owner rejection, shared/exclusive lease
+#! exclusion, busy-lease free rejection, generation bump, and atomic pair rollback.
+
+use:
+    linux
+    pace_coord
+
+fn run_pc(b: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    _i0 := pace_coord.pc_init_slot(b, 0, 100)
+    _i1 := pace_coord.pc_init_slot(b, 1, 100)
+
+    # Wrong owner rejected
+    if pace_coord.pc_validate(b, 0, 999, 1) == 2:
+        p = p + 1
+    # Two shared leases allowed; exclusive rejected while shared held
+    if pace_coord.pc_acquire_shared(b, 0, 100, 1) == 0 and pace_coord.pc_acquire_shared(b, 0, 100, 1) == 0:
+        p = p + 1
+    if pace_coord.pc_acquire_excl(b, 0, 100, 1) == 3:
+        p = p + 1
+    # Free/bump rejected while leased
+    if pace_coord.pc_free_and_bump(b, 0, 100, 1) == 3:
+        p = p + 1
+    # Release both shared leases
+    if pace_coord.pc_release_shared(b, 0, 100, 1) == 0 and pace_coord.pc_release_shared(b, 0, 100, 1) == 0:
+        p = p + 1
+    # Extra release rejected
+    if pace_coord.pc_release_shared(b, 0, 100, 1) == 7:
+        p = p + 1
+
+    # Free & bump generation 1 -> 2; old handle gen=1 now rejected as stale
+    if pace_coord.pc_free_and_bump(b, 0, 100, 1) == 0 and pace_coord.pc_slot_gen(b, 0) == 2:
+        p = p + 1
+    if pace_coord.pc_validate(b, 0, 100, 1) == 1:
+        p = p + 1
+    if pace_coord.pc_validate(b, 0, 100, 2) == 0:
+        p = p + 1
+
+    # Atomic pair acquire rollback: hold exclusive on slot 1, then try pair (0,1)
+    if pace_coord.pc_acquire_excl(b, 1, 100, 1) == 0:
+        p = p + 1
+    if pace_coord.pc_acquire_pair_excl(b, 0, 100, 2, 1, 100, 1) == 3:
+        p = p + 1
+    # Slot 0 MUST have rolled back so exclusive acquire succeeds on slot 0 alone
+    if pace_coord.pc_acquire_excl(b, 0, 100, 2) == 0:
+        p = p + 1
+    if pace_coord.pc_release_excl(b, 0, 100, 2) == 0 and pace_coord.pc_release_excl(b, 1, 100, 1) == 0:
+        p = p + 1
+    # Same-slot pair acquire rejected
+    if pace_coord.pc_acquire_pair_excl(b, 0, 100, 2, 0, 100, 2) == 3:
+        p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(128):
+        ok(h):
+            b := linux.bytes(h)
+            p := run_pc(b)
+            match linux.free(h):
+                ok(z):
+                    if p == 14:
+                        println(14)
+                        return 0
+                    println(p)
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3
+    return 4

@@ -1,0 +1,76 @@
+#! Verification suite for M16 R01 Business Simulator domain core (`compiler/std/business.laras`).
+#! Pure Laras: caller-owned buffer, deterministic `linux.free` cleanup.
+#! Exercises: init, qty=0 reject, payment-failure rollback, valid paid order,
+#! balanced ledger, idempotent replay, idempotency conflict, insufficient stock,
+#! ship without double stock decrement, double-ship reject, and mul-overflow rollback.
+
+use:
+    linux
+    business
+
+fn run_biz(s: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+
+    # 1. Init stock=3, unit_price=15000 IDR
+    if business.biz_init(s, 3, 15000) == 0 and business.biz_get(s, 0) == 3 and business.biz_get(s, 1) == 15000:
+        p = p + 1
+
+    # 2. Reject qty=0
+    if business.biz_place_and_pay(s, 1001, 0, 0) == 1 and business.biz_get(s, 0) == 3:
+        p = p + 1
+
+    # 3. Payment failure rolls back stock cleanly, sales & ledger stay 0
+    if business.biz_place_and_pay(s, 1002, 2, 1) == 3 and business.biz_get(s, 0) == 3 and business.biz_get(s, 2) == 0 and business.biz_get(s, 4) == 0:
+        p = p + 1
+
+    # 4. Ship before pay rejected (err=5)
+    if business.biz_ship(s) == 5:
+        p = p + 1
+
+    # 5. Valid order req_key=1003, qty=2 -> stock=1, sales=1, rev=debit=credit=30000
+    if business.biz_place_and_pay(s, 1003, 2, 0) == 0 and business.biz_get(s, 0) == 1 and business.biz_get(s, 2) == 1 and business.biz_get(s, 3) == 30000 and business.biz_get(s, 4) == 30000 and business.biz_get(s, 5) == 30000:
+        p = p + 1
+
+    # 6. Idempotent replay (same key=1003, qty=2) -> OK, NO double charge or decrement
+    if business.biz_place_and_pay(s, 1003, 2, 0) == 0 and business.biz_get(s, 0) == 1 and business.biz_get(s, 2) == 1 and business.biz_get(s, 3) == 30000:
+        p = p + 1
+
+    # 7. Idempotency conflict (same key=1003, diff qty=1) -> err=4
+    if business.biz_place_and_pay(s, 1003, 1, 0) == 4 and business.biz_get(s, 0) == 1:
+        p = p + 1
+
+    # 8. Over-stock order rejected (err=2), stock unchanged
+    if business.biz_place_and_pay(s, 1004, 2, 0) == 2 and business.biz_get(s, 0) == 1:
+        p = p + 1
+
+    # 9. Ship transitions PAID->SHIPPED without decrementing stock a second time
+    if business.biz_ship(s) == 0 and business.biz_get(s, 6) == 2 and business.biz_get(s, 0) == 1:
+        p = p + 1
+
+    # 10. Double-ship rejected (err=5)
+    if business.biz_ship(s) == 5:
+        p = p + 1
+
+    # 11. Overflow rollback guard: high price * qty=2 rolls back stock cleanly
+    max_u64 := 18446744073709551615
+    business.biz_init(s, 5, max_u64)
+    if business.biz_place_and_pay(s, 2001, 2, 0) == 1 and business.biz_get(s, 0) == 5 and business.biz_get(s, 2) == 0:
+        p = p + 1
+
+    return p
+
+fn main() -> u64:
+    match linux.alloc(128):
+        ok(hb):
+            s := linux.bytes(hb)
+            passed := run_biz(s)
+            match linux.free(hb):
+                ok(z0):
+                    println(passed)
+                    if passed == 11:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

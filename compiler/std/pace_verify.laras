@@ -1,0 +1,91 @@
+#! Verification harness for M7 K02 native PACE local budget ledger.
+#! Replays every transition vector in PACE.tsv (local, resize, credit, boundary)
+#! plus checked layout overflow and invalid alignment rejections.
+
+use:
+    linux
+    pace
+
+fn chk(b: slice<u8>, rc: u64, exp_rc: u64, eu: u64, ec: u64, er: u64, ea: u64, cnt: u64) -> u64:
+    if rc == exp_rc and pace.pace_check_invariant(b) == 0 and pace.pace_u(b) == eu and pace.pace_c(b) == ec and pace.pace_r(b) == er and pace.pace_a(b) == ea:
+        return cnt + 1
+    println(999999)
+    println(cnt)
+    println(rc)
+    return cnt
+
+fn run_vectors(mem: slice<mut u8>, out: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+
+    # 1. local sequence (PACE.tsv rows 1-7)
+    _i1 := pace.pace_init(mem, 64)
+    p = chk(mem, pace.pace_reserve(mem, 63), 0, 1, 0, 63, 0, p)
+    p = chk(mem, pace.pace_reserve(mem, 2), 2, 1, 0, 63, 0, p)
+    p = chk(mem, pace.pace_commit(mem, 63), 0, 1, 0, 0, 63, p)
+    p = chk(mem, pace.pace_reserve(mem, 1), 0, 0, 0, 1, 63, p)
+    p = chk(mem, pace.pace_cancel(mem, 1), 0, 1, 0, 0, 63, p)
+    p = chk(mem, pace.pace_release(mem, 63), 0, 64, 0, 0, 0, p)
+    p = chk(mem, pace.pace_release(mem, 1), 2, 64, 0, 0, 0, p)
+
+    # 2. resize sequence (PACE.tsv rows 8-16)
+    _i2 := pace.pace_init(mem, 64)
+    p = chk(mem, pace.pace_reserve(mem, 24), 0, 40, 0, 24, 0, p)
+    p = chk(mem, pace.pace_commit(mem, 24), 0, 40, 0, 0, 24, p)
+    p = chk(mem, pace.pace_reserve(mem, 41), 2, 40, 0, 0, 24, p)
+    p = chk(mem, pace.pace_reserve(mem, 40), 0, 0, 0, 40, 24, p)
+    p = chk(mem, pace.pace_cancel(mem, 40), 0, 40, 0, 0, 24, p)
+    p = chk(mem, pace.pace_reserve(mem, 40), 0, 0, 0, 40, 24, p)
+    p = chk(mem, pace.pace_commit(mem, 40), 0, 0, 0, 0, 64, p)
+    p = chk(mem, pace.pace_release(mem, 24), 0, 24, 0, 0, 40, p)
+    p = chk(mem, pace.pace_release(mem, 40), 0, 64, 0, 0, 0, p)
+
+    # 3. credit sequence (model, PACE.tsv rows 17-21)
+    _i3 := pace.pace_init(mem, 64)
+    p = chk(mem, pace.pace_refill(mem, 16), 0, 48, 16, 0, 0, p)
+    p = chk(mem, pace.pace_from_credit(mem, 12), 0, 48, 4, 12, 0, p)
+    p = chk(mem, pace.pace_commit(mem, 12), 0, 48, 4, 0, 12, p)
+    p = chk(mem, pace.pace_drain(mem, 4), 0, 52, 0, 0, 12, p)
+    p = chk(mem, pace.pace_release(mem, 12), 0, 64, 0, 0, 0, p)
+
+    # 4. boundary sequence (PACE.tsv rows 22-26)
+    _i4 := pace.pace_init(mem, 64)
+    p = chk(mem, pace.pace_reserve(mem, 65), 2, 64, 0, 0, 0, p)
+    p = chk(mem, pace.pace_reserve(mem, 64), 0, 0, 0, 64, 0, p)
+    p = chk(mem, pace.pace_commit(mem, 64), 0, 0, 0, 0, 64, p)
+    p = chk(mem, pace.pace_reserve(mem, 1), 2, 0, 0, 0, 64, p)
+    p = chk(mem, pace.pace_release(mem, 64), 0, 64, 0, 0, 0, p)
+
+    # 5. checked layout: invalid alignment, multiply overflow, rounding
+    if pace.pace_checked_layout(4, 8, 3, out) == 3:
+        p = p + 1
+    if pace.pace_checked_layout(18446744073709551615, 2, 8, out) == 1:
+        p = p + 1
+    if pace.pace_checked_layout(3, 5, 8, out) == 0:
+        p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(64):
+        ok(hm):
+            mem := linux.bytes(hm)
+            match linux.alloc(16):
+                ok(ho):
+                    out := linux.bytes(ho)
+                    p := run_vectors(mem, out)
+                    match linux.free(ho):
+                        ok(z1):
+                            match linux.free(hm):
+                                ok(z2):
+                                    if p == 29:
+                                        println(29)
+                                        return 0
+                                    return 1
+                                err(e2):
+                                    return 2
+                        err(e1):
+                            return 3
+                err(eo):
+                    return 4
+        err(em):
+            return 5
+    return 6

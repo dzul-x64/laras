@@ -1,0 +1,122 @@
+#! Reproducible package & schema migration contract module (M15 E01/E02).
+#! Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+#! Provides:
+#!   - Offline lock entry version-conflict detection (same pkg_id, different ver)
+#!   - Dependency graph cycle detection (bounded DFS over caller-owned adjacency matrix)
+#!   - Deterministic FNV-1a 64-bit vendor digest verification (tamper rejection)
+#!   - Explicit schema v1 -> v2 migration with fail-closed future-version rejection.
+
+const PKG_OK: u64 = 0
+const PKG_ERR_CONFLICT: u64 = 1
+const PKG_ERR_CYCLE: u64 = 2
+const PKG_ERR_HASH_MISMATCH: u64 = 3
+const PKG_ERR_SCHEMA_UNSUPPORTED: u64 = 4
+const PKG_ERR_FULL: u64 = 5
+
+fn pkg_get(m: slice<u8>, idx: u64) -> u64:
+    off := idx * 8
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn pkg_set(m: slice<mut u8>, idx: u64, v: u64) -> u64:
+    off := idx * 8
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+## Records (pkg_id, ver) at slot `count` inside `m` (2 u64 per entry).
+## Rejects duplicate pkg_id with a different version (PKG_ERR_CONFLICT).
+## Deduplicates exact (pkg_id, ver) matches cleanly.
+pub fn lock_add(m: slice<mut u8>, count: u64, cap: u64, pkg_id: u64, ver: u64, mut_out_slot: u64) -> u64:
+    mut i: u64 := 0
+    while i < count:
+        eid := pkg_get(m, i * 2)
+        ever := pkg_get(m, i * 2 + 1)
+        if eid == pkg_id:
+            if ever == ver:
+                pkg_set(m, mut_out_slot, count)
+                return PKG_OK
+            return PKG_ERR_CONFLICT
+        i = i + 1
+    if count >= cap:
+        return PKG_ERR_FULL
+    pkg_set(m, count * 2, pkg_id)
+    pkg_set(m, count * 2 + 1, ver)
+    pkg_set(m, mut_out_slot, count + 1)
+    return PKG_OK
+
+## Detects cycles in a directed dependency graph of `n` nodes (n <= 8).
+## `adj` stores edge (u -> v) at byte offset `u * n + v` (non-zero = edge).
+## Uses Kahn's in-degree topological elimination over scratch `indeg` (bytes at `scratch_off`).
+## Returns PKG_OK if DAG, PKG_ERR_CYCLE if any cycle (including self-loop) exists.
+pub fn graph_check_acyclic(adj: slice<u8>, n: u64, scratch: slice<mut u8>) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        scratch[i] = 0
+        scratch[n + i] = 0
+        i = i + 1
+    mut u: u64 := 0
+    while u < n:
+        mut v: u64 := 0
+        while v < n:
+            if adj[u * n + v] != 0:
+                scratch[v] = (scratch[v] + 1) as u8
+            v = v + 1
+        u = u + 1
+    mut removed: u64 := 0
+    mut step: u64 := 0
+    while step < n:
+        mut picked: u64 := n
+        mut k: u64 := 0
+        while k < n:
+            if scratch[n + k] == 0 and scratch[k] == 0:
+                picked = k
+                break
+            k = k + 1
+        if picked == n:
+            return PKG_ERR_CYCLE
+        scratch[n + picked] = 1
+        removed = removed + 1
+        mut w: u64 := 0
+        while w < n:
+            if adj[picked * n + w] != 0:
+                scratch[w] = (scratch[w] - 1) as u8
+            w = w + 1
+        step = step + 1
+    if removed == n:
+        return PKG_OK
+    return PKG_ERR_CYCLE
+
+## Computes FNV-1a 64-bit digest over `buf[0..n]` for offline vendor tamper detection.
+pub fn vendor_fnv64(buf: slice<u8>, n: u64) -> u64:
+    mut h: u64 := 14695981039346656037
+    prime := 1099511628211
+    mut i: u64 := 0
+    while i < n:
+        h = h ^ (buf[i] as u64)
+        h = h * prime
+        i = i + 1
+    return h
+
+pub fn vendor_verify(buf: slice<u8>, n: u64, expected: u64) -> u64:
+    if vendor_fnv64(buf, n) == expected:
+        return PKG_OK
+    return PKG_ERR_HASH_MISMATCH
+
+## Explicit schema migration: v1 -> v2 (idempotent on v2).
+## Rejects version 0 or any future version > 2 fail-closed.
+pub fn migrate_schema(cur_ver: u64, flags_in: u64, out: slice<mut u8>) -> u64:
+    if cur_ver == 1:
+        pkg_set(out, 0, 2)
+        pkg_set(out, 1, flags_in | 1)
+        return PKG_OK
+    if cur_ver == 2:
+        pkg_set(out, 0, 2)
+        pkg_set(out, 1, flags_in)
+        return PKG_OK
+    return PKG_ERR_SCHEMA_UNSUPPORTED

@@ -1,8 +1,9 @@
 # Stage 1 (L2/L4/L5): Pure-Laras Linear Typed IR / Three-Address Code (TAC).
 # Independent of C11 and machine encoding. Reuses compiler/typed_ir/rules.laras
 # as the single semantic authority for type, narrowing, binop, and branch checks.
-import alloc.list
-import rules
+use:
+    alloc.list
+    rules
 
 # TAC opcodes
 pub fn op_iconst() -> u64:
@@ -275,139 +276,101 @@ pub fn tac_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64
     if dsts.len() != n or a1s.len() != n or a2s.len() != n or tys.len() != n:
         return ver_bad_stream_len()
 
+    mut err_code: u64 := 0
     mut fn_ids: List<u64> := []
     mut fi := 0
-    while fi < n:
+    while fi < n and err_code == 0:
         fop := ops.get(fi).or(0)
         if is_valid_opcode(fop) == 0:
-            fn_ids.free()
-            return ver_bad_opcode()
-        if fop == op_fn_begin():
-            fn_ids.add(dsts.get(fi).or(0))
+            err_code = ver_bad_opcode()
+        else:
+            if fop == op_fn_begin():
+                fn_ids.add(dsts.get(fi).or(0))
         fi = fi + 1
 
     mut in_fn := 0
     mut saw_ret := 0
     mut i := 0
-    while i < n:
+    while i < n and err_code == 0:
         op := ops.get(i).or(0)
         if op == op_fn_begin():
             if in_fn != 0:
-                fn_ids.free()
-                return ver_unbalanced_fn()
-            in_fn = 1
-            saw_ret = 0
-            nparams := a1s.get(i).or(0)
-            mut lbls: List<u64> := []
-            mut defs: List<u64> := []
-            mut pi := 0
-            while pi < nparams:
-                defs.add(pi)
-                pi = pi + 1
-            mut j := i + 1
-            while j < n and ops.get(j).or(0) != op_fn_end():
-                if ops.get(j).or(0) == op_label():
-                    lbls.add(dsts.get(j).or(0))
-                j = j + 1
-            if j >= n:
+                err_code = ver_unbalanced_fn()
+            else:
+                in_fn = 1
+                saw_ret = 0
+                nparams := a1s.get(i).or(0)
+                mut lbls: List<u64> := []
+                mut defs: List<u64> := []
+                mut pi := 0
+                while pi < nparams:
+                    defs.add(pi)
+                    pi = pi + 1
+                mut j := i + 1
+                while j < n and ops.get(j).or(0) != op_fn_end():
+                    if ops.get(j).or(0) == op_label():
+                        lbls.add(dsts.get(j).or(0))
+                    j = j + 1
+                if j >= n:
+                    err_code = ver_unbalanced_fn()
+                else:
+                    mut k := i + 1
+                    while k < j and err_code == 0:
+                        kop := ops.get(k).or(0)
+                        kdst := dsts.get(k).or(0)
+                        ka1 := a1s.get(k).or(0)
+                        ka2 := a2s.get(k).or(0)
+                        if kop == op_jmp() or kop == op_br_false():
+                            if list_has(lbls, kdst) == 0:
+                                err_code = ver_bad_label()
+                        if err_code == 0 and kop == op_br_false():
+                            if rules.ir_check_branch_cond(tys.get(k).or(0)) != rules.code_ok():
+                                err_code = rules.err_non_bool_cond()
+                        if err_code == 0 and is_binop_opcode(kop) == 1:
+                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                                err_code = ver_undef_vreg()
+                            else:
+                                defs.add(kdst)
+                        elif err_code == 0 and is_unary_use_a1(kop) == 1:
+                            if list_has(defs, ka1) == 0:
+                                err_code = ver_undef_vreg()
+                            else:
+                                if kop == op_copy() or kop == op_list_len() or kop == op_list_sum() or kop == op_str_len() or kop == op_fs_read():
+                                    defs.add(kdst)
+                        elif err_code == 0 and (kop == op_iconst() or kop == op_str_lit() or kop == op_list_new() or kop == op_sb_len() or kop == op_sb_as_str()):
+                            defs.add(kdst)
+                        elif err_code == 0 and kop == op_call():
+                            if list_has(fn_ids, ka1) == 0:
+                                err_code = ver_bad_callee()
+                            else:
+                                defs.add(kdst)
+                        elif err_code == 0 and kop == op_list_add():
+                            if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
+                                err_code = ver_undef_vreg()
+                        elif err_code == 0 and (kop == op_list_get() or kop == op_str_at() or kop == op_fs_write() or kop == op_str_mod_path()):
+                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                                err_code = ver_undef_vreg()
+                            else:
+                                defs.add(kdst)
+                        k = k + 1
                 defs.free()
                 lbls.free()
-                fn_ids.free()
-                return ver_unbalanced_fn()
-            mut k := i + 1
-            while k < j:
-                kop := ops.get(k).or(0)
-                kdst := dsts.get(k).or(0)
-                ka1 := a1s.get(k).or(0)
-                ka2 := a2s.get(k).or(0)
-                if kop == op_jmp() or kop == op_br_false():
-                    if list_has(lbls, kdst) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_bad_label()
-                if kop == op_br_false():
-                    if rules.ir_check_branch_cond(tys.get(k).or(0)) != rules.code_ok():
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return rules.err_non_bool_cond()
-                if is_binop_opcode(kop) == 1:
-                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    defs.add(kdst)
-                elif is_unary_use_a1(kop) == 1:
-                    if list_has(defs, ka1) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    if kop == op_copy() or kop == op_list_len() or kop == op_list_sum() or kop == op_str_len() or kop == op_fs_read():
-                        defs.add(kdst)
-                elif kop == op_iconst() or kop == op_str_lit() or kop == op_list_new() or kop == op_sb_len() or kop == op_sb_as_str():
-                    defs.add(kdst)
-                elif kop == op_call():
-                    if list_has(fn_ids, ka1) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_bad_callee()
-                    defs.add(kdst)
-                elif kop == op_list_add():
-                    if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                elif kop == op_list_get():
-                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    defs.add(kdst)
-                elif kop == op_str_at():
-                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    defs.add(kdst)
-                elif kop == op_fs_write():
-                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    defs.add(kdst)
-                elif kop == op_str_mod_path():
-                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                        defs.free()
-                        lbls.free()
-                        fn_ids.free()
-                        return ver_undef_vreg()
-                    defs.add(kdst)
-                k = k + 1
-            defs.free()
-            lbls.free()
-        if op == op_ret():
+        if err_code == 0 and op == op_ret():
             saw_ret = 1
             if in_fn == 0:
-                fn_ids.free()
-                return ver_unbalanced_fn()
-        if op == op_fn_end():
+                err_code = ver_unbalanced_fn()
+        if err_code == 0 and op == op_fn_end():
             if in_fn == 0:
-                fn_ids.free()
-                return ver_unbalanced_fn()
-            if saw_ret == 0:
-                fn_ids.free()
-                return ver_missing_term()
-            in_fn = 0
+                err_code = ver_unbalanced_fn()
+            else:
+                if saw_ret == 0:
+                    err_code = ver_missing_term()
+                else:
+                    in_fn = 0
         i = i + 1
     fn_ids.free()
+    if err_code != 0:
+        return err_code
     if in_fn != 0:
         return ver_unbalanced_fn()
     return ver_ok()
@@ -457,14 +420,14 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
     mut pv: List<u64> := []
     mut pc := fn_pc + 1
     mut steps := 0
-    while pc < ops.len() and ops.get(pc).or(0) != op_fn_end():
+    mut done := 0
+    mut ret_val: u64 := 0
+    while done == 0 and pc < ops.len() and ops.get(pc).or(0) != op_fn_end():
         steps = steps + 1
         if steps > 100000:
-            rk.free()
-            rv_map.free()
-            pk.free()
-            pv.free()
-            return trap_overflow()
+            ret_val = trap_overflow()
+            done = 1
+            continue
         op := ops.get(pc).or(0)
         d := dsts.get(pc).or(0)
         a1 := a1s.get(pc).or(0)
@@ -481,11 +444,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if lv + rv < lv:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_overflow()
+                ret_val = trap_overflow()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv + rv)
             pc = pc + 1
             continue
@@ -493,11 +454,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv > lv:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_overflow()
+                ret_val = trap_overflow()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv - rv)
             pc = pc + 1
             continue
@@ -511,11 +470,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv == 0:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_div_zero()
+                ret_val = trap_div_zero()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv / rv)
             pc = pc + 1
             continue
@@ -523,11 +480,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv == 0:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_div_zero()
+                ret_val = trap_div_zero()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv % rv)
             pc = pc + 1
             continue
@@ -547,11 +502,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv >= 64:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_overflow()
+                ret_val = trap_overflow()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv << rv)
             pc = pc + 1
             continue
@@ -559,11 +512,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv >= 64:
-                rk.free()
-                rv_map.free()
-                pk.free()
-                pv.free()
-                return trap_overflow()
+                ret_val = trap_overflow()
+                done = 1
+                continue
             reg_set(rk, rv_map, d, lv >> rv)
             pc = pc + 1
             continue
@@ -637,12 +588,9 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             pc = pc + 1
             continue
         if op == op_ret():
-            res := reg_get(rk, rv_map, a1)
-            rk.free()
-            rv_map.free()
-            pk.free()
-            pv.free()
-            return res
+            ret_val = reg_get(rk, rv_map, a1)
+            done = 1
+            continue
         if op == op_print_str() or op == op_print_u64():
             pc = pc + 1
             continue
@@ -651,7 +599,7 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
     rv_map.free()
     pk.free()
     pv.free()
-    return 0
+    return ret_val
 
 pub fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
     ops.free()

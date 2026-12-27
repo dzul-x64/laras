@@ -70,9 +70,37 @@ pub fn check_context(rule_ver: u64, exp_ver: u64, target_id: u64, exp_target: u6
     return verdict_proven()
 
 ## Checks that every required obligation was enumerated without omissions or extras.
+## Deprecated count-only check retained for legacy callers; prefer check_obligations_exact.
 pub fn check_obligations_complete(enumerated_count: u64, submitted_count: u64) -> u64:
     if enumerated_count != submitted_count:
         return verdict_invalid_evidence()
+    return verdict_proven()
+
+## Checks exact obligation identity coverage: same length, no duplicates, and every
+## enumerated obligation ID present in submitted IDs (rejects [A, A] vs [A, B]).
+pub fn check_obligations_exact(enum_ids: List<u64>, sub_ids: List<u64>) -> u64:
+    if enum_ids.len() != sub_ids.len():
+        return verdict_invalid_evidence()
+    mut i: u64 := 0
+    while i < sub_ids.len():
+        mut j: u64 := i + 1
+        while j < sub_ids.len():
+            if sub_ids.get(i).or(0) == sub_ids.get(j).or(0):
+                return verdict_invalid_evidence()
+            j = j + 1
+        i = i + 1
+    mut e: u64 := 0
+    while e < enum_ids.len():
+        eid := enum_ids.get(e).or(0)
+        mut found: u64 := 0
+        mut s: u64 := 0
+        while s < sub_ids.len():
+            if sub_ids.get(s).or(0) == eid:
+                found = 1
+            s = s + 1
+        if found == 0:
+            return verdict_invalid_evidence()
+        e = e + 1
     return verdict_proven()
 
 ## Checks a single CONST step: claimed [lo, hi] must equal [val, val].
@@ -133,10 +161,15 @@ pub fn check_sub(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -
         return verdict_proven()
     return verdict_invalid_evidence()
 
-## Checks MUL step on unsigned intervals [a, b] * [c, d].
+## Checks MUL step on unsigned intervals [a, b] * [c, d] with checked overflow guard.
 pub fn check_mul(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
     if a > b or c > d:
         return verdict_invalid_evidence()
+    max_u64 := 18446744073709551615
+    if d != 0 and b > max_u64 / d:
+        return verdict_unknown()
+    if c != 0 and a > max_u64 / c:
+        return verdict_unknown()
     if claim_lo == a * c and claim_hi == b * d:
         return verdict_proven()
     return verdict_invalid_evidence()
@@ -162,6 +195,17 @@ pub fn check_fit_u8(lo: u64, hi: u64, width_bits: u64) -> u64:
 
 ## Checks concrete witness violation for u8 overflow: value >= 256 disproves FIT u8.
 pub fn check_witness_u8_overflow(witness_val: u64) -> u64:
+    if witness_val >= 256:
+        return verdict_disproven()
+    return verdict_invalid_evidence()
+
+## Checks concrete witness violation with path context: witness must be feasible
+## within [path_lo, path_hi] AND violate the u8 upper bound (>= 256).
+pub fn check_witness_u8_in_path(path_lo: u64, path_hi: u64, witness_val: u64) -> u64:
+    if path_lo > path_hi:
+        return verdict_invalid_evidence()
+    if witness_val < path_lo or witness_val > path_hi:
+        return verdict_invalid_evidence()
     if witness_val >= 256:
         return verdict_disproven()
     return verdict_invalid_evidence()

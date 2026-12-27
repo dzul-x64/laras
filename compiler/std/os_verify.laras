@@ -1,0 +1,103 @@
+#! Verification suite for M9 STD2 cross-OS path contract (`compiler/std/os.laras`).
+#! Pure Laras: zero heap startup, caller-owned buffer, verifies POSIX/Windows
+#! absolute detection, `..` traversal & NUL-byte rejection, basename, and extension.
+
+use:
+    linux
+    os
+
+fn run_os(buf: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+
+    # 1. os_is_sep
+    if os.os_is_sep(47) == 1 and os.os_is_sep(92) == 1 and os.os_is_sep(97) == 0:
+        p = p + 1
+
+    # 2. POSIX absolute path: "/etc/hosts"
+    buf[0] = 47
+    buf[1] = 101
+    buf[2] = 116
+    buf[3] = 99
+    buf[4] = 47
+    buf[5] = 104
+    if os.os_is_abs(buf, 0, 6) == 1:
+        p = p + 1
+
+    # 3. Windows absolute path: "C:\a"
+    buf[0] = 67
+    buf[1] = 58
+    buf[2] = 92
+    buf[3] = 97
+    if os.os_is_abs(buf, 0, 4) == 1:
+        p = p + 1
+
+    # 4. Relative path: "a/b"
+    buf[0] = 97
+    buf[1] = 47
+    buf[2] = 98
+    if os.os_is_abs(buf, 0, 3) == 0 and os.os_is_abs(buf, 0, 0) == 0:
+        p = p + 1
+
+    # 5. Traversal rejection: "a/../b"
+    buf[0] = 97
+    buf[1] = 47
+    buf[2] = 46
+    buf[3] = 46
+    buf[4] = 47
+    buf[5] = 98
+    if os.os_has_traversal(buf, 0, 6) == 1:
+        p = p + 1
+
+    # 6. NUL-byte rejection: "a\0b"
+    buf[0] = 97
+    buf[1] = 0
+    buf[2] = 98
+    if os.os_has_traversal(buf, 0, 3) == 1:
+        p = p + 1
+
+    # 7. Safe nested name containing double-dot inside segment: "a/b..c"
+    buf[0] = 97
+    buf[1] = 47
+    buf[2] = 98
+    buf[3] = 46
+    buf[4] = 46
+    buf[5] = 99
+    if os.os_has_traversal(buf, 0, 6) == 0:
+        p = p + 1
+
+    # 8. Basename and extension offsets: "a/x.laras" -> base=2, ext=3
+    buf[0] = 97
+    buf[1] = 47
+    buf[2] = 120
+    buf[3] = 46
+    buf[4] = 108
+    if os.os_basename_off(buf, 0, 5) == 2 and os.os_ext_off(buf, 0, 5) == 3:
+        p = p + 1
+
+    # 9. Dotfile without extension: "a/.env" -> base=2, ext=6
+    buf[0] = 97
+    buf[1] = 47
+    buf[2] = 46
+    buf[3] = 101
+    buf[4] = 110
+    buf[5] = 118
+    if os.os_basename_off(buf, 0, 6) == 2 and os.os_ext_off(buf, 0, 6) == 6:
+        p = p + 1
+
+    return p
+
+fn main() -> u64:
+    match linux.alloc(64):
+        ok(hb):
+            buf := linux.bytes(hb)
+            passed := run_os(buf)
+            match linux.free(hb):
+                ok(z0):
+                    println(passed)
+                    if passed == 9:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

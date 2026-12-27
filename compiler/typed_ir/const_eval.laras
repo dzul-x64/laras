@@ -1,0 +1,60 @@
+#! Compile-time const evaluation policy & bounded evaluator (H15 / M10 T01).
+#! Pure Laras: zero OS imports, zero heap allocation.
+#! Distinct error codes for runtime input, forbidden IO, overflow, and recursion limit.
+
+const CE_OK: u64 = 0
+const CE_ERR_RUNTIME_INPUT: u64 = 1
+const CE_ERR_FORBIDDEN_IO: u64 = 2
+const CE_ERR_OVERFLOW: u64 = 3
+const CE_ERR_RECURSION_LIMIT: u64 = 4
+const CE_ERR_DIV_ZERO: u64 = 5
+const CE_U64_MAX: u64 = 18446744073709551615
+
+fn ce_set_u64(out: slice<mut u8>, v: u64) -> u64:
+    out[0] = (v & 255) as u8
+    out[1] = ((v >> 8) & 255) as u8
+    out[2] = ((v >> 16) & 255) as u8
+    out[3] = ((v >> 24) & 255) as u8
+    out[4] = ((v >> 32) & 255) as u8
+    out[5] = ((v >> 40) & 255) as u8
+    out[6] = ((v >> 48) & 255) as u8
+    out[7] = ((v >> 56) & 255) as u8
+    return 0
+
+pub fn ce_get_u64(out: slice<u8>) -> u64:
+    return (out[0] as u64) + ((out[1] as u64) << 8) + ((out[2] as u64) << 16) + ((out[3] as u64) << 24) + ((out[4] as u64) << 32) + ((out[5] as u64) << 40) + ((out[6] as u64) << 48) + ((out[7] as u64) << 56)
+
+## Validates that a const expression has no runtime input and no forbidden IO effects.
+pub fn ce_check_purity(has_runtime_input: u64, has_io_effect: u64) -> u64:
+    if has_runtime_input != 0:
+        return CE_ERR_RUNTIME_INPUT
+    if has_io_effect != 0:
+        return CE_ERR_FORBIDDEN_IO
+    return CE_OK
+
+## Checked const square(x) -> x * x written into out[0..8].
+pub fn ce_square(x: u64, is_const: u64, has_io: u64, out: slice<mut u8>) -> u64:
+    if is_const == 0:
+        return CE_ERR_RUNTIME_INPUT
+    if has_io != 0:
+        return CE_ERR_FORBIDDEN_IO
+    if x != 0 and x > CE_U64_MAX / x:
+        return CE_ERR_OVERFLOW
+    ce_set_u64(out, x * x)
+    return CE_OK
+
+## Bounded recursive const factorial(n) with explicit depth budget.
+pub fn ce_fact(n: u64, depth: u64, max_depth: u64, out: slice<mut u8>) -> u64:
+    if depth > max_depth:
+        return CE_ERR_RECURSION_LIMIT
+    if n <= 1:
+        ce_set_u64(out, 1)
+        return CE_OK
+    rc := ce_fact(n - 1, depth + 1, max_depth, out)
+    if rc != CE_OK:
+        return rc
+    prev := ce_get_u64(out)
+    if prev != 0 and n > CE_U64_MAX / prev:
+        return CE_ERR_OVERFLOW
+    ce_set_u64(out, prev * n)
+    return CE_OK
