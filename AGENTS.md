@@ -7,6 +7,7 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
+- **S01/E2.12 `emit_c.emit_none_arm` extraction (`2413d01`)**: moved `none:` arm emission out of `compile_unit` into `compiler/e2/selfhost/emit_c.laras` (+5/-2). Fixpoint `G2.c == G3.c` = **`136108 bytes`**, SHA-256 **`e06ba3f68e7c97b0981507ae4bcf05598bab5c2fb3dfcc9d3a731ec76ab4ce78`** (Win+Lin). **`tools/verify_e2.py`**: **`PASS (passed=47 failed=0)`** (Win+Lin). Installed `e2.exe` updated. Production remains HOLD.
 - Reviewed product `242a053` + verified cross-platform (`Windows x64` & `Linux x64 / WSL Debian`). **Production remains HOLD.** Local self-run evidence only; no independent reviewer promotion or blanket compiler correctness claim.
 - **Closed & verified locally (Windows x64 & Linux x64 / WSL Debian)**:
   - **S05–S08/S01 direct `import rules` in E2 self-host (`242a053`)**: `compiler/e2/selfhost/main.laras`, `compiler/typed_ir/main.laras`, and `compiler/proof_checker/main.laras` now **all directly import** the single semantic authority `compiler/typed_ir/rules.laras` via multi-`--mod-dir` with zero duplication (`if <u8_var>:` delegates to `rules.ir_check_branch_cond(rules.ty_u8())` / `rules.err_non_bool_cond()`). Fixpoint `G2.c == G3.c` = **`135942 bytes`**, SHA-256 **`fa1adfc43e3345bef8617dcf69eb61542b4b842a751949ac67194562e31acef8`** (Win+Lin). **`tools/verify_e2.py`**: **`PASS (passed=47 failed=0)`** (Win+Lin). Installed `%LOCALAPPDATA%\Laras\bin\e2.exe` updated.
