@@ -688,6 +688,126 @@ fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64,
     c = c + 1
     return c - base
 
+# Emit real x86-64 3-arg subroutine call (SysV edi,esi,edx / Win64 ecx,edx,r8d):
+#   t1 := arg1 <op1> arg2  (op1 in +,-,* with backpatched trap -> 136)
+#   t2 := t1   <op2> arg3  (op2 in all 10 checked ops via emit_x64_alu_r8)
+fn emit_x64_call3(m: slice<mut u8>, base: u64, op1: u64, op2: u64, arg1: u64, arg2: u64, arg3: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    if is_linux == 1:
+        m[c] = 191 # mov edi, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 190 # mov esi, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+        m[c] = 186 # mov edx, arg3
+        c = c + 1
+        c = c + put_u32_le(m, c, arg3 & 4294967295)
+    else:
+        m[c] = 185 # mov ecx, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 186 # mov edx, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+        m[c] = 65 # mov r8d, arg3 (41 b8 imm32)
+        m[c + 1] = 184
+        c = c + 2
+        c = c + put_u32_le(m, c, arg3 & 4294967295)
+    m[c] = 232 # call rel32
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+    else:
+        c = c + put_u32_le(m, c, 1)
+    c = c + emit_x64_exit(m, c, is_linux)
+    # callee: move arg1 -> eax, arg2 -> r8d, arg3 -> r9d
+    if is_linux == 1:
+        m[c] = 137 # mov eax, edi
+        m[c + 1] = 248
+        c = c + 2
+        m[c] = 65 # mov r8d, esi
+        m[c + 1] = 137
+        m[c + 2] = 240
+        c = c + 3
+        m[c] = 65 # mov r9d, edx (41 89 d1)
+        m[c + 1] = 137
+        m[c + 2] = 209
+        c = c + 3
+    else:
+        m[c] = 69 # mov r9d, r8d (45 89 c1) FIRST before clobbering r8d
+        m[c + 1] = 137
+        m[c + 2] = 193
+        c = c + 3
+        m[c] = 137 # mov eax, ecx
+        m[c + 1] = 200
+        c = c + 2
+        m[c] = 65 # mov r8d, edx
+        m[c + 1] = 137
+        m[c + 2] = 208
+        c = c + 3
+    mut patch_off: u64 := 0
+    if op1 == 1:
+        # add eax, r8d (44 01 c0); jc rel8
+        m[c] = 68
+        m[c + 1] = 1
+        m[c + 2] = 192
+        c = c + 3
+        m[c] = 114
+        patch_off = c + 1
+        m[patch_off] = 0
+        c = c + 2
+    if op1 == 2:
+        # sub eax, r8d (44 29 c0); jc rel8
+        m[c] = 68
+        m[c + 1] = 41
+        m[c + 2] = 192
+        c = c + 3
+        m[c] = 114
+        patch_off = c + 1
+        m[patch_off] = 0
+        c = c + 2
+    if op1 == 3:
+        # mul r8d (41 f7 e0); test edx, edx; jnz rel8
+        m[c] = 65
+        m[c + 1] = 247
+        m[c + 2] = 224
+        c = c + 3
+        m[c] = 133
+        m[c + 1] = 210
+        c = c + 2
+        m[c] = 117
+        patch_off = c + 1
+        m[patch_off] = 0
+        c = c + 2
+    # mov r8d, r9d (45 89 c8)
+    m[c] = 69
+    m[c + 1] = 137
+    m[c + 2] = 200
+    c = c + 3
+    c = c + emit_x64_alu_r8(m, c, op2)
+    m[c] = 195 # ret
+    c = c + 1
+    if patch_off != 0:
+        m[patch_off] = (c - (patch_off + 1)) as u8
+        m[c] = 184 # mov eax, 136
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+        m[c] = 195 # ret
+        c = c + 1
+    return c - base
+
+fn emit_elf64_x64_call3(m: slice<mut u8>, op1: u64, op2: u64, arg1: u64, arg2: u64, arg3: u64) -> u64:
+    zero_buf(m, OUT_OFF, 256)
+    code_len := emit_x64_call3(m, OUT_OFF + 120, op1, op2, arg1, arg2, arg3, 1)
+    return write_elf64_hdr(m, 120 + code_len)
+
+fn emit_pe32plus_x64_call3(m: slice<mut u8>, op1: u64, op2: u64, arg1: u64, arg2: u64, arg3: u64) -> u64:
+    zero_buf(m, OUT_OFF, 1024)
+    write_pe32plus_hdr(m)
+    emit_x64_call3(m, OUT_OFF + 512, op1, op2, arg1, arg2, arg3, 0)
+    return 1024
+
 fn emit_elf64_x64_call2(m: slice<mut u8>, fn_op: u64, arg1: u64, arg2: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
     code_len := emit_x64_call2(m, OUT_OFF + 120, fn_op, arg1, arg2, 1)
@@ -864,11 +984,14 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     mut h_name_off: u64 := 0
     mut h_name_len: u64 := 0
     mut h_op: u64 := 0
+    mut h_op2: u64 := 0
+    mut h_step: u64 := 0
     mut h_k: u64 := 0
     mut h_arity: u64 := 1
     mut has_call: u64 := 0
     mut call_arg: u64 := 0
     mut call_arg2: u64 := 0
+    mut call_arg3: u64 := 0
     mut op: u64 := 0
     mut lhs: u64 := 0
     mut rhs: u64 := 0
@@ -884,35 +1007,57 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                 in_main = 1
                 in_helper = 0
             else:
-                if eq_str(m, ls, 3, "fn ") == 1:
-                    hns := skip_ws(m, ls + 3, end)
+                if eq_str(m, ls, 3, "fn ") == 1 or eq_str(m, ls, 7, "pub fn ") == 1:
+                    mut hfn_off: u64 := ls + 3
+                    if eq_str(m, ls, 7, "pub fn ") == 1:
+                        hfn_off = ls + 7
+                    hns := skip_ws(m, hfn_off, end)
                     hne := skip_ident(m, hns, end)
                     if hne > hns:
                         h_name_off = hns
                         h_name_len = hne - hns
                         h_arity = 1
+                        h_step = 0
                         mut hp_scan: u64 := hne
                         while hp_scan < end and m[hp_scan] != 41:
                             if m[hp_scan] == 44:
-                                h_arity = 2
+                                h_arity = h_arity + 1
                             hp_scan = hp_scan + 1
                         in_helper = 1
                         in_main = 0
                 else:
                     if in_helper == 1 and eq_str(m, ls, 7, "return ") == 1:
-                        hrp := skip_ws(m, ls + 7, end)
-                        hap := skip_ws(m, advance_atom(m, hrp, end), end)
-                        if hap < end:
-                            h_op = parse_binop_at(m, hap, end)
-                            if h_op == 0 or h_op > 10:
-                                return 27
-                            hrp2 := skip_ws(m, hap + binop_width(h_op), end)
-                            h_k = parse_u64_any(m, hrp2, end)
+                        if h_arity == 3 and h_step == 2:
+                            has_helper = 1
                         else:
-                            h_op = 0
-                            h_k = 0
-                        has_helper = 1
+                            hrp := skip_ws(m, ls + 7, end)
+                            hap := skip_ws(m, advance_atom(m, hrp, end), end)
+                            if hap < end:
+                                h_op = parse_binop_at(m, hap, end)
+                                if h_op == 0 or h_op > 10:
+                                    return 27
+                                hrp2 := skip_ws(m, hap + binop_width(h_op), end)
+                                h_k = parse_u64_any(m, hrp2, end)
+                            else:
+                                h_op = 0
+                                h_k = 0
+                            has_helper = 1
                     else:
+                        if in_helper == 1 and h_arity == 3:
+                            hne2 := skip_ident(m, ls, end)
+                            ha2 := skip_ws(m, hne2, end)
+                            if hne2 > ls and ha2 + 2 <= end and m[ha2] == 58 and m[ha2 + 1] == 61:
+                                hvp := skip_ws(m, ha2 + 2, end)
+                                hop_p := skip_ws(m, advance_atom(m, hvp, end), end)
+                                parsed_hop := parse_binop_at(m, hop_p, end)
+                                if parsed_hop == 0:
+                                    return 32
+                                if h_step == 0:
+                                    h_op = parsed_hop
+                                    h_step = 1
+                                else:
+                                    h_op2 = parsed_hop
+                                    h_step = 2
                         if in_main == 1:
                             if eq_str(m, ls, 6, "while ") == 1:
                                 wcp := skip_ws(m, ls + 6, end)
@@ -960,7 +1105,7 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                                 if atom_valid(m, sym_cnt, argp, end) == 0:
                                                     return 28
                                                 call_arg = resolve_atom(m, sym_cnt, argp, end)
-                                                if h_arity == 2:
+                                                if h_arity >= 2:
                                                     cp_arg := skip_ws(m, advance_atom(m, argp, end), end)
                                                     if cp_arg >= end or m[cp_arg] != 44:
                                                         return 30
@@ -968,6 +1113,14 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                                     if atom_valid(m, sym_cnt, argp2, end) == 0:
                                                         return 31
                                                     call_arg2 = resolve_atom(m, sym_cnt, argp2, end)
+                                                    if h_arity == 3:
+                                                        cp_arg2 := skip_ws(m, advance_atom(m, argp2, end), end)
+                                                        if cp_arg2 >= end or m[cp_arg2] != 44:
+                                                            return 33
+                                                        argp3 := skip_ws(m, cp_arg2 + 1, end)
+                                                        if atom_valid(m, sym_cnt, argp3, end) == 0:
+                                                            return 34
+                                                        call_arg3 = resolve_atom(m, sym_cnt, argp3, end)
                                                 has_call = 1
                                                 saw_ret = 1
                                             else:
@@ -1063,6 +1216,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
         has_while = 0
         has_call = 0
     if has_call == 1:
+        if h_arity == 3:
+            if is_linux == 1:
+                return emit_elf64_x64_call3(m, h_op, h_op2, call_arg, call_arg2, call_arg3)
+            return emit_pe32plus_x64_call3(m, h_op, h_op2, call_arg, call_arg2, call_arg3)
         if h_arity == 2:
             if is_linux == 1:
                 return emit_elf64_x64_call2(m, h_op, call_arg, call_arg2)
