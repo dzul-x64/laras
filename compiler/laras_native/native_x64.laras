@@ -482,7 +482,7 @@ fn emit_pe32plus_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u6
 # Emit real x86-64 stack-frame `while` loop calling a 1-arg ABI subroutine:
 #   [rbp-8]=acc, [rbp-16]=i, [rbp-24]=lim, [rbp-32]=inc; sub rsp, 64 (Win64 shadow space).
 #   while i < lim: acc = checked_add(acc, helper(i)); i = checked_add(i, inc); return acc
-fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, is_linux: u64) -> u64:
+fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # push rbp; mov rbp, rsp; sub rsp, 64
     m[c] = 85
@@ -535,6 +535,27 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     p_done := c + 1
     m[p_done] = 0
     c = c + 2
+    mut p_skip: u64 := 0
+    if has_if_g == 1:
+        # cmp eax, if_rhs (3d imm32); j<neg> skip
+        m[c] = 61
+        c = c + 1
+        c = c + put_u32_le(m, c, if_rhs & 4294967295)
+        mut jcc: u64 := 117
+        if if_cmp == 11:
+            jcc = 116
+        if if_cmp == 12:
+            jcc = 115
+        if if_cmp == 13:
+            jcc = 119
+        if if_cmp == 14:
+            jcc = 118
+        if if_cmp == 15:
+            jcc = 114
+        m[c] = jcc as u8
+        p_skip = c + 1
+        m[p_skip] = 0
+        c = c + 2
     # mov edi/ecx, eax
     m[c] = 137
     if is_linux == 1:
@@ -561,6 +582,8 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     m[c + 1] = 69
     m[c + 2] = 248
     c = c + 3
+    if has_if_g == 1:
+        m[p_skip] = (c - (p_skip + 1)) as u8
     # mov eax, [rbp-16] (8b 45 f0)
     m[c] = 139
     m[c + 1] = 69
@@ -631,15 +654,15 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     m[c] = 195 # ret
     return (c + 1) - base
 
-fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64) -> u64:
+fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64) -> u64:
     zero_buf(m, OUT_OFF, 512)
-    code_len := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, lim, inc_v, fn_op, fn_k, 1)
+    code_len := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, 1)
     return write_elf64_hdr(m, 120 + code_len)
 
-fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64) -> u64:
+fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, lim, inc_v, fn_op, fn_k, 0)
+    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, 0)
     return 1024
 
 # Emit checked x86-64 ALU op `eax = eax <fn_op> r8d` (trap -> eax=136).
@@ -1560,7 +1583,8 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                         return 18
                                     br_rhs = resolve_atom(m, sym_cnt, rp_if, end)
                                     has_if = 1
-                                    br_state = 1
+                                    if has_while == 0:
+                                        br_state = 1
                                 else:
                                     if eq_str(m, ls, 7, "return ") == 1:
                                         rp := skip_ws(m, ls + 7, end)
@@ -1719,8 +1743,8 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     if has_while == 1:
         if w_call_helper == 1:
             if is_linux == 1:
-                return emit_elf64_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k)
-            return emit_pe32plus_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k)
+                return emit_elf64_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs)
+            return emit_pe32plus_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs)
         if is_linux == 1:
             return emit_elf64_x64_while(m, w_acc_init, w_i_init, w_lim, w_add_ctr, w_step, w_inc)
         return emit_pe32plus_x64_while(m, w_acc_init, w_i_init, w_lim, w_add_ctr, w_step, w_inc)
