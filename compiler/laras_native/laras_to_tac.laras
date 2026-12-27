@@ -270,7 +270,36 @@ pub fn list_pop(mut xs: List<u64>) -> u64:
     tmp.free()
     return 0
 
-pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_hashes: List<u64>, fn_ids: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+pub fn intern_str_lit(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    # Unescape string token (including quotes [st .. st+ln)) and append '\n' for println
+    sid := str_lens.len()
+    base := str_bytes.len()
+    mut i := st + 1
+    end := st + ln - 1
+    while i < end:
+        c := str.at(src, i)
+        if c == 92 and i + 1 < end:
+            ec := str.at(src, i + 1)
+            if ec == 110:
+                str_bytes.add(10)
+            else:
+                if ec == 114:
+                    str_bytes.add(13)
+                else:
+                    if ec == 116:
+                        str_bytes.add(9)
+                    else:
+                        str_bytes.add(ec)
+            i = i + 2
+        else:
+            str_bytes.add(c)
+            i = i + 1
+    str_bytes.add(10)
+    str_offs.add(base)
+    str_lens.add(str_bytes.len() - base)
+    return sid
+
+pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_hashes: List<u64>, fn_ids: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
     while st_get(st_buf, 3) == 0:
         mut p := st_get(st_buf, 0)
         while tk_at(kinds, p) == 90:
@@ -295,6 +324,15 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), cnt_stk.get(cnt_stk.len() - 1).or(0), 0, 0, 0)
             st_set(st_buf, 0, p + 1)
             continue
+        if tk == 9:
+            # println("...")
+            if tk_at(kinds, p + 1) == 20 and tk_at(kinds, p + 2) == 60 and tk_at(kinds, p + 3) == 21:
+                sid := intern_str_lit(src, sts.get(p + 2).or(0), lens.get(p + 2).or(0), str_bytes, str_offs, str_lens)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_print_str(), sid, 0, 0, 0)
+                st_set(st_buf, 0, p + 4)
+                continue
+            st_set(st_buf, 3, 94)
+            return 0
         if tk == 3:
             # return <expr>
             st_set(st_buf, 0, p + 1)
@@ -316,7 +354,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             l_else := fresh_lbl(st_buf)
             l_end := fresh_lbl(st_buf)
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_else, cv, rules.ty_bool())
-            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys)
+            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
             if tk_at(kinds, st_get(st_buf, 0)) == 92:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
@@ -333,7 +371,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                     st_set(st_buf, 3, 85)
                     return 0
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys)
+                parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if tk_at(kinds, st_get(st_buf, 0)) == 92:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_end, 0, 0, 0)
@@ -358,7 +396,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_done, cv, rules.ty_bool())
             brk_stk.add(l_done)
             cnt_stk.add(l_top)
-            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys)
+            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
             list_pop(brk_stk)
             list_pop(cnt_stk)
             if tk_at(kinds, st_get(st_buf, 0)) == 92:
@@ -401,6 +439,16 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
     return 0
 
 pub fn compile_src_to_tac(src: string, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    mut sb_b: List<u64> := []
+    mut sb_o: List<u64> := []
+    mut sb_l: List<u64> := []
+    rc := compile_src_to_tac_str(src, out_entry, ops, dsts, a1s, a2s, tys, sb_b, sb_o, sb_l)
+    sb_b.free()
+    sb_o.free()
+    sb_l.free()
+    return rc
+
+pub fn compile_src_to_tac_str(src: string, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
     mut kinds: List<u64> := []
     mut vals: List<u64> := []
     mut sts: List<u64> := []
@@ -459,7 +507,7 @@ pub fn compile_src_to_tac(src: string, mut out_entry: List<u64>, mut ops: List<u
         mut brk_stk: List<u64> := []
         mut cnt_stk: List<u64> := []
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), fid, nparams, 0, 0)
-        parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys)
+        parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
         brk_stk.free()
         cnt_stk.free()
         if tk_at(kinds, st_get(st_buf, 0)) == 92:

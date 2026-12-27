@@ -242,7 +242,14 @@ pub fn find_key_val(keys: List<u64>, vals: List<u64>, key: u64) -> u64:
     return 999999
 
 pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, entry_fn_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
+    mut empty_b: List<u64> := []
+    mut empty_o: List<u64> := []
+    mut empty_l: List<u64> := []
+    return compile_tac_to_x64_str(ops, dsts, a1s, a2s, empty_b, empty_o, empty_l, entry_fn_id, is_linux, code)
+
+pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>, entry_fn_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
     # Entry stub: call entry_fn_id; on Linux: mov edi, eax; mov eax, 60; syscall; on Win64: ret
+    # When str_lens.len() > 0, patches RIP-relative/abs addresses for .rodata/.rdata prints.
     mut p_pos: List<u64> := []
     mut p_kind: List<u64> := []
     mut p_tgt: List<u64> := []
@@ -250,6 +257,7 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
     mut fn_offs: List<u64> := []
     mut lbl_keys: List<u64> := []
     mut lbl_offs: List<u64> := []
+    has_str := str_lens.len()
 
     # Entry stub (16-byte aligned: Windows PE enters with RSP%16==8)
     # Win64: push r15 (8B); mov r15, rsp; sub rsp, 32 (total 40B -> RSP%16==0 before call)
@@ -535,8 +543,81 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
             i = i + 1
             continue
 
+        if op == tac.op_print_str():
+            slen := str_lens.get(d).or(0)
+            if is_linux == 1:
+                # mov eax, 1 (sys_write); mov edi, 1 (stdout)
+                b_u8(code, 184)
+                b_u32(code, 1)
+                b_u8(code, 191)
+                b_u32(code, 1)
+                # lea rsi, [rip + disp32] (48 8D 35 disp32)
+                b_u8(code, 72)
+                b_u8(code, 141)
+                b_u8(code, 53)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 4, d)
+                # mov edx, slen; syscall
+                b_u8(code, 186)
+                b_u32(code, slen)
+                b_u8(code, 15)
+                b_u8(code, 5)
+            else:
+                # sub rsp, 64 (16B aligned scratch + shadow + [rsp+32]=overlapped, [rsp+48]=written)
+                b_u8(code, 72)
+                b_u8(code, 131)
+                b_u8(code, 236)
+                b_u8(code, 64)
+                # mov ecx, -11 (STD_OUTPUT_HANDLE); call [rip + GetStdHandle]
+                b_u8(code, 185)
+                b_u32(code, 4294967285)
+                b_u8(code, 255)
+                b_u8(code, 21)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 5, 0)
+                # mov rcx, rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 193)
+                # lea rdx, [rip + disp_str] (48 8D 15 disp32)
+                b_u8(code, 72)
+                b_u8(code, 141)
+                b_u8(code, 21)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 4, d)
+                # mov r8d, slen
+                b_u8(code, 65)
+                b_u8(code, 184)
+                b_u32(code, slen)
+                # lea r9, [rsp+48] (4C 8D 4C 24 30)
+                b_u8(code, 76)
+                b_u8(code, 141)
+                b_u8(code, 76)
+                b_u8(code, 36)
+                b_u8(code, 48)
+                # mov qword [rsp+32], 0
+                b_u8(code, 72)
+                b_u8(code, 199)
+                b_u8(code, 68)
+                b_u8(code, 36)
+                b_u8(code, 32)
+                b_u32(code, 0)
+                # call [rip + WriteFile]
+                b_u8(code, 255)
+                b_u8(code, 21)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 6, 0)
+                # add rsp, 64
+                b_u8(code, 72)
+                b_u8(code, 131)
+                b_u8(code, 196)
+                b_u8(code, 64)
+            i = i + 1
+            continue
+
         # No silent fallback on unsupported opcodes
         return 71
+
+    # Compute section layout for RIP-relative .rodata / .rdata patches
+    ro_code_end := code.len()
+    txt_sz := ((ro_code_end + 511) / 512) * 512
+    rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
 
     # Centralized rel32 patching pass
     mut pk := 0
@@ -544,14 +625,27 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
         pos := p_pos.get(pk).or(0)
         kind := p_kind.get(pk).or(0)
         tgt := p_tgt.get(pk).or(0)
-        mut t_off := trap_off
-        if kind == 1:
-            t_off = find_key_val(lbl_keys, lbl_offs, tgt)
-        if kind == 2:
-            t_off = find_key_val(fn_keys, fn_offs, tgt)
-        if t_off == 999999:
-            return 72
-        rel := (t_off - (pos + 4)) & 4294967295
+        mut rel := 0
+        if kind == 4:
+            if is_linux == 1:
+                rel = ((ro_code_end + str_offs.get(tgt).or(0)) - (pos + 4)) & 4294967295
+            else:
+                rel = ((rdata_rva + 256 + str_offs.get(tgt).or(0)) - (4096 + pos + 4)) & 4294967295
+        else:
+            if kind == 5:
+                rel = ((rdata_rva + 72) - (4096 + pos + 4)) & 4294967295
+            else:
+                if kind == 6:
+                    rel = ((rdata_rva + 80) - (4096 + pos + 4)) & 4294967295
+                else:
+                    mut t_off := trap_off
+                    if kind == 1:
+                        t_off = find_key_val(lbl_keys, lbl_offs, tgt)
+                    if kind == 2:
+                        t_off = find_key_val(fn_keys, fn_offs, tgt)
+                    if t_off == 999999:
+                        return 72
+                    rel = (t_off - (pos + 4)) & 4294967295
         patch_u32_at(code, pos, rel)
         pk = pk + 1
 
@@ -584,6 +678,202 @@ pub fn emit_u64_hex_line(code: List<u64>) -> u64:
         i = i + 1
     sb.byte(10)
     return 0
+
+pub fn pack_elf64_rodata(code: List<u64>, str_bytes: List<u64>, mut out: List<u64>) -> u64:
+    # Pack standalone x86-64 code + .rodata string pool into Linux ELF64 (no linker/gcc/python).
+    total := 120 + code.len() + str_bytes.len()
+    b_u8(out, 127)
+    b_u8(out, 69)
+    b_u8(out, 76)
+    b_u8(out, 70)
+    b_u8(out, 2)
+    b_u8(out, 1)
+    b_u8(out, 1)
+    while out.len() < 16:
+        b_u8(out, 0)
+    b_u16(out, 2)
+    b_u16(out, 62)
+    b_u32(out, 1)
+    b_u64(out, 4194424)
+    b_u64(out, 64)
+    b_u64(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 64)
+    b_u16(out, 56)
+    b_u16(out, 1)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u32(out, 1)
+    b_u32(out, 5)
+    b_u64(out, 0)
+    b_u64(out, 4194304)
+    b_u64(out, 4194304)
+    b_u64(out, total)
+    b_u64(out, total)
+    b_u64(out, 4096)
+    mut i := 0
+    while i < code.len():
+        b_u8(out, code.get(i).or(0))
+        i = i + 1
+    mut j := 0
+    while j < str_bytes.len():
+        b_u8(out, str_bytes.get(j).or(0))
+        j = j + 1
+    return out.len()
+
+fn add_cstr_b(mut b: List<u64>, s: string) -> u64:
+    mut i := 0
+    while i < str.len(s):
+        b.add(str.at(s, i))
+        i = i + 1
+    b.add(0)
+    return str.len(s) + 1
+
+fn pad_to_b(mut b: List<u64>, target: u64) -> u64:
+    while b.len() < target:
+        b.add(0)
+    return 0
+
+pub fn pack_pe32plus_rdata(code: List<u64>, str_bytes: List<u64>, mut out: List<u64>) -> u64:
+    # Pack standalone x86-64 code + .rdata (kernel32 IAT + string pool) into Windows PE32+.
+    txt_sz := ((code.len() + 511) / 512) * 512
+    rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
+    rd_raw_len := 256 + str_bytes.len()
+    rd_sz := ((rd_raw_len + 511) / 512) * 512
+    img_sz := rdata_rva + ((rd_sz + 4095) / 4096) * 4096
+
+    # Build .rdata section
+    mut rd: List<u64> := []
+    # +0: Import Descriptor for kernel32.dll (20B) + null (20B)
+    b_u32(rd, rdata_rva + 40)
+    b_u32(rd, 0)
+    b_u32(rd, 0)
+    b_u32(rd, rdata_rva + 104)
+    b_u32(rd, rdata_rva + 72)
+    pad_to_b(rd, 40)
+    # +40: ILT (3 entries + null = 32B)
+    b_u64(rd, rdata_rva + 120)
+    b_u64(rd, rdata_rva + 136)
+    b_u64(rd, rdata_rva + 152)
+    b_u64(rd, 0)
+    # +72: IAT (3 entries + null = 32B)
+    b_u64(rd, rdata_rva + 120)
+    b_u64(rd, rdata_rva + 136)
+    b_u64(rd, rdata_rva + 152)
+    b_u64(rd, 0)
+    # +104: "kernel32.dll\0"
+    add_cstr_b(rd, "kernel32.dll")
+    pad_to_b(rd, 120)
+    b_u16(rd, 0)
+    add_cstr_b(rd, "GetStdHandle")
+    pad_to_b(rd, 136)
+    b_u16(rd, 0)
+    add_cstr_b(rd, "WriteFile")
+    pad_to_b(rd, 152)
+    b_u16(rd, 0)
+    add_cstr_b(rd, "ExitProcess")
+    pad_to_b(rd, 256)
+    mut si := 0
+    while si < str_bytes.len():
+        b_u8(rd, str_bytes.get(si).or(0))
+        si = si + 1
+    pad_to_b(rd, rd_sz)
+
+    # DOS + PE32+ headers (512B)
+    b_u8(out, 77)
+    b_u8(out, 90)
+    pad_to_b(out, 60)
+    b_u32(out, 64)
+    b_u8(out, 80)
+    b_u8(out, 69)
+    b_u16(out, 0)
+    b_u16(out, 34404)
+    b_u16(out, 2)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 240)
+    b_u16(out, 34)
+    b_u16(out, 523)
+    b_u8(out, 14)
+    b_u8(out, 0)
+    b_u32(out, txt_sz)
+    b_u32(out, rd_sz)
+    b_u32(out, 0)
+    b_u32(out, 4096)
+    b_u32(out, 4096)
+    b_u64(out, 5368709120)
+    b_u32(out, 4096)
+    b_u32(out, 512)
+    b_u16(out, 6)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 6)
+    b_u16(out, 0)
+    b_u32(out, 0)
+    b_u32(out, img_sz)
+    b_u32(out, 512)
+    b_u32(out, 0)
+    b_u16(out, 3)
+    b_u16(out, 0)
+    b_u64(out, 1048576)
+    b_u64(out, 4096)
+    b_u64(out, 1048576)
+    b_u64(out, 4096)
+    b_u32(out, 0)
+    b_u32(out, 16)
+    b_u64(out, 0)
+    b_u32(out, rdata_rva)
+    b_u32(out, 40)
+    pad_to_b(out, 328)
+    # .text section header
+    b_u8(out, 46)
+    b_u8(out, 116)
+    b_u8(out, 101)
+    b_u8(out, 120)
+    b_u8(out, 116)
+    pad_to_b(out, 336)
+    b_u32(out, txt_sz)
+    b_u32(out, 4096)
+    b_u32(out, txt_sz)
+    b_u32(out, 512)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u32(out, 1610612768)
+    # .rdata section header
+    b_u8(out, 46)
+    b_u8(out, 114)
+    b_u8(out, 100)
+    b_u8(out, 97)
+    b_u8(out, 116)
+    b_u8(out, 97)
+    pad_to_b(out, 376)
+    b_u32(out, rd_sz)
+    b_u32(out, rdata_rva)
+    b_u32(out, rd_sz)
+    b_u32(out, 512 + txt_sz)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u32(out, 1073741888)
+    pad_to_b(out, 512)
+
+    mut ci := 0
+    while ci < code.len():
+        b_u8(out, code.get(ci).or(0))
+        ci = ci + 1
+    pad_to_b(out, 512 + txt_sz)
+    mut ri := 0
+    while ri < rd.len():
+        b_u8(out, rd.get(ri).or(0))
+        ri = ri + 1
+    rd.free()
+    return out.len()
 
 pub fn pack_elf64(code: List<u64>, mut out: List<u64>) -> u64:
     # Pack standalone x86-64 machine code into a valid Linux ELF64 executable (no linker/gcc/python).

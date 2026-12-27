@@ -68,7 +68,10 @@ fn compile_and_write(target: string, out_path: string, src: string) -> u64:
     mut a1s: List<u64> := []
     mut a2s: List<u64> := []
     mut tys: List<u64> := []
-    rc := laras_to_tac.compile_src_to_tac(src, entry, ops, dsts, a1s, a2s, tys)
+    mut str_bytes: List<u64> := []
+    mut str_offs: List<u64> := []
+    mut str_lens: List<u64> := []
+    rc := laras_to_tac.compile_src_to_tac_str(src, entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
     if rc != 0:
         println("NATIVE_CC_ERR: frontend/TAC lowering failed")
         return rc
@@ -77,7 +80,7 @@ fn compile_and_write(target: string, out_path: string, src: string) -> u64:
         return 95
 
     mut code: List<u64> := []
-    crc := tac_x64.compile_tac_to_x64(ops, dsts, a1s, a2s, entry.get(0).or(0), is_linux, code)
+    crc := tac_x64.compile_tac_to_x64_str(ops, dsts, a1s, a2s, str_bytes, str_offs, str_lens, entry.get(0).or(0), is_linux, code)
     tac.clear_ir(ops, dsts, a1s, a2s, tys)
     entry.free()
     if crc != 0:
@@ -86,10 +89,19 @@ fn compile_and_write(target: string, out_path: string, src: string) -> u64:
 
     mut bin: List<u64> := []
     if is_linux == 1:
-        tac_x64.pack_elf64(code, bin)
+        if str_lens.len() > 0:
+            tac_x64.pack_elf64_rodata(code, str_bytes, bin)
+        else:
+            tac_x64.pack_elf64(code, bin)
     else:
-        tac_x64.pack_pe32plus(code, bin)
+        if str_lens.len() > 0:
+            tac_x64.pack_pe32plus_rdata(code, str_bytes, bin)
+        else:
+            tac_x64.pack_pe32plus(code, bin)
     code.free()
+    str_bytes.free()
+    str_offs.free()
+    str_lens.free()
 
     nbytes := bin.len()
     mut alloc_sz := nbytes
