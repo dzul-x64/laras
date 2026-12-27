@@ -7,6 +7,11 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
+- **In-process Shared Client API (`e9202ee`, DONE — `e2.exe` staged, `laras-lsp.exe` pending Zed unlock)**:
+  - Added `#ifdef LARAS_E2_LIB` C ABI in `compiler/e2/selfhost/preamble.laras` exporting `laras_e2_check_buf(src, len, mod_dir, diag_out, diag_cap)` with in-memory `l_fs_read`/`l_sb_write("stderr")` hooks and `puts`/`printf` suppression so LSP stdout stays pure JSON-RPC.
+  - Added `OP_E2_CHECK_MEM` (`420`) in `compiler/laras_cli/laras_host.c` (`#ifdef LARAS_HAVE_E2_LIB`, Win+POSIX) and wired `compiler/laras_lsp/main.laras` `check_and_publish` to call it first (zero subprocess, zero temp file) with fallback to `OP_RUN_STDIN_CAPTURE`.
+  - Verified `G2==G3` (`150376B`, SHA-256 `5BB1918F1DA21294EAA7AB3F7ECAED7217E55A6E0284AF4A8B983CD2010237A4`), `E2_VERIFY: PASS (passed=47 failed=0)`, `e2_lib.o` compiled cleanly, and isolated in-process `laras-lsp.exe` proof (folder with NO `e2.exe` and `PATH=""`): `INPROC_BAD_DIAG: E2_ERR 28` line 1 col 18, `INPROC_GOOD_DIAG: []`, `INPROC_FMT_OK: True`, `INPROC_FMT_IDEMPOTENT: True`.
+  - Note: `e2.exe` staged; replacing `%LOCALAPPDATA%\Laras\bin\laras-lsp.exe` was blocked by running Zed lock. Also `e2/selfhost/main.laras` (`1056L`) `compile_unit` remains a single cohesive loop (further splitting requires state struct to avoid 25+ `mut` params).
 - **E2 self-host decomposition & `diag` stderr boundary (`7e694dc`, DONE & STAGED)**:
   - Extracted `compiler/e2/selfhost/diag.laras` (`27L`, sole `E2_ERR` `stderr` writer via `sb.write("stderr")`), leaving `consts.laras` (`477L`) pure (`println=0`, `sb.write=0`).
   - Extracted `compiler/e2/selfhost/emit_col.laras` (`176L`, `##=7`, `println=0`, `sb.write=0`) and `compiler/e2/selfhost/emit_decl.laras` (`290L`, `##=14`, `println=0`, `sb.write=0`), shrinking `emit_c.laras` from **`1023 -> 582L`** (`println=0`, `sb.write=0`).
