@@ -590,126 +590,9 @@ fn emit_pe32plus_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u6
     emit_x64_while(m, OUT_OFF + 512, acc_init, i_init, lim, add_ctr, step_v, inc_v, 0)
     return 1024
 
-# Emit real x86-64 subroutine call (SysV edi / Win64 ecx):
-#   main: mov arg_reg, arg_v; call callee; exit/ret
-#   callee: mov eax, arg_reg; [op k with overflow check -> 136]; ret
-fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64, is_linux: u64) -> u64:
+# Emit checked x86-64 ALU op `eax = eax <fn_op> r8d` (trap -> eax=136).
+fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
     mut c: u64 := base
-    # mov edi, arg_v (bf imm32) on Linux; mov ecx, arg_v (b9 imm32) on Win64
-    if is_linux == 1:
-        m[c] = 191
-    else:
-        m[c] = 185
-    c = c + 1
-    c = c + put_u32_le(m, c, arg_v & 4294967295)
-    # call rel32 (e8 disp32): skip exit stub (9 bytes Linux / 1 byte Win64)
-    m[c] = 232
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
-    # callee:
-    if is_linux == 1:
-        m[c] = 137 # mov eax, edi (89 f8)
-        m[c + 1] = 248
-    else:
-        m[c] = 137 # mov eax, ecx (89 c8)
-        m[c + 1] = 200
-    c = c + 2
-    if fn_op == 1:
-        # mov edx, fn_k; add eax, edx; jnc +5; mov eax, 136
-        m[c] = 186
-        c = c + 1
-        c = c + put_u32_le(m, c, fn_k & 4294967295)
-        m[c] = 1
-        m[c + 1] = 208
-        c = c + 2
-        m[c] = 115
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    if fn_op == 2:
-        # mov edx, fn_k; sub eax, edx; jnc +5; mov eax, 136
-        m[c] = 186
-        c = c + 1
-        c = c + put_u32_le(m, c, fn_k & 4294967295)
-        m[c] = 41
-        m[c + 1] = 208
-        c = c + 2
-        m[c] = 115
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    if fn_op == 3:
-        # mov edx, fn_k; mul edx; test edx, edx; jz +5; mov eax, 136
-        m[c] = 186
-        c = c + 1
-        c = c + put_u32_le(m, c, fn_k & 4294967295)
-        m[c] = 247
-        m[c + 1] = 226
-        c = c + 2
-        m[c] = 133
-        m[c + 1] = 210
-        c = c + 2
-        m[c] = 116
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    # ret (c3)
-    m[c] = 195
-    c = c + 1
-    return c - base
-
-
-# Emit real x86-64 2-arg subroutine call (SysV edi,esi / Win64 ecx,edx):
-fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64, is_linux: u64) -> u64:
-    mut c: u64 := base
-    if is_linux == 1:
-        m[c] = 191 # mov edi, arg1
-        c = c + 1
-        c = c + put_u32_le(m, c, arg1 & 4294967295)
-        m[c] = 190 # mov esi, arg2
-        c = c + 1
-        c = c + put_u32_le(m, c, arg2 & 4294967295)
-    else:
-        m[c] = 185 # mov ecx, arg1
-        c = c + 1
-        c = c + put_u32_le(m, c, arg1 & 4294967295)
-        m[c] = 186 # mov edx, arg2
-        c = c + 1
-        c = c + put_u32_le(m, c, arg2 & 4294967295)
-    m[c] = 232 # call rel32
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
-    # callee: move arg1 -> eax, arg2 -> r8d
-    if is_linux == 1:
-        m[c] = 137 # mov eax, edi (89 f8)
-        m[c + 1] = 248
-        c = c + 2
-        m[c] = 65 # mov r8d, esi (41 89 f0)
-        m[c + 1] = 137
-        m[c + 2] = 240
-        c = c + 3
-    else:
-        m[c] = 137 # mov eax, ecx (89 c8)
-        m[c + 1] = 200
-        c = c + 2
-        m[c] = 65 # mov r8d, edx (41 89 d0)
-        m[c + 1] = 137
-        m[c + 2] = 208
-        c = c + 3
     if fn_op == 1:
         # add eax, r8d (44 01 c0); jnc +5; mov eax, 136
         m[c] = 68
@@ -839,6 +722,91 @@ fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64,
         else:
             m[c + 1] = 232
         c = c + 2
+    return c - base
+
+# Emit real x86-64 subroutine call (SysV edi / Win64 ecx):
+#   main: mov arg_reg, arg_v; call callee; exit/ret
+#   callee: mov eax, arg_reg; [op k with checked trap -> 136]; ret
+fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    # mov edi, arg_v (bf imm32) on Linux; mov ecx, arg_v (b9 imm32) on Win64
+    if is_linux == 1:
+        m[c] = 191
+    else:
+        m[c] = 185
+    c = c + 1
+    c = c + put_u32_le(m, c, arg_v & 4294967295)
+    # call rel32 (e8 disp32): skip exit stub (9 bytes Linux / 1 byte Win64)
+    m[c] = 232
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+    else:
+        c = c + put_u32_le(m, c, 1)
+    c = c + emit_x64_exit(m, c, is_linux)
+    # callee:
+    if is_linux == 1:
+        m[c] = 137 # mov eax, edi (89 f8)
+        m[c + 1] = 248
+    else:
+        m[c] = 137 # mov eax, ecx (89 c8)
+        m[c + 1] = 200
+    c = c + 2
+    if fn_op != 0:
+        # mov r8d, fn_k (41 b8 imm32)
+        m[c] = 65
+        m[c + 1] = 184
+        c = c + 2
+        c = c + put_u32_le(m, c, fn_k & 4294967295)
+        c = c + emit_x64_alu_r8(m, c, fn_op)
+    # ret (c3)
+    m[c] = 195
+    c = c + 1
+    return c - base
+
+
+# Emit real x86-64 2-arg subroutine call (SysV edi,esi / Win64 ecx,edx):
+fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    if is_linux == 1:
+        m[c] = 191 # mov edi, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 190 # mov esi, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+    else:
+        m[c] = 185 # mov ecx, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 186 # mov edx, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+    m[c] = 232 # call rel32
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+    else:
+        c = c + put_u32_le(m, c, 1)
+    c = c + emit_x64_exit(m, c, is_linux)
+    # callee: move arg1 -> eax, arg2 -> r8d
+    if is_linux == 1:
+        m[c] = 137 # mov eax, edi (89 f8)
+        m[c + 1] = 248
+        c = c + 2
+        m[c] = 65 # mov r8d, esi (41 89 f0)
+        m[c + 1] = 137
+        m[c + 2] = 240
+        c = c + 3
+    else:
+        m[c] = 137 # mov eax, ecx (89 c8)
+        m[c + 1] = 200
+        c = c + 2
+        m[c] = 65 # mov r8d, edx (41 89 d0)
+        m[c + 1] = 137
+        m[c + 2] = 208
+        c = c + 3
+    c = c + emit_x64_alu_r8(m, c, fn_op)
     m[c] = 195 # ret
     c = c + 1
     return c - base
@@ -1061,7 +1029,7 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                             h_op = parse_binop_at(m, hap, end)
                             if h_op == 0 or h_op > 10:
                                 return 27
-                            hrp2 := skip_ws(m, hap + 1, end)
+                            hrp2 := skip_ws(m, hap + binop_width(h_op), end)
                             h_k = parse_u64_any(m, hrp2, end)
                         else:
                             h_op = 0
