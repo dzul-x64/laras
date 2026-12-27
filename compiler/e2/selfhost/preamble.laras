@@ -114,3 +114,31 @@ pub fn emit_preamble() -> u64:
     sb.str("static const void* l_sp[64];static uint64_t l_sn[64];static uint64_t l_si=0;static uint8_t* fn_slice(uint8_t* p,uint64_t off,uint64_t len){uint8_t* r=p+off;l_sp[l_si&63]=r;l_sn[l_si&63]=len;l_si++;return r;}\n")
     return 0
 
+pub fn emit_linux_rt() -> u64:
+    sb.str("#include <fcntl.h>\n#include <sys/stat.h>\n#ifdef _WIN32\n#include <io.h>\n#include <direct.h>\n#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n#else\n#include <unistd.h>\n#include <sys/wait.h>\n#endif\n")
+    sb.str("extern uint64_t l_host_op(uint64_t n,uint64_t a1,uint64_t a2,uint64_t a3);\n")
+    sb.str("static uint64_t l_linux_host_op(uint64_t op,uint64_t a1,uint64_t a2,uint64_t a3){return l_host_op(op,a1,a2,a3);}\n")
+    sb.str("static uint64_t l_linux_alloc(uint64_t n){return (uint64_t)(uintptr_t)calloc(1,n?n:1);}\n")
+    sb.str("static uint64_t l_linux_free(uint64_t h){free((void*)(uintptr_t)h);return 0;}\n")
+    sb.str("static uint8_t* l_linux_bytes(uint64_t h){return (uint8_t*)(uintptr_t)h;}\n")
+    sb.str("static uint64_t l_linux_buf_addr(const void* p){return (uint64_t)(uintptr_t)p;}\n")
+    sb.str("static uint64_t l_linux_argc(void){return (uint64_t)l_argc;}\n")
+    sb.str("static uint64_t l_linux_len(const void* p){for(uint64_t i=0;i<64&&i<l_si;i++){uint64_t k=(l_si-1-i)&63;if(l_sp[k]==p)return l_sn[k];}return p?(uint64_t)strlen((const char*)p):0;}\n")
+    sb.str("static const char* l_linux_arg(uint64_t i){return (i<(uint64_t)l_argc)?l_argv[i]:0;}\n")
+    sb.str("static uint64_t l_linux_stdin(void){\n#ifdef _WIN32\n_setmode(0,O_BINARY);\n#endif\nreturn 0;}\nstatic uint64_t l_linux_stdout(void){\n#ifdef _WIN32\n_setmode(1,O_BINARY);\n#endif\nreturn 1;}\nstatic uint64_t l_linux_stderr(void){return 2;}\n")
+    sb.str("static char l_pbuf[1024];static const char* l_cpath(const void* p){uint64_t n=l_linux_len(p);if(n>1023)n=1023;if(p&&n)memcpy(l_pbuf,p,n);l_pbuf[n]=0;return l_pbuf;}\n")
+    sb.str("static uint64_t l_linux_open_path(const void* p){int fd=open(l_cpath(p),O_RDONLY\n#ifdef O_BINARY\n|O_BINARY\n#endif\n);return fd<0?(uint64_t)-1:(uint64_t)fd;}\n")
+    sb.str("static uint64_t l_linux_create_file(const void* p){int fd=open(l_cpath(p),O_WRONLY|O_CREAT|O_TRUNC\n#ifdef O_BINARY\n|O_BINARY\n#endif\n,0600);return fd<0?(uint64_t)-1:(uint64_t)fd;}\n")
+    sb.str("static uint64_t l_linux_read(uint64_t fd,uint8_t* p){uint64_t n=l_linux_len(p);int r=(int)read((int)fd,p,(unsigned int)n);return r<0?(uint64_t)-1:(uint64_t)r;}\n")
+    sb.str("static uint64_t l_linux_write_all(uint64_t fd,const void* p){uint64_t n=l_linux_len(p),off=0;while(off<n){int w=(int)write((int)fd,(const uint8_t*)p+off,(unsigned int)(n-off));if(w<=0)return (uint64_t)-1;off+=(uint64_t)w;}return off;}\n")
+    sb.str("static uint64_t l_linux_close(uint64_t fd){return close((int)fd)==0?0:(uint64_t)-1;}\n")
+    sb.str("static uint64_t l_linux_unlink_at(const void* p){return unlink(l_cpath(p))==0?0:(uint64_t)-1;}\n")
+    sb.str("static uint64_t l_linux_stat_path(const void* p,uint64_t fl,void* out){(void)fl;struct stat st;if(stat(l_cpath(p),&st)!=0)return (uint64_t)-1;if(out){memset(out,0,64);uint64_t md=(uint64_t)st.st_mode;uint64_t sz=(uint64_t)st.st_size;memcpy((uint8_t*)out+24,&md,8);memcpy((uint8_t*)out+48,&sz,8);}return 0;}\n")
+    sb.str("static uint64_t l_linux_make_dir(const void* p){\n#ifdef _WIN32\nreturn _mkdir(l_cpath(p))==0?0:(uint64_t)-1;\n#else\nreturn mkdir(l_cpath(p),0755)==0?0:(uint64_t)-1;\n#endif\n}\n")
+    sb.str("static uint64_t l_linux_run_cmd(const void* p,uint64_t f,uint64_t n){(void)f;(void)n;if(!p)return 127;\n#ifdef _WIN32\nint wl=MultiByteToWideChar(CP_UTF8,0,(const char*)p,-1,0,0);if(wl<=0)return 127;WCHAR* wc=(WCHAR*)malloc((size_t)wl*sizeof(WCHAR));if(!wc)return 127;MultiByteToWideChar(CP_UTF8,0,(const char*)p,-1,wc,wl);STARTUPINFOW si;PROCESS_INFORMATION pi;memset(&si,0,sizeof(si));si.cb=sizeof(si);memset(&pi,0,sizeof(pi));if(!CreateProcessW(0,wc,0,0,TRUE,0,0,0,&si,&pi)){free(wc);return 127;}WaitForSingleObject(pi.hProcess,INFINITE);DWORD ec=1;GetExitCodeProcess(pi.hProcess,&ec);CloseHandle(pi.hProcess);CloseHandle(pi.hThread);free(wc);return (uint64_t)ec;\n#else\nint r=system((const char*)p);if(r==-1)return 127;if(WIFEXITED(r))return (uint64_t)WEXITSTATUS(r);return 128+(uint64_t)(r&127);\n#endif\n}\n")
+    return 0
+
+pub fn emit_main_stub() -> u64:
+    sb.str("int main(int argc,char** argv){\n#ifdef _WIN32\nl_win_init_argv(&argc,&argv);\n#endif\nl_argc=argc;l_argv=argv;if(argc>=3&&strcmp(argv[1],\"check\")==0){l_cli_in=argv[2];l_cli_check=1;if(argc>=5&&strcmp(argv[3],\"--mod-dir\")==0)l_mod_dir=argv[4];}else if(argc>=4&&strcmp(argv[1],\"emit-c\")==0){if(l_same_file_path(argv[2],argv[3])){fprintf(stderr,\"E2_ERR 96 0:0\\n\");return 4;}l_cli_in=argv[2];l_cli_out=argv[3];}else if(argc>=2){l_cli_in=argv[1];}return (int)fn_main();}\n")
+    return 0
+
