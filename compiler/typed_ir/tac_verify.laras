@@ -1,0 +1,117 @@
+# Stage 1 verification harness (L2/L4/L5): 8/8 tests for compiler/typed_ir/tac.laras.
+import alloc.list
+import rules
+import tac
+
+fn main() -> u64:
+    mut passed := 0
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut args: List<u64> := []
+
+    # Test 1: straight-line precedence arithmetic (2 + 3) * 4 - 6 == 14
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 1, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 0, 2, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 1, 3, 0, rules.ty_u64())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_add(), 2, 0, 1, rules.ty_u64(), rules.ty_u64(), 1, 3, 2, 1)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 3, 4, 0, rules.ty_u64())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_mul(), 4, 2, 3, rules.ty_u64(), rules.ty_u64(), 1, 4, 5, 1)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 5, 6, 0, rules.ty_u64())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_sub(), 6, 4, 5, rules.ty_u64(), rules.ty_u64(), 1, 6, 20, 1)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, 6, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 1, 0, 0, 0)
+    if tac.tac_verify(ops, dsts, a1s, tys) == tac.ver_ok() and tac.eval_fn(ops, dsts, a1s, a2s, 1, args) == 14:
+        passed = passed + 1
+
+    # Test 2: checked div-by-zero rejection via rules.ir_check_binop
+    rc2 := tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_div(), 7, 0, 1, rules.ty_u64(), rules.ty_u64(), 1, 0, 10, 1)
+    if rc2 == rules.err_div_zero():
+        passed = passed + 1
+
+    # Test 3: non-bool branch condition rejection via rules.ir_check_branch_cond
+    rc3 := tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, 1, 0, rules.ty_u64())
+    if rc3 == rules.err_non_bool_cond():
+        passed = passed + 1
+
+    # Test 4: u8 narrowing overflow rejection via rules.ir_check_assign
+    rc4 := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, 8, 0, rules.ty_u8(), rules.ty_u64(), 1, 300)
+    if rc4 == rules.err_narrow_overflow():
+        passed = passed + 1
+
+    # Test 5: conditional if/else diamond abs_diff(10, 27) == 17
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 2, 2, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), 2, 0, 1, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, 1, 2, rules.ty_bool())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_sub(), 3, 1, 0, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), 2, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), 1, 0, 0, 0)
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_sub(), 3, 0, 1, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), 2, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, 3, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 2, 0, 0, 0)
+    args.add(10)
+    args.add(27)
+    if tac.tac_verify(ops, dsts, a1s, tys) == tac.ver_ok() and tac.eval_fn(ops, dsts, a1s, a2s, 2, args) == 17:
+        passed = passed + 1
+    args.free()
+
+    # Test 6: while loop accumulator sum(1..10) == 55
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 3, 1, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 1, 1, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 2, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), 3, 1, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), 1, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_le(), 4, 1, 0, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, 2, 4, rules.ty_bool())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_add(), 2, 2, 1, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_add(), 1, 1, 3, rules.ty_u64(), rules.ty_u64(), 1, 1, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), 1, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), 2, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, 2, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 3, 0, 0, 0)
+    args.add(10)
+    if tac.tac_verify(ops, dsts, a1s, tys) == tac.ver_ok() and tac.eval_fn(ops, dsts, a1s, a2s, 3, args) == 55:
+        passed = passed + 1
+    args.free()
+
+    # Test 7: multi-function CALL/RET: sum_sq(3, 4) == 25
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 4, 1, 0, 0)
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_mul(), 1, 0, 0, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, 1, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 4, 0, 0, 0)
+
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 5, 2, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), 0, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), 2, 4, 1, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), 0, 1, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), 3, 4, 1, rules.ty_u64())
+    tac.emit_binop_checked(ops, dsts, a1s, a2s, tys, tac.op_add(), 4, 2, 3, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, 4, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 5, 0, 0, 0)
+    args.add(3)
+    args.add(4)
+    if tac.tac_verify(ops, dsts, a1s, tys) == tac.ver_ok() and tac.eval_fn(ops, dsts, a1s, a2s, 5, args) == 25:
+        passed = passed + 1
+    args.free()
+
+    # Test 8: verifier catches dangling jump label
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), 9, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), 99, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), 9, 0, 0, 0)
+    if tac.tac_verify(ops, dsts, a1s, tys) == tac.ver_bad_label():
+        passed = passed + 1
+
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+
+    if passed == 8:
+        println("TAC_STAGE1_VERIFY: PASS (8/8)")
+        return 0
+    println("TAC_STAGE1_VERIFY: FAIL")
+    return 8 - passed
