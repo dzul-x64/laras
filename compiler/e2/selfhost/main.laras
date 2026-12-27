@@ -79,22 +79,10 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         mut st := i
         mut tl := 1
         if c == 34:
-            i = i + 1
-            while i < n and str.at(src, i) != 34:
-                if str.at(src, i) == 92 and i + 1 < n:
-                    ec := str.at(src, i + 1)
-                    if ec != 110 and ec != 114 and ec != 116 and ec != 92 and ec != 34 and ec != 39 and ec != 48:
-                        _ed := consts.emit_diag_span(src, i, 14)
-                        println("E2_SELF_ERR: invalid escape sequence")
-                        return 1
-                    i = i + 2
-                else:
-                    i = i + 1
-            if i >= n:
-                _ed := consts.emit_diag_span(src, st, 14)
-                println("E2_SELF_ERR: unterminated string")
+            se := consts.scan_string_lit(src, st, n)
+            if se == 0:
                 return 1
-            i = i + 1
+            i = se
             tk = 60
             tl = i - st
         else:
@@ -223,21 +211,9 @@ fn compile_unit(src: string, is_main: u64) -> u64:
         if kinds.get(pos).or(99) == 64:
             # const NAME: TYPE = VALUE
             pos = pos + 1
-            cn_st := sts.get(pos).or(0)
-            cn_ln := lens.get(pos).or(0)
-            gconst_sts.add(cn_st)
-            gconst_lns.add(cn_ln)
-            while pos < kinds.len() and kinds.get(pos).or(99) != 25 and kinds.get(pos).or(99) != 99:
-                pos = pos + 1
-            pos = pos + 1
-            cval := vals.get(pos).or(0)
-            sb.str("static const uint64_t v_")
-            _cnz := consts.emit_slice(src, cn_st, cn_ln)
-            sb.str("=")
-            sb.u64(cval)
-            sb.str("ULL;\n")
-            while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
-                pos = pos + 1
+            gconst_sts.add(sts.get(pos).or(0))
+            gconst_lns.add(lens.get(pos).or(0))
+            pos = emit_c.emit_const_decl(src, kinds, vals, sts, lens, pos)
             continue
         if kinds.get(pos).or(99) == 58:
             # struct Name:
@@ -398,16 +374,7 @@ fn compile_unit(src: string, is_main: u64) -> u64:
             return 5
         pos = pos + 1
         if is_gen_fn == 1:
-            # Emit generic uint64_t and string specializations
-            sb.str("return v_")
-            _gp0 := consts.emit_slice(src, fp_st, fp_ln)
-            sb.str(";}\n")
-            while pos < kinds.len() and kinds.get(pos).or(99) != 92 and kinds.get(pos).or(99) != 99:
-                pos = pos + 1
-            pos = pos + 1
-            sb.str("static const char* fn_")
-            _gf1 := consts.emit_slice(src, fn_st, fn_ln)
-            sb.str("_s(const char* v){return v;}\n")
+            pos = emit_c.emit_gen_fn_stub(src, kinds, fn_st, fn_ln, fp_st, fp_ln, pos)
             continue
         mut depth := 1
         mut str_sts := List<u64>()
