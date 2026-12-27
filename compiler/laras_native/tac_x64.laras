@@ -100,9 +100,17 @@ pub fn emit_mov_rax_imm64(mut code: List<u64>, imm: u64) -> u64:
     return 0
 
 pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot: u64) -> u64:
-    # Store incoming ABI register arg_idx (0..3) into [rbp - 8*(slot+1)]
+    # Store incoming ABI arg_idx (0..7) into [rbp - 8*(slot+1)]
     if is_linux == 1:
-        # SysV: 0=rdi(BD), 1=rsi(B5), 2=rdx(95), 3=rcx(8D)
+        if arg_idx >= 6:
+            # SysV stack arg: [rbp + 16 + 8*(arg_idx - 6)]
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 69)
+            b_u8(code, 16 + (arg_idx - 6) * 8)
+            emit_mov_slot_rax(code, slot)
+            return 0
+        # SysV: 0=rdi(BD), 1=rsi(B5), 2=rdx(95), 3=rcx(8D), 4=r8(4C 89 85), 5=r9(4C 89 8D)
         if arg_idx == 0:
             b_u8(code, 72)
             b_u8(code, 137)
@@ -119,7 +127,23 @@ pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot
             b_u8(code, 72)
             b_u8(code, 137)
             b_u8(code, 141)
+        if arg_idx == 4:
+            b_u8(code, 76)
+            b_u8(code, 137)
+            b_u8(code, 133)
+        if arg_idx == 5:
+            b_u8(code, 76)
+            b_u8(code, 137)
+            b_u8(code, 141)
     else:
+        if arg_idx >= 4:
+            # Win64 stack arg: [rbp + 48 + 8*(arg_idx - 4)]
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 69)
+            b_u8(code, 48 + (arg_idx - 4) * 8)
+            emit_mov_slot_rax(code, slot)
+            return 0
         # Win64: 0=rcx(8D), 1=rdx(95), 2=r8(4C 89 85), 3=r9(4C 89 8D)
         if arg_idx == 0:
             b_u8(code, 72)
@@ -141,9 +165,17 @@ pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot
     return 0
 
 pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot: u64) -> u64:
-    # Load [rbp - 8*(slot+1)] into outgoing ABI register arg_idx (0..3)
+    # Load [rbp - 8*(slot+1)] into outgoing ABI arg_idx (0..7)
     if is_linux == 1:
-        # SysV: 0=rdi(BD), 1=rsi(B5), 2=rdx(95), 3=rcx(8D)
+        if arg_idx >= 6:
+            emit_mov_rax_slot(code, slot)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 68)
+            b_u8(code, 36)
+            b_u8(code, (arg_idx - 6) * 8)
+            return 0
+        # SysV: 0=rdi(BD), 1=rsi(B5), 2=rdx(95), 3=rcx(8D), 4=r8(4C 8B 85), 5=r9(4C 8B 8D)
         if arg_idx == 0:
             b_u8(code, 72)
             b_u8(code, 139)
@@ -160,7 +192,23 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot:
             b_u8(code, 72)
             b_u8(code, 139)
             b_u8(code, 141)
+        if arg_idx == 4:
+            b_u8(code, 76)
+            b_u8(code, 139)
+            b_u8(code, 133)
+        if arg_idx == 5:
+            b_u8(code, 76)
+            b_u8(code, 139)
+            b_u8(code, 141)
     else:
+        if arg_idx >= 4:
+            emit_mov_rax_slot(code, slot)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 68)
+            b_u8(code, 36)
+            b_u8(code, 32 + (arg_idx - 4) * 8)
+            return 0
         # Win64: 0=rcx(8D), 1=rdx(95), 2=r8(4C 8B 85), 3=r9(4C 8B 8D)
         if arg_idx == 0:
             b_u8(code, 72)
@@ -182,7 +230,7 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot:
     return 0
 
 pub fn emit_prologue(mut code: List<u64>) -> u64:
-    # push rbp; mov rbp, rsp; sub rsp, 1072 (128 slots * 8 + 32B Win64 shadow, 16B aligned)
+    # push rbp; mov rbp, rsp; sub rsp, 1104 (128 slots * 8 + 64B Win64 shadow/stack args, 16B aligned)
     b_u8(code, 85)
     b_u8(code, 72)
     b_u8(code, 137)
@@ -190,7 +238,7 @@ pub fn emit_prologue(mut code: List<u64>) -> u64:
     b_u8(code, 72)
     b_u8(code, 129)
     b_u8(code, 236)
-    b_u32(code, 1072)
+    b_u32(code, 1104)
     return 0
 
 pub fn emit_epilogue_ret(mut code: List<u64>) -> u64:
@@ -411,7 +459,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             fn_keys.add(cur_fn)
             fn_offs.add(code.len())
             emit_prologue(code)
-            if a1 > 4:
+            if a1 > 8:
                 return 70
             mut pi := 0
             while pi < a1:
@@ -621,7 +669,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             continue
 
         if op == tac.op_call():
-            if a2 > 4:
+            if a2 > 8:
                 return 70
             mut ci := 0
             while ci < pending_dst.len():
