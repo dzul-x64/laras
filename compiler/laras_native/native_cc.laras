@@ -1,0 +1,126 @@
+# Stage 5.5 (L2/L4/L5): Standalone Native Laras CLI Compiler (no Python, no gcc, no linker).
+# Usage:
+#   native_cc <input.laras> <linux-x64|windows-x64> <output_bin>
+#
+# Note: E2's main stub binds argv[1] to l_cli_in for fs.read("input.laras").
+# Reuses: lexer, tokens, consts, rules, tac (Stage 1), tac_x64 (Stage 2 + Stage 5.4 packers),
+#         laras_to_tac (Stage 5.1-5.3). Writes raw ELF64 or PE32+ bytes directly via linux.write_all.
+import alloc.list
+import linux
+import tokens
+import rules
+import consts
+import lexer
+import tac
+import tac_x64
+import laras_to_tac
+
+fn copy_bin_to_buf(bin: List<u64>, m: slice<mut u8>, off: u64) -> u64:
+    mut i := 0
+    while i < bin.len():
+        m[off + i] = (bin.get(i).or(0) & 255) as u8
+        i = i + 1
+    return bin.len()
+
+fn eq_arg(s: string, pat: string) -> u64:
+    if str.len(s) != str.len(pat):
+        return 0
+    mut i := 0
+    while i < str.len(s):
+        if str.at(s, i) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn write_raw_file(path: string, m: slice<u8>, nbytes: u64) -> u64:
+    match linux.create_file(path):
+        ok(wf):
+            match linux.write_all(wf, slice(m, 0, nbytes)):
+                ok(w):
+                    match linux.close(wf):
+                        ok(z):
+                            return 0
+                        err(e):
+                            return 4
+                err(e):
+                    match linux.close(wf):
+                        ok(z2):
+                            return 3
+                        err(e2):
+                            return 3
+        err(e):
+            return 2
+    return 2
+
+fn compile_and_write(target: string, out_path: string, src: string) -> u64:
+    mut is_linux := 2
+    if eq_arg(target, "linux-x64") == 1:
+        is_linux = 1
+    if eq_arg(target, "windows-x64") == 1:
+        is_linux = 0
+    if is_linux == 2:
+        println("NATIVE_CC_ERR: unknown target")
+        return 6
+
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    rc := laras_to_tac.compile_src_to_tac(src, entry, ops, dsts, a1s, a2s, tys)
+    if rc != 0:
+        println("NATIVE_CC_ERR: frontend/TAC lowering failed")
+        return rc
+    if tac.tac_verify(ops, dsts, a1s, tys) != 0:
+        println("NATIVE_CC_ERR: TAC verification failed")
+        return 95
+
+    mut code: List<u64> := []
+    crc := tac_x64.compile_tac_to_x64(ops, dsts, a1s, a2s, entry.get(0).or(0), is_linux, code)
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    if crc != 0:
+        println("NATIVE_CC_ERR: x64 codegen failed")
+        return crc
+
+    mut bin: List<u64> := []
+    if is_linux == 1:
+        tac_x64.pack_elf64(code, bin)
+    else:
+        tac_x64.pack_pe32plus(code, bin)
+    code.free()
+
+    nbytes := bin.len()
+    mut alloc_sz := nbytes
+    if alloc_sz < 4096:
+        alloc_sz = 4096
+    mut wrc := 88
+    match linux.alloc(alloc_sz):
+        ok(hm):
+            m := linux.bytes(hm)
+            copy_bin_to_buf(bin, m, 0)
+            wrc = write_raw_file(out_path, m, nbytes)
+            match linux.free(hm):
+                ok(z):
+                    wrc = wrc
+                err(e):
+                    wrc = wrc
+        err(e):
+            wrc = 88
+    bin.free()
+    if wrc != 0:
+        println("NATIVE_CC_ERR: write output failed")
+    return wrc
+
+pub fn main() -> u64:
+    if linux.argc() < 4:
+        println("usage: native_cc <input.laras> <linux-x64|windows-x64> <output_bin>")
+        return 1
+    match fs.read("input.laras"):
+        ok(s):
+            return compile_and_write(linux.arg(2), linux.arg(3), s)
+        err(e):
+            println("NATIVE_CC_ERR: cannot read input")
+            return 2
+    return 2
