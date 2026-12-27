@@ -63,10 +63,16 @@ pub fn disp8_slot(vreg: u64) -> u64:
     off := (vreg + 1) * 8
     return (256 - off) & 255
 
+pub fn rel32_diff(tgt: u64, src_end: u64) -> u64:
+    # Safe two's-complement rel32 distance (tgt - src_end) mod 2^32 without unsigned underflow trap
+    if tgt >= src_end:
+        return (tgt - src_end) & 4294967295
+    return (4294967296 - (src_end - tgt)) & 4294967295
+
 pub fn disp32_slot(vreg: u64) -> u64:
     # [rbp - 8*(vreg+1)] as signed 32-bit two's-complement displacement
     off := (vreg + 1) * 8
-    return 0 - off
+    return rel32_diff(0, off)
 
 pub fn emit_mov_rax_slot(mut code: List<u64>, vreg: u64) -> u64:
     # 48 8B 85 disp32 : mov rax, [rbp + disp32]
@@ -230,17 +236,70 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot:
     b_u32(code, disp32_slot(slot))
     return 0
 
-pub fn emit_prologue(mut code: List<u64>) -> u64:
-    # push rbp; mov rbp, rsp; sub rsp, 1232 (128 slots * 8 + 192B shadow/stack args up to 24 args, 16B aligned)
+pub fn emit_prologue_sz(mut code: List<u64>, frame_sz: u64) -> u64:
+    # push rbp; mov rbp, rsp; sub rsp, frame_sz (probing 4KB stack guard pages for Win64 when >= 4096)
     b_u8(code, 85)
     b_u8(code, 72)
     b_u8(code, 137)
     b_u8(code, 229)
-    b_u8(code, 72)
-    b_u8(code, 129)
-    b_u8(code, 236)
-    b_u32(code, 1232)
+    mut rem := frame_sz
+    while rem >= 4096:
+        b_u8(code, 72)
+        b_u8(code, 129)
+        b_u8(code, 236)
+        b_u32(code, 4096)
+        # test [rsp], rsp (48 85 24 24)
+        b_u8(code, 72)
+        b_u8(code, 133)
+        b_u8(code, 36)
+        b_u8(code, 36)
+        rem = rem - 4096
+    if rem > 0:
+        b_u8(code, 72)
+        b_u8(code, 129)
+        b_u8(code, 236)
+        b_u32(code, rem)
     return 0
+
+pub fn emit_prologue(mut code: List<u64>) -> u64:
+    # Default 1232B frame (128 slots * 8 + 192B shadow/stack args up to 24 args, 16B aligned)
+    return emit_prologue_sz(code, 1232)
+
+pub fn fn_max_vreg(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64) -> u64:
+    mut mx := 0
+    mut j := start_i
+    while j < ops.len():
+        sop := ops.get(j).or(0)
+        sd := dsts.get(j).or(0)
+        sa1 := a1s.get(j).or(0)
+        sa2 := a2s.get(j).or(0)
+        if sop == tac.op_fn_end():
+            return mx
+        if sop == tac.op_fn_begin():
+            if sa1 > mx:
+                mx = sa1
+        elif sop == tac.op_iconst() or sop == tac.op_call() or sop == tac.op_str_lit() or sop == tac.op_list_new() or sop == tac.op_sb_len() or sop == tac.op_sb_as_str():
+            if sd > mx:
+                mx = sd
+        elif sop == tac.op_copy() or sop == tac.op_str_len() or sop == tac.op_list_add() or sop == tac.op_list_len() or sop == tac.op_list_sum() or sop == tac.op_fs_read():
+            if sd > mx:
+                mx = sd
+            if sa1 > mx:
+                mx = sa1
+        elif sop == tac.op_br_false() or sop == tac.op_param() or sop == tac.op_ret() or sop == tac.op_print_u64() or sop == tac.op_print_str_val() or sop == tac.op_list_free() or sop == tac.op_sb_byte():
+            if sa1 > mx:
+                mx = sa1
+        elif sop == tac.op_label() or sop == tac.op_jmp() or sop == tac.op_print_str() or sop == tac.op_sb_reset() or sop == tac.op_sb_flush():
+            mut dummy := 0
+        else:
+            if sd > mx:
+                mx = sd
+            if sa1 > mx:
+                mx = sa1
+            if sa2 > mx:
+                mx = sa2
+        j = j + 1
+    return mx
 
 pub fn emit_epilogue_ret(mut code: List<u64>) -> u64:
     # mov rsp, rbp; pop rbp; ret
@@ -312,7 +371,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     mut si_chk := 0
     while si_chk < ops.len():
         sop := ops.get(si_chk).or(0)
-        if sop >= tac.op_sb_byte() and sop <= tac.op_sb_reset():
+        if sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_str():
             has_sb = 1
         si_chk = si_chk + 1
 
@@ -459,7 +518,9 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             cur_fn = d
             fn_keys.add(cur_fn)
             fn_offs.add(code.len())
-            emit_prologue(code)
+            mx_v := fn_max_vreg(ops, dsts, a1s, a2s, i)
+            frame_sz := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16
+            emit_prologue_sz(code, frame_sz)
             if a1 > 20:
                 return 70
             mut pi := 0
@@ -477,7 +538,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             continue
 
         if op == tac.op_label():
-            lbl_keys.add(cur_fn * 1000 + d)
+            lbl_keys.add(cur_fn * 100000 + d)
             lbl_offs.add(code.len())
             i = i + 1
             continue
@@ -647,7 +708,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
 
         if op == tac.op_jmp():
             b_u8(code, 233)
-            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 1000 + d)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 100000 + d)
             i = i + 1
             continue
 
@@ -659,7 +720,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 192)
             b_u8(code, 15)
             b_u8(code, 132)
-            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 1000 + d)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 100000 + d)
             i = i + 1
             continue
 
@@ -739,7 +800,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 192)
             b_u8(code, 15)
             b_u8(code, 133)
-            rel_it := (loop_it - (code.len() + 4)) & 4294967295
+            rel_it := rel32_diff(loop_it, code.len() + 4)
             b_u32(code, rel_it)
 
             if is_linux == 1:
@@ -1182,7 +1243,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 255)
             b_u8(code, 192)
             b_u8(code, 233)
-            rel_cp := (cp_top - (code.len() + 4)) & 4294967295
+            rel_cp := rel32_diff(cp_top, code.len() + 4)
             b_u32(code, rel_cp)
             cp_done := code.len()
             patch_u32_at(code, j_cpdone_p, (cp_done - (j_cpdone_p + 4)) & 4294967295)
@@ -1363,7 +1424,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 255)
             b_u8(code, 194)
             b_u8(code, 233)
-            rel_sm := (sm_top - (code.len() + 4)) & 4294967295
+            rel_sm := rel32_diff(sm_top, code.len() + 4)
             b_u32(code, rel_sm)
             sm_done := code.len()
             patch_u32_at(code, j_smdone_p, (sm_done - (j_smdone_p + 4)) & 4294967295)
@@ -2340,7 +2401,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 255)
             b_u8(code, 192)
             b_u8(code, 233)
-            rel_sbcp := (sb_cp_top - (code.len() + 4)) & 4294967295
+            rel_sbcp := rel32_diff(sb_cp_top, code.len() + 4)
             b_u32(code, rel_sbcp)
             patch_u32_at(code, j_sb_cpd, (code.len() - (j_sb_cpd + 4)) & 4294967295)
             # Update [r14] = new_ptr, [r14+16] = new_cap (free old buffer)
@@ -2436,6 +2497,15 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 70)
             b_u8(code, 8)
             b_u32(code, 0)
+            i = i + 1
+            continue
+
+        if op == tac.op_sb_as_str():
+            # r14 points to {ptr, len, cap}, whose first 16B match fat string {ptr, len}
+            b_u8(code, 76)
+            b_u8(code, 137)
+            b_u8(code, 240)
+            emit_mov_slot_rax(code, d)
             i = i + 1
             continue
 
@@ -2550,7 +2620,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                                             t_off = find_key_val(fn_keys, fn_offs, tgt)
                                         if t_off == 999999:
                                             return 72
-                                        rel = (t_off - (pos + 4)) & 4294967295
+                                        rel = rel32_diff(t_off, pos + 4)
         patch_u32_at(code, pos, rel)
         pk = pk + 1
 
