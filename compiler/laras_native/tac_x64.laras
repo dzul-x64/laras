@@ -213,10 +213,13 @@ pub fn emit_trap_stub(mut code: List<u64>, is_linux: u64) -> u64:
         b_u8(code, 15)
         b_u8(code, 5)
     else:
-        # On PE32+ entry returning 136 directly exits with 136; inside nested call we
-        # unwind cleanly? Simple trap stub: mov eax, 136; jmp exit (here we return via
-        # resetting or for simple single-return tests mov eax, 136; ret).
-        # Full Win64 ExitProcess IAT arrives in Stage 3.
+        # Win64 ABI-safe trap stub: restore saved entry rsp from r15, restore r15, return 136
+        # mov rsp, r15 (4C 89 FC); pop r15 (41 5F); mov eax, 136 (B8 88 00 00 00); ret (C3)
+        b_u8(code, 76)
+        b_u8(code, 137)
+        b_u8(code, 252)
+        b_u8(code, 65)
+        b_u8(code, 95)
         b_u8(code, 184)
         b_u32(code, 136)
         b_u8(code, 195)
@@ -248,12 +251,18 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
     mut lbl_keys: List<u64> := []
     mut lbl_offs: List<u64> := []
 
-    # Entry stub (16-byte aligned: Windows PE enters with RSP%16==8, sub 40 makes RSP%16==0 before call)
+    # Entry stub (16-byte aligned: Windows PE enters with RSP%16==8)
+    # Win64: push r15 (8B); mov r15, rsp; sub rsp, 32 (total 40B -> RSP%16==0 before call)
     if is_linux == 0:
+        b_u8(code, 65)
+        b_u8(code, 87)
+        b_u8(code, 73)
+        b_u8(code, 137)
+        b_u8(code, 231)
         b_u8(code, 72)
         b_u8(code, 131)
         b_u8(code, 236)
-        b_u8(code, 40)
+        b_u8(code, 32)
     # call entry_fn_id
     b_u8(code, 232)
     emit_rel32_patch(code, p_pos, p_kind, p_tgt, 2, entry_fn_id)
@@ -266,11 +275,13 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
         b_u8(code, 15)
         b_u8(code, 5)
     else:
-        # add rsp, 40; ret
+        # add rsp, 32; pop r15; ret
         b_u8(code, 72)
         b_u8(code, 131)
         b_u8(code, 196)
-        b_u8(code, 40)
+        b_u8(code, 32)
+        b_u8(code, 65)
+        b_u8(code, 95)
         b_u8(code, 195)
 
     trap_off := code.len()
@@ -573,4 +584,126 @@ pub fn emit_u64_hex_line(code: List<u64>) -> u64:
         i = i + 1
     sb.byte(10)
     return 0
+
+pub fn pack_elf64(code: List<u64>, mut out: List<u64>) -> u64:
+    # Pack standalone x86-64 machine code into a valid Linux ELF64 executable (no linker/gcc/python).
+    total := 120 + code.len()
+    b_u8(out, 127)
+    b_u8(out, 69)
+    b_u8(out, 76)
+    b_u8(out, 70)
+    b_u8(out, 2)
+    b_u8(out, 1)
+    b_u8(out, 1)
+    while out.len() < 16:
+        b_u8(out, 0)
+    b_u16(out, 2)
+    b_u16(out, 62)
+    b_u32(out, 1)
+    b_u64(out, 4194424)
+    b_u64(out, 64)
+    b_u64(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 64)
+    b_u16(out, 56)
+    b_u16(out, 1)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    # PT_LOAD (56B): RX at 0x400000
+    b_u32(out, 1)
+    b_u32(out, 5)
+    b_u64(out, 0)
+    b_u64(out, 4194304)
+    b_u64(out, 4194304)
+    b_u64(out, total)
+    b_u64(out, total)
+    b_u64(out, 4096)
+    mut i := 0
+    while i < code.len():
+        b_u8(out, code.get(i).or(0))
+        i = i + 1
+    return out.len()
+
+pub fn pack_pe32plus(code: List<u64>, mut out: List<u64>) -> u64:
+    # Pack standalone x86-64 machine code into a valid Windows PE32+ executable (no linker/gcc/python).
+    txt_sz := ((code.len() + 511) / 512) * 512
+    img_sz := 4096 + ((txt_sz + 4095) / 4096) * 4096
+    # DOS header
+    b_u8(out, 77)
+    b_u8(out, 90)
+    while out.len() < 60:
+        b_u8(out, 0)
+    b_u32(out, 64)
+    # PE signature + COFF header
+    b_u8(out, 80)
+    b_u8(out, 69)
+    b_u16(out, 0)
+    b_u16(out, 34404)
+    b_u16(out, 1)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 240)
+    b_u16(out, 34)
+    # Optional Header PE32+ (offset 88)
+    b_u16(out, 523)
+    b_u8(out, 14)
+    b_u8(out, 0)
+    b_u32(out, txt_sz)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    # AddressOfEntryPoint = 4096, BaseOfCode = 4096 (offset 104, 108)
+    b_u32(out, 4096)
+    b_u32(out, 4096)
+    # ImageBase = 0x140000000 (offset 112)
+    b_u64(out, 5368709120)
+    b_u32(out, 4096)
+    b_u32(out, 512)
+    b_u16(out, 6)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 6)
+    b_u16(out, 0)
+    b_u32(out, 0)
+    b_u32(out, img_sz)
+    b_u32(out, 512)
+    b_u32(out, 0)
+    b_u16(out, 3)
+    b_u16(out, 0)
+    b_u64(out, 1048576)
+    b_u64(out, 4096)
+    b_u64(out, 1048576)
+    b_u64(out, 4096)
+    b_u32(out, 0)
+    b_u32(out, 16)
+    while out.len() < 328:
+        b_u8(out, 0)
+    # .text section header (offset 328)
+    b_u8(out, 46)
+    b_u8(out, 116)
+    b_u8(out, 101)
+    b_u8(out, 120)
+    b_u8(out, 116)
+    while out.len() < 336:
+        b_u8(out, 0)
+    b_u32(out, txt_sz)
+    b_u32(out, 4096)
+    b_u32(out, txt_sz)
+    b_u32(out, 512)
+    b_u32(out, 0)
+    b_u32(out, 0)
+    b_u16(out, 0)
+    b_u16(out, 0)
+    b_u32(out, 1610612768)
+    while out.len() < 512:
+        b_u8(out, 0)
+    mut i := 0
+    while i < code.len():
+        b_u8(out, code.get(i).or(0))
+        i = i + 1
+    while out.len() < 512 + txt_sz:
+        b_u8(out, 0)
+    return out.len()
 
