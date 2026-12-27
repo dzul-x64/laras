@@ -225,6 +225,25 @@ fn read_src_file(m: slice<mut u8>, plen: u64) -> u64:
             return SRC_CAP + 1
     return SRC_CAP + 1
 
+fn emit_x64_exit(m: slice<mut u8>, base: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    if is_linux == 1:
+        # mov edi, eax (89 c7); mov eax, 60 (b8 3c 00 00 00); syscall (0f 05)
+        m[c] = 137
+        m[c + 1] = 199
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 60)
+        m[c] = 15
+        m[c + 1] = 5
+        c = c + 2
+    else:
+        # ret (c3)
+        m[c] = 195
+        c = c + 1
+    return c - base
+
 # Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0 trap -> 136.
 # op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div
 # is_linux: 1=sys_exit syscall, 0=return in eax (PE32+)
@@ -376,21 +395,7 @@ fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_li
         else:
             m[c + 1] = 232 # shr eax, cl (d3 e8)
         c = c + 2
-    if is_linux == 1:
-        # mov edi, eax (89 c7); mov eax, 60 (b8 3c 00 00 00); syscall (0f 05)
-        m[c] = 137
-        m[c + 1] = 199
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 60)
-        m[c] = 15
-        m[c + 1] = 5
-        c = c + 2
-    else:
-        # ret (c3)
-        m[c] = 195
-        c = c + 1
+    c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
 fn inv_jcc_opcode(cmp_op: u64) -> u64:
@@ -437,19 +442,7 @@ fn emit_x64_branch(m: slice<mut u8>, base: u64, cmp_op: u64, lhs: u64, rhs: u64,
     m[c] = 184
     c = c + 1
     c = c + put_u32_le(m, c, else_v & 4294967295)
-    if is_linux == 1:
-        m[c] = 137
-        m[c + 1] = 199
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 60)
-        m[c] = 15
-        m[c + 1] = 5
-        c = c + 2
-    else:
-        m[c] = 195
-        c = c + 1
+    c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
 fn write_elf64_hdr(m: slice<mut u8>, total: u64) -> u64:
@@ -583,19 +576,7 @@ fn emit_x64_while(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: 
     m[c] = 235
     m[c + 1] = 244
     c = c + 2
-    if is_linux == 1:
-        m[c] = 137
-        m[c + 1] = 199
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 60)
-        m[c] = 15
-        m[c + 1] = 5
-        c = c + 2
-    else:
-        m[c] = 195
-        c = c + 1
+    c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
 fn emit_elf64_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, add_ctr: u64, step_v: u64, inc_v: u64) -> u64:
@@ -626,19 +607,9 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
     c = c + 1
     if is_linux == 1:
         c = c + put_u32_le(m, c, 9)
-        m[c] = 137 # mov edi, eax
-        m[c + 1] = 199
-        c = c + 2
-        m[c] = 184 # mov eax, 60
-        c = c + 1
-        c = c + put_u32_le(m, c, 60)
-        m[c] = 15 # syscall
-        m[c + 1] = 5
-        c = c + 2
     else:
         c = c + put_u32_le(m, c, 1)
-        m[c] = 195 # ret
-        c = c + 1
+    c = c + emit_x64_exit(m, c, is_linux)
     # callee:
     if is_linux == 1:
         m[c] = 137 # mov eax, edi (89 f8)
@@ -719,19 +690,9 @@ fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64,
     c = c + 1
     if is_linux == 1:
         c = c + put_u32_le(m, c, 9)
-        m[c] = 137 # mov edi, eax
-        m[c + 1] = 199
-        c = c + 2
-        m[c] = 184 # mov eax, 60
-        c = c + 1
-        c = c + put_u32_le(m, c, 60)
-        m[c] = 15 # syscall
-        m[c + 1] = 5
-        c = c + 2
     else:
         c = c + put_u32_le(m, c, 1)
-        m[c] = 195 # ret
-        c = c + 1
+    c = c + emit_x64_exit(m, c, is_linux)
     # callee: move arg1 -> eax, arg2 -> r8d
     if is_linux == 1:
         m[c] = 137 # mov eax, edi (89 f8)
