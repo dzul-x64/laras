@@ -9,8 +9,8 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 <!-- progress:start -->
 - **L2/L4/L5 Stage 1–6 differential bootstrap plan (approved)**:
   - **Stage 1 — Linear Typed IR / TAC (`6a30031`, DONE)**: `compiler/typed_ir/tac.laras` pure-Laras linear TAC (`ICONST`/`COPY`/`ADD`/`SUB`/`MUL`/`DIV`/`MOD`/`CMP_*`/`LABEL`/`JMP`/`BR_FALSE`/`PARAM`/`CALL`/`RET`/`FN_BEGIN`/`FN_END`), checked emission delegating to `rules.ir_check_binop`/`ir_check_assign`/`ir_check_branch_cond`, verifier (`tac_verify`), and `List<u64>`-only reference interpreter (`eval_fn`). Verified **`TAC_STAGE1_VERIFY: PASS (8/8)`** (Win `rc=0` + Lin `rc=0`).
-  - **Stage 2 — Multi-function x86-64 stack-frame codegen**: IN PROGRESS (`[rbp - 8*k]` spill-first, Win64/SysV ABIs, centralized 32-bit label patching, 126/126 + nested multi-fn/recursion on PE32+ & ELF64).
-  - **Stage 3 — `.rodata`/`.rdata` strings & direct syscalls/IAT**: PENDING (no `laras_host.c`).
+  - **Stage 2 — Multi-function x86-64 stack-frame codegen (`9486802`, DONE)**: split `compiler/typed_ir/tac.laras` (reusable `pub fn` library) + `compiler/typed_ir/tac_verify.laras` (`8/8` Win+Lin) and added `compiler/laras_native/tac_x64.laras` (`[rbp - 8*(vreg+1)]` spill-first 288B frame, Win64 `rcx/rdx/r8/r9` + SysV `rdi/rsi/rdx/rcx` ABIs, centralized `rel32` patching, checked overflow/div0 trap `136`). Verified **`TAC_X64_STAGE2_EMIT: PASS (4/4)`** (Win+Lin), **`ELF64_SUMSQ: 25`**, **`ELF64_FACT: 120`** (recursive!), **`PE32PLUS_SUMSQ: 25`**, **`PE32PLUS_FACT: 120`** (recursive!). Existing `native_x64` (`126/126`) untouched.
+  - **Stage 3 — `.rodata`/`.rdata` strings & direct syscalls/IAT**: IN PROGRESS (no `laras_host.c`).
   - **Stage 4 — Minimal pure-Laras `List<u64>` & string runtime**: PENDING.
   - **Stage 5 — Self-host `compiler/e2/selfhost/` on native backend (`N1->N2->N3` fixpoint + 47/47)**: PENDING.
   - **Stage 6 — Pure-Laras verification runner (no Python/gcc)**: PENDING.
