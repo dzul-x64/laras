@@ -240,8 +240,12 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                             lhs_v = fresh_vreg(st_buf)
                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), lhs_v, fid, argc, rules.ty_u64())
                         else:
-                            # fs.write(p, d) / fs.read(p) / str.len(s) / str.at(s, i) intrinsic OR variable/List lookup
-                            if tok_word_eq(src, sts, lens, p, "fs") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
+                            # sb.len() / fs.write(p, d) / fs.read(p) / str.len(s) / str.at(s, i) intrinsic OR variable/List lookup
+                            if tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "len") == 1 and tk_at(kinds, p + 3) == 20 and tk_at(kinds, p + 4) == 21:
+                                lhs_v = fresh_vreg(st_buf)
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_len(), lhs_v, 0, 0, rules.ty_u64())
+                                st_set(st_buf, 0, p + 5)
+                            elif tok_word_eq(src, sts, lens, p, "fs") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
                                 if tok_word_eq(src, sts, lens, p + 2, "write") == 1:
                                     st_set(st_buf, 0, p + 4)
                                     pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
@@ -592,6 +596,51 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 np = p + 1
             nh := consts.hash_span(src, sts.get(np).or(0), lens.get(np).or(0))
             if tk == 10 and tk_at(kinds, np + 1) == 27 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 20:
+                if tok_word_eq(src, sts, lens, np, "sb") == 1:
+                    if tok_word_eq(src, sts, lens, np + 2, "byte") == 1:
+                        st_set(st_buf, 0, np + 4)
+                        ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                        else:
+                            st_set(st_buf, 3, 81)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, ev, 0, rules.ty_u64())
+                        continue
+                    if tok_word_eq(src, sts, lens, np + 2, "str") == 1:
+                        st_set(st_buf, 0, np + 4)
+                        sv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                        else:
+                            st_set(st_buf, 3, 81)
+                        # Lower sb.str(s) as loop: i=0; while i < str.len(s): sb.byte(str.at(s,i)); i=i+1
+                        iv := fresh_vreg(st_buf)
+                        lv := fresh_vreg(st_buf)
+                        cv := fresh_vreg(st_buf)
+                        bv := fresh_vreg(st_buf)
+                        ov := fresh_vreg(st_buf)
+                        l_top := fresh_lbl(st_buf)
+                        l_done := fresh_lbl(st_buf)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), iv, 0, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ov, 1, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_len(), lv, sv_e, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_top, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cv, iv, lv, rules.ty_bool())
+                        tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_done, cv, rules.ty_bool())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_at(), bv, sv_e, iv, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, bv, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), iv, iv, ov, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_top, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_done, 0, 0, 0)
+                        continue
+                    if tok_word_eq(src, sts, lens, np + 2, "flush") == 1 and tk_at(kinds, np + 4) == 21:
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_flush(), 0, 0, 0, 0)
+                        st_set(st_buf, 0, np + 5)
+                        continue
+                    if tok_word_eq(src, sts, lens, np + 2, "reset") == 1 and tk_at(kinds, np + 4) == 21:
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_reset(), 0, 0, 0, 0)
+                        st_set(st_buf, 0, np + 5)
+                        continue
                 sv := find_sym_vreg(sym_h, sym_v, nh)
                 if sv == 999999:
                     st_set(st_buf, 3, 83)
