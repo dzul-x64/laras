@@ -749,6 +749,175 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
     c = c + 1
     return c - base
 
+fn write_elf64_hdr(m: slice<mut u8>, total: u64) -> u64:
+    m[OUT_OFF + 0] = 127
+    m[OUT_OFF + 1] = 69
+    m[OUT_OFF + 2] = 76
+    m[OUT_OFF + 3] = 70
+    m[OUT_OFF + 4] = 2
+    m[OUT_OFF + 5] = 1
+    m[OUT_OFF + 6] = 1
+    put_u16_le(m, OUT_OFF + 16, 2)
+    put_u16_le(m, OUT_OFF + 18, 62)
+    put_u32_le(m, OUT_OFF + 20, 1)
+    put_u64_le(m, OUT_OFF + 24, 4194424)
+    put_u64_le(m, OUT_OFF + 32, 64)
+    put_u16_le(m, OUT_OFF + 52, 64)
+    put_u16_le(m, OUT_OFF + 54, 56)
+    put_u16_le(m, OUT_OFF + 56, 1)
+    put_u32_le(m, OUT_OFF + 64, 1)
+    put_u32_le(m, OUT_OFF + 68, 5)
+    put_u64_le(m, OUT_OFF + 72, 0)
+    put_u64_le(m, OUT_OFF + 80, 4194304)
+    put_u64_le(m, OUT_OFF + 88, 4194304)
+    put_u64_le(m, OUT_OFF + 96, total)
+    put_u64_le(m, OUT_OFF + 104, total)
+    put_u64_le(m, OUT_OFF + 112, 4096)
+    return total
+
+fn write_pe32plus_hdr(m: slice<mut u8>) -> u64:
+    m[OUT_OFF + 0] = 77
+    m[OUT_OFF + 1] = 90
+    put_u32_le(m, OUT_OFF + 60, 64)
+    m[OUT_OFF + 64] = 80
+    m[OUT_OFF + 65] = 69
+    put_u16_le(m, OUT_OFF + 68, 34404)
+    put_u16_le(m, OUT_OFF + 70, 1)
+    put_u16_le(m, OUT_OFF + 84, 240)
+    put_u16_le(m, OUT_OFF + 86, 34)
+    put_u16_le(m, OUT_OFF + 88, 523)
+    put_u32_le(m, OUT_OFF + 104, 4096)
+    put_u32_le(m, OUT_OFF + 108, 4096)
+    put_u64_le(m, OUT_OFF + 112, 5368709120)
+    put_u32_le(m, OUT_OFF + 120, 4096)
+    put_u32_le(m, OUT_OFF + 124, 512)
+    put_u16_le(m, OUT_OFF + 128, 6)
+    put_u16_le(m, OUT_OFF + 136, 6)
+    put_u32_le(m, OUT_OFF + 144, 8192)
+    put_u32_le(m, OUT_OFF + 148, 512)
+    put_u16_le(m, OUT_OFF + 156, 3)
+    put_u64_le(m, OUT_OFF + 160, 1048576)
+    put_u64_le(m, OUT_OFF + 168, 4096)
+    put_u64_le(m, OUT_OFF + 176, 1048576)
+    put_u64_le(m, OUT_OFF + 184, 4096)
+    put_u32_le(m, OUT_OFF + 196, 16)
+    m[OUT_OFF + 328] = 46
+    m[OUT_OFF + 329] = 116
+    m[OUT_OFF + 330] = 101
+    m[OUT_OFF + 331] = 120
+    m[OUT_OFF + 332] = 116
+    put_u32_le(m, OUT_OFF + 336, 512)
+    put_u32_le(m, OUT_OFF + 340, 4096)
+    put_u32_le(m, OUT_OFF + 344, 512)
+    put_u32_le(m, OUT_OFF + 348, 512)
+    put_u32_le(m, OUT_OFF + 364, 1610612768)
+    return 1024
+
+# Emit real x86-64 2-arg subroutine call (SysV edi,esi / Win64 ecx,edx):
+fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    if is_linux == 1:
+        m[c] = 191 # mov edi, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 190 # mov esi, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+    else:
+        m[c] = 185 # mov ecx, arg1
+        c = c + 1
+        c = c + put_u32_le(m, c, arg1 & 4294967295)
+        m[c] = 186 # mov edx, arg2
+        c = c + 1
+        c = c + put_u32_le(m, c, arg2 & 4294967295)
+    m[c] = 232 # call rel32
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+        m[c] = 137 # mov edi, eax
+        m[c + 1] = 199
+        c = c + 2
+        m[c] = 184 # mov eax, 60
+        c = c + 1
+        c = c + put_u32_le(m, c, 60)
+        m[c] = 15 # syscall
+        m[c + 1] = 5
+        c = c + 2
+    else:
+        c = c + put_u32_le(m, c, 1)
+        m[c] = 195 # ret
+        c = c + 1
+    # callee: move arg1 -> eax, arg2 -> r8d
+    if is_linux == 1:
+        m[c] = 137 # mov eax, edi (89 f8)
+        m[c + 1] = 248
+        c = c + 2
+        m[c] = 65 # mov r8d, esi (41 89 f0)
+        m[c + 1] = 137
+        m[c + 2] = 240
+        c = c + 3
+    else:
+        m[c] = 137 # mov eax, ecx (89 c8)
+        m[c + 1] = 200
+        c = c + 2
+        m[c] = 65 # mov r8d, edx (41 89 d0)
+        m[c + 1] = 137
+        m[c + 2] = 208
+        c = c + 3
+    if fn_op == 1:
+        # add eax, r8d (44 01 c0); jnc +5; mov eax, 136
+        m[c] = 68
+        m[c + 1] = 1
+        m[c + 2] = 192
+        c = c + 3
+        m[c] = 115
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    if fn_op == 2:
+        # sub eax, r8d (44 29 c0); jnc +5; mov eax, 136
+        m[c] = 68
+        m[c + 1] = 41
+        m[c + 2] = 192
+        c = c + 3
+        m[c] = 115
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    if fn_op == 3:
+        # mul r8d (41 f7 e0); test edx, edx; jz +5; mov eax, 136
+        m[c] = 65
+        m[c + 1] = 247
+        m[c + 2] = 224
+        c = c + 3
+        m[c] = 133
+        m[c + 1] = 210
+        c = c + 2
+        m[c] = 116
+        m[c + 1] = 5
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+    m[c] = 195 # ret
+    c = c + 1
+    return c - base
+
+fn emit_elf64_x64_call2(m: slice<mut u8>, fn_op: u64, arg1: u64, arg2: u64) -> u64:
+    zero_buf(m, OUT_OFF, 256)
+    code_len := emit_x64_call2(m, OUT_OFF + 120, fn_op, arg1, arg2, 1)
+    return write_elf64_hdr(m, 120 + code_len)
+
+fn emit_pe32plus_x64_call2(m: slice<mut u8>, fn_op: u64, arg1: u64, arg2: u64) -> u64:
+    zero_buf(m, OUT_OFF, 1024)
+    write_pe32plus_hdr(m)
+    emit_x64_call2(m, OUT_OFF + 512, fn_op, arg1, arg2, 0)
+    return 1024
+
 fn emit_elf64_x64_call1(m: slice<mut u8>, fn_op: u64, fn_k: u64, arg_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
     code_len := emit_x64_call1(m, OUT_OFF + 120, fn_op, fn_k, arg_v, 1)
@@ -1031,8 +1200,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     mut h_name_len: u64 := 0
     mut h_op: u64 := 0
     mut h_k: u64 := 0
+    mut h_arity: u64 := 1
     mut has_call: u64 := 0
     mut call_arg: u64 := 0
+    mut call_arg2: u64 := 0
     mut op: u64 := 0
     mut lhs: u64 := 0
     mut rhs: u64 := 0
@@ -1054,6 +1225,12 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                     if hne > hns:
                         h_name_off = hns
                         h_name_len = hne - hns
+                        h_arity = 1
+                        mut hp_scan: u64 := hne
+                        while hp_scan < end and m[hp_scan] != 41:
+                            if m[hp_scan] == 44:
+                                h_arity = 2
+                            hp_scan = hp_scan + 1
                         in_helper = 1
                         in_main = 0
                 else:
@@ -1118,6 +1295,14 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                                 if atom_valid(m, sym_cnt, argp, end) == 0:
                                                     return 28
                                                 call_arg = resolve_atom(m, sym_cnt, argp, end)
+                                                if h_arity == 2:
+                                                    cp_arg := skip_ws(m, advance_atom(m, argp, end), end)
+                                                    if cp_arg >= end or m[cp_arg] != 44:
+                                                        return 30
+                                                    argp2 := skip_ws(m, cp_arg + 1, end)
+                                                    if atom_valid(m, sym_cnt, argp2, end) == 0:
+                                                        return 31
+                                                    call_arg2 = resolve_atom(m, sym_cnt, argp2, end)
                                                 has_call = 1
                                                 saw_ret = 1
                                             else:
@@ -1213,6 +1398,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
         has_while = 0
         has_call = 0
     if has_call == 1:
+        if h_arity == 2:
+            if is_linux == 1:
+                return emit_elf64_x64_call2(m, h_op, call_arg, call_arg2)
+            return emit_pe32plus_x64_call2(m, h_op, call_arg, call_arg2)
         if is_linux == 1:
             return emit_elf64_x64_call1(m, h_op, h_k, call_arg)
         return emit_pe32plus_x64_call1(m, h_op, h_k, call_arg)
