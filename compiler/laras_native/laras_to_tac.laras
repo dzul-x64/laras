@@ -245,6 +245,17 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                 lhs_v = fresh_vreg(st_buf)
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_len(), lhs_v, 0, 0, rules.ty_u64())
                                 st_set(st_buf, 0, p + 5)
+                            elif tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "write") == 1 and tk_at(kinds, p + 3) == 20:
+                                st_set(st_buf, 0, p + 4)
+                                pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                                else:
+                                    st_set(st_buf, 3, 81)
+                                sv_tmp := fresh_vreg(st_buf)
+                                lhs_v = fresh_vreg(st_buf)
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), sv_tmp, 0, 0, rules.ty_u64())
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_write(), lhs_v, pv_e, sv_tmp, rules.ty_u64())
                             elif tok_word_eq(src, sts, lens, p, "fs") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
                                 if tok_word_eq(src, sts, lens, p + 2, "write") == 1:
                                     st_set(st_buf, 0, p + 4)
@@ -528,6 +539,8 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             # if <cond>: INDENT body DEDENT (elif <cond>: ...)* [else: ...]
             st_set(st_buf, 0, p + 1)
             cv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                return 0
             if tk_at(kinds, st_get(st_buf, 0)) == 22:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
@@ -639,6 +652,8 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_top, 0, 0, 0)
             st_set(st_buf, 0, p + 1)
             cv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                return 0
             if tk_at(kinds, st_get(st_buf, 0)) == 22:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
@@ -690,7 +705,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 tmp_call := fresh_vreg(st_buf)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), tmp_call, fid, argc, rules.ty_u64())
                 continue
-            if tk == 10 and tk_at(kinds, np + 1) == 27 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 20:
+            if tk == 10 and tk_at(kinds, np + 1) == 27 and (tk_at(kinds, np + 2) == 10 or tk_at(kinds, np + 2) == 4) and tk_at(kinds, np + 3) == 20:
                 if tok_word_eq(src, sts, lens, np, "fs") == 1 and tok_word_eq(src, sts, lens, np + 2, "write") == 1:
                     st_set(st_buf, 0, np + 4)
                     pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
@@ -740,6 +755,47 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), iv, iv, ov, rules.ty_u64())
                         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_top, 0, 0, 0)
                         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_done, 0, 0, 0)
+                        continue
+                    if tok_word_eq(src, sts, lens, np + 2, "u64") == 1:
+                        st_set(st_buf, 0, np + 4)
+                        nv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                        else:
+                            st_set(st_buf, 3, 81)
+                        dv := fresh_vreg(st_buf)
+                        ten_v := fresh_vreg(st_buf)
+                        zr_v := fresh_vreg(st_buf)
+                        ft_v := fresh_vreg(st_buf)
+                        qv := fresh_vreg(st_buf)
+                        cv := fresh_vreg(st_buf)
+                        dg_v := fresh_vreg(st_buf)
+                        ch_v := fresh_vreg(st_buf)
+                        l_sc := fresh_lbl(st_buf)
+                        l_sc_d := fresh_lbl(st_buf)
+                        l_em := fresh_lbl(st_buf)
+                        l_em_d := fresh_lbl(st_buf)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), dv, 1, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ten_v, 10, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zr_v, 0, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ft_v, 48, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_sc, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), qv, nv_e, dv, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_ge(), cv, qv, ten_v, rules.ty_bool())
+                        tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_sc_d, cv, rules.ty_bool())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_mul(), dv, dv, ten_v, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_sc, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_sc_d, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_em, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_gt(), cv, dv, zr_v, rules.ty_bool())
+                        tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_em_d, cv, rules.ty_bool())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), qv, nv_e, dv, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_mod(), dg_v, qv, ten_v, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), ch_v, dg_v, ft_v, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, ch_v, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), dv, dv, ten_v, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_em, 0, 0, 0)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_em_d, 0, 0, 0)
                         continue
                     if tok_word_eq(src, sts, lens, np + 2, "flush") == 1 and tk_at(kinds, np + 4) == 21:
                         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_flush(), 0, 0, 0, 0)
