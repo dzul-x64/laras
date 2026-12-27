@@ -244,8 +244,8 @@ fn emit_x64_exit(m: slice<mut u8>, base: u64, is_linux: u64) -> u64:
         c = c + 1
     return c - base
 
-# Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0 trap -> 136.
-# op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div
+# Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0/shift trap -> 136.
+# op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div, 5=mod, 6=and, 7=or, 8=xor, 9=shl, 10=shr
 # is_linux: 1=sys_exit syscall, 0=return in eax (PE32+)
 fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_linux: u64) -> u64:
     mut c: u64 := base
@@ -253,148 +253,13 @@ fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_li
     m[c] = 184
     c = c + 1
     c = c + put_u32_le(m, c, lhs & 4294967295)
-    if op == 1:
-        # mov ecx, rhs; add eax, ecx; jnc ok; mov eax, 136
-        m[c] = 185
-        c = c + 1
+    if op != 0:
+        # mov r8d, rhs (41 b8 imm32)
+        m[c] = 65
+        m[c + 1] = 184
+        c = c + 2
         c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 1 # add eax, ecx (01 c8)
-        m[c + 1] = 200
-        c = c + 2
-        m[c] = 115 # jnc +5 (73 05)
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184 # mov eax, 136
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    if op == 2:
-        # mov ecx, rhs; sub eax, ecx; jnc ok; mov eax, 136
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 41 # sub eax, ecx (29 c8)
-        m[c + 1] = 200
-        c = c + 2
-        m[c] = 115 # jnc +5
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    if op == 3:
-        # mov ecx, rhs; mul ecx (edx:eax = eax*ecx); test edx, edx; jz ok; mov eax, 136
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 247 # mul ecx (f7 e1)
-        m[c + 1] = 225
-        c = c + 2
-        m[c] = 133 # test edx, edx (85 d2)
-        m[c + 1] = 210
-        c = c + 2
-        m[c] = 116 # jz +5 (74 05)
-        m[c + 1] = 5
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-    if op == 4:
-        # mov ecx, rhs; test ecx, ecx; jnz do_div; mov eax, 136; jmp end; do_div: xor edx, edx; div ecx; end:
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 133 # test ecx, ecx (85 c9)
-        m[c + 1] = 201
-        c = c + 2
-        m[c] = 117 # jnz +7 (75 07)
-        m[c + 1] = 7
-        c = c + 2
-        m[c] = 184 # mov eax, 136
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-        m[c] = 235 # jmp +4 (eb 04)
-        m[c + 1] = 4
-        c = c + 2
-        m[c] = 49 # xor edx, edx (31 d2)
-        m[c + 1] = 210
-        c = c + 2
-        m[c] = 247 # div ecx (f7 f1)
-        m[c + 1] = 241
-        c = c + 2
-    if op == 5:
-        # mov ecx, rhs; test ecx, ecx; jnz do_mod; mov eax, 136; jmp end; do_mod: xor edx, edx; div ecx; mov eax, edx; end:
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 133 # test ecx, ecx (85 c9)
-        m[c + 1] = 201
-        c = c + 2
-        m[c] = 117 # jnz +7 (75 07)
-        m[c + 1] = 7
-        c = c + 2
-        m[c] = 184 # mov eax, 136
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-        m[c] = 235 # jmp +6 (eb 06)
-        m[c + 1] = 6
-        c = c + 2
-        m[c] = 49 # xor edx, edx (31 d2)
-        m[c + 1] = 210
-        c = c + 2
-        m[c] = 247 # div ecx (f7 f1)
-        m[c + 1] = 241
-        c = c + 2
-        m[c] = 137 # mov eax, edx (89 d0)
-        m[c + 1] = 208
-        c = c + 2
-    if op == 6:
-        # mov ecx, rhs; and eax, ecx (21 c8)
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 33
-        m[c + 1] = 200
-        c = c + 2
-    if op == 7:
-        # mov ecx, rhs; or eax, ecx (09 c8)
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 9
-        m[c + 1] = 200
-        c = c + 2
-    if op == 8:
-        # mov ecx, rhs; xor eax, ecx (31 c8)
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 49
-        m[c + 1] = 200
-        c = c + 2
-    if op == 9 or op == 10:
-        # mov ecx, rhs; cmp ecx, 32; jb +7; mov eax, 136; jmp +2; shl/shr eax, cl
-        m[c] = 185
-        c = c + 1
-        c = c + put_u32_le(m, c, rhs & 4294967295)
-        m[c] = 131
-        m[c + 1] = 249
-        m[c + 2] = 32
-        c = c + 3
-        m[c] = 114
-        m[c + 1] = 7
-        c = c + 2
-        m[c] = 184
-        c = c + 1
-        c = c + put_u32_le(m, c, 136)
-        m[c] = 235
-        m[c + 1] = 2
-        c = c + 2
-        m[c] = 211
-        if op == 9:
-            m[c + 1] = 224 # shl eax, cl (d3 e0)
-        else:
-            m[c + 1] = 232 # shr eax, cl (d3 e8)
-        c = c + 2
+        c = c + emit_x64_alu_r8(m, c, op)
     c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
