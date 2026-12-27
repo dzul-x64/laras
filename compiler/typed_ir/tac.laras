@@ -162,6 +162,15 @@ pub fn ver_undef_vreg() -> u64:
 pub fn ver_missing_term() -> u64:
     return 63
 
+pub fn ver_bad_stream_len() -> u64:
+    return 64
+
+pub fn ver_bad_opcode() -> u64:
+    return 65
+
+pub fn ver_bad_callee() -> u64:
+    return 66
+
 # Reference interpreter trap codes
 pub fn trap_div_zero() -> u64:
     return 136
@@ -224,54 +233,181 @@ pub fn list_has(xs: List<u64>, val: u64) -> u64:
         i = i + 1
     return 0
 
-pub fn tac_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>) -> u64:
+pub fn is_valid_opcode(op: u64) -> u64:
+    if op >= op_iconst() and op <= op_bit_xor():
+        return 1
+    if op == op_shl() or op == op_shr():
+        return 1
+    if op == op_label() or op == op_jmp() or op == op_br_false():
+        return 1
+    if op == op_param() or op == op_call() or op == op_ret():
+        return 1
+    if op == op_print_str() or op == op_print_u64() or op == op_print_str_val():
+        return 1
+    if op == op_fn_begin() or op == op_fn_end():
+        return 1
+    if op >= op_list_new() and op <= op_str_at():
+        return 1
+    if op >= op_fs_write() and op <= op_str_mod_path():
+        return 1
+    return 0
+
+pub fn is_binop_opcode(op: u64) -> u64:
+    if op >= op_add() and op <= op_bit_xor():
+        return 1
+    if op == op_shl() or op == op_shr():
+        return 1
+    return 0
+
+pub fn is_unary_use_a1(op: u64) -> u64:
+    if op == op_copy() or op == op_ret() or op == op_br_false():
+        return 1
+    if op == op_param() or op == op_print_u64() or op == op_print_str_val():
+        return 1
+    if op == op_list_len() or op == op_list_sum() or op == op_list_free():
+        return 1
+    if op == op_str_len() or op == op_fs_read() or op == op_sb_byte() or op == op_sb_str():
+        return 1
+    return 0
+
+pub fn tac_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
     n := ops.len()
+    if dsts.len() != n or a1s.len() != n or a2s.len() != n or tys.len() != n:
+        return ver_bad_stream_len()
+
+    mut fn_ids: List<u64> := []
+    mut fi := 0
+    while fi < n:
+        fop := ops.get(fi).or(0)
+        if is_valid_opcode(fop) == 0:
+            fn_ids.free()
+            return ver_bad_opcode()
+        if fop == op_fn_begin():
+            fn_ids.add(dsts.get(fi).or(0))
+        fi = fi + 1
+
     mut in_fn := 0
-    mut fn_start := 0
     mut saw_ret := 0
     mut i := 0
     while i < n:
         op := ops.get(i).or(0)
         if op == op_fn_begin():
             if in_fn != 0:
+                fn_ids.free()
                 return ver_unbalanced_fn()
             in_fn = 1
-            fn_start = i
             saw_ret = 0
-            # Collect labels defined in this function and verify jumps
+            nparams := a1s.get(i).or(0)
             mut lbls: List<u64> := []
+            mut defs: List<u64> := []
+            mut pi := 0
+            while pi < nparams:
+                defs.add(pi)
+                pi = pi + 1
             mut j := i + 1
             while j < n and ops.get(j).or(0) != op_fn_end():
                 if ops.get(j).or(0) == op_label():
                     lbls.add(dsts.get(j).or(0))
                 j = j + 1
             if j >= n:
+                defs.free()
                 lbls.free()
+                fn_ids.free()
                 return ver_unbalanced_fn()
             mut k := i + 1
             while k < j:
                 kop := ops.get(k).or(0)
+                kdst := dsts.get(k).or(0)
+                ka1 := a1s.get(k).or(0)
+                ka2 := a2s.get(k).or(0)
                 if kop == op_jmp() or kop == op_br_false():
-                    if list_has(lbls, dsts.get(k).or(0)) == 0:
+                    if list_has(lbls, kdst) == 0:
+                        defs.free()
                         lbls.free()
+                        fn_ids.free()
                         return ver_bad_label()
                 if kop == op_br_false():
                     if rules.ir_check_branch_cond(tys.get(k).or(0)) != rules.code_ok():
+                        defs.free()
                         lbls.free()
+                        fn_ids.free()
                         return rules.err_non_bool_cond()
+                if is_binop_opcode(kop) == 1:
+                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    defs.add(kdst)
+                elif is_unary_use_a1(kop) == 1:
+                    if list_has(defs, ka1) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    if kop == op_copy() or kop == op_list_len() or kop == op_list_sum() or kop == op_str_len() or kop == op_fs_read():
+                        defs.add(kdst)
+                elif kop == op_iconst() or kop == op_str_lit() or kop == op_list_new() or kop == op_sb_len() or kop == op_sb_as_str():
+                    defs.add(kdst)
+                elif kop == op_call():
+                    if list_has(fn_ids, ka1) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_bad_callee()
+                    defs.add(kdst)
+                elif kop == op_list_add():
+                    if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                elif kop == op_list_get():
+                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    defs.add(kdst)
+                elif kop == op_str_at():
+                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    defs.add(kdst)
+                elif kop == op_fs_write():
+                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    defs.add(kdst)
+                elif kop == op_str_mod_path():
+                    if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                        defs.free()
+                        lbls.free()
+                        fn_ids.free()
+                        return ver_undef_vreg()
+                    defs.add(kdst)
                 k = k + 1
+            defs.free()
             lbls.free()
         if op == op_ret():
             saw_ret = 1
             if in_fn == 0:
+                fn_ids.free()
                 return ver_unbalanced_fn()
         if op == op_fn_end():
             if in_fn == 0:
+                fn_ids.free()
                 return ver_unbalanced_fn()
             if saw_ret == 0:
+                fn_ids.free()
                 return ver_missing_term()
             in_fn = 0
         i = i + 1
+    fn_ids.free()
     if in_fn != 0:
         return ver_unbalanced_fn()
     return ver_ok()

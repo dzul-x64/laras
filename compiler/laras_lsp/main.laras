@@ -563,6 +563,12 @@ fn put_human_diag_msg(m: slice<mut u8>, code_num: u64, ln1: u64, col1: u64, fall
         o = put_str(m, dst, "Value out of range for target type (e.g. u8 requires 0..255)")
     if code_num == 41:
         o = put_str(m, dst, "Cannot assign to immutable variable (declare with 'mut')")
+    if code_num == 42:
+        o = put_str(m, dst, "Unknown struct field")
+    if code_num == 43:
+        o = put_str(m, dst, "Duplicate target in parallel assignment")
+    if code_num == 44:
+        o = put_str(m, dst, "Mismatched arity in parallel assignment")
     if code_num == 45:
         o = put_str(m, dst, "Cannot return slice of local storage (would dangle)")
     if code_num == 46:
@@ -571,6 +577,10 @@ fn put_human_diag_msg(m: slice<mut u8>, code_num: u64, ln1: u64, col1: u64, fall
         o = put_str(m, dst, "Type mismatch in collection operation")
     if code_num == 51:
         o = put_str(m, dst, "Uncaptured outer variable used inside closure")
+    if code_num == 52:
+        o = put_str(m, dst, "Double free of owned collection")
+    if code_num == 53:
+        o = put_str(m, dst, "Use after free of owned collection")
     if code_num == 61:
         o = put_str(m, dst, "ensures postcondition is always false")
     if code_num == 62:
@@ -1053,19 +1063,72 @@ fn find_fn_def_line(m: slice<mut u8>, tlen: u64, woff: u64, wlen: u64) -> u64:
         pos = end + 1
     return 0
 
+fn collect_attached_doc(m: slice<mut u8>, def_line_start: u64, dst: u64, cap: u64) -> u64:
+    # Walk backwards over contiguous `##` doc lines immediately before def_line_start.
+    # Stops at blank lines or ordinary `#` comments (same rule as `laras doc`).
+    if def_line_start == 0:
+        return 0
+    mut starts: List<u64> := List()
+    mut lens: List<u64> := List()
+    mut cur_end: u64 := def_line_start
+    mut keep: u64 := 1
+    while keep == 1 and cur_end > 0:
+        mut le: u64 := cur_end - 1
+        if le > 0 and m[TEXT_OFF + le - 1] == 13:
+            le = le - 1
+        mut ls: u64 := le
+        while ls > 0 and m[TEXT_OFF + ls - 1] != 10:
+            ls = ls - 1
+        mut p: u64 := ls
+        while p < le and (m[TEXT_OFF + p] == 32 or m[TEXT_OFF + p] == 9):
+            p = p + 1
+        if p + 1 < le and m[TEXT_OFF + p] == 35 and m[TEXT_OFF + p + 1] == 35:
+            mut ds: u64 := p + 2
+            if ds < le and m[TEXT_OFF + ds] == 32:
+                ds = ds + 1
+            starts.add(ds)
+            lens.add(le - ds)
+            cur_end = ls
+        else:
+            keep = 0
+    mut out: u64 := 0
+    mut n: u64 := starts.len()
+    mut i: u64 := n
+    while i > 0:
+        i = i - 1
+        st := starts.get(i).or(0)
+        ln := lens.get(i).or(0)
+        if out > 0 and out < cap:
+            m[dst + out] = 10
+            out = out + 1
+        mut k: u64 := 0
+        while k < ln and out < cap:
+            m[dst + out] = m[TEXT_OFF + st + k]
+            out = out + 1
+            k = k + 1
+    starts.free()
+    lens.free()
+    return out
+
 fn send_hover_resp(m: slice<mut u8>, blen: u64) -> u64:
     tlen := meta_get(m, 3)
     parse_pos_into_meta(m, blen)
     wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
     if wlen == 0 or find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
         return send_null_resp(m, blen)
-    sig_off := TEXT_OFF + meta_get(m, 8)
+    def_line_start := meta_get(m, 8)
+    sig_off := TEXT_OFF + def_line_start
     sig_len := meta_get(m, 9)
+    doc_len := collect_attached_doc(m, def_line_start, DIAG_OFF, 1024)
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
     p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
     p = p + put_json_escaped(m, MSG_OFF + p, sig_off, sig_len, 256)
-    p = p + put_str(m, MSG_OFF + p, "\\n```\"}}}")
+    p = p + put_str(m, MSG_OFF + p, "\\n```")
+    if doc_len > 0:
+        p = p + put_str(m, MSG_OFF + p, "\\n\\n")
+        p = p + put_json_escaped(m, MSG_OFF + p, DIAG_OFF, doc_len, 1024)
+    p = p + put_str(m, MSG_OFF + p, "\"}}}")
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_definition_resp(m: slice<mut u8>, blen: u64) -> u64:
@@ -1576,7 +1639,16 @@ fn update_document(m: slice<mut u8>, blen: u64, opening: u64) -> u64:
     size := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
     slot := document_slot(m, size, opening)
     digits := find_version_digits(m, blen, VER_OFF)
-    if slot == DOC_COUNT or digits == 0:
+    if slot == DOC_COUNT:
+        if size > 0:
+            put_str(m, CODE_OFF, "LSP_DOC_LIMIT")
+            dmlen := put_str(m, DIAG_OFF, "Document limit reached; analysis incomplete")
+            meta_set(m, 0, 0)
+            meta_set(m, 1, 0)
+            meta_set(m, 2, 13)
+            emit_publish_diag(m, size, digits, DIAG_OFF, dmlen)
+        return 0
+    if digits == 0:
         return 0
     base := slot * DOC_STRIDE
     idx := base / 8
@@ -1589,7 +1661,18 @@ fn update_document(m: slice<mut u8>, blen: u64, opening: u64) -> u64:
     else:
         size_text = extract_last_text(m, blen)
     if size_text >= TEXT_CAP:
-        doc_set(m, idx, 0)
+        copy_mem(m, DOC_BASE + base + 32, URI_OFF, size)
+        doc_set(m, idx, size)
+        doc_set(m, idx + 1, version)
+        doc_set(m, idx + 2, 0)
+        doc_set(m, idx + 3, 0)
+        if size > 0:
+            put_str(m, CODE_OFF, "LSP_TEXT_LIMIT")
+            tmlen := put_str(m, DIAG_OFF, "Document exceeds LSP buffer capacity; analysis incomplete")
+            meta_set(m, 0, 0)
+            meta_set(m, 1, 0)
+            meta_set(m, 2, 14)
+            emit_publish_diag(m, size, digits, DIAG_OFF, tmlen)
         return 0
     copy_mem(m, DOC_BASE + base + 32, URI_OFF, size)
     copy_mem(m, DOC_BASE + base + 2032, TEXT_OFF, size_text)
@@ -1725,6 +1808,9 @@ pub fn main() -> u64:
                                                                                 send_formatting_resp(m, blen)
                                                                             else:
                                                                                 if has_str(m, BODY_OFF, blen, "\"shutdown\"") == 1:
+                                                                                    if has_dirty_document(m) == 1:
+                                                                                        flush_dirty_documents(m)
+                                                                                        coalesce_count = 0
                                                                                     shutdown_seen = 1
                                                                                     send_null_resp(m, blen)
                                                                                 else:

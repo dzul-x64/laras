@@ -1,0 +1,52 @@
+#! Verification suite for W11 native proof kernel (worked replay + T01-T08).
+
+import kernel
+
+fn eq_ok(actual: u64, expected: u64, cnt: u64) -> u64:
+    if actual == expected:
+        return cnt + 1
+    println(999999)
+    println(actual)
+    println(expected)
+    return cnt
+
+pub fn main() -> u64:
+    mut p: u64 := 0
+    # Worked replay: u8 x, x < 255 -> x + 1 fits in u8 (PROVEN)
+    p = eq_ok(kernel.check_context(1, 1, 1, 1, 42, 42), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_input_u8(0, 255), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_branch_lt(0, 255, 255, 0, 254), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_const(1, 1, 1), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_add(0, 254, 1, 1, 1, 255), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_fit_u8(1, 255, 8), kernel.verdict_proven(), p)
+    # x + 2 with concrete witness x=254 -> 256 -> DISPROVEN
+    p = eq_ok(kernel.check_witness_u8_overflow(256), kernel.verdict_disproven(), p)
+    # Weakened predicate x <= 255 -> [1, 256] -> FIT u8 UNKNOWN
+    p = eq_ok(kernel.check_branch_le(0, 255, 255, 0, 255), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_fit_u8(1, 256, 8), kernel.verdict_unknown(), p)
+    # T01: incompatible rule version -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_context(2, 1, 1, 1, 42, 42), kernel.verdict_invalid_evidence(), p)
+    # T02: swapped noncommutative SUB operand (claim 5 for 4-9) -> INVALID_EVIDENCE/UNKNOWN
+    p = eq_ok(kernel.check_sub(9, 9, 4, 4, 5, 5), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_sub(4, 4, 9, 9, 5, 5), kernel.verdict_unknown(), p)
+    # T03: omitted obligation -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_obligations_complete(4, 3), kernel.verdict_invalid_evidence(), p)
+    # T04: forged premise (claim [0, 200] for ADD [0,254]+[1,1]) -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_add(0, 254, 1, 1, 0, 200), kernel.verdict_invalid_evidence(), p)
+    # T05: stale target (target 2 vs expected 1) -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_context(1, 1, 2, 1, 42, 42), kernel.verdict_invalid_evidence(), p)
+    # T06: wrong width in model (64-bit passed to FIT u8) -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_fit_u8(1, 255, 64), kernel.verdict_invalid_evidence(), p)
+    # T07: deleted DIV guard (0 in divisor interval) -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_div(10, 20, 0, 5, 2, 20), kernel.verdict_invalid_evidence(), p)
+    # T08: substituted seed -> INVALID_EVIDENCE
+    p = eq_ok(kernel.check_context(1, 1, 1, 1, 99, 42), kernel.verdict_invalid_evidence(), p)
+    # JOIN, MEET, INDEX checks
+    p = eq_ok(kernel.check_join(0, 5, 3, 9, 0, 9), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_meet(0, 10, 4, 8, 4, 8), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_index(0, 4, 5), kernel.verdict_proven(), p)
+    p = eq_ok(kernel.check_index(0, 5, 5), kernel.verdict_unknown(), p)
+    if p == 22:
+        println(22)
+        return 0
+    return 1

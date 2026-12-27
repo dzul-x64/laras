@@ -51,6 +51,40 @@ pub fn tk_at(kinds: List<u64>, p: u64) -> u64:
         return 99
     return kinds.get(p).or(99)
 
+pub fn resolve_ty_annotation(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, p: u64) -> u64:
+    if tok_word_eq(src, sts, lens, p, "u64") == 1:
+        return rules.ty_u64()
+    if tok_word_eq(src, sts, lens, p, "u8") == 1:
+        return rules.ty_u8()
+    if tok_word_eq(src, sts, lens, p, "i64") == 1:
+        return rules.ty_i64()
+    if tok_word_eq(src, sts, lens, p, "bool") == 1:
+        return rules.ty_bool()
+    if tok_word_eq(src, sts, lens, p, "string") == 1:
+        return rules.ty_u64()
+    if tk_at(kinds, p) == 54 and tk_at(kinds, p + 1) == 42:
+        return rules.ty_u64()
+    # Unsupported type annotation (e.g. i8, u16, unknown type): reject explicitly
+    return 999
+
+pub fn last_def_idx(ops: List<u64>, dsts: List<u64>, vreg: u64) -> u64:
+    mut i := ops.len()
+    while i > 0:
+        i = i - 1
+        op := ops.get(i).or(0)
+        if op == tac.op_fn_begin():
+            return 999999
+        if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_fn_end() and op != tac.op_print_str() and op != tac.op_print_u64() and op != tac.op_print_str_val() and op != tac.op_list_add() and op != tac.op_list_free() and op != tac.op_sb_byte() and op != tac.op_sb_str() and op != tac.op_sb_flush() and op != tac.op_sb_reset():
+            if dsts.get(i).or(0) == vreg:
+                return i
+    return 999999
+
+pub fn last_def_ty(ops: List<u64>, dsts: List<u64>, tys: List<u64>, vreg: u64) -> u64:
+    idx := last_def_idx(ops, dsts, vreg)
+    if idx == 999999:
+        return rules.ty_u64()
+    return tys.get(idx).or(rules.ty_u64())
+
 pub fn tok_word_eq(src: string, sts: List<u64>, lens: List<u64>, p: u64, pat: string) -> u64:
     st := sts.get(p).or(0)
     ln := lens.get(p).or(0)
@@ -865,9 +899,16 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                     st_set(st_buf, 0, np + 5)
                     continue
             mut ap := np + 1
+            mut has_ann := 0
+            mut ann_ty := rules.ty_u64()
             if tk_at(kinds, ap) == 22:
-                # skip ': u64' or ': List<u64>'
+                # Resolve ': <type>' or ': List<u64>' explicitly (no silent fallback to u64)
                 ap = ap + 1
+                has_ann = 1
+                ann_ty = resolve_ty_annotation(src, kinds, sts, lens, ap)
+                if ann_ty == 999:
+                    st_set(st_buf, 3, rules.err_type_mismatch())
+                    return 0
                 if tk_at(kinds, ap) == 54 and tk_at(kinds, ap + 1) == 42:
                     ap = ap + 4
                 else:
@@ -891,8 +932,24 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                     continue
                 st_set(st_buf, 0, ap + 1)
                 ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                if st_get(st_buf, 3) != 0:
+                    return 0
+                d_idx := last_def_idx(ops, dsts, ev)
+                mut src_ty := rules.ty_u64()
+                mut is_c := 0
+                mut c_val := 0
+                if d_idx != 999999:
+                    src_ty = tys.get(d_idx).or(rules.ty_u64())
+                    if ops.get(d_idx).or(0) == tac.op_iconst():
+                        is_c = 1
+                        c_val = a1s.get(d_idx).or(0)
+                if has_ann == 0:
+                    ann_ty = src_ty
                 dv := fresh_vreg(st_buf)
-                tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, dv, ev, rules.ty_u64(), rules.ty_u64(), 0, 0)
+                crc := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, dv, ev, ann_ty, src_ty, is_c, c_val)
+                if crc != 0:
+                    st_set(st_buf, 3, crc)
+                    return 0
                 sym_h.add(nh)
                 sym_v.add(dv)
                 continue
@@ -900,11 +957,26 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 # assignment =
                 st_set(st_buf, 0, ap + 1)
                 ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                if st_get(st_buf, 3) != 0:
+                    return 0
                 sv := find_sym_vreg(sym_h, sym_v, nh)
                 if sv == 999999:
                     st_set(st_buf, 3, 83)
                     return 0
-                tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, sv, ev, rules.ty_u64(), rules.ty_u64(), 0, 0)
+                dst_ty := last_def_ty(ops, dsts, tys, sv)
+                d_idx2 := last_def_idx(ops, dsts, ev)
+                mut src_ty2 := rules.ty_u64()
+                mut is_c2 := 0
+                mut c_val2 := 0
+                if d_idx2 != 999999:
+                    src_ty2 = tys.get(d_idx2).or(rules.ty_u64())
+                    if ops.get(d_idx2).or(0) == tac.op_iconst():
+                        is_c2 = 1
+                        c_val2 = a1s.get(d_idx2).or(0)
+                crc2 := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, sv, ev, dst_ty, src_ty2, is_c2, c_val2)
+                if crc2 != 0:
+                    st_set(st_buf, 3, crc2)
+                    return 0
                 continue
         st_set(st_buf, 3, 87)
         return 0

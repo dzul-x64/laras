@@ -1,0 +1,60 @@
+#! Verification suite for W10 type & effect contracts (distinct, refinement,
+#! call-graph propagation, mutual recursion, unknown callbacks, implicit drop IO,
+#! reverse-dependency invalidation, and linear forbid constraints).
+
+import effects
+
+fn expect_eq(actual: u64, expected: u64, ok_count: u64) -> u64:
+    if actual == expected:
+        return ok_count + 1
+    println(999999)
+    println(actual)
+    println(expected)
+    return ok_count
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    passed = expect_eq(effects.check_assign(effects.ty_user_id(), effects.ty_user_id()), effects.diag_ok(), passed)
+    passed = expect_eq(effects.check_assign(effects.ty_order_id(), effects.ty_user_id()), effects.diag_distinct_mismatch(), passed)
+    passed = expect_eq(effects.check_percentage(0), effects.diag_ok(), passed)
+    passed = expect_eq(effects.check_percentage(100), effects.diag_ok(), passed)
+    passed = expect_eq(effects.check_percentage(101), effects.diag_refinement_fail(), passed)
+    passed = expect_eq(effects.check_percentage(120), effects.diag_refinement_fail(), passed)
+    passed = expect_eq(effects.check_forbid(effects.eff_none(), 99), effects.diag_unknown_clause(), passed)
+    mut local_eff: List<u64> := List()
+    local_eff.add(effects.eff_trap())
+    local_eff.add(effects.eff_alloc())
+    local_eff.add(effects.eff_none())
+    local_eff.add(effects.eff_block())
+    local_eff.add(effects.eff_unknown())
+    local_eff.add(effects.eff_io())
+    mut fn_eff: List<u64> := List()
+    fn_eff.add(effects.eff_trap())
+    fn_eff.add(effects.eff_alloc())
+    fn_eff.add(effects.eff_none())
+    fn_eff.add(effects.eff_block())
+    fn_eff.add(effects.eff_unknown())
+    fn_eff.add(effects.eff_io())
+    mut es: List<u64> := List()
+    mut ed: List<u64> := List()
+    es.add(2)
+    ed.add(3)
+    es.add(3)
+    ed.add(2)
+    _it := effects.propagate_effects(6, fn_eff, es, ed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(0).or(0), 2), effects.diag_ok(), passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(0).or(0), 3), effects.diag_ok(), passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(0).or(0), 1), effects.diag_forbid_violation(), passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(1).or(0), 2), effects.diag_forbid_violation(), passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(2).or(0), 3), effects.diag_forbid_violation(), passed)
+    passed = expect_eq(effects.shortest_violation_hops(6, 2, local_eff, es, ed, effects.eff_block()), 1, passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(4).or(0), 3), effects.diag_forbid_violation(), passed)
+    passed = expect_eq(effects.check_forbid(fn_eff.get(5).or(0), 4), effects.diag_forbid_violation(), passed)
+    local_eff.free()
+    fn_eff.free()
+    es.free()
+    ed.free()
+    if passed == 15:
+        println(15)
+        return 0
+    return 1

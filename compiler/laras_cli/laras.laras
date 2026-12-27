@@ -11,7 +11,7 @@ fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
 
 fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 1:
-        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  fmt [--check] <file>       format Laras source canonically\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64 or windows-x64\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
+        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64 or windows-x64\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
     if sid == 2:
         return put_str(dst, doff, "laras 0.9.0-alpha.1 (self-hosted E1, zero Rust)\n")
     if sid == 3:
@@ -314,6 +314,8 @@ const OP_FILE_EQUAL: u64 = 412
 const OP_REPLACE_IF_DIFF: u64 = 413
 const OP_READ_BYTE: u64 = 414
 const OP_RUN_CAPTURE: u64 = 415
+const OP_RUN_STDIN_CAPTURE: u64 = 417
+const OP_READ_CAPTURE: u64 = 418
 
 # ===========================================================================
 # Low-level u64 load/store in mem arena (little-endian)
@@ -3158,6 +3160,641 @@ fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64) -> u64:
             z2 := 0
     return rrc
 
+fn lsp_out_str(m: slice<mut u8>, s: string) -> u64:
+    n := put_str(m, B_MSG, s)
+    match linux.write_all(linux.stdout(), slice(m, B_MSG, n)):
+        ok(z):
+            return n
+        err(e):
+            return 0
+
+fn lsp_eq_bytes(m: slice<u8>, o1: u64, n1: u64, o2: u64, n2: u64) -> u64:
+    if n1 != n2:
+        return 0
+    mut i: u64 := 0
+    while i < n1:
+        if m[o1 + i] != m[o2 + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn lsp_has_sub(m: slice<mut u8>, off: u64, n: u64, pat: string) -> u64:
+    plen := put_str(m, B_MSG, pat)
+    if plen == 0:
+        return 1
+    if plen > n:
+        return 0
+    mut i: u64 := 0
+    limit := n - plen
+    while i <= limit:
+        mut ok: u64 := 1
+        mut j: u64 := 0
+        while j < plen:
+            if m[off + i + j] != m[B_MSG + j]:
+                ok = 0
+                break
+            j = j + 1
+        if ok == 1:
+            return 1
+        i = i + 1
+    return 0
+
+fn lsp_append_frame(m: slice<mut u8>, cur: u64, body: string) -> u64:
+    # Format Content-Length: <len>\r\n\r\n<body> inside WORK_BUF
+    blen := str.len(body)
+    if cur + blen + 64 >= WORK_CAP:
+        return cur
+    mut p: u64 := cur
+    p = p + put_str(m, WORK_BUF + p, "Content-Length: ")
+    p = p + fmt_u64(m, WORK_BUF + p, blen)
+    m[WORK_BUF + p] = 13
+    m[WORK_BUF + p + 1] = 10
+    m[WORK_BUF + p + 2] = 13
+    m[WORK_BUF + p + 3] = 10
+    p = p + 4
+    p = p + put_str(m, WORK_BUF + p, body)
+    return p
+
+fn lsp_parse_frame(m: slice<u8>, base: u64, total: u64, pos: u64) -> u64:
+    # Bounded parser for Content-Length: <n>\r\n\r\n<body>.
+    # Returns (body_off << 32) | body_len, or 0 on EOF/malformed/truncated.
+    if pos >= total:
+        return 0
+    mut hend: u64 := 0
+    mut i: u64 := pos
+    while i + 3 < total:
+        if m[base + i] == 13 and m[base + i + 1] == 10 and m[base + i + 2] == 13 and m[base + i + 3] == 10:
+            hend = i
+            break
+        i = i + 1
+    if hend == 0:
+        return 0
+    # Parse digits after "Content-Length:"
+    mut clen: u64 := 0
+    mut found_cl: u64 := 0
+    mut j: u64 := pos
+    while j + 15 < hend:
+        if m[base + j] == 67 and m[base + j + 1] == 111 and m[base + j + 2] == 110 and m[base + j + 3] == 116 and m[base + j + 4] == 101 and m[base + j + 5] == 110 and m[base + j + 6] == 116 and m[base + j + 7] == 45 and m[base + j + 8] == 76 and m[base + j + 9] == 101 and m[base + j + 10] == 110 and m[base + j + 11] == 103 and m[base + j + 12] == 116 and m[base + j + 13] == 104 and m[base + j + 14] == 58:
+            mut k: u64 := j + 15
+            while k < hend and (m[base + k] == 32 or m[base + k] == 9):
+                k = k + 1
+            while k < hend and m[base + k] >= 48 and m[base + k] <= 57:
+                clen = clen * 10 + ((m[base + k] - 48) as u64)
+                found_cl = 1
+                k = k + 1
+            break
+        j = j + 1
+    if found_cl == 0 or clen == 0:
+        return 0
+    bstart := hend + 4
+    if bstart + clen > total:
+        return 0
+    return ((base + bstart) << 32) | clen
+
+fn lsp_report_check(m: slice<mut u8>, ok: u64, label: string) -> u64:
+    if ok == 1:
+        lsp_out_str(m, "  [PASS] ")
+    else:
+        lsp_out_str(m, "  [FAIL] ")
+    lsp_out_str(m, label)
+    lsp_out_str(m, "\n")
+    return ok
+
+fn lsp_run_diag_case(m: slice<mut u8>, cmd_p: u64, did_open_json: string, expect1: string, expect2: string) -> u64:
+    mut req: u64 := 0
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    req = lsp_append_frame(m, req, did_open_json)
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, req)), req)
+    if rc != 0:
+        return 0
+    cap_len := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
+    mut pos: u64 := 0
+    while pos < cap_len:
+        fr := lsp_parse_frame(m, FMT_BUF, cap_len, pos)
+        if fr == 0:
+            break
+        boff := fr >> 32
+        blen := fr & 4294967295
+        if lsp_has_sub(m, boff, blen, "publishDiagnostics") == 1:
+            if lsp_has_sub(m, boff, blen, expect1) == 1 and lsp_has_sub(m, boff, blen, expect2) == 1:
+                return 1
+        pos = (boff - FMT_BUF) + blen
+    return 0
+
+fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
+    # Build command buffer for laras-lsp binary
+    mut cmd_p: u64 := cmd_append(m, 0, bin_off, bin_len, 1)
+    m[CMD_BUF + cmd_p] = 0
+    # 1. Main lifecycle session: init -> didOpen valid -> formatting x2 -> didClose -> reopen -> shutdown -> exit
+    mut req: u64 := 0
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn clean() -> u64:\\n    return 0\\n\"}}}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}")
+    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, req)), req)
+    cap_len := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
+    mut c_init: u64 := 0
+    mut c_reopen: u64 := 0
+    mut c_shutdown: u64 := 0
+    mut c_fmt_idemp: u64 := 0
+    mut fmt1_off: u64 := 0
+    mut fmt1_len: u64 := 0
+    mut fmt2_off: u64 := 0
+    mut fmt2_len: u64 := 0
+    mut nframes: u64 := 0
+    mut pos: u64 := 0
+    while pos < cap_len:
+        fr := lsp_parse_frame(m, FMT_BUF, cap_len, pos)
+        if fr == 0:
+            break
+        boff := fr >> 32
+        blen := fr & 4294967295
+        nframes = nframes + 1
+        if lsp_has_sub(m, boff, blen, "\"id\":1") == 1 and lsp_has_sub(m, boff, blen, "\"capabilities\"") == 1:
+            c_init = 1
+        if lsp_has_sub(m, boff, blen, "publishDiagnostics") == 1 and lsp_has_sub(m, boff, blen, "\"diagnostics\":[]") == 1:
+            c_reopen = 1
+        if lsp_has_sub(m, boff, blen, "\"id\":2") == 1 and lsp_has_sub(m, boff, blen, "\"result\"") == 1:
+            fmt1_off = boff
+            fmt1_len = blen
+        if lsp_has_sub(m, boff, blen, "\"id\":3") == 1 and lsp_has_sub(m, boff, blen, "\"result\"") == 1:
+            fmt2_off = boff
+            fmt2_len = blen
+        if lsp_has_sub(m, boff, blen, "\"id\":4") == 1 and lsp_has_sub(m, boff, blen, "\"result\":null") == 1:
+            c_shutdown = 1
+        pos = (boff - FMT_BUF) + blen
+    if fmt1_len > 0 and fmt2_len > 0:
+        r1 := lsp_has_sub(m, fmt1_off, fmt1_len, "\"result\":[]")
+        r2 := lsp_has_sub(m, fmt2_off, fmt2_len, "\"result\":[]")
+        if r1 == 1 and r2 == 1:
+            c_fmt_idemp = 1
+        else:
+            if fmt1_len == fmt2_len:
+                c_fmt_idemp = lsp_eq_bytes(m, fmt1_off + 12, fmt1_len - 12, fmt2_off + 12, fmt2_len - 12)
+    # 2. Individual diagnostic snapshots (one per bounded session to respect server debounce)
+    c_open_ok := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_ok.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}}}", "\"diagnostics\":[]", "verify_ok.laras")
+    c_e42 := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_42.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"struct P:\\n    x: u64\\npub fn main() -> u64:\\n    p := P(x: 1)\\n    return p.nope\\n\"}}}", "42", "Unknown struct field")
+    c_e52 := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_52.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a: List<u64> := List()\\n    a.add(1)\\n    a.free()\\n    a.free()\\n    return 0\\n\"}}}", "52", "Double free")
+    c_e53 := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_53.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a: List<u64> := List()\\n    a.add(1)\\n    a.free()\\n    return a.len()\\n\"}}}", "53", "Use after free")
+    c_swap := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_swap.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a := 2\\n    mut b := 9\\n    a, b = b, a\\n    return a\\n\"}}}", "\"diagnostics\":[]", "verify_swap.laras")
+    # 3. Malformed/truncated Content-Length frame must not hang
+    mut mreq: u64 := 0
+    mreq = mreq + put_str(m, WORK_BUF + mreq, "Content-Length: 99999\r\n\r\n{truncated")
+    mrc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, mreq)), mreq)
+    mut c_malformed: u64 := 0
+    if mrc != 124 and mrc != 127:
+        c_malformed = 1
+    mut c_exit0: u64 := 0
+    if rc == 0:
+        c_exit0 = 1
+    mut passed: u64 := 0
+    passed = passed + lsp_report_check(m, c_init, "initialize response")
+    passed = passed + lsp_report_check(m, c_open_ok, "didOpen valid -> empty diagnostics")
+    passed = passed + lsp_report_check(m, c_e42, "didOpen unknown field -> E2_ERR 42")
+    passed = passed + lsp_report_check(m, c_e52, "didOpen double free -> E2_ERR 52")
+    passed = passed + lsp_report_check(m, c_e53, "didOpen use after free -> E2_ERR 53")
+    passed = passed + lsp_report_check(m, c_swap, "didOpen parallel swap -> empty diagnostics")
+    passed = passed + lsp_report_check(m, c_fmt_idemp, "formatting twice -> idempotent")
+    passed = passed + lsp_report_check(m, c_reopen, "didClose + reopen v1 -> empty diagnostics")
+    passed = passed + lsp_report_check(m, c_shutdown, "shutdown id=4 -> null result")
+    passed = passed + lsp_report_check(m, c_exit0, "clean exit code 0")
+    passed = passed + lsp_report_check(m, c_malformed, "malformed/truncated header does not hang")
+    lsp_out_str(m, "LSP_VERIFY: ")
+    if passed == 11:
+        lsp_out_str(m, "PASS (11/11, frames=")
+    else:
+        lsp_out_str(m, "FAIL (")
+        fl0 := fmt_u64(m, B_MSG, passed)
+        match linux.write_all(linux.stdout(), slice(m, B_MSG, fl0)):
+            ok(z):
+                z2 := 0
+            err(e):
+                z2 := 0
+        lsp_out_str(m, "/11, frames=")
+    nlen := fmt_u64(m, B_MSG, nframes)
+    match linux.write_all(linux.stdout(), slice(m, B_MSG, nlen)):
+        ok(z):
+            z2 := 0
+        err(e):
+            z2 := 0
+    lsp_out_str(m, ")\n")
+    if passed == 11:
+        return 0
+    return 1
+
+fn doc_put_byte(m: slice<mut u8>, p: u64, b: u8) -> u64:
+    if p < FMT_CAP:
+        m[FMT_BUF + p] = b
+        return p + 1
+    return p
+
+fn doc_put_str(m: slice<mut u8>, p: u64, s: string) -> u64:
+    n := str.len(s)
+    mut cur: u64 := p
+    mut i: u64 := 0
+    while i < n and cur < FMT_CAP:
+        m[FMT_BUF + cur] = str.at(s, i) as u8
+        cur = cur + 1
+        i = i + 1
+    return cur
+
+fn doc_put_html_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
+    # Escape HTML special chars to neutralize XSS payloads in doc comments and signatures.
+    mut cur: u64 := p
+    mut i: u64 := 0
+    while i < n and cur + 8 < FMT_CAP:
+        b := m[off + i]
+        if b == 60:
+            cur = doc_put_str(m, cur, "&lt;")
+        else:
+            if b == 62:
+                cur = doc_put_str(m, cur, "&gt;")
+            else:
+                if b == 38:
+                    cur = doc_put_str(m, cur, "&amp;")
+                else:
+                    if b == 34:
+                        cur = doc_put_str(m, cur, "&quot;")
+                    else:
+                        if b == 39:
+                            cur = doc_put_str(m, cur, "&#39;")
+                        else:
+                            m[FMT_BUF + cur] = b
+                            cur = cur + 1
+        i = i + 1
+    return cur
+
+fn doc_put_json_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
+    mut cur: u64 := p
+    mut i: u64 := 0
+    while i < n and cur + 4 < FMT_CAP:
+        b := m[off + i]
+        if b == 34 or b == 92:
+            m[FMT_BUF + cur] = 92
+            m[FMT_BUF + cur + 1] = b
+            cur = cur + 2
+        else:
+            if b == 10:
+                m[FMT_BUF + cur] = 92
+                m[FMT_BUF + cur + 1] = 110
+                cur = cur + 2
+            else:
+                if b == 13:
+                    m[FMT_BUF + cur] = 92
+                    m[FMT_BUF + cur + 1] = 114
+                    cur = cur + 2
+                else:
+                    m[FMT_BUF + cur] = b
+                    cur = cur + 1
+        i = i + 1
+    return cur
+
+fn doc_is_ident(b: u8) -> u64:
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95:
+        return 1
+    return 0
+
+fn doc_match_kw(m: slice<u8>, ls: u64, le: u64, kw: string) -> u64:
+    n := str.len(kw)
+    if ls + n > le:
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if m[ls + i] != (str.at(kw, i) as u8):
+            return 0
+        i = i + 1
+    return 1
+
+fn doc_read_file(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
+    match linux.open_path(slice(m, path_off, path_len)):
+        ok(fd):
+            mut total: u64 := 0
+            mut eof: u64 := 0
+            while eof == 0 and total < WORK_CAP:
+                match linux.read(fd, slice(m, WORK_BUF + total, WORK_CAP - total)):
+                    ok(nr):
+                        if nr == 0:
+                            eof = 1
+                        else:
+                            total = total + nr
+                    err(e):
+                        eof = 1
+            match linux.close(fd):
+                ok(z):
+                    return total
+                err(e):
+                    return total
+        err(e):
+            return 9999999
+
+fn doc_lg(xs: List<u64>, i: u64) -> u64:
+    return xs.get(i).or(0)
+
+fn doc_item_exists(m: slice<u8>, name_starts: List<u64>, name_lens: List<u64>, vis_list: List<u64>, qoff: u64, qlen: u64) -> u64:
+    # Returns 0=not found, 1=private, 2=public
+    mut i: u64 := 0
+    while i < name_starts.len():
+        nl := doc_lg(name_lens, i)
+        if nl == qlen:
+            ns := doc_lg(name_starts, i)
+            mut eq: u64 := 1
+            mut k: u64 := 0
+            while k < nl:
+                if m[ns + k] != m[qoff + k]:
+                    eq = 0
+                    break
+                k = k + 1
+            if eq == 1:
+                return doc_lg(vis_list, i) + 1
+        i = i + 1
+    return 0
+
+fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u64:
+    src_len := doc_read_file(m, path_off, path_len)
+    if src_len == 9999999:
+        emit_err(m, 22)
+        return 1
+    json_mode := gg(m, G_JSON)
+    mut mod_starts: List<u64> := List()
+    mut mod_lens: List<u64> := List()
+    mut pend_starts: List<u64> := List()
+    mut pend_lens: List<u64> := List()
+    mut pend_base: u64 := 0
+    mut it_kind: List<u64> := List()
+    mut it_vis: List<u64> := List()
+    mut it_line: List<u64> := List()
+    mut it_name_s: List<u64> := List()
+    mut it_name_l: List<u64> := List()
+    mut it_sig_s: List<u64> := List()
+    mut it_sig_l: List<u64> := List()
+    mut it_doc_s: List<u64> := List()
+    mut it_doc_l: List<u64> := List()
+    mut doc_pool_p: u64 := 0
+    mut orphan_count: u64 := 0
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    while pos < src_len:
+        ln = ln + 1
+        mut le: u64 := pos
+        while le < src_len and m[WORK_BUF + le] != 10:
+            le = le + 1
+        mut ltrim_e: u64 := le
+        if ltrim_e > pos and m[WORK_BUF + ltrim_e - 1] == 13:
+            ltrim_e = ltrim_e - 1
+        mut ls: u64 := pos
+        while ls < ltrim_e and (m[WORK_BUF + ls] == 32 or m[WORK_BUF + ls] == 9):
+            ls = ls + 1
+        if ls == ltrim_e:
+            if pend_starts.len() > pend_base:
+                orphan_count = orphan_count + 1
+                pend_base = pend_starts.len()
+        else:
+            # Skip executable shebang #!/ at line 1 byte 0
+            if ln == 1 and pos == 0 and ls + 3 <= ltrim_e and m[WORK_BUF + ls] == 35 and m[WORK_BUF + ls + 1] == 33 and m[WORK_BUF + ls + 2] == 47:
+                z_shb := 0
+            else:
+                if ls + 2 <= ltrim_e and m[WORK_BUF + ls] == 35 and m[WORK_BUF + ls + 1] == 33:
+                    mut ms: u64 := ls + 2
+                    if ms < ltrim_e and m[WORK_BUF + ms] == 32:
+                        ms = ms + 1
+                    mod_starts.add(WORK_BUF + ms)
+                    mod_lens.add(ltrim_e - ms)
+                else:
+                    if ls + 2 <= ltrim_e and m[WORK_BUF + ls] == 35 and m[WORK_BUF + ls + 1] == 35:
+                        mut ds: u64 := ls + 2
+                        if ds < ltrim_e and m[WORK_BUF + ds] == 32:
+                            ds = ds + 1
+                        pend_starts.add(WORK_BUF + ds)
+                        pend_lens.add(ltrim_e - ds)
+                    else:
+                        if m[WORK_BUF + ls] == 35:
+                            z_cmt := 0
+                        else:
+                            mut dpos: u64 := WORK_BUF + ls
+                            mut dend: u64 := WORK_BUF + ltrim_e
+                            mut is_pub: u64 := 0
+                            if doc_match_kw(m, dpos, dend, "pub ") == 1:
+                                is_pub = 1
+                                dpos = dpos + 4
+                            mut kind: u64 := 0
+                            mut nstart: u64 := 0
+                            if doc_match_kw(m, dpos, dend, "fn ") == 1:
+                                kind = 1
+                                nstart = dpos + 3
+                            else:
+                                if doc_match_kw(m, dpos, dend, "struct ") == 1:
+                                    kind = 2
+                                    nstart = dpos + 7
+                                else:
+                                    if doc_match_kw(m, dpos, dend, "enum ") == 1:
+                                        kind = 3
+                                        nstart = dpos + 5
+                                    else:
+                                        if doc_match_kw(m, dpos, dend, "const ") == 1:
+                                            kind = 4
+                                            nstart = dpos + 6
+                            if kind != 0:
+                                mut nend: u64 := nstart
+                                while nend < dend and doc_is_ident(m[nend]) == 1:
+                                    nend = nend + 1
+                                if nend > nstart:
+                                    mut dpool_s: u64 := STR_POOL + doc_pool_p
+                                    mut dpool_l: u64 := 0
+                                    mut pi: u64 := pend_base
+                                    while pi < pend_starts.len():
+                                        if dpool_l > 0 and doc_pool_p + dpool_l < STR_POOL_CAP:
+                                            m[dpool_s + dpool_l] = 10
+                                            dpool_l = dpool_l + 1
+                                        ps := doc_lg(pend_starts, pi)
+                                        pl := doc_lg(pend_lens, pi)
+                                        mut pk: u64 := 0
+                                        while pk < pl and doc_pool_p + dpool_l < STR_POOL_CAP:
+                                            m[dpool_s + dpool_l] = m[ps + pk]
+                                            dpool_l = dpool_l + 1
+                                            pk = pk + 1
+                                        pi = pi + 1
+                                    doc_pool_p = doc_pool_p + dpool_l
+                                    it_kind.add(kind)
+                                    it_vis.add(is_pub)
+                                    it_line.add(ln)
+                                    it_name_s.add(nstart)
+                                    it_name_l.add(nend - nstart)
+                                    it_sig_s.add(WORK_BUF + ls)
+                                    it_sig_l.add(ltrim_e - ls)
+                                    it_doc_s.add(dpool_s)
+                                    it_doc_l.add(dpool_l)
+                                    pend_base = pend_starts.len()
+                            else:
+                                if pend_starts.len() > pend_base:
+                                    orphan_count = orphan_count + 1
+                                    pend_base = pend_starts.len()
+        pos = le + 1
+    if pend_starts.len() > pend_base:
+        orphan_count = orphan_count + 1
+    mut broken_links: u64 := 0
+    mut priv_links: u64 := 0
+    mut missing_pub_docs: u64 := 0
+    mut idx: u64 := 0
+    while idx < it_kind.len():
+        if doc_lg(it_vis, idx) == 1 and doc_lg(it_doc_l, idx) == 0:
+            missing_pub_docs = missing_pub_docs + 1
+        ds := doc_lg(it_doc_s, idx)
+        dl := doc_lg(it_doc_l, idx)
+        mut k: u64 := 0
+        while k + 3 < dl:
+            if m[ds + k] == 91 and m[ds + k + 1] == 96:
+                mut te: u64 := k + 2
+                while te + 1 < dl and not (m[ds + te] == 96 and m[ds + te + 1] == 93):
+                    te = te + 1
+                if te + 1 < dl and te > k + 2:
+                    found := doc_item_exists(m, it_name_s, it_name_l, it_vis, ds + k + 2, te - (k + 2))
+                    if found == 0:
+                        broken_links = broken_links + 1
+                    else:
+                        if doc_lg(it_vis, idx) == 1 and found == 1:
+                            priv_links = priv_links + 1
+                k = te + 2
+            else:
+                k = k + 1
+        idx = idx + 1
+    mut out_p: u64 := 0
+    mut ret_rc: u64 := 0
+    if check_only == 1:
+        if orphan_count == 0 and broken_links == 0 and priv_links == 0:
+            out_p = doc_put_str(m, out_p, "DOC_CHECK: OK (items=")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, it_kind.len())
+            out_p = doc_put_str(m, out_p, ", missing_pub_docs=")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, missing_pub_docs)
+            out_p = doc_put_str(m, out_p, ")\n")
+        else:
+            out_p = doc_put_str(m, out_p, "DOC_CHECK: FAIL (orphans=")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, orphan_count)
+            out_p = doc_put_str(m, out_p, ", broken_links=")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, broken_links)
+            out_p = doc_put_str(m, out_p, ", private_links=")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, priv_links)
+            out_p = doc_put_str(m, out_p, ")\n")
+            ret_rc = 1
+    if check_only == 0 and json_mode == 1:
+        out_p = doc_put_str(m, out_p, "{\"schema\":1,\"module_doc\":\"")
+        mut mi: u64 := 0
+        while mi < mod_starts.len():
+            if mi > 0:
+                out_p = doc_put_str(m, out_p, "\\n")
+            out_p = doc_put_json_esc(m, out_p, doc_lg(mod_starts, mi), doc_lg(mod_lens, mi))
+            mi = mi + 1
+        out_p = doc_put_str(m, out_p, "\",\"items\":[")
+        mut j: u64 := 0
+        while j < it_kind.len():
+            if j > 0:
+                out_p = doc_put_byte(m, out_p, 44)
+            out_p = doc_put_str(m, out_p, "{\"kind\":\"")
+            kv := doc_lg(it_kind, j)
+            if kv == 1:
+                out_p = doc_put_str(m, out_p, "fn")
+            else:
+                if kv == 2:
+                    out_p = doc_put_str(m, out_p, "struct")
+                else:
+                    if kv == 3:
+                        out_p = doc_put_str(m, out_p, "enum")
+                    else:
+                        out_p = doc_put_str(m, out_p, "const")
+            out_p = doc_put_str(m, out_p, "\",\"visibility\":\"")
+            if doc_lg(it_vis, j) == 1:
+                out_p = doc_put_str(m, out_p, "pub")
+            else:
+                out_p = doc_put_str(m, out_p, "private")
+            out_p = doc_put_str(m, out_p, "\",\"name\":\"")
+            out_p = doc_put_json_esc(m, out_p, doc_lg(it_name_s, j), doc_lg(it_name_l, j))
+            out_p = doc_put_str(m, out_p, "\",\"line\":")
+            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, doc_lg(it_line, j))
+            out_p = doc_put_str(m, out_p, ",\"signature\":\"")
+            out_p = doc_put_json_esc(m, out_p, doc_lg(it_sig_s, j), doc_lg(it_sig_l, j))
+            out_p = doc_put_str(m, out_p, "\",\"doc\":\"")
+            out_p = doc_put_json_esc(m, out_p, doc_lg(it_doc_s, j), doc_lg(it_doc_l, j))
+            out_p = doc_put_str(m, out_p, "\"}")
+            j = j + 1
+        out_p = doc_put_str(m, out_p, "],\"orphans\":")
+        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, orphan_count)
+        out_p = doc_put_str(m, out_p, ",\"broken_links\":")
+        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, broken_links)
+        out_p = doc_put_str(m, out_p, ",\"private_links\":")
+        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, priv_links)
+        out_p = doc_put_str(m, out_p, "}\n")
+    if check_only == 0 and json_mode == 0:
+        out_p = doc_put_str(m, out_p, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Laras Doc: ")
+        out_p = doc_put_html_esc(m, out_p, path_off, path_len)
+        out_p = doc_put_str(m, out_p, "</title><style>body{font-family:sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem}pre{background:#f4f4f4;padding:.75rem;border-radius:4px;overflow-x:auto}.item{border-top:1px solid #ddd;padding:1rem 0}.badge{font-size:.8rem;color:#555}</style></head><body>\n<h1>")
+        out_p = doc_put_html_esc(m, out_p, path_off, path_len)
+        out_p = doc_put_str(m, out_p, "</h1>\n")
+        if mod_starts.len() > 0:
+            out_p = doc_put_str(m, out_p, "<p class=\"moddoc\">")
+            mut mi2: u64 := 0
+            while mi2 < mod_starts.len():
+                if mi2 > 0:
+                    out_p = doc_put_str(m, out_p, "<br>")
+                out_p = doc_put_html_esc(m, out_p, doc_lg(mod_starts, mi2), doc_lg(mod_lens, mi2))
+                mi2 = mi2 + 1
+            out_p = doc_put_str(m, out_p, "</p>\n")
+        mut h: u64 := 0
+        while h < it_kind.len():
+            out_p = doc_put_str(m, out_p, "<section class=\"item\" id=\"")
+            out_p = doc_put_html_esc(m, out_p, doc_lg(it_name_s, h), doc_lg(it_name_l, h))
+            out_p = doc_put_str(m, out_p, "\"><h2>")
+            out_p = doc_put_html_esc(m, out_p, doc_lg(it_name_s, h), doc_lg(it_name_l, h))
+            out_p = doc_put_str(m, out_p, " <span class=\"badge\">")
+            if doc_lg(it_vis, h) == 1:
+                out_p = doc_put_str(m, out_p, "pub ")
+            kv2 := doc_lg(it_kind, h)
+            if kv2 == 1:
+                out_p = doc_put_str(m, out_p, "fn")
+            else:
+                if kv2 == 2:
+                    out_p = doc_put_str(m, out_p, "struct")
+                else:
+                    if kv2 == 3:
+                        out_p = doc_put_str(m, out_p, "enum")
+                    else:
+                        out_p = doc_put_str(m, out_p, "const")
+            out_p = doc_put_str(m, out_p, "</span></h2><pre><code>")
+            out_p = doc_put_html_esc(m, out_p, doc_lg(it_sig_s, h), doc_lg(it_sig_l, h))
+            out_p = doc_put_str(m, out_p, "</code></pre>")
+            if doc_lg(it_doc_l, h) > 0:
+                out_p = doc_put_str(m, out_p, "<p>")
+                out_p = doc_put_html_esc(m, out_p, doc_lg(it_doc_s, h), doc_lg(it_doc_l, h))
+                out_p = doc_put_str(m, out_p, "</p>")
+            out_p = doc_put_str(m, out_p, "</section>\n")
+            h = h + 1
+        out_p = doc_put_str(m, out_p, "</body></html>\n")
+    match linux.write_all(linux.stdout(), slice(m, FMT_BUF, out_p)):
+        ok(z):
+            z2 := 0
+        err(e):
+            z2 := 0
+    mod_starts.free()
+    mod_lens.free()
+    pend_starts.free()
+    pend_lens.free()
+    it_kind.free()
+    it_vis.free()
+    it_line.free()
+    it_name_s.free()
+    it_name_l.free()
+    it_sig_s.free()
+    it_sig_l.free()
+    it_doc_s.free()
+    it_doc_l.free()
+    return ret_rc
+
 fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
     if clen == 5 and m[coff] == 69 and m[coff + 1] == 49 and m[coff + 2] == 45 and m[coff + 3] == 52:
         if m[coff + 4] == 53:
@@ -3266,6 +3903,11 @@ fn run_cli(m: slice<mut u8>) -> u64:
         if pos_a1 == 1:
             return cmd_lock(m, B_ARG1, a1_len)
         return cmd_lock(m, B_CWD, gg(m, G_CWD_LEN))
+    if cmd_len == 3 and m[B_DIR] == 100 and m[B_DIR + 1] == 111 and m[B_DIR + 2] == 99:
+        if pos_a1 == 0:
+            emit_err(m, 19)
+            return 1
+        return cmd_doc(m, B_ARG1, a1_len, fmt_check)
     if cmd_len == 3 and m[B_DIR] == 102 and m[B_DIR + 1] == 109 and m[B_DIR + 2] == 116:
         if pos_a1 == 0:
             emit_err(m, 19)
@@ -3276,6 +3918,36 @@ fn run_cli(m: slice<mut u8>) -> u64:
             emit_err(m, 19)
             return 1
         return cmd_vcgen(m, B_ARG1, a1_len)
+    if cmd_len == 6 and m[B_DIR] == 118 and m[B_DIR + 1] == 101 and m[B_DIR + 2] == 114 and m[B_DIR + 3] == 105 and m[B_DIR + 4] == 102 and m[B_DIR + 5] == 121:
+        if pos_a1 == 1 and a1_len == 3 and m[B_ARG1] == 108 and m[B_ARG1 + 1] == 115 and m[B_ARG1 + 2] == 112:
+            if pos_a2 == 1:
+                return cmd_verify_lsp(m, B_ARG2, a2_len)
+            m[B_NAME] = 108
+            m[B_NAME + 1] = 97
+            m[B_NAME + 2] = 114
+            m[B_NAME + 3] = 97
+            m[B_NAME + 4] = 115
+            m[B_NAME + 5] = 45
+            m[B_NAME + 6] = 108
+            m[B_NAME + 7] = 115
+            m[B_NAME + 8] = 112
+            mut ln: u64 := 9
+            if gg(m, G_IS_WIN) == 1:
+                m[B_NAME + 9] = 46
+                m[B_NAME + 10] = 101
+                m[B_NAME + 11] = 120
+                m[B_NAME + 12] = 101
+                ln = 13
+            mut dl: u64 := gg(m, G_EXE_LEN)
+            while dl > 0 and m[B_EXE + dl - 1] != 47 and m[B_EXE + dl - 1] != 92:
+                dl = dl - 1
+            if dl > 0:
+                dl = dl - 1
+            copy_bytes(m, B_EXEDIR, B_EXE, dl)
+            ol := path_join(m, B_OUT, (B_EXEDIR << 16) | dl, (B_NAME << 16) | ln)
+            return cmd_verify_lsp(m, B_OUT, ol)
+        emit_err(m, 19)
+        return 1
     if cmd_len == 7 and m[B_DIR] == 101 and m[B_DIR + 1] == 120 and m[B_DIR + 2] == 112 and m[B_DIR + 3] == 108 and m[B_DIR + 4] == 97 and m[B_DIR + 5] == 105 and m[B_DIR + 6] == 110:
         return cmd_explain(m, B_ARG1, a1_len)
     if cmd_len == 5 and m[B_DIR] == 99 and m[B_DIR + 1] == 104 and m[B_DIR + 2] == 101 and m[B_DIR + 3] == 99 and m[B_DIR + 4] == 107:

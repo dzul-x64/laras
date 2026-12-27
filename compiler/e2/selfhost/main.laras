@@ -47,6 +47,10 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
     mut pos := 0
     mut st_sts := List<u64>()
     mut st_lns := List<u64>()
+    mut sf_st_sts := List<u64>()
+    mut sf_st_lns := List<u64>()
+    mut sf_fl_sts := List<u64>()
+    mut sf_fl_lns := List<u64>()
     mut en_sts := List<u64>()
     mut en_lns := List<u64>()
     mut ev_sts := List<u64>()
@@ -88,8 +92,24 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         if kinds.get(pos).or(99) == 58:
             # struct Name:
             pos = pos + 1
-            st_sts.add(sts.get(pos).or(0))
-            st_lns.add(lens.get(pos).or(0))
+            cur_sn_st := sts.get(pos).or(0)
+            cur_sn_ln := lens.get(pos).or(0)
+            st_sts.add(cur_sn_st)
+            st_lns.add(cur_sn_ln)
+            mut sfp := pos
+            while sfp < kinds.len() and kinds.get(sfp).or(99) != 91 and kinds.get(sfp).or(99) != 99:
+                sfp = sfp + 1
+            sfp = sfp + 1
+            while sfp < kinds.len() and kinds.get(sfp).or(99) != 92 and kinds.get(sfp).or(99) != 99:
+                if kinds.get(sfp).or(99) == 10:
+                    sf_st_sts.add(cur_sn_st)
+                    sf_st_lns.add(cur_sn_ln)
+                    sf_fl_sts.add(sts.get(sfp).or(0))
+                    sf_fl_lns.add(lens.get(sfp).or(0))
+                while sfp < kinds.len() and kinds.get(sfp).or(99) != 90 and kinds.get(sfp).or(99) != 92 and kinds.get(sfp).or(99) != 99:
+                    sfp = sfp + 1
+                if kinds.get(sfp).or(99) == 90:
+                    sfp = sfp + 1
             pos = emit_decl.emit_struct_decl(src, kinds, sts, lens, pos)
             continue
         if kinds.get(pos).or(99) == 59:
@@ -204,6 +224,14 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         mut imm_lns := List<u64>()
         mut u8_sts := List<u64>()
         mut u8_lns := List<u64>()
+        mut freed_sts := List<u64>()
+        mut freed_lns := List<u64>()
+        mut reinit_sts := List<u64>()
+        mut reinit_lns := List<u64>()
+        mut svar_sts := List<u64>()
+        mut svar_lns := List<u64>()
+        mut svar_tsts := List<u64>()
+        mut svar_tlns := List<u64>()
         mut cv_sts := List<u64>()
         mut cv_lns := List<u64>()
         mut cv_vals := List<u64>()
@@ -507,6 +535,22 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                     sb.str("l_map_u64 v_")
                             pos = emit_col.emit_col_var_tail(src, kinds, id_st, id_ln, pos)
                             continue
+                        if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 20:
+                            rhs_st := sts.get(pos + 2).or(0)
+                            rhs_ln := lens.get(pos + 2).or(0)
+                            if consts.has_span(src, st_sts, st_lns, rhs_st, rhs_ln) == 1:
+                                svar_sts.add(id_st)
+                                svar_lns.add(id_ln)
+                                svar_tsts.add(rhs_st)
+                                svar_tlns.add(rhs_ln)
+                                sb.str("s_")
+                                _rsz := consts.emit_slice(src, rhs_st, rhs_ln)
+                                sb.str(" v_")
+                                _rvz := consts.emit_slice(src, id_st, id_ln)
+                                sb.str("=")
+                                pos = pos + 2
+                                mode = 3
+                                continue
                         sb.str("uint64_t v_")
                         _z := consts.emit_slice(src, id_st, id_ln)
                         sb.str("=")
@@ -537,7 +581,20 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                             depth = depth + 1
                         continue
                 nxk := kinds.get(pos + 1).or(99)
+                if nxk == 26:
+                    pos = emit_c.emit_parallel_assign(src, kinds, vals, sts, lens, def_sts, def_lns, imm_sts, imm_lns, pos)
+                    if pos == 0:
+                        println("E2_SELF_ERR: invalid parallel assignment")
+                        return 1
+                    continue
                 if nxk == 27 or nxk == 46 or nxk == 20:
+                    if nxk == 27 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 25:
+                        fid_st := sts.get(pos).or(0)
+                        fid_ln := lens.get(pos).or(0)
+                        if consts.has_span(src, imm_sts, imm_lns, fid_st, fid_ln) == 1:
+                            _ed := diag.emit_span(src, fid_st, 41)
+                            println("E2_SELF_ERR: cannot assign to immutable variable")
+                            return 1
                     # Standalone method/module/fn call or slice index assignment: sb.reset(), fn(x), s[i] = v
                     mode = 3
                 else:
@@ -564,6 +621,12 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                 sl_ln := lens.get(pos + 2).or(0)
                                 # Check if RHS is a struct constructor `StructName(field = val, ...)`
                                 if consts.has_span(src, st_sts, st_lns, sl_st, sl_ln) == 1:
+                                    imm_sts.add(id_st)
+                                    imm_lns.add(id_ln)
+                                    svar_sts.add(id_st)
+                                    svar_lns.add(id_ln)
+                                    svar_tsts.add(sl_st)
+                                    svar_tlns.add(sl_ln)
                                     pos = emit_c.emit_struct_ctor(src, kinds, vals, sts, lens, id_st, id_ln, sl_st, sl_ln, pos)
                                     continue
                                 # Check if RHS is an enum constructor `EnumName.Variant[(val)]`
@@ -787,11 +850,45 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                         prev_val = 0
                                         continue
                                     if is_free == 1:
+                                        mut f_cnt := 0
+                                        mut fdi := 0
+                                        while fdi < freed_sts.len():
+                                            if consts.span_eq(src, freed_sts.get(fdi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(fdi).or(0) == obj_ln:
+                                                f_cnt = f_cnt + 1
+                                            fdi = fdi + 1
+                                        mut r_cnt := 0
+                                        mut rdi := 0
+                                        while rdi < reinit_sts.len():
+                                            if consts.span_eq(src, reinit_sts.get(rdi).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(rdi).or(0) == obj_ln:
+                                                r_cnt = r_cnt + 1
+                                            rdi = rdi + 1
+                                        if f_cnt > r_cnt:
+                                            _drc := rules.ir_drop(3)
+                                            _edr := diag.emit_span(src, obj_st, 52)
+                                            println("E2_SELF_ERR: double free of owned collection")
+                                            return 1
+                                        freed_sts.add(obj_st)
+                                        freed_lns.add(obj_ln)
                                         _frz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 0)
                                         pos = pos + 5
                                         prev_val = 1
                                         continue
                                     if is_add == 1:
+                                        mut af_cnt := 0
+                                        mut afi := 0
+                                        while afi < freed_sts.len():
+                                            if consts.span_eq(src, freed_sts.get(afi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(afi).or(0) == obj_ln:
+                                                af_cnt = af_cnt + 1
+                                            afi = afi + 1
+                                        mut ar_cnt := 0
+                                        mut ari := 0
+                                        while ari < reinit_sts.len():
+                                            if consts.span_eq(src, reinit_sts.get(ari).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(ari).or(0) == obj_ln:
+                                                ar_cnt = ar_cnt + 1
+                                            ari = ari + 1
+                                        if af_cnt > ar_cnt:
+                                            reinit_sts.add(obj_st)
+                                            reinit_lns.add(obj_ln)
                                         add_rc := emit_col.emit_col_add_call(src, kinds, sts, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
                                         if add_rc != 0:
                                             if add_rc == 8:
@@ -807,6 +904,24 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                         prev_val = 0
                                         continue
                                     else:
+                                        if is_len == 1 or is_get == 1 or is_sum == 1:
+                                            mut uf_cnt := 0
+                                            mut ufi := 0
+                                            while ufi < freed_sts.len():
+                                                if consts.span_eq(src, freed_sts.get(ufi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(ufi).or(0) == obj_ln:
+                                                    uf_cnt = uf_cnt + 1
+                                                ufi = ufi + 1
+                                            mut ur_cnt := 0
+                                            mut uri := 0
+                                            while uri < reinit_sts.len():
+                                                if consts.span_eq(src, reinit_sts.get(uri).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(uri).or(0) == obj_ln:
+                                                    ur_cnt = ur_cnt + 1
+                                                uri = uri + 1
+                                            if uf_cnt > ur_cnt:
+                                                _mrc := rules.ir_move(3)
+                                                _euaf := diag.emit_span(src, obj_st, 53)
+                                                println("E2_SELF_ERR: use after free of owned collection")
+                                                return 1
                                         if is_len == 1:
                                             _lnz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 1)
                                             pos = pos + 5
@@ -832,6 +947,61 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                                                         _mz := consts.emit_slice(src, mem_st, mem_ln)
                                                         pos = pos + 2
                                                     else:
+                                                        if kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10 and kinds.get(pos + 5).or(99) == 20:
+                                                            sub_st := sts.get(pos + 4).or(0)
+                                                            sub_ln := lens.get(pos + 4).or(0)
+                                                            if consts.str_eq(src, sub_st, sub_ln, "len") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_len(&v_")
+                                                                _ozl := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzl := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "sum") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_sum(&v_")
+                                                                _ozs := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzs := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "free") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_free(&v_")
+                                                                _ozf := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzf := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "add") == 1:
+                                                                sb.str("l_lu_add(&v_")
+                                                                _oza := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fza := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(",")
+                                                                pos = pos + 6
+                                                                paren = paren + 1
+                                                                prev_val = 0
+                                                                continue
+                                                        sv_idx := consts.find_span(src, svar_sts, svar_lns, obj_st, obj_ln)
+                                                        if sv_idx != 0:
+                                                            sv_tst := svar_tsts.get(sv_idx - 1).or(0)
+                                                            sv_tln := svar_tlns.get(sv_idx - 1).or(0)
+                                                            mut sf_ok := 0
+                                                            mut sfi := 0
+                                                            while sfi < sf_st_sts.len():
+                                                                if consts.span_eq(src, sf_st_sts.get(sfi).or(0), sv_tst, sv_tln) == 1 and sf_st_lns.get(sfi).or(0) == sv_tln:
+                                                                    if consts.span_eq(src, sf_fl_sts.get(sfi).or(0), mem_st, mem_ln) == 1 and sf_fl_lns.get(sfi).or(0) == mem_ln:
+                                                                        sf_ok = 1
+                                                                sfi = sfi + 1
+                                                            if sf_ok == 0:
+                                                                _ebd := diag.emit_span(src, mem_st, 42)
+                                                                println("E2_SELF_ERR: unknown struct field")
+                                                                return 1
                                                         sb.str("v_")
                                                         _oz := consts.emit_slice(src, obj_st, obj_ln)
                                                         sb.str(".f_")

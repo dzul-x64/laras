@@ -432,8 +432,16 @@ pub fn emit_struct_ctor(src: string, kinds: List<u64>, vals: List<u64>, sts: Lis
             fn2_ln := lens.get(pos).or(0)
             _fz2 := consts.emit_slice(src, fn2_st, fn2_ln)
             sb.str("=")
-            sb.u64(vals.get(pos + 2).or(0))
-            sb.str("ULL")
+            vtk := kinds.get(pos + 2).or(99)
+            if vtk == 10:
+                sb.str("v_")
+                _fvz := consts.emit_slice(src, sts.get(pos + 2).or(0), lens.get(pos + 2).or(0))
+            else:
+                if vtk == 60:
+                    _fsvz := consts.emit_slice(src, sts.get(pos + 2).or(0), lens.get(pos + 2).or(0))
+                else:
+                    sb.u64(vals.get(pos + 2).or(0))
+                    sb.str("ULL")
             fc = fc + 1
             pos = pos + 3
         else:
@@ -521,6 +529,138 @@ pub fn emit_expr_struct_ctor(src: string, kinds: List<u64>, vals: List<u64>, sts
                                 _aoz := emit_c_arith(stk)
         pos = pos + 1
     sb.str("}")
+    return pos
+
+## Emits parallel assignment (`a, b = rhs1, rhs2`) or multi-declaration (`a, b := rhs1, rhs2`)
+## using stack temporaries so targets are written only after all RHS expressions evaluate.
+## Returns `pos` after the statement newline, or 0 on semantic error (E2_ERR 41/43/44).
+pub fn emit_parallel_assign(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut def_sts: List<u64>, mut def_lns: List<u64>, mut imm_sts: List<u64>, mut imm_lns: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    mut t_sts := List<u64>()
+    mut t_lns := List<u64>()
+    mut done_lhs := 0
+    while done_lhs == 0 and pos < kinds.len():
+        tk := kinds.get(pos).or(99)
+        if tk != 10:
+            _eb := diag.emit_span(src, sts.get(pos).or(0), 44)
+            return 0
+        ts := sts.get(pos).or(0)
+        tl := lens.get(pos).or(0)
+        if consts.has_span(src, t_sts, t_lns, ts, tl) == 1:
+            _edup := diag.emit_span(src, ts, 43)
+            return 0
+        t_sts.add(ts)
+        t_lns.add(tl)
+        pos = pos + 1
+        nx := kinds.get(pos).or(99)
+        if nx == 26:
+            pos = pos + 1
+        else:
+            done_lhs = 1
+    op_tk := kinds.get(pos).or(99)
+    if op_tk != 24 and op_tk != 25:
+        _eop := diag.emit_span(src, sts.get(pos).or(0), 44)
+        return 0
+    mut k_decl := 0
+    if op_tk == 24:
+        k_decl = 1
+    if k_decl == 0:
+        mut ti := 0
+        while ti < t_sts.len():
+            tts := t_sts.get(ti).or(0)
+            ttl := t_lns.get(ti).or(0)
+            if consts.has_span(src, def_sts, def_lns, tts, ttl) == 0:
+                _eu := diag.emit_span(src, tts, 24)
+                return 0
+            if consts.has_span(src, imm_sts, imm_lns, tts, ttl) == 1:
+                _ei := diag.emit_span(src, tts, 41)
+                return 0
+            ti = ti + 1
+    else:
+        mut ti2 := 0
+        while ti2 < t_sts.len():
+            tts2 := t_sts.get(ti2).or(0)
+            ttl2 := t_lns.get(ti2).or(0)
+            if consts.has_span(src, def_sts, def_lns, tts2, ttl2) == 1:
+                _emix := diag.emit_span(src, tts2, 43)
+                return 0
+            ti2 = ti2 + 1
+    pos = pos + 1
+    mut r_s := List<u64>()
+    mut r_e := List<u64>()
+    mut cur_s := pos
+    mut pdep := 0
+    while pos < kinds.len():
+        rtk := kinds.get(pos).or(99)
+        if rtk == 90 or rtk == 92 or rtk == 99:
+            break
+        if rtk == 20 or rtk == 46:
+            pdep = pdep + 1
+        if rtk == 21 or rtk == 47:
+            if pdep > 0:
+                pdep = pdep - 1
+        if rtk == 26 and pdep == 0:
+            r_s.add(cur_s)
+            r_e.add(pos)
+            cur_s = pos + 1
+        pos = pos + 1
+    if pos > cur_s:
+        r_s.add(cur_s)
+        r_e.add(pos)
+    if r_s.len() != t_sts.len():
+        _ear := diag.emit_span(src, sts.get(start_pos).or(0), 44)
+        return 0
+    if k_decl == 1:
+        mut di := 0
+        while di < t_sts.len():
+            sb.str("uint64_t v_")
+            _dz := consts.emit_slice(src, t_sts.get(di).or(0), t_lns.get(di).or(0))
+            sb.str("=0ULL;")
+            def_sts.add(t_sts.get(di).or(0))
+            def_lns.add(t_lns.get(di).or(0))
+            imm_sts.add(t_sts.get(di).or(0))
+            imm_lns.add(t_lns.get(di).or(0))
+            di = di + 1
+    sb.str("{")
+    mut ri := 0
+    while ri < r_s.len():
+        sb.str("uint64_t _pt")
+        sb.u64(ri)
+        sb.str("=")
+        mut rp := r_s.get(ri).or(0)
+        rend := r_e.get(ri).or(0)
+        while rp < rend:
+            etk := kinds.get(rp).or(99)
+            if etk == 11:
+                sb.u64(vals.get(rp).or(0))
+                sb.str("ULL")
+            else:
+                if etk == 10:
+                    sb.str("v_")
+                    _evz := consts.emit_slice(src, sts.get(rp).or(0), lens.get(rp).or(0))
+                else:
+                    if etk == 20:
+                        sb.str("(")
+                    else:
+                        if etk == 21:
+                            sb.str(")")
+                        else:
+                            if etk == 26:
+                                sb.str(",")
+                            else:
+                                _aoz := emit_c_arith(etk)
+            rp = rp + 1
+        sb.str(";")
+        ri = ri + 1
+    mut wi := 0
+    while wi < t_sts.len():
+        sb.str("v_")
+        _wz := consts.emit_slice(src, t_sts.get(wi).or(0), t_lns.get(wi).or(0))
+        sb.str("=_pt")
+        sb.u64(wi)
+        sb.str(";")
+        wi = wi + 1
+    sb.str("}\n")
     return pos
 
 pub fn emit_gen_fn_str_eq(src: string, sts: List<u64>, lens: List<u64>, pos: u64) -> u64:

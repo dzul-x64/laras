@@ -4,6 +4,9 @@
  * or evaluator logic (all language logic lives in compiler/laras_cli/laras.laras
  * and is compiled by the sealed E1 Laras compiler via emit-c).
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "laras_host.h"
 
 #include <stdint.h>
@@ -13,7 +16,7 @@
 
 static volatile int l_sigint_seen = 0;
 static uint64_t l_stage_seq = 0;
-static char l_cap_buf[4096];
+static char l_cap_buf[65536];
 static uint64_t l_cap_len = 0;
 
 #ifdef LARAS_HAVE_E2_LIB

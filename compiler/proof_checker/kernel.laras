@@ -1,0 +1,199 @@
+#! Native Laras proof kernel (W11 / KERNEL.md).
+#! Recomputes every derivation step independently over mathematical intervals
+#! with checked bounds and explicit rule/context/target/width verification.
+#! Zero external prover (Lean) dependency.
+
+# Rule IDs
+pub fn rule_const() -> u64:
+    return 1
+
+pub fn rule_input() -> u64:
+    return 2
+
+pub fn rule_branch_lt() -> u64:
+    return 3
+
+pub fn rule_branch_le() -> u64:
+    return 4
+
+pub fn rule_meet() -> u64:
+    return 5
+
+pub fn rule_join() -> u64:
+    return 6
+
+pub fn rule_add() -> u64:
+    return 7
+
+pub fn rule_sub() -> u64:
+    return 8
+
+pub fn rule_mul() -> u64:
+    return 9
+
+pub fn rule_div() -> u64:
+    return 10
+
+pub fn rule_fit_u8() -> u64:
+    return 11
+
+pub fn rule_index() -> u64:
+    return 12
+
+pub fn rule_return() -> u64:
+    return 13
+
+# Distinct verdict codes (never conflate INVALID_EVIDENCE with DISPROVEN)
+pub fn verdict_proven() -> u64:
+    return 0
+
+pub fn verdict_disproven() -> u64:
+    return 1
+
+pub fn verdict_unknown() -> u64:
+    return 2
+
+pub fn verdict_invalid_evidence() -> u64:
+    return 3
+
+pub fn kernel_rule_version() -> u64:
+    return 1
+
+## Checks context identity: rule version, target ID, and seed ID must all match exactly.
+pub fn check_context(rule_ver: u64, exp_ver: u64, target_id: u64, exp_target: u64, seed_id: u64, exp_seed: u64) -> u64:
+    if rule_ver != exp_ver:
+        return verdict_invalid_evidence()
+    if target_id != exp_target:
+        return verdict_invalid_evidence()
+    if seed_id != exp_seed:
+        return verdict_invalid_evidence()
+    return verdict_proven()
+
+## Checks that every required obligation was enumerated without omissions or extras.
+pub fn check_obligations_complete(enumerated_count: u64, submitted_count: u64) -> u64:
+    if enumerated_count != submitted_count:
+        return verdict_invalid_evidence()
+    return verdict_proven()
+
+## Checks a single CONST step: claimed [lo, hi] must equal [val, val].
+pub fn check_const(val: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if claim_lo == val and claim_hi == val:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks an INPUT step for unsigned width `bits` (8 or 64-bounded demo).
+pub fn check_input_u8(claim_lo: u64, claim_hi: u64) -> u64:
+    if claim_lo == 0 and claim_hi == 255:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks BRANCH edge `x < bound` on interval [lo, hi].
+pub fn check_branch_lt(lo: u64, hi: u64, bound: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if bound == 0:
+        return verdict_invalid_evidence()
+    mut nh: u64 := hi
+    if bound - 1 < nh:
+        nh = bound - 1
+    if lo > nh:
+        return verdict_invalid_evidence()
+    if claim_lo == lo and claim_hi == nh:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks BRANCH edge `x <= bound` on interval [lo, hi].
+pub fn check_branch_le(lo: u64, hi: u64, bound: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    mut nh: u64 := hi
+    if bound < nh:
+        nh = bound
+    if lo > nh:
+        return verdict_invalid_evidence()
+    if claim_lo == lo and claim_hi == nh:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks ADD step on unsigned intervals [a, b] + [c, d] with overflow guard.
+pub fn check_add(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if a > b or c > d:
+        return verdict_invalid_evidence()
+    max_u64 := 18446744073709551615
+    if b > max_u64 - d or a > max_u64 - c:
+        return verdict_unknown()
+    if claim_lo == a + c and claim_hi == b + d:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks noncommutative SUB step on unsigned intervals [a, b] - [c, d].
+## Detects swapped operands (T02) and rejects underflow.
+pub fn check_sub(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if a > b or c > d:
+        return verdict_invalid_evidence()
+    if a < d or b < c:
+        return verdict_unknown()
+    if claim_lo == a - d and claim_hi == b - c:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks MUL step on unsigned intervals [a, b] * [c, d].
+pub fn check_mul(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if a > b or c > d:
+        return verdict_invalid_evidence()
+    if claim_lo == a * c and claim_hi == b * d:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks DIV step: requires divisor lower bound > 0 (rejects deleted guard T07).
+pub fn check_div(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    if a > b or c > d:
+        return verdict_invalid_evidence()
+    if c == 0:
+        return verdict_invalid_evidence()
+    if claim_lo == a / d and claim_hi == b / c:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks FIT u8: both endpoints must lie in [0, 255].
+## Returns verdict_unknown() if coarse upper bound exceeds 255.
+pub fn check_fit_u8(lo: u64, hi: u64, width_bits: u64) -> u64:
+    if width_bits != 8:
+        return verdict_invalid_evidence()
+    if lo <= hi and hi <= 255:
+        return verdict_proven()
+    return verdict_unknown()
+
+## Checks concrete witness violation for u8 overflow: value >= 256 disproves FIT u8.
+pub fn check_witness_u8_overflow(witness_val: u64) -> u64:
+    if witness_val >= 256:
+        return verdict_disproven()
+    return verdict_invalid_evidence()
+
+## Checks INDEX bounds: 0 <= idx_lo <= idx_hi < len.
+pub fn check_index(idx_lo: u64, idx_hi: u64, len: u64) -> u64:
+    if idx_lo <= idx_hi and idx_hi < len:
+        return verdict_proven()
+    return verdict_unknown()
+
+## Checks JOIN hull across two feasible predecessor intervals.
+pub fn check_join(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    mut lo: u64 := a
+    if c < lo:
+        lo = c
+    mut hi: u64 := b
+    if d > hi:
+        hi = d
+    if claim_lo == lo and claim_hi == hi:
+        return verdict_proven()
+    return verdict_invalid_evidence()
+
+## Checks MEET intersection of two simultaneously established facts.
+pub fn check_meet(a: u64, b: u64, c: u64, d: u64, claim_lo: u64, claim_hi: u64) -> u64:
+    mut lo: u64 := a
+    if c > lo:
+        lo = c
+    mut hi: u64 := b
+    if d < hi:
+        hi = d
+    if lo > hi:
+        return verdict_invalid_evidence()
+    if claim_lo == lo and claim_hi == hi:
+        return verdict_proven()
+    return verdict_invalid_evidence()

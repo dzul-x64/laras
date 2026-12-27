@@ -68,15 +68,43 @@ pub fn emit_struct_decl(src: string, kinds: List<u64>, sts: List<u64>, lens: Lis
     mut pos := start_pos
     sn_st := sts.get(pos).or(0)
     sn_ln := lens.get(pos).or(0)
-    sb.str("typedef struct{")
+    sb.str("struct s_")
+    _snt := consts.emit_slice(src, sn_st, sn_ln)
+    sb.str("{")
     while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_INDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
         pos = pos + 1
     pos = pos + 1
     while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
         if kinds.get(pos).or(TOK_EOF) == TOK_IDENT:
-            sb.str("uint64_t f_")
             fs_st := sts.get(pos).or(0)
             fs_ln := lens.get(pos).or(0)
+            mut fty_emitted := 0
+            if kinds.get(pos + 1).or(TOK_EOF) == 22:
+                ft_pos := pos + 2
+                ftk := kinds.get(ft_pos).or(TOK_EOF)
+                if ftk == 53:
+                    sb.str("const char* f_")
+                    fty_emitted = 1
+                if fty_emitted == 0 and ftk == 54 and kinds.get(ft_pos + 1).or(TOK_EOF) == 42:
+                    if kinds.get(ft_pos + 2).or(TOK_EOF) == 53:
+                        sb.str("l_list_str f_")
+                    else:
+                        sb.str("l_list_u64 f_")
+                    fty_emitted = 1
+                if fty_emitted == 0 and ftk == 55:
+                    sb.str("uint8_t f_")
+                    fty_emitted = 1
+                if fty_emitted == 0 and ftk == TOK_IDENT:
+                    ft_st := sts.get(ft_pos).or(0)
+                    ft_ln := lens.get(ft_pos).or(0)
+                    if consts.str_eq(src, ft_st, ft_ln, "u8") == 1:
+                        sb.str("uint8_t f_")
+                        fty_emitted = 1
+                    if fty_emitted == 0 and consts.str_eq(src, ft_st, ft_ln, "i64") == 1:
+                        sb.str("int64_t f_")
+                        fty_emitted = 1
+            if fty_emitted == 0:
+                sb.str("uint64_t f_")
             _fsz := consts.emit_slice(src, fs_st, fs_ln)
             sb.str(";")
         while pos < kinds.len() and kinds.get(pos).or(TOK_EOF) != TOK_NL and kinds.get(pos).or(TOK_EOF) != TOK_DEDENT and kinds.get(pos).or(TOK_EOF) != TOK_EOF:
@@ -84,15 +112,42 @@ pub fn emit_struct_decl(src: string, kinds: List<u64>, sts: List<u64>, lens: Lis
         if kinds.get(pos).or(TOK_EOF) == TOK_NL:
             pos = pos + 1
     pos = pos + 1
-    sb.str("}s_")
-    _snz := consts.emit_slice(src, sn_st, sn_ln)
-    sb.str(";\n")
+    sb.str("};\n")
     _rtz := consts.emit_slist_rt(src, sn_st, sn_ln)
     return pos
 
 ## Emits C11 forward declarations for all top-level functions (S01/E2.12).
+## Returns 1 if `tok_st..tok_ln` names a `struct <Name>` declared in the token stream.
+pub fn is_declared_struct_tok(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, tok_st: u64, tok_ln: u64) -> u64:
+    mut si := 0
+    while si + 1 < kinds.len():
+        if kinds.get(si).or(TOK_EOF) == 58 and kinds.get(si + 1).or(TOK_EOF) == TOK_IDENT:
+            ns := sts.get(si + 1).or(0)
+            nl := lens.get(si + 1).or(0)
+            if nl == tok_ln:
+                mut eq := 1
+                mut k := 0
+                while k < nl:
+                    if str.at(src, ns + k) != str.at(src, tok_st + k):
+                        eq = 0
+                        break
+                    k = k + 1
+                if eq == 1:
+                    return 1
+        si = si + 1
+    return 0
+
 ## Returns 0 on success, 1 on unsupported slice element type.
 pub fn emit_fn_fwd_decls(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>) -> u64:
+    mut tdi := 0
+    while tdi + 1 < kinds.len():
+        if kinds.get(tdi).or(TOK_EOF) == 58 and kinds.get(tdi + 1).or(TOK_EOF) == TOK_IDENT:
+            sb.str("typedef struct s_")
+            _tda := consts.emit_slice(src, sts.get(tdi + 1).or(0), lens.get(tdi + 1).or(0))
+            sb.str(" s_")
+            _tdb := consts.emit_slice(src, sts.get(tdi + 1).or(0), lens.get(tdi + 1).or(0))
+            sb.str(";\n")
+        tdi = tdi + 1
     mut fi := 0
     while fi < kinds.len():
         ftk := kinds.get(fi).or(TOK_EOF)
@@ -150,7 +205,11 @@ pub fn emit_fn_fwd_decls(src: string, kinds: List<u64>, sts: List<u64>, lens: Li
                                             sb.str("uint8_t*")
                                         fp = fp + 1
                                     else:
-                                        sb.str("uint64_t")
+                                        if fpt == TOK_IDENT and is_declared_struct_tok(src, kinds, sts, lens, sts.get(fp).or(0), lens.get(fp).or(0)) == 1:
+                                            sb.str("s_")
+                                            _fsn := consts.emit_slice(src, sts.get(fp).or(0), lens.get(fp).or(0))
+                                        else:
+                                            sb.str("uint64_t")
                                         fp = fp + 1
                         else:
                             sb.str("uint64_t")
@@ -240,6 +299,9 @@ pub fn emit_fn_params(src: string, kinds: List<u64>, sts: List<u64>, lens: List<
         mut is_list_p := 0
         mut is_slice_p := 0
         mut is_slice_u64_p := 0
+        mut p_ty_is_struct := 0
+        mut p_st_tok_st := 0
+        mut p_st_tok_ln := 0
         if kinds.get(pos).or(TOK_EOF) == 22:
             pos = pos + 1
             ptk := kinds.get(pos).or(TOK_EOF)
@@ -279,8 +341,18 @@ pub fn emit_fn_params(src: string, kinds: List<u64>, sts: List<u64>, lens: List<
                         if ptk == TOK_IDENT and consts.str_eq(src, sts.get(pos).or(0), lens.get(pos).or(0), "i64") == 1:
                             p_i64_sts.add(p_st)
                             p_i64_lns.add(p_ln)
+                        else:
+                            if ptk == TOK_IDENT and is_declared_struct_tok(src, kinds, sts, lens, sts.get(pos).or(0), lens.get(pos).or(0)) == 1:
+                                p_ty_is_struct = 1
+                                p_st_tok_st = sts.get(pos).or(0)
+                                p_st_tok_ln = lens.get(pos).or(0)
                         pos = pos + 1
-        _pct := emit_param_ctype(is_str_p, is_list_p, is_slice_p, is_slice_u64_p, is_mut_p)
+        if is_str_p == 0 and is_list_p == 0 and is_slice_p == 0 and p_ty_is_struct == 1:
+            sb.str("s_")
+            _psn := consts.emit_slice(src, p_st_tok_st, p_st_tok_ln)
+            sb.str(" v_")
+        else:
+            _pct := emit_param_ctype(is_str_p, is_list_p, is_slice_p, is_slice_u64_p, is_mut_p)
         _pz := consts.emit_slice(src, p_st, p_ln)
         if kinds.get(pos).or(TOK_EOF) == TOK_ASSIGN:
             pos = pos + 2
