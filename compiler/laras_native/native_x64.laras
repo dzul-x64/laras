@@ -244,6 +244,18 @@ fn emit_x64_exit(m: slice<mut u8>, base: u64, is_linux: u64) -> u64:
         c = c + 1
     return c - base
 
+# Emit `call rel32` over the exit stub followed by `emit_x64_exit`.
+fn emit_x64_call_and_exit(m: slice<mut u8>, base: u64, is_linux: u64) -> u64:
+    mut c: u64 := base
+    m[c] = 232 # call rel32
+    c = c + 1
+    if is_linux == 1:
+        c = c + put_u32_le(m, c, 9)
+    else:
+        c = c + put_u32_le(m, c, 1)
+    c = c + emit_x64_exit(m, c, is_linux)
+    return c - base
+
 # Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0/shift trap -> 136.
 # op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div, 5=mod, 6=and, 7=or, 8=xor, 9=shl, 10=shr
 # is_linux: 1=sys_exit syscall, 0=return in eax (PE32+)
@@ -613,14 +625,7 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
         m[c] = 185
     c = c + 1
     c = c + put_u32_le(m, c, arg_v & 4294967295)
-    # call rel32 (e8 disp32): skip exit stub (9 bytes Linux / 1 byte Win64)
-    m[c] = 232
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
+    c = c + emit_x64_call_and_exit(m, c, is_linux)
     # callee:
     if is_linux == 1:
         m[c] = 137 # mov eax, edi (89 f8)
@@ -659,13 +664,7 @@ fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64,
         m[c] = 186 # mov edx, arg2
         c = c + 1
         c = c + put_u32_le(m, c, arg2 & 4294967295)
-    m[c] = 232 # call rel32
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
+    c = c + emit_x64_call_and_exit(m, c, is_linux)
     # callee: move arg1 -> eax, arg2 -> r8d
     if is_linux == 1:
         m[c] = 137 # mov eax, edi (89 f8)
@@ -714,13 +713,7 @@ fn emit_x64_call3(m: slice<mut u8>, base: u64, op1: u64, op2: u64, arg1: u64, ar
         m[c + 1] = 184
         c = c + 2
         c = c + put_u32_le(m, c, arg3 & 4294967295)
-    m[c] = 232 # call rel32
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
+    c = c + emit_x64_call_and_exit(m, c, is_linux)
     # callee: move arg1 -> eax, arg2 -> r8d, arg3 -> r9d
     if is_linux == 1:
         m[c] = 137 # mov eax, edi
@@ -924,13 +917,7 @@ fn emit_x64_call4(m: slice<mut u8>, base: u64, k0: u64, k1: u64, k2: u64, k3: u6
         m[c + 1] = 185
         c = c + 2
         c = c + put_u32_le(m, c, a3 & 4294967295)
-    m[c] = 232 # call rel32
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
+    c = c + emit_x64_call_and_exit(m, c, is_linux)
     p0 := emit_x64_cmp_jne(m, c, 0, k0, is_linux)
     p1 := emit_x64_cmp_jne(m, p0 + 1, 1, k1, is_linux)
     p2 := emit_x64_cmp_jne(m, p1 + 1, 2, k2, is_linux)
@@ -996,13 +983,7 @@ fn emit_x64_call1_classify(m: slice<mut u8>, base: u64, arg_v: u64, is_linux: u6
         m[c] = 185 # mov ecx, arg_v
     c = c + 1
     c = c + put_u32_le(m, c, arg_v & 4294967295)
-    m[c] = 232 # call rel32
-    c = c + 1
-    if is_linux == 1:
-        c = c + put_u32_le(m, c, 9)
-    else:
-        c = c + put_u32_le(m, c, 1)
-    c = c + emit_x64_exit(m, c, is_linux)
+    c = c + emit_x64_call_and_exit(m, c, is_linux)
     m[c] = 65 # mov r8d, edi/ecx (41 89 f8/c8)
     m[c + 1] = 137
     if is_linux == 1:
