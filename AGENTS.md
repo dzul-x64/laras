@@ -7,6 +7,7 @@ Build Laras into a self-hosted general-purpose language for interactive explorat
 ## Current focus
 
 <!-- progress:start -->
+- **S01/E2.12 `emit_c.emit_some_arm` extraction (`bf98567`)**: moved `some(x):` arm opening emission out of `compile_unit` into `compiler/e2/selfhost/emit_c.laras`. Fixpoint `G2.c == G3.c` = **`136332 bytes`**, SHA-256 **`6d56718dfcf81fb51a6fe097a2a7df84f8827726b334a84bd698fcefa2da4490`** (Win+Lin). **`tools/verify_e2.py`**: **`PASS (passed=47 failed=0)`** (Win+Lin). Installed `e2.exe` updated. Production remains HOLD.
 - **S01/E2.12 `emit_c.emit_none_arm` extraction (`2413d01`)**: moved `none:` arm emission out of `compile_unit` into `compiler/e2/selfhost/emit_c.laras` (+5/-2). Fixpoint `G2.c == G3.c` = **`136108 bytes`**, SHA-256 **`e06ba3f68e7c97b0981507ae4bcf05598bab5c2fb3dfcc9d3a731ec76ab4ce78`** (Win+Lin). **`tools/verify_e2.py`**: **`PASS (passed=47 failed=0)`** (Win+Lin). Installed `e2.exe` updated. Production remains HOLD.
 - Reviewed product `242a053` + verified cross-platform (`Windows x64` & `Linux x64 / WSL Debian`). **Production remains HOLD.** Local self-run evidence only; no independent reviewer promotion or blanket compiler correctness claim.
 - **Closed & verified locally (Windows x64 & Linux x64 / WSL Debian)**:
