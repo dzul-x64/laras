@@ -1,0 +1,159 @@
+# Indentation-aware tokenizer for the E2 self-hosted compiler (S01/E2.12).
+import tokens
+import consts
+
+pub fn tokenize(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>) -> u64:
+    mut ind := List<u64>()
+    ind.add(0)
+    mut bol := 1
+    n := str.len(src)
+    mut i := 0
+    while i < n:
+        if bol == 1:
+            mut sp := 0
+            while i < n and str.at(src, i) == 32:
+                sp = sp + 1
+                i = i + 1
+            if i < n and str.at(src, i) == 13:
+                i = i + 1
+            if i < n and str.at(src, i) == 10:
+                i = i + 1
+                continue
+            if i < n and str.at(src, i) == 35:
+                while i < n and str.at(src, i) != 10:
+                    i = i + 1
+                continue
+            if i >= n:
+                break
+            top := ind.get(ind.len() - 1).or(0)
+            if sp > top:
+                ind.add(sp)
+                kinds.add(91)
+                vals.add(0)
+                sts.add(0)
+                lens.add(0)
+            while sp < ind.get(ind.len() - 1).or(0) and ind.len() > 1:
+                mut ns := List<u64>()
+                for k in 0..(ind.len() - 1):
+                    ns.add(ind.get(k).or(0))
+                ind = ns
+                kinds.add(92)
+                vals.add(0)
+                sts.add(0)
+                lens.add(0)
+            bol = 0
+        c := str.at(src, i)
+        if c == 10:
+            kinds.add(90)
+            vals.add(0)
+            sts.add(0)
+            lens.add(0)
+            i = i + 1
+            bol = 1
+            continue
+        if tokens.is_hspace(c) == 1:
+            i = i + 1
+            continue
+        if c == 35:
+            while i < n and str.at(src, i) != 10:
+                i = i + 1
+            continue
+        if c == 47 and i + 1 < n and str.at(src, i + 1) == 47:
+            while i < n and str.at(src, i) != 10:
+                i = i + 1
+            continue
+        mut tk := 0
+        mut tv := 0
+        mut st := i
+        mut tl := 1
+        if c == 34:
+            se := consts.scan_string_lit(src, st, n)
+            if se == 0:
+                return 1
+            i = se
+            tk = 60
+            tl = i - st
+        else:
+            if c == 39:
+                i = i + 1
+                if i >= n:
+                    println("E2_SELF_ERR: unterminated char")
+                    return 1
+                tv = str.at(src, i)
+                i = i + 1
+                if i >= n or str.at(src, i) != 39:
+                    println("E2_SELF_ERR: expected closing quote")
+                    return 1
+                i = i + 1
+                tk = 11
+                tl = i - st
+            else:
+                if tokens.is_digit(c) == 1:
+                    if c == 48 and i + 1 < n and (str.at(src, i + 1) == 120 or str.at(src, i + 1) == 88):
+                        i = i + 2
+                        hs := i
+                        while i < n and tokens.is_hex_digit(str.at(src, i)) == 1:
+                            i = i + 1
+                        tk = 11
+                        tl = i - st
+                        tv = consts.parse_hex(src, hs, i - hs)
+                    else:
+                        if c == 48 and i + 1 < n and (str.at(src, i + 1) == 98 or str.at(src, i + 1) == 66):
+                            i = i + 2
+                            bs := i
+                            while i < n and (str.at(src, i) == 48 or str.at(src, i) == 49):
+                                i = i + 1
+                            tk = 11
+                            tl = i - st
+                            tv = consts.parse_bin(src, bs, i - bs)
+                        else:
+                            while i < n and tokens.is_digit(str.at(src, i)) == 1:
+                                i = i + 1
+                            tk = 11
+                            tl = i - st
+                            tv = consts.parse_uint(src, st, tl)
+                else:
+                    if tokens.is_alpha(c) == 1:
+                        while i < n and tokens.is_ident_char(str.at(src, i)) == 1:
+                            i = i + 1
+                        tl = i - st
+                        kw := tokens.kw_code(src, st, tl)
+                        if kw != 0:
+                            if (kw == 51 or kw == 52) and (i >= n or str.at(src, i) != 40):
+                                tk = 10
+                            else:
+                                tk = kw
+                        else:
+                            tk = 10
+                    else:
+                        mut nx := 0
+                        if i + 1 < n:
+                            nx = str.at(src, i + 1)
+                        tk = tokens.op2_code(c, nx)
+                        if tk != 0:
+                            tl = 2
+                        else:
+                            tk = tokens.op1_code(c)
+                        if tk == 0:
+                            println("E2_SELF_ERR: illegal character")
+                            return 1
+                        i = i + tl
+        kinds.add(tk)
+        vals.add(tv)
+        sts.add(st)
+        lens.add(tl)
+    while ind.len() > 1:
+        mut ns2 := List<u64>()
+        for k in 0..(ind.len() - 1):
+            ns2.add(ind.get(k).or(0))
+        ind = ns2
+        kinds.add(92)
+        vals.add(0)
+        sts.add(0)
+        lens.add(0)
+    kinds.add(99)
+    vals.add(0)
+    sts.add(0)
+    lens.add(0)
+
+    return 0
