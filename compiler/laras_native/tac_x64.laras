@@ -2579,7 +2579,8 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     txt_sz := ((ro_code_end + 511) / 512) * 512
     rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
 
-    # Centralized rel32 patching pass
+    # Centralized O(N+P) rel32 patching pass (p_pos is strictly increasing)
+    mut p_vals: List<u64> := []
     mut pk := 0
     while pk < p_pos.len():
         pos := p_pos.get(pk).or(0)
@@ -2621,8 +2622,33 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                                         if t_off == 999999:
                                             return 72
                                         rel = rel32_diff(t_off, pos + 4)
-        patch_u32_at(code, pos, rel)
+        p_vals.add(rel)
         pk = pk + 1
+
+    mut patched: List<u64> := []
+    mut ci := 0
+    mut pj := 0
+    while ci < code.len():
+        if pj < p_pos.len():
+            pp := p_pos.get(pj).or(0)
+            if ci == pp:
+                pv := p_vals.get(pj).or(0)
+                patched.add(pv & 255)
+                patched.add((pv >> 8) & 255)
+                patched.add((pv >> 16) & 255)
+                patched.add((pv >> 24) & 255)
+                ci = ci + 4
+                pj = pj + 1
+                continue
+        patched.add(code.get(ci).or(0))
+        ci = ci + 1
+    code.free()
+    mut cj := 0
+    while cj < patched.len():
+        code.add(patched.get(cj).or(0))
+        cj = cj + 1
+    patched.free()
+    p_vals.free()
 
     p_pos.free()
     p_kind.free()
