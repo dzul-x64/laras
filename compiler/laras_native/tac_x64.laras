@@ -103,7 +103,7 @@ pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot
     # Store incoming ABI arg_idx (0..7) into [rbp - 8*(slot+1)]
     if is_linux == 1:
         if arg_idx >= 6:
-            # SysV stack arg: [rbp + 16 + 8*(arg_idx - 6)]
+            # SysV stack arg: [rbp + 16 + 8*(arg_idx - 6)] (fits disp8 up to arg_idx=19)
             b_u8(code, 72)
             b_u8(code, 139)
             b_u8(code, 69)
@@ -137,11 +137,11 @@ pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot
             b_u8(code, 141)
     else:
         if arg_idx >= 4:
-            # Win64 stack arg: [rbp + 48 + 8*(arg_idx - 4)]
+            # Win64 stack arg: [rbp + 48 + 8*(arg_idx - 4)] (disp32 supports unlimited args)
             b_u8(code, 72)
             b_u8(code, 139)
-            b_u8(code, 69)
-            b_u8(code, 48 + (arg_idx - 4) * 8)
+            b_u8(code, 133)
+            b_u32(code, 48 + (arg_idx - 4) * 8)
             emit_mov_slot_rax(code, slot)
             return 0
         # Win64: 0=rcx(8D), 1=rdx(95), 2=r8(4C 89 85), 3=r9(4C 89 8D)
@@ -203,11 +203,12 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot:
     else:
         if arg_idx >= 4:
             emit_mov_rax_slot(code, slot)
+            # mov [rsp + disp32], rax (48 89 84 24 disp32)
             b_u8(code, 72)
             b_u8(code, 137)
-            b_u8(code, 68)
+            b_u8(code, 132)
             b_u8(code, 36)
-            b_u8(code, 32 + (arg_idx - 4) * 8)
+            b_u32(code, 32 + (arg_idx - 4) * 8)
             return 0
         # Win64: 0=rcx(8D), 1=rdx(95), 2=r8(4C 8B 85), 3=r9(4C 8B 8D)
         if arg_idx == 0:
@@ -230,7 +231,7 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot:
     return 0
 
 pub fn emit_prologue(mut code: List<u64>) -> u64:
-    # push rbp; mov rbp, rsp; sub rsp, 1104 (128 slots * 8 + 64B Win64 shadow/stack args, 16B aligned)
+    # push rbp; mov rbp, rsp; sub rsp, 1232 (128 slots * 8 + 192B shadow/stack args up to 24 args, 16B aligned)
     b_u8(code, 85)
     b_u8(code, 72)
     b_u8(code, 137)
@@ -238,7 +239,7 @@ pub fn emit_prologue(mut code: List<u64>) -> u64:
     b_u8(code, 72)
     b_u8(code, 129)
     b_u8(code, 236)
-    b_u32(code, 1104)
+    b_u32(code, 1232)
     return 0
 
 pub fn emit_epilogue_ret(mut code: List<u64>) -> u64:
@@ -459,7 +460,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             fn_keys.add(cur_fn)
             fn_offs.add(code.len())
             emit_prologue(code)
-            if a1 > 8:
+            if a1 > 20:
                 return 70
             mut pi := 0
             while pi < a1:
@@ -669,7 +670,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             continue
 
         if op == tac.op_call():
-            if a2 > 8:
+            if a2 > 20:
                 return 70
             mut ci := 0
             while ci < pending_dst.len():

@@ -659,11 +659,37 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_done, 0, 0, 0)
             continue
         if tk == 5 or tk == 10:
-            # [mut] name [: u64 | : List<u64>] := expr  |  name = expr  |  name.add(expr)  |  name.free()
+            # [mut] name [: u64 | : List<u64>] := expr  |  name = expr  |  name(...)  |  name.add(expr)  |  name.free()
             mut np := p
             if tk == 5:
                 np = p + 1
             nh := consts.hash_span(src, sts.get(np).or(0), lens.get(np).or(0))
+            if tk == 10 and tk_at(kinds, np + 1) == 20:
+                # Bare function call statement: callee(arg0, ...)
+                fid := find_sym_vreg(fn_hashes, fn_ids, nh)
+                if fid == 999999:
+                    st_set(st_buf, 3, 82)
+                    return 0
+                st_set(st_buf, 0, np + 2)
+                mut arg_vs: List<u64> := []
+                while tk_at(kinds, st_get(st_buf, 0)) != 21 and tk_at(kinds, st_get(st_buf, 0)) != 99:
+                    av := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    arg_vs.add(av)
+                    if tk_at(kinds, st_get(st_buf, 0)) == 26:
+                        st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                else:
+                    st_set(st_buf, 3, 81)
+                mut ai := 0
+                while ai < arg_vs.len():
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), ai, arg_vs.get(ai).or(0), 0, rules.ty_u64())
+                    ai = ai + 1
+                argc := arg_vs.len()
+                arg_vs.free()
+                tmp_call := fresh_vreg(st_buf)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), tmp_call, fid, argc, rules.ty_u64())
+                continue
             if tk == 10 and tk_at(kinds, np + 1) == 27 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 20:
                 if tok_word_eq(src, sts, lens, np, "fs") == 1 and tok_word_eq(src, sts, lens, np + 2, "write") == 1:
                     st_set(st_buf, 0, np + 4)
