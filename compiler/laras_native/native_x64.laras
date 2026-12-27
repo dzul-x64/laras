@@ -328,6 +328,54 @@ fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_li
         m[c] = 137 # mov eax, edx (89 d0)
         m[c + 1] = 208
         c = c + 2
+    if op == 6:
+        # mov ecx, rhs; and eax, ecx (21 c8)
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 33
+        m[c + 1] = 200
+        c = c + 2
+    if op == 7:
+        # mov ecx, rhs; or eax, ecx (09 c8)
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 9
+        m[c + 1] = 200
+        c = c + 2
+    if op == 8:
+        # mov ecx, rhs; xor eax, ecx (31 c8)
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 49
+        m[c + 1] = 200
+        c = c + 2
+    if op == 9 or op == 10:
+        # mov ecx, rhs; cmp ecx, 32; jb +7; mov eax, 136; jmp +2; shl/shr eax, cl
+        m[c] = 185
+        c = c + 1
+        c = c + put_u32_le(m, c, rhs & 4294967295)
+        m[c] = 131
+        m[c + 1] = 249
+        m[c + 2] = 32
+        c = c + 3
+        m[c] = 114
+        m[c + 1] = 7
+        c = c + 2
+        m[c] = 184
+        c = c + 1
+        c = c + put_u32_le(m, c, 136)
+        m[c] = 235
+        m[c + 1] = 2
+        c = c + 2
+        m[c] = 211
+        if op == 9:
+            m[c + 1] = 224 # shl eax, cl (d3 e0)
+        else:
+            m[c + 1] = 232 # shr eax, cl (d3 e8)
+        c = c + 2
     if is_linux == 1:
         # mov edi, eax (89 c7); mov eax, 60 (b8 3c 00 00 00); syscall (0f 05)
         m[c] = 137
@@ -713,7 +761,27 @@ fn parse_op_byte(och: u64) -> u64:
         return 4
     if och == 37:
         return 5
+    if och == 38:
+        return 6 # &
+    if och == 124:
+        return 7 # |
+    if och == 94:
+        return 8 # ^
     return 0
+
+fn parse_binop_at(m: slice<u8>, p: u64, end: u64) -> u64:
+    if p + 1 < end and m[p] == 60 and m[p + 1] == 60:
+        return 9 # <<
+    if p + 1 < end and m[p] == 62 and m[p + 1] == 62:
+        return 10 # >>
+    if p < end:
+        return parse_op_byte(m[p] as u64)
+    return 0
+
+fn binop_width(op: u64) -> u64:
+    if op == 9 or op == 10:
+        return 2
+    return 1
 
 fn eval_u32_checked(op: u64, lhs: u64, rhs: u64) -> u64:
     # Returns 0..4294967295 on success, 4294967296 on overflow/div0 trap.
@@ -743,6 +811,20 @@ fn eval_u32_checked(op: u64, lhs: u64, rhs: u64) -> u64:
         if rhs == 0 or lhs > 4294967295:
             return 4294967296
         return lhs % rhs
+    if op == 6:
+        return (lhs & rhs) & 4294967295
+    if op == 7:
+        return (lhs | rhs) & 4294967295
+    if op == 8:
+        return (lhs ^ rhs) & 4294967295
+    if op == 9:
+        if rhs >= 32:
+            return 4294967296
+        return (lhs << rhs) & 4294967295
+    if op == 10:
+        if rhs >= 32:
+            return 4294967296
+        return (lhs >> rhs) & 4294967295
     return 4294967296
 
 fn parse_cmp_op(m: slice<u8>, p: u64, end: u64) -> u64:
@@ -854,10 +936,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                         lhs = rv1
                                         ap := skip_ws(m, advance_atom(m, rp, end), end)
                                         if ap < end:
-                                            op = parse_op_byte(m[ap] as u64)
+                                            op = parse_binop_at(m, ap, end)
                                             if op == 0:
                                                 return 11
-                                            rp2 := skip_ws(m, ap + 1, end)
+                                            rp2 := skip_ws(m, ap + binop_width(op), end)
                                             if atom_valid(m, sym_cnt, rp2, end) == 0:
                                                 return 12
                                             rhs = resolve_atom(m, sym_cnt, rp2, end)
@@ -878,10 +960,10 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                     bap := skip_ws(m, advance_atom(m, vp, end), end)
                                     mut bval: u64 := blhs
                                     if bap < end:
-                                        bop := parse_op_byte(m[bap] as u64)
+                                        bop := parse_binop_at(m, bap, end)
                                         if bop == 0:
                                             return 13
-                                        brp := skip_ws(m, bap + 1, end)
+                                        brp := skip_ws(m, bap + binop_width(bop), end)
                                         if atom_valid(m, sym_cnt, brp, end) == 0:
                                             return 13
                                         brhs := resolve_atom(m, sym_cnt, brp, end)
