@@ -1,5 +1,138 @@
 # Stateless C11 operator and delimiter emission helpers for E2 (S01/E2.12).
 
+# Emit C11 loop for `return <obj>.filter(fn[cap](x) => ...)[.map(fn(y) => ...)].sum()`.
+# Returns `pos` after the line, or 0 on uncaptured outer variable error (E2_SELF_ERR 51).
+pub fn emit_filter_map_closure(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start_pos: u64) -> u64:
+    mut pos := start_pos
+    cl_obj_st := sts.get(pos + 1).or(0)
+    cl_obj_ln := lens.get(pos + 1).or(0)
+    mut cp := pos + 6
+    mut f_has_cap := 0
+    mut f_cap_st := 0
+    mut f_cap_ln := 0
+    if kinds.get(cp).or(99) == 46:
+        f_has_cap = 1
+        cp = cp + 1
+        f_cap_st = sts.get(cp).or(0)
+        f_cap_ln = lens.get(cp).or(0)
+        while cp < kinds.len() and kinds.get(cp).or(99) != 47 and kinds.get(cp).or(99) != 99:
+            cp = cp + 1
+        cp = cp + 1
+    if kinds.get(cp).or(99) == 20:
+        cp = cp + 1
+    f_par_st := sts.get(cp).or(0)
+    f_par_ln := lens.get(cp).or(0)
+    while cp < kinds.len() and kinds.get(cp).or(99) != 49 and kinds.get(cp).or(99) != 99:
+        cp = cp + 1
+    cp = cp + 1
+    f_body_s := cp
+    mut f_par_d := 1
+    while cp < kinds.len() and f_par_d > 0 and kinds.get(cp).or(99) != 99:
+        ctk := kinds.get(cp).or(99)
+        if ctk == 20:
+            f_par_d = f_par_d + 1
+        if ctk == 21:
+            f_par_d = f_par_d - 1
+        if f_par_d > 0:
+            if ctk == 10:
+                id_s := sts.get(cp).or(0)
+                id_l := lens.get(cp).or(0)
+                mut is_p := 0
+                if id_l == f_par_ln and consts.span_eq(src, id_s, f_par_st, id_l) == 1:
+                    is_p = 1
+                mut is_c := 0
+                if f_has_cap == 1 and id_l == f_cap_ln and consts.span_eq(src, id_s, f_cap_st, id_l) == 1:
+                    is_c = 1
+                if is_p == 0 and is_c == 0:
+                    _ed := consts.emit_diag_span(src, id_s, 51)
+                    println("E2_SELF_ERR: uncaptured outer variable in closure")
+                    return 0
+            cp = cp + 1
+    f_body_e := cp
+    cp = cp + 1
+    mut has_map := 0
+    mut m_par_st := 0
+    mut m_par_ln := 0
+    mut m_body_s := 0
+    mut m_body_e := 0
+    if kinds.get(cp).or(99) == 27 and kinds.get(cp + 1).or(99) == 10:
+        mm_st := sts.get(cp + 1).or(0)
+        mm_ln := lens.get(cp + 1).or(0)
+        if consts.str_eq(src, mm_st, mm_ln, "map") == 1:
+            has_map = 1
+            cp = cp + 4
+            if kinds.get(cp).or(99) == 46:
+                while cp < kinds.len() and kinds.get(cp).or(99) != 47 and kinds.get(cp).or(99) != 99:
+                    cp = cp + 1
+                cp = cp + 1
+            if kinds.get(cp).or(99) == 20:
+                cp = cp + 1
+            m_par_st = sts.get(cp).or(0)
+            m_par_ln = lens.get(cp).or(0)
+            while cp < kinds.len() and kinds.get(cp).or(99) != 49 and kinds.get(cp).or(99) != 99:
+                cp = cp + 1
+            cp = cp + 1
+            m_body_s = cp
+            mut m_pd := 1
+            while cp < kinds.len() and m_pd > 0 and kinds.get(cp).or(99) != 99:
+                mtk := kinds.get(cp).or(99)
+                if mtk == 20:
+                    m_pd = m_pd + 1
+                if mtk == 21:
+                    m_pd = m_pd - 1
+                if m_pd > 0:
+                    cp = cp + 1
+            m_body_e = cp
+            cp = cp + 1
+    sb.str("{uint64_t _l_cs=0;for(uint64_t _l_ci=0;_l_ci<(sizeof(v_")
+    _cz1 := consts.emit_slice(src, cl_obj_st, cl_obj_ln)
+    sb.str(")/sizeof(v_")
+    _cz1b := consts.emit_slice(src, cl_obj_st, cl_obj_ln)
+    sb.str("[0]));_l_ci++){uint64_t v_")
+    _cz2 := consts.emit_slice(src, f_par_st, f_par_ln)
+    sb.str("=v_")
+    _cz3 := consts.emit_slice(src, cl_obj_st, cl_obj_ln)
+    sb.str("[_l_ci];if(")
+    mut bi := f_body_s
+    while bi < f_body_e:
+        bt := kinds.get(bi).or(99)
+        if bt == 10:
+            sb.str("v_")
+            _bz := consts.emit_slice(src, sts.get(bi).or(0), lens.get(bi).or(0))
+        if bt == 11:
+            sb.u64(vals.get(bi).or(0))
+            sb.str("ULL")
+        if emit_c_arith(bt) == 0:
+            _bo := emit_c_op(bt)
+        bi = bi + 1
+    sb.str("){uint64_t _l_mv=0;")
+    if has_map == 1:
+        sb.str("{uint64_t _l_mp=v_")
+        _cz4 := consts.emit_slice(src, f_par_st, f_par_ln)
+        sb.str(";{uint64_t v_")
+        _cz5 := consts.emit_slice(src, m_par_st, m_par_ln)
+        sb.str("=_l_mp;_l_mv=")
+        mut mi := m_body_s
+        while mi < m_body_e:
+            mt := kinds.get(mi).or(99)
+            if mt == 10:
+                sb.str("v_")
+                _mz := consts.emit_slice(src, sts.get(mi).or(0), lens.get(mi).or(0))
+            if mt == 11:
+                sb.u64(vals.get(mi).or(0))
+                sb.str("ULL")
+            _ma := emit_c_arith(mt)
+            mi = mi + 1
+        sb.str(";}}")
+    else:
+        sb.str("_l_mv=v_")
+        _cz7 := consts.emit_slice(src, f_par_st, f_par_ln)
+        sb.str(";")
+    sb.str("_l_cs+=_l_mv;}}return _l_cs;}\n")
+    while pos < kinds.len() and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+        pos = pos + 1
+    return pos
+
 # Check for mixed signed (i64) and unsigned (u64/u8) binary arithmetic on return.
 # Returns 1 if mixed (after emitting E2_SELF_ERR 40), 0 if valid.
 pub fn check_mixed_sign_arith(src: string, p_i64_sts: List<u64>, p_i64_lns: List<u64>, p_u64_sts: List<u64>, p_u64_lns: List<u64>, p_u8_sts: List<u64>, p_u8_lns: List<u64>, la_st: u64, la_ln: u64, rb_st: u64, rb_ln: u64, op_off: u64) -> u64:
