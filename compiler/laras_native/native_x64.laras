@@ -482,7 +482,7 @@ fn emit_pe32plus_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u6
 # Emit real x86-64 stack-frame `while` loop calling a 1-arg ABI subroutine:
 #   [rbp-8]=acc, [rbp-16]=i, [rbp-24]=lim, [rbp-32]=inc; sub rsp, 64 (Win64 shadow space).
 #   while i < lim: acc = checked_add(acc, helper(i)); i = checked_add(i, inc); return acc
-fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, is_linux: u64) -> u64:
+fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # push rbp; mov rbp, rsp; sub rsp, 64
     m[c] = 85
@@ -541,17 +541,7 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
         m[c] = 61
         c = c + 1
         c = c + put_u32_le(m, c, if_rhs & 4294967295)
-        mut jcc: u64 := 117
-        if if_cmp == 11:
-            jcc = 116
-        if if_cmp == 12:
-            jcc = 115
-        if if_cmp == 13:
-            jcc = 119
-        if if_cmp == 14:
-            jcc = 118
-        if if_cmp == 15:
-            jcc = 114
+        jcc := inv_jcc_opcode(if_cmp)
         m[c] = jcc as u8
         p_skip = c + 1
         m[p_skip] = 0
@@ -582,8 +572,34 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     m[c + 1] = 69
     m[c + 2] = 248
     c = c + 3
+    mut p_trap3: u64 := 0
     if has_if_g == 1:
-        m[p_skip] = (c - (p_skip + 1)) as u8
+        if has_else_g == 1:
+            # jmp after_if (eb rel8)
+            m[c] = 235
+            p_after := c + 1
+            m[p_after] = 0
+            c = c + 2
+            m[p_skip] = (c - (p_skip + 1)) as u8
+            # else: mov eax, [rbp-8]; add eax, else_step; jc trap; mov [rbp-8], eax
+            m[c] = 139
+            m[c + 1] = 69
+            m[c + 2] = 248
+            c = c + 3
+            m[c] = 5
+            c = c + 1
+            c = c + put_u32_le(m, c, else_step & 4294967295)
+            m[c] = 114
+            p_trap3 = c + 1
+            m[p_trap3] = 0
+            c = c + 2
+            m[c] = 137
+            m[c + 1] = 69
+            m[c + 2] = 248
+            c = c + 3
+            m[p_after] = (c - (p_after + 1)) as u8
+        else:
+            m[p_skip] = (c - (p_skip + 1)) as u8
     # mov eax, [rbp-16] (8b 45 f0)
     m[c] = 139
     m[c + 1] = 69
@@ -623,6 +639,8 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     trap_pos := c
     m[p_trap1] = (trap_pos - (p_trap1 + 1)) as u8
     m[p_trap2] = (trap_pos - (p_trap2 + 1)) as u8
+    if has_if_g == 1 and has_else_g == 1:
+        m[p_trap3] = (trap_pos - (p_trap3 + 1)) as u8
     m[c] = 184
     c = c + 1
     c = c + put_u32_le(m, c, 136)
@@ -654,15 +672,15 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     m[c] = 195 # ret
     return (c + 1) - base
 
-fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64) -> u64:
+fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
     zero_buf(m, OUT_OFF, 512)
-    code_len := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, 1)
+    code_len := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 1)
     return write_elf64_hdr(m, 120 + code_len)
 
-fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64) -> u64:
+fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, 0)
+    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 0)
     return 1024
 
 # Emit checked x86-64 ALU op `eax = eax <fn_op> r8d` (trap -> eax=136).
@@ -1419,6 +1437,9 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     mut w_acc_init: u64 := 0
     mut w_add_ctr: u64 := 0
     mut w_call_helper: u64 := 0
+    mut w_has_else: u64 := 0
+    mut w_in_else: u64 := 0
+    mut w_else_step: u64 := 0
     mut w_step: u64 := 0
     mut w_inc: u64 := 1
     mut in_helper: u64 := 0
@@ -1586,127 +1607,135 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
                                     if has_while == 0:
                                         br_state = 1
                                 else:
-                                    if eq_str(m, ls, 7, "return ") == 1:
-                                        rp := skip_ws(m, ls + 7, end)
-                                        rpe := skip_ident(m, rp, end)
-                                        if has_helper == 1 and rpe > rp and eq_mem(m, rp, rpe - rp, h_name_off, h_name_len) == 1:
-                                            lpar := skip_ws(m, rpe, end)
-                                            if lpar < end and m[lpar] == 40:
-                                                argp := skip_ws(m, lpar + 1, end)
-                                                if atom_valid(m, sym_cnt, argp, end) == 0:
-                                                    return 28
-                                                call_arg = resolve_atom(m, sym_cnt, argp, end)
-                                                if h_arity >= 2:
-                                                    cp_arg := skip_ws(m, advance_atom(m, argp, end), end)
-                                                    if cp_arg >= end or m[cp_arg] != 44:
-                                                        return 30
-                                                    argp2 := skip_ws(m, cp_arg + 1, end)
-                                                    if atom_valid(m, sym_cnt, argp2, end) == 0:
-                                                        return 31
-                                                    call_arg2 = resolve_atom(m, sym_cnt, argp2, end)
-                                                    if h_arity >= 3:
-                                                        cp_arg2 := skip_ws(m, advance_atom(m, argp2, end), end)
-                                                        if cp_arg2 >= end or m[cp_arg2] != 44:
-                                                            return 33
-                                                        argp3 := skip_ws(m, cp_arg2 + 1, end)
-                                                        if atom_valid(m, sym_cnt, argp3, end) == 0:
-                                                            return 34
-                                                        call_arg3 = resolve_atom(m, sym_cnt, argp3, end)
-                                                        if h_arity == 4:
-                                                            cp_arg3 := skip_ws(m, advance_atom(m, argp3, end), end)
-                                                            if cp_arg3 >= end or m[cp_arg3] != 44:
-                                                                return 36
-                                                            argp4 := skip_ws(m, cp_arg3 + 1, end)
-                                                            if atom_valid(m, sym_cnt, argp4, end) == 0:
-                                                                return 37
-                                                            call_arg4 = resolve_atom(m, sym_cnt, argp4, end)
-                                                has_call = 1
-                                                saw_ret = 1
-                                            else:
-                                                return 29
-                                        else:
-                                            if atom_valid(m, sym_cnt, rp, end) == 0:
-                                                return 10
-                                            rv1 := resolve_atom(m, sym_cnt, rp, end)
-                                            if br_state == 1:
-                                                br_then = rv1
-                                                br_state = 2
-                                            else:
-                                                if br_state == 2:
-                                                    br_else = rv1
-                                                    br_state = 3
-                                                    saw_ret = 1
-                                                else:
-                                                    lhs = rv1
-                                                    ap := skip_ws(m, advance_atom(m, rp, end), end)
-                                                    if ap < end:
-                                                        op = parse_binop_at(m, ap, end)
-                                                        if op == 0:
-                                                            return 11
-                                                        rp2 := skip_ws(m, ap + binop_width(op), end)
-                                                        if atom_valid(m, sym_cnt, rp2, end) == 0:
-                                                            return 12
-                                                        rhs = resolve_atom(m, sym_cnt, rp2, end)
-                                                    else:
-                                                        op = 0
-                                                    saw_ret = 1
+                                    if has_while == 1 and has_if == 1 and eq_str(m, ls, 5, "else:") == 1:
+                                        w_has_else = 1
+                                        w_in_else = 1
                                     else:
-                                        mut bs: u64 := ls
-                                        if eq_str(m, bs, 4, "mut ") == 1:
-                                            bs = skip_ws(m, bs + 4, end)
-                                        ne := skip_ident(m, bs, end)
-                                        after_n := skip_ws(m, ne, end)
-                                        if ne > bs and after_n + 2 <= end and m[after_n] == 58 and m[after_n + 1] == 61:
-                                            vp := skip_ws(m, after_n + 2, end)
-                                            if atom_valid(m, sym_cnt, vp, end) == 0:
-                                                return 13
-                                            blhs := resolve_atom(m, sym_cnt, vp, end)
-                                            bap := skip_ws(m, advance_atom(m, vp, end), end)
-                                            mut bval: u64 := blhs
-                                            if bap < end:
-                                                bop := parse_binop_at(m, bap, end)
-                                                if bop == 0:
-                                                    return 13
-                                                brp := skip_ws(m, bap + binop_width(bop), end)
-                                                if atom_valid(m, sym_cnt, brp, end) == 0:
-                                                    return 13
-                                                brhs := resolve_atom(m, sym_cnt, brp, end)
-                                                bval = eval_u32_checked(bop, blhs, brhs)
-                                                if bval > 4294967295:
-                                                    trapped = 1
-                                                    bval = 0
-                                            sym_cnt = store_sym(m, sym_cnt, bs, ne - bs, bval)
-                                        else:
-                                            if has_while == 1 and ne > bs and after_n < end and m[after_n] == 61:
-                                                wp1 := skip_ws(m, after_n + 1, end)
-                                                wp1e := skip_ident(m, wp1, end)
-                                                wplus := skip_ws(m, wp1e, end)
-                                                if wplus < end and m[wplus] == 43:
-                                                    wrp := skip_ws(m, wplus + 1, end)
-                                                    if eq_mem(m, bs, ne - bs, w_ctr_off, w_ctr_len) == 1:
-                                                        if atom_valid(m, sym_cnt, wrp, end) == 0:
-                                                            return 23
-                                                        w_inc = resolve_atom(m, sym_cnt, wrp, end)
-                                                    else:
-                                                        aidx := lookup_sym(m, sym_cnt, bs, ne - bs)
-                                                        if aidx >= MAX_SYMS:
-                                                            return 24
-                                                        w_acc_init = get_sym_val(m, aidx)
-                                                        wrpe := skip_ident(m, wrp, end)
-                                                        if wrpe > wrp and eq_mem(m, wrp, wrpe - wrp, w_ctr_off, w_ctr_len) == 1:
-                                                            w_add_ctr = 1
-                                                        else:
-                                                            if has_helper == 1 and h_arity == 1 and h_op < 98 and wrpe > wrp and eq_mem(m, wrp, wrpe - wrp, h_name_off, h_name_len) == 1:
-                                                                w_call_helper = 1
-                                                            else:
-                                                                if atom_valid(m, sym_cnt, wrp, end) == 0:
-                                                                    return 25
-                                                                w_add_ctr = 0
-                                                                w_step = resolve_atom(m, sym_cnt, wrp, end)
+                                        if eq_str(m, ls, 7, "return ") == 1:
+                                            rp := skip_ws(m, ls + 7, end)
+                                            rpe := skip_ident(m, rp, end)
+                                            if has_helper == 1 and rpe > rp and eq_mem(m, rp, rpe - rp, h_name_off, h_name_len) == 1:
+                                                lpar := skip_ws(m, rpe, end)
+                                                if lpar < end and m[lpar] == 40:
+                                                    argp := skip_ws(m, lpar + 1, end)
+                                                    if atom_valid(m, sym_cnt, argp, end) == 0:
+                                                        return 28
+                                                    call_arg = resolve_atom(m, sym_cnt, argp, end)
+                                                    if h_arity >= 2:
+                                                        cp_arg := skip_ws(m, advance_atom(m, argp, end), end)
+                                                        if cp_arg >= end or m[cp_arg] != 44:
+                                                            return 30
+                                                        argp2 := skip_ws(m, cp_arg + 1, end)
+                                                        if atom_valid(m, sym_cnt, argp2, end) == 0:
+                                                            return 31
+                                                        call_arg2 = resolve_atom(m, sym_cnt, argp2, end)
+                                                        if h_arity >= 3:
+                                                            cp_arg2 := skip_ws(m, advance_atom(m, argp2, end), end)
+                                                            if cp_arg2 >= end or m[cp_arg2] != 44:
+                                                                return 33
+                                                            argp3 := skip_ws(m, cp_arg2 + 1, end)
+                                                            if atom_valid(m, sym_cnt, argp3, end) == 0:
+                                                                return 34
+                                                            call_arg3 = resolve_atom(m, sym_cnt, argp3, end)
+                                                            if h_arity == 4:
+                                                                cp_arg3 := skip_ws(m, advance_atom(m, argp3, end), end)
+                                                                if cp_arg3 >= end or m[cp_arg3] != 44:
+                                                                    return 36
+                                                                argp4 := skip_ws(m, cp_arg3 + 1, end)
+                                                                if atom_valid(m, sym_cnt, argp4, end) == 0:
+                                                                    return 37
+                                                                call_arg4 = resolve_atom(m, sym_cnt, argp4, end)
+                                                    has_call = 1
+                                                    saw_ret = 1
                                                 else:
-                                                    return 26
+                                                    return 29
                                             else:
-                                                return 14
+                                                if atom_valid(m, sym_cnt, rp, end) == 0:
+                                                    return 10
+                                                rv1 := resolve_atom(m, sym_cnt, rp, end)
+                                                if br_state == 1:
+                                                    br_then = rv1
+                                                    br_state = 2
+                                                else:
+                                                    if br_state == 2:
+                                                        br_else = rv1
+                                                        br_state = 3
+                                                        saw_ret = 1
+                                                    else:
+                                                        lhs = rv1
+                                                        ap := skip_ws(m, advance_atom(m, rp, end), end)
+                                                        if ap < end:
+                                                            op = parse_binop_at(m, ap, end)
+                                                            if op == 0:
+                                                                return 11
+                                                            rp2 := skip_ws(m, ap + binop_width(op), end)
+                                                            if atom_valid(m, sym_cnt, rp2, end) == 0:
+                                                                return 12
+                                                            rhs = resolve_atom(m, sym_cnt, rp2, end)
+                                                        else:
+                                                            op = 0
+                                                        saw_ret = 1
+                                        else:
+                                            mut bs: u64 := ls
+                                            if eq_str(m, bs, 4, "mut ") == 1:
+                                                bs = skip_ws(m, bs + 4, end)
+                                            ne := skip_ident(m, bs, end)
+                                            after_n := skip_ws(m, ne, end)
+                                            if ne > bs and after_n + 2 <= end and m[after_n] == 58 and m[after_n + 1] == 61:
+                                                vp := skip_ws(m, after_n + 2, end)
+                                                if atom_valid(m, sym_cnt, vp, end) == 0:
+                                                    return 13
+                                                blhs := resolve_atom(m, sym_cnt, vp, end)
+                                                bap := skip_ws(m, advance_atom(m, vp, end), end)
+                                                mut bval: u64 := blhs
+                                                if bap < end:
+                                                    bop := parse_binop_at(m, bap, end)
+                                                    if bop == 0:
+                                                        return 13
+                                                    brp := skip_ws(m, bap + binop_width(bop), end)
+                                                    if atom_valid(m, sym_cnt, brp, end) == 0:
+                                                        return 13
+                                                    brhs := resolve_atom(m, sym_cnt, brp, end)
+                                                    bval = eval_u32_checked(bop, blhs, brhs)
+                                                    if bval > 4294967295:
+                                                        trapped = 1
+                                                        bval = 0
+                                                sym_cnt = store_sym(m, sym_cnt, bs, ne - bs, bval)
+                                            else:
+                                                if has_while == 1 and ne > bs and after_n < end and m[after_n] == 61:
+                                                    wp1 := skip_ws(m, after_n + 1, end)
+                                                    wp1e := skip_ident(m, wp1, end)
+                                                    wplus := skip_ws(m, wp1e, end)
+                                                    if wplus < end and m[wplus] == 43:
+                                                        wrp := skip_ws(m, wplus + 1, end)
+                                                        if eq_mem(m, bs, ne - bs, w_ctr_off, w_ctr_len) == 1:
+                                                            if atom_valid(m, sym_cnt, wrp, end) == 0:
+                                                                return 23
+                                                            w_inc = resolve_atom(m, sym_cnt, wrp, end)
+                                                        else:
+                                                            aidx := lookup_sym(m, sym_cnt, bs, ne - bs)
+                                                            if aidx >= MAX_SYMS:
+                                                                return 24
+                                                            w_acc_init = get_sym_val(m, aidx)
+                                                            wrpe := skip_ident(m, wrp, end)
+                                                            if wrpe > wrp and eq_mem(m, wrp, wrpe - wrp, w_ctr_off, w_ctr_len) == 1:
+                                                                w_add_ctr = 1
+                                                            else:
+                                                                if has_helper == 1 and h_arity == 1 and h_op < 98 and wrpe > wrp and eq_mem(m, wrp, wrpe - wrp, h_name_off, h_name_len) == 1:
+                                                                    w_call_helper = 1
+                                                                else:
+                                                                    if atom_valid(m, sym_cnt, wrp, end) == 0:
+                                                                        return 25
+                                                                    if w_in_else == 1:
+                                                                        w_else_step = resolve_atom(m, sym_cnt, wrp, end)
+                                                                        w_in_else = 0
+                                                                    else:
+                                                                        w_add_ctr = 0
+                                                                        w_step = resolve_atom(m, sym_cnt, wrp, end)
+                                                    else:
+                                                        return 26
+                                                else:
+                                                    return 14
         pos = end + 1
     if in_main == 0 or saw_ret == 0:
         return 15
@@ -1743,8 +1772,8 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     if has_while == 1:
         if w_call_helper == 1:
             if is_linux == 1:
-                return emit_elf64_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs)
-            return emit_pe32plus_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs)
+                return emit_elf64_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs, w_has_else, w_else_step)
+            return emit_pe32plus_x64_while_call1(m, w_acc_init, w_i_init, w_lim, w_inc, h_op, h_k, has_if, br_cmp, br_rhs, w_has_else, w_else_step)
         if is_linux == 1:
             return emit_elf64_x64_while(m, w_acc_init, w_i_init, w_lim, w_add_ctr, w_step, w_inc)
         return emit_pe32plus_x64_while(m, w_acc_init, w_i_init, w_lim, w_add_ctr, w_step, w_inc)
