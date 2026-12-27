@@ -1,0 +1,519 @@
+# Stage 1 (L2/L4/L5): Pure-Laras Linear Typed IR / Three-Address Code (TAC).
+# Independent of C11 and machine encoding. Reuses compiler/typed_ir/rules.laras
+# as the single semantic authority for type, narrowing, binop, and branch checks.
+import alloc.list
+import rules
+
+# TAC opcodes
+fn op_iconst() -> u64:
+    return 1
+
+fn op_copy() -> u64:
+    return 2
+
+fn op_add() -> u64:
+    return 3
+
+fn op_sub() -> u64:
+    return 4
+
+fn op_mul() -> u64:
+    return 5
+
+fn op_div() -> u64:
+    return 6
+
+fn op_mod() -> u64:
+    return 7
+
+fn op_cmp_lt() -> u64:
+    return 10
+
+fn op_cmp_eq() -> u64:
+    return 11
+
+fn op_cmp_ne() -> u64:
+    return 12
+
+fn op_cmp_le() -> u64:
+    return 13
+
+fn op_cmp_gt() -> u64:
+    return 14
+
+fn op_cmp_ge() -> u64:
+    return 15
+
+fn op_label() -> u64:
+    return 20
+
+fn op_jmp() -> u64:
+    return 21
+
+fn op_br_false() -> u64:
+    return 22
+
+fn op_param() -> u64:
+    return 30
+
+fn op_call() -> u64:
+    return 31
+
+fn op_ret() -> u64:
+    return 32
+
+fn op_fn_begin() -> u64:
+    return 40
+
+fn op_fn_end() -> u64:
+    return 41
+
+# Verifier error codes
+fn ver_ok() -> u64:
+    return 0
+
+fn ver_unbalanced_fn() -> u64:
+    return 60
+
+fn ver_bad_label() -> u64:
+    return 61
+
+fn ver_undef_vreg() -> u64:
+    return 62
+
+fn ver_missing_term() -> u64:
+    return 63
+
+# Reference interpreter trap codes
+fn trap_div_zero() -> u64:
+    return 136
+
+fn trap_overflow() -> u64:
+    return 136
+
+fn emit_inst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, op: u64, dst: u64, a1: u64, a2: u64, ty: u64) -> u64:
+    ops.add(op)
+    dsts.add(dst)
+    a1s.add(a1)
+    a2s.add(a2)
+    tys.add(ty)
+    return 0
+
+fn tac_to_rules_op(op: u64) -> u64:
+    if op == op_add():
+        return 1
+    if op == op_sub():
+        return 2
+    if op == op_mul():
+        return 3
+    if op == op_div():
+        return 4
+    if op == op_mod():
+        return 5
+    return 0
+
+fn emit_binop_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, op: u64, dst: u64, a1: u64, a2: u64, lhs_ty: u64, rhs_ty: u64, rhs_is_const: u64, rhs_val: u64, lhs_val: u64, lhs_is_const: u64) -> u64:
+    rop := tac_to_rules_op(op)
+    rc := rules.ir_check_binop(rop, lhs_ty, rhs_ty, rhs_is_const, rhs_val, lhs_val, lhs_is_const)
+    if rc != rules.code_ok():
+        return rc
+    emit_inst(ops, dsts, a1s, a2s, tys, op, dst, a1, a2, lhs_ty)
+    return rules.code_ok()
+
+fn emit_copy_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, dst: u64, src: u64, dst_ty: u64, src_ty: u64, is_const: u64, const_val: u64) -> u64:
+    rc := rules.ir_check_assign(dst_ty, src_ty, is_const, const_val)
+    if rc != rules.code_ok():
+        return rc
+    emit_inst(ops, dsts, a1s, a2s, tys, op_copy(), dst, src, 0, dst_ty)
+    return rules.code_ok()
+
+fn emit_br_false_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, label_id: u64, cond_vreg: u64, cond_ty: u64) -> u64:
+    rc := rules.ir_check_branch_cond(cond_ty)
+    if rc != rules.code_ok():
+        return rc
+    emit_inst(ops, dsts, a1s, a2s, tys, op_br_false(), label_id, cond_vreg, 0, rules.ty_bool())
+    return rules.code_ok()
+
+fn list_has(xs: List<u64>, val: u64) -> u64:
+    mut i := 0
+    while i < xs.len():
+        if xs.get(i).or(0) == val:
+            return 1
+        i = i + 1
+    return 0
+
+fn tac_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>) -> u64:
+    n := ops.len()
+    mut in_fn := 0
+    mut fn_start := 0
+    mut saw_ret := 0
+    mut i := 0
+    while i < n:
+        op := ops.get(i).or(0)
+        if op == op_fn_begin():
+            if in_fn != 0:
+                return ver_unbalanced_fn()
+            in_fn = 1
+            fn_start = i
+            saw_ret = 0
+            # Collect labels defined in this function and verify jumps
+            mut lbls: List<u64> := []
+            mut j := i + 1
+            while j < n and ops.get(j).or(0) != op_fn_end():
+                if ops.get(j).or(0) == op_label():
+                    lbls.add(dsts.get(j).or(0))
+                j = j + 1
+            if j >= n:
+                lbls.free()
+                return ver_unbalanced_fn()
+            mut k := i + 1
+            while k < j:
+                kop := ops.get(k).or(0)
+                if kop == op_jmp() or kop == op_br_false():
+                    if list_has(lbls, dsts.get(k).or(0)) == 0:
+                        lbls.free()
+                        return ver_bad_label()
+                if kop == op_br_false():
+                    if rules.ir_check_branch_cond(tys.get(k).or(0)) != rules.code_ok():
+                        lbls.free()
+                        return rules.err_non_bool_cond()
+                k = k + 1
+            lbls.free()
+        if op == op_ret():
+            saw_ret = 1
+            if in_fn == 0:
+                return ver_unbalanced_fn()
+        if op == op_fn_end():
+            if in_fn == 0:
+                return ver_unbalanced_fn()
+            if saw_ret == 0:
+                return ver_missing_term()
+            in_fn = 0
+        i = i + 1
+    if in_fn != 0:
+        return ver_unbalanced_fn()
+    return ver_ok()
+
+fn find_fn_pc(ops: List<u64>, dsts: List<u64>, fn_id: u64) -> u64:
+    mut i := 0
+    while i < ops.len():
+        if ops.get(i).or(0) == op_fn_begin() and dsts.get(i).or(0) == fn_id:
+            return i
+        i = i + 1
+    return 999999
+
+fn find_label_pc(ops: List<u64>, dsts: List<u64>, fn_pc: u64, lbl: u64) -> u64:
+    mut i := fn_pc + 1
+    while i < ops.len() and ops.get(i).or(0) != op_fn_end():
+        if ops.get(i).or(0) == op_label() and dsts.get(i).or(0) == lbl:
+            return i
+        i = i + 1
+    return 999999
+
+fn reg_set(mut rk: List<u64>, mut rv: List<u64>, idx: u64, val: u64) -> u64:
+    # Append-only log of (vreg_id, value); keeps runtime dependency to List<u64> only.
+    rk.add(idx)
+    rv.add(val)
+    return 0
+
+fn reg_get(rk: List<u64>, rv: List<u64>, idx: u64) -> u64:
+    mut i := rk.len()
+    while i > 0:
+        i = i - 1
+        if rk.get(i).or(0) == idx:
+            return rv.get(i).or(0)
+    return 0
+
+fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, fn_id: u64, args: List<u64>) -> u64:
+    # Deterministic reference interpreter for linear TAC (supports recursion/multi-fn via fresh frame).
+    fn_pc := find_fn_pc(ops, dsts, fn_id)
+    if fn_pc == 999999:
+        return trap_overflow()
+    mut rk: List<u64> := []
+    mut rv_map: List<u64> := []
+    mut pi := 0
+    while pi < args.len():
+        reg_set(rk, rv_map, pi, args.get(pi).or(0))
+        pi = pi + 1
+    mut pk: List<u64> := []
+    mut pv: List<u64> := []
+    mut pc := fn_pc + 1
+    mut steps := 0
+    while pc < ops.len() and ops.get(pc).or(0) != op_fn_end():
+        steps = steps + 1
+        if steps > 100000:
+            rk.free()
+            rv_map.free()
+            pk.free()
+            pv.free()
+            return trap_overflow()
+        op := ops.get(pc).or(0)
+        d := dsts.get(pc).or(0)
+        a1 := a1s.get(pc).or(0)
+        a2 := a2s.get(pc).or(0)
+        if op == op_iconst():
+            reg_set(rk, rv_map, d, a1)
+            pc = pc + 1
+            continue
+        if op == op_copy():
+            reg_set(rk, rv_map, d, reg_get(rk, rv_map, a1))
+            pc = pc + 1
+            continue
+        if op == op_add():
+            lv := reg_get(rk, rv_map, a1)
+            rv := reg_get(rk, rv_map, a2)
+            if lv + rv < lv:
+                rk.free()
+                rv_map.free()
+                pk.free()
+                pv.free()
+                return trap_overflow()
+            reg_set(rk, rv_map, d, lv + rv)
+            pc = pc + 1
+            continue
+        if op == op_sub():
+            lv := reg_get(rk, rv_map, a1)
+            rv := reg_get(rk, rv_map, a2)
+            if rv > lv:
+                rk.free()
+                rv_map.free()
+                pk.free()
+                pv.free()
+                return trap_overflow()
+            reg_set(rk, rv_map, d, lv - rv)
+            pc = pc + 1
+            continue
+        if op == op_mul():
+            lv := reg_get(rk, rv_map, a1)
+            rv := reg_get(rk, rv_map, a2)
+            reg_set(rk, rv_map, d, lv * rv)
+            pc = pc + 1
+            continue
+        if op == op_div():
+            lv := reg_get(rk, rv_map, a1)
+            rv := reg_get(rk, rv_map, a2)
+            if rv == 0:
+                rk.free()
+                rv_map.free()
+                pk.free()
+                pv.free()
+                return trap_div_zero()
+            reg_set(rk, rv_map, d, lv / rv)
+            pc = pc + 1
+            continue
+        if op == op_mod():
+            lv := reg_get(rk, rv_map, a1)
+            rv := reg_get(rk, rv_map, a2)
+            if rv == 0:
+                rk.free()
+                rv_map.free()
+                pk.free()
+                pv.free()
+                return trap_div_zero()
+            reg_set(rk, rv_map, d, lv % rv)
+            pc = pc + 1
+            continue
+        if op == op_cmp_lt():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) < reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_cmp_le():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) <= reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_cmp_eq():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) == reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_cmp_ne():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) != reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_cmp_gt():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) > reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_cmp_ge():
+            mut r := 0
+            if reg_get(rk, rv_map, a1) >= reg_get(rk, rv_map, a2):
+                r = 1
+            reg_set(rk, rv_map, d, r)
+            pc = pc + 1
+            continue
+        if op == op_label():
+            pc = pc + 1
+            continue
+        if op == op_jmp():
+            pc = find_label_pc(ops, dsts, fn_pc, d)
+            continue
+        if op == op_br_false():
+            if reg_get(rk, rv_map, a1) == 0:
+                pc = find_label_pc(ops, dsts, fn_pc, d)
+            else:
+                pc = pc + 1
+            continue
+        if op == op_param():
+            reg_set(pk, pv, d, reg_get(rk, rv_map, a1))
+            pc = pc + 1
+            continue
+        if op == op_call():
+            mut cargs: List<u64> := []
+            mut ci := 0
+            while ci < a2:
+                cargs.add(reg_get(pk, pv, ci))
+                ci = ci + 1
+            rv := eval_fn(ops, dsts, a1s, a2s, a1, cargs)
+            cargs.free()
+            reg_set(rk, rv_map, d, rv)
+            pc = pc + 1
+            continue
+        if op == op_ret():
+            res := reg_get(rk, rv_map, a1)
+            rk.free()
+            rv_map.free()
+            pk.free()
+            pv.free()
+            return res
+        pc = pc + 1
+    rk.free()
+    rv_map.free()
+    pk.free()
+    pv.free()
+    return 0
+
+fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+    return 0
+
+fn main() -> u64:
+    mut passed := 0
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut args: List<u64> := []
+
+    # Test 1: straight-line precedence arithmetic (2 + 3) * 4 - 6 == 14
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 1, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 0, 2, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 1, 3, 0, rules.ty_u64())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_add(), 2, 0, 1, rules.ty_u64(), rules.ty_u64(), 1, 3, 2, 1)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 3, 4, 0, rules.ty_u64())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_mul(), 4, 2, 3, rules.ty_u64(), rules.ty_u64(), 1, 4, 5, 1)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 5, 6, 0, rules.ty_u64())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_sub(), 6, 4, 5, rules.ty_u64(), rules.ty_u64(), 1, 6, 20, 1)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_ret(), 0, 6, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 1, 0, 0, 0)
+    if tac_verify(ops, dsts, a1s, tys) == ver_ok() and eval_fn(ops, dsts, a1s, a2s, 1, args) == 14:
+        passed = passed + 1
+
+    # Test 2: checked div-by-zero rejection via rules.ir_check_binop
+    rc2 := emit_binop_checked(ops, dsts, a1s, a2s, tys, op_div(), 7, 0, 1, rules.ty_u64(), rules.ty_u64(), 1, 0, 10, 1)
+    if rc2 == rules.err_div_zero():
+        passed = passed + 1
+
+    # Test 3: non-bool branch condition rejection via rules.ir_check_branch_cond
+    rc3 := emit_br_false_checked(ops, dsts, a1s, a2s, tys, 1, 0, rules.ty_u64())
+    if rc3 == rules.err_non_bool_cond():
+        passed = passed + 1
+
+    # Test 4: u8 narrowing overflow rejection via rules.ir_check_assign
+    rc4 := emit_copy_checked(ops, dsts, a1s, a2s, tys, 8, 0, rules.ty_u8(), rules.ty_u64(), 1, 300)
+    if rc4 == rules.err_narrow_overflow():
+        passed = passed + 1
+
+    # Reset buffers for control-flow tests (l_lu_free resets n=c=0, d=NULL)
+    clear_ir(ops, dsts, a1s, a2s, tys)
+
+    # Test 5: conditional if/else diamond abs_diff(10, 27) == 17
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 2, 2, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_cmp_lt(), 2, 0, 1, rules.ty_bool())
+    emit_br_false_checked(ops, dsts, a1s, a2s, tys, 1, 2, rules.ty_bool())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_sub(), 3, 1, 0, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_jmp(), 2, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_label(), 1, 0, 0, 0)
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_sub(), 3, 0, 1, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_label(), 2, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_ret(), 0, 3, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 2, 0, 0, 0)
+    args.add(10)
+    args.add(27)
+    if tac_verify(ops, dsts, a1s, tys) == ver_ok() and eval_fn(ops, dsts, a1s, a2s, 2, args) == 17:
+        passed = passed + 1
+    args.free()
+
+    # Test 6: while loop accumulator sum(1..10) == 55
+    # fn 3(n): i=1; acc=0; L1: if i<=n goto body else L2; acc+=i; i+=1; jmp L1; L2: ret acc
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 3, 1, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 1, 1, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 2, 0, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_iconst(), 3, 1, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_label(), 1, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_cmp_le(), 4, 1, 0, rules.ty_bool())
+    emit_br_false_checked(ops, dsts, a1s, a2s, tys, 2, 4, rules.ty_bool())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_add(), 2, 2, 1, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_add(), 1, 1, 3, rules.ty_u64(), rules.ty_u64(), 1, 1, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_jmp(), 1, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_label(), 2, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_ret(), 0, 2, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 3, 0, 0, 0)
+    args.add(10)
+    if tac_verify(ops, dsts, a1s, tys) == ver_ok() and eval_fn(ops, dsts, a1s, a2s, 3, args) == 55:
+        passed = passed + 1
+    args.free()
+
+    # Test 7: multi-function CALL/RET: fn 4 sq(x) = x*x; fn 5 sum_sq(a, b) = sq(a) + sq(b) == 25 for (3,4)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 4, 1, 0, 0)
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_mul(), 1, 0, 0, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_ret(), 0, 1, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 4, 0, 0, 0)
+
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 5, 2, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_param(), 0, 0, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_call(), 2, 4, 1, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_param(), 0, 1, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_call(), 3, 4, 1, rules.ty_u64())
+    emit_binop_checked(ops, dsts, a1s, a2s, tys, op_add(), 4, 2, 3, rules.ty_u64(), rules.ty_u64(), 0, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_ret(), 0, 4, 0, rules.ty_u64())
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 5, 0, 0, 0)
+    args.add(3)
+    args.add(4)
+    if tac_verify(ops, dsts, a1s, tys) == ver_ok() and eval_fn(ops, dsts, a1s, a2s, 5, args) == 25:
+        passed = passed + 1
+    args.free()
+
+    # Test 8: verifier catches dangling jump label
+    clear_ir(ops, dsts, a1s, a2s, tys)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_begin(), 9, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_jmp(), 99, 0, 0, 0)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_fn_end(), 9, 0, 0, 0)
+    if tac_verify(ops, dsts, a1s, tys) == ver_bad_label():
+        passed = passed + 1
+
+    clear_ir(ops, dsts, a1s, a2s, tys)
+
+    if passed == 8:
+        println("TAC_STAGE1_VERIFY: PASS (8/8)")
+        return 0
+    println("TAC_STAGE1_VERIFY: FAIL")
+    return 8 - passed
