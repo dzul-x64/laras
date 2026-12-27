@@ -552,6 +552,14 @@ fn put_human_diag_msg(m: slice<mut u8>, code_num: u64, ln1: u64, col1: u64, fall
         o = put_str(m, dst, "Expected indented function body")
     if code_num == 24:
         o = put_str(m, dst, "Undefined identifier")
+    if code_num == 25:
+        o = put_str(m, dst, "Unsupported slice element type")
+    if code_num == 26:
+        o = put_str(m, dst, "Expected constant name after 'const'")
+    if code_num == 27:
+        o = put_str(m, dst, "Expected '=' in const declaration")
+    if code_num == 28:
+        o = put_str(m, dst, "Expected constant value after '='")
     if code_num == 30:
         o = put_str(m, dst, "Unexpected trailing token")
     if code_num == 40:
@@ -1319,11 +1327,141 @@ fn send_code_action_resp(m: slice<mut u8>, blen: u64) -> u64:
         return send_json_rpc(m, MSG_OFF, p)
     return send_empty_edits_resp(m, blen)
 
+fn is_fmt_op2(b1: u64, b2: u64) -> u64:
+    if b1 == 45 and b2 == 62:
+        return 1
+    if b1 == 58 and b2 == 61:
+        return 1
+    if b1 == 61 and b2 == 62:
+        return 1
+    if b1 == 61 and b2 == 61:
+        return 1
+    if b1 == 33 and b2 == 61:
+        return 1
+    if b1 == 60 and b2 == 61:
+        return 1
+    if b1 == 62 and b2 == 61:
+        return 1
+    if b1 == 60 and b2 == 60:
+        return 1
+    if b1 == 62 and b2 == 62:
+        return 1
+    return 0
+
+fn fmt_line(m: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) -> u64:
+    mut out_len: u64 := out_start
+    mut j: u64 := start
+    # Preserve leading indentation verbatim
+    while j < trim_end and (m[TEXT_OFF + j] == 32 or m[TEXT_OFF + j] == 9) and out_len < 520000:
+        m[FMT_BUF_OFF + out_len] = m[TEXT_OFF + j]
+        out_len = out_len + 1
+        j = j + 1
+    code_out_start := out_len
+    mut in_str: u64 := 0
+    mut esc: u64 := 0
+    mut in_comment: u64 := 0
+    mut need_sp: u64 := 0
+    while j < trim_end and out_len < 519990:
+        b := m[TEXT_OFF + j] as u64
+        if in_comment == 1:
+            m[FMT_BUF_OFF + out_len] = b as u8
+            out_len = out_len + 1
+            j = j + 1
+        else:
+            if in_str == 1:
+                m[FMT_BUF_OFF + out_len] = b as u8
+                out_len = out_len + 1
+                if esc == 1:
+                    esc = 0
+                else:
+                    if b == 92:
+                        esc = 1
+                    else:
+                        if b == 34:
+                            in_str = 0
+                j = j + 1
+            else:
+                if b == 32 or b == 9:
+                    need_sp = 1
+                    j = j + 1
+                else:
+                    if b == 35:
+                        if need_sp == 1 and out_len > code_out_start:
+                            m[FMT_BUF_OFF + out_len] = 32
+                            out_len = out_len + 1
+                        m[FMT_BUF_OFF + out_len] = 35
+                        out_len = out_len + 1
+                        in_comment = 1
+                        need_sp = 0
+                        j = j + 1
+                    else:
+                        if b == 34:
+                            if need_sp == 1 and out_len > code_out_start:
+                                m[FMT_BUF_OFF + out_len] = 32
+                                out_len = out_len + 1
+                            m[FMT_BUF_OFF + out_len] = 34
+                            out_len = out_len + 1
+                            in_str = 1
+                            esc = 0
+                            need_sp = 0
+                            j = j + 1
+                        else:
+                            mut handled: u64 := 0
+                            if j + 1 < trim_end:
+                                b2 := m[TEXT_OFF + j + 1] as u64
+                                if is_fmt_op2(b, b2) == 1:
+                                    if out_len > code_out_start and m[FMT_BUF_OFF + out_len - 1] != 32:
+                                        m[FMT_BUF_OFF + out_len] = 32
+                                        out_len = out_len + 1
+                                    m[FMT_BUF_OFF + out_len] = b as u8
+                                    m[FMT_BUF_OFF + out_len + 1] = b2 as u8
+                                    out_len = out_len + 2
+                                    need_sp = 1
+                                    j = j + 2
+                                    handled = 1
+                            if handled == 0:
+                                if b == 61:
+                                    if out_len > code_out_start and m[FMT_BUF_OFF + out_len - 1] != 32:
+                                        m[FMT_BUF_OFF + out_len] = 32
+                                        out_len = out_len + 1
+                                    m[FMT_BUF_OFF + out_len] = 61
+                                    out_len = out_len + 1
+                                    need_sp = 1
+                                else:
+                                    if b == 58 or b == 44:
+                                        m[FMT_BUF_OFF + out_len] = b as u8
+                                        out_len = out_len + 1
+                                        need_sp = 1
+                                    else:
+                                        if b == 40 or b == 91:
+                                            if need_sp == 1 and out_len > code_out_start:
+                                                m[FMT_BUF_OFF + out_len] = 32
+                                                out_len = out_len + 1
+                                            m[FMT_BUF_OFF + out_len] = b as u8
+                                            out_len = out_len + 1
+                                            need_sp = 0
+                                        else:
+                                            if b == 41 or b == 93:
+                                                m[FMT_BUF_OFF + out_len] = b as u8
+                                                out_len = out_len + 1
+                                                need_sp = 0
+                                            else:
+                                                if need_sp == 1 and out_len > code_out_start:
+                                                    m[FMT_BUF_OFF + out_len] = 32
+                                                    out_len = out_len + 1
+                                                m[FMT_BUF_OFF + out_len] = b as u8
+                                                out_len = out_len + 1
+                                                need_sp = 0
+                                j = j + 1
+    return out_len
+
 fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
     tlen := meta_get(m, 3)
     if tlen == 0:
         return send_empty_edits_resp(m, blen)
-    # Deterministic idempotent format: normalize CRLF->LF, strip trailing spaces/tabs, single trailing LF
+    # Deterministic idempotent format: normalize CRLF->LF, strip trailing spaces/tabs,
+    # normalize spacing around ':', ',', '=', ':=', '->', '=>', comparisons, shifts,
+    # preserve indentation/strings/comments, single trailing LF.
     mut out_len: u64 := 0
     mut pos: u64 := 0
     mut total_lines: u64 := 0
@@ -1334,11 +1472,7 @@ fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
         mut trim_end: u64 := end
         while trim_end > pos and (m[TEXT_OFF + trim_end - 1] == 32 or m[TEXT_OFF + trim_end - 1] == 9 or m[TEXT_OFF + trim_end - 1] == 13):
             trim_end = trim_end - 1
-        mut j: u64 := pos
-        while j < trim_end and out_len < 520000:
-            m[FMT_BUF_OFF + out_len] = m[TEXT_OFF + j]
-            out_len = out_len + 1
-            j = j + 1
+        out_len = fmt_line(m, pos, trim_end, out_len)
         if out_len < 520000:
             m[FMT_BUF_OFF + out_len] = 10
             out_len = out_len + 1
