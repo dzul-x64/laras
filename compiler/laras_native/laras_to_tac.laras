@@ -80,17 +80,25 @@ fn prescan_fns(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, m
     return 0
 
 fn prec_of(tk: u64) -> u64:
-    # or (13) = 1, and (12) = 2, cmp (40..45) = 3, + - (30..31) = 4, * / % (32..34) = 5
+    # or=1, and=2, |=3, ^=4, &=5, cmp=6, << >>=7, + -=8, * / %=9
     if tk == 13:
         return 1
     if tk == 12:
         return 2
-    if tk >= 40 and tk <= 45:
+    if tk == 38:
         return 3
-    if tk == 30 or tk == 31:
+    if tk == 39:
         return 4
-    if tk == 32 or tk == 33 or tk == 34:
+    if tk == 37:
         return 5
+    if tk >= 40 and tk <= 45:
+        return 6
+    if tk == 35 or tk == 36:
+        return 7
+    if tk == 30 or tk == 31:
+        return 8
+    if tk == 32 or tk == 33 or tk == 34:
+        return 9
     return 0
 
 fn tk_to_tac_op(tk: u64) -> u64:
@@ -104,6 +112,16 @@ fn tk_to_tac_op(tk: u64) -> u64:
         return tac.op_div()
     if tk == 34:
         return tac.op_mod()
+    if tk == 35:
+        return tac.op_shl()
+    if tk == 36:
+        return tac.op_shr()
+    if tk == 37:
+        return tac.op_bit_and()
+    if tk == 38:
+        return tac.op_bit_or()
+    if tk == 39:
+        return tac.op_bit_xor()
     if tk == 40:
         return tac.op_cmp_eq()
     if tk == 41:
@@ -131,7 +149,7 @@ fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, le
         if tk == 14:
             # Unary not: (expr == 0)
             st_set(st_buf, 0, p + 1)
-            sub_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 6, st_buf, ops, dsts, a1s, a2s, tys)
+            sub_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 10, st_buf, ops, dsts, a1s, a2s, tys)
             zv := fresh_vreg(st_buf)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.ty_u64())
             lhs_v = fresh_vreg(st_buf)
@@ -462,10 +480,11 @@ pub fn compile_src_to_tac(src: string, mut out_entry: List<u64>, mut ops: List<u
     return err
 
 fn main() -> u64:
-    # End-to-end differential compile test (Stage 5.2):
-    # multi-fn + while + break/continue + short-circuit and/or/not + nested calls + recursion!
-    src := "fn sq(x: u64) -> u64:\n    return x * x\n\nfn add3(a: u64, b: u64, c: u64) -> u64:\n    return a + b + c\n\nfn add_one(x: u64) -> u64:\n    return x + 1\n\nfn sum_skip(n: u64) -> u64:\n    mut i := 0\n    mut acc := 0\n    while i < n:\n        i = i + 1\n        if i == 3:\n            continue\n        if i == 6:\n            break\n        acc = acc + i\n    return acc\n\nfn fact(n: u64) -> u64:\n    if n <= 1:\n        return 1\n    else:\n        return n * fact(n - 1)\n\npub fn main() -> u64:\n    a := add3(10, add_one(5), 20)\n    b := sum_skip(10)\n    c := fact(4)\n    mut d := 0\n    if (a == 36 and not (b == 0)) or c == 99:\n        d = 7\n    return a + b + c + d\n"
-    # Expected: a=36, b=1+2+4+5=12, c=24, d=7 -> 36+12+24+7 = 79!
+    # End-to-end differential compile test (Stage 5.3):
+    # multi-fn + while + break/continue + short-circuit and/or/not + bitwise/shift + nested calls + recursion!
+    src := "fn mix(x: u64, y: u64) -> u64:\n    return ((x ^ y) & 15) | ((1 << 4) >> 1)\n\nfn add3(a: u64, b: u64, c: u64) -> u64:\n    return a + b + c\n\nfn add_one(x: u64) -> u64:\n    return x + 1\n\nfn sum_skip(n: u64) -> u64:\n    mut i := 0\n    mut acc := 0\n    while i < n:\n        i = i + 1\n        if i == 3:\n            continue\n        if i == 6:\n            break\n        acc = acc + i\n    return acc\n\nfn fact(n: u64) -> u64:\n    if n <= 1:\n        return 1\n    else:\n        return n * fact(n - 1)\n\npub fn main() -> u64:\n    a := add3(10, add_one(5), 20)\n    b := sum_skip(10)\n    c := fact(4)\n    e := mix(10, 6)\n    mut d := 0\n    if (a == 36 and not (b == 0)) or c == 99:\n        d = 7\n    return a + b + c + d + e\n"
+    # mix(10,6) = ((10^6)&15) | (16>>1) = (12&15) | 8 = 12
+    # Expected: a=36, b=12, c=24, d=7, e=12 -> 36+12+24+7+12 = 91!
     mut entry: List<u64> := []
     mut ops: List<u64> := []
     mut dsts: List<u64> := []
@@ -482,7 +501,7 @@ fn main() -> u64:
     mut args: List<u64> := []
     ev := tac.eval_fn(ops, dsts, a1s, a2s, entry.get(0).or(0), args)
     args.free()
-    if ev != 79:
+    if ev != 91:
         println("LARAS_TO_TAC_EVAL_ERR")
         return 96
 
@@ -492,7 +511,7 @@ fn main() -> u64:
         return 97
     sb.reset()
     tac_x64.emit_u64_hex_line(code_lin)
-    sb.write("s51_combo_lin.hex")
+    sb.write("s53_combo_lin.hex")
     code_lin.free()
 
     mut code_win: List<u64> := []
@@ -501,10 +520,10 @@ fn main() -> u64:
         return 98
     sb.reset()
     tac_x64.emit_u64_hex_line(code_win)
-    sb.write("s51_combo_win.hex")
+    sb.write("s53_combo_win.hex")
     code_win.free()
 
     tac.clear_ir(ops, dsts, a1s, a2s, tys)
     entry.free()
-    println("STAGE52_LARAS_TO_X64: PASS (eval=79)")
+    println("STAGE53_LARAS_TO_X64: PASS (eval=91)")
     return 0
