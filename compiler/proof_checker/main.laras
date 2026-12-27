@@ -8,6 +8,7 @@
 # Never reports unsupported/unknown obligations as VERIFIED.
 
 import linux
+import rules
 
 const ARENA_SIZE: u64 = 327680
 const SRC_OFF: u64 = 0
@@ -282,7 +283,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                         # Check if typed `: u8 := <val>`
                         u8pos := find_in_line(m, ls, ceq + 4, ": u8")
                         val := parse_u64(m, rhs, end)
-                        if u8pos < ceq + 4 and val > 255:
+                        if u8pos < ceq + 4 and rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, val) != rules.code_ok():
                             print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (u8 narrowing overflow)\n")
                             return 10
                         ne2 := skip_ident(m, ls, end)
@@ -296,10 +297,11 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                         idx := lookup_const_idx(m, const_count, rhs, rie - rhs)
                         if idx < MAX_CONSTS:
                             cval := get_const_val(m, idx)
-                            if cval > 255:
+                            if rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, cval) != rules.code_ok():
                                 print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (named u8 narrowing overflow)\n")
                                 return 10
                         else:
+                            _nr := rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 0, 0)
                             print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (implicit u8 narrowing from non-constant expression)\n")
                             return 10
 
@@ -343,7 +345,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                             return 20
                         lv := parse_u64(m, lp, end)
                         rv := parse_u64(m, rp, end)
-                        if lv != rv:
+                        if rules.ir_verify_obligation(rules.obl_lit_eq(), lv, rv, 1) != rules.proof_verified():
                             print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unsatisfiable ensures)\n")
                             return 13
                     else:
@@ -383,7 +385,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                     if kp2 < end and is_digit(m[kp2] as u64) == 1:
                         has_ret_plus = 1
                         ret_plus_k = parse_u64(m, kp2, end)
-                        if ret_plus_k != ens_plus_k:
+                        if rules.ir_verify_obligation(rules.obl_ensures_add(), ret_plus_k, ens_plus_k, 1) != rules.proof_verified():
                             print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
                             return 11
                 if has_req == 1 and fn_name_len > 0:
@@ -393,7 +395,7 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
                         ap := skip_ws(m, lpar + 1, end)
                         if ap < end and is_digit(m[ap] as u64) == 1:
                             arg_val := parse_u64(m, ap, end)
-                            if arg_val >= req_bound:
+                            if rules.ir_verify_obligation(rules.obl_requires_lt(), arg_val, req_bound, 1) != rules.proof_verified():
                                 print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (requires violated at call site)\n")
                                 return 12
 
