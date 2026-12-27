@@ -69,6 +69,7 @@ const OP_RUN_CAPTURE: u64 = 415
 const OP_STDIN_READY: u64 = 416
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
+const OP_E2_CHECK_MEM: u64 = 420
 const LSP_CHILD_TIMEOUT_MS: u64 = 5000
 const LSP_DEBOUNCE_MS: u64 = 200
 const LSP_MAX_COALESCE: u64 = 80
@@ -875,25 +876,29 @@ fn scan_workspace_and_publish(m: slice<mut u8>, rlen: u64) -> u64:
     return 0
 
 fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) -> u64:
-    e2len := resolve_e2(m)
-    if e2len == 0:
-        put_str(m, CODE_OFF, "E2_NOT_FOUND")
-        meta_set(m, 0, 0)
-        meta_set(m, 1, 0)
-        meta_set(m, 2, 12)
-        return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 12)
-    # Run "<e2>" check - [--mod-dir "<real_dir>"] in-memory via stdin pipe (zero temp files)
-    mut cp: u64 := put_str(m, CMD_OFF, "\"")
-    cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
-    cp = cp + put_str(m, CMD_OFF + cp, "\" check -")
-    mdlen := uri_to_mod_dir(m, uri_len, DIAG_OFF)
-    if mdlen > 0:
-        cp = cp + put_str(m, CMD_OFF + cp, " --mod-dir \"")
-        cp = cp + copy_mem(m, CMD_OFF + cp, DIAG_OFF, mdlen)
-        cp = cp + put_str(m, CMD_OFF + cp, "\"")
-    m[CMD_OFF + cp] = 0
-
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen)
+    # Fast path: in-process Shared Client API (OP_E2_CHECK_MEM, zero subprocess, zero temp file)
+    mdlen_mem := uri_to_mod_dir(m, uri_len, DIAG_OFF)
+    m[DIAG_OFF + mdlen_mem] = 0
+    mut rc: u64 := linux.host_op(OP_E2_CHECK_MEM, linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen, linux.buf_addr(slice(m, DIAG_OFF, mdlen_mem + 1)))
+    if rc == (0 - 38):
+        # Fallback when binary is built without LARAS_HAVE_E2_LIB
+        e2len := resolve_e2(m)
+        if e2len == 0:
+            put_str(m, CODE_OFF, "E2_NOT_FOUND")
+            meta_set(m, 0, 0)
+            meta_set(m, 1, 0)
+            meta_set(m, 2, 12)
+            return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 12)
+        mut cp: u64 := put_str(m, CMD_OFF, "\"")
+        cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
+        cp = cp + put_str(m, CMD_OFF + cp, "\" check -")
+        mdlen := uri_to_mod_dir(m, uri_len, DIAG_OFF)
+        if mdlen > 0:
+            cp = cp + put_str(m, CMD_OFF + cp, " --mod-dir \"")
+            cp = cp + copy_mem(m, CMD_OFF + cp, DIAG_OFF, mdlen)
+            cp = cp + put_str(m, CMD_OFF + cp, "\"")
+        m[CMD_OFF + cp] = 0
+        rc = linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen)
     if rc == 124:
         put_str(m, CODE_OFF, "E2_TIMEOUT")
         meta_set(m, 0, 0)

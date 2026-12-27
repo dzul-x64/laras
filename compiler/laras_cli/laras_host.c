@@ -16,6 +16,10 @@ static uint64_t l_stage_seq = 0;
 static char l_cap_buf[4096];
 static uint64_t l_cap_len = 0;
 
+#ifdef LARAS_HAVE_E2_LIB
+extern int laras_e2_check_buf(const char *src, size_t len, const char *mod_dir, char *diag_out, size_t diag_cap);
+#endif
+
 static uint64_t l_fmt_hex64(uint64_t v, char *out) {
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 16; i++) {
@@ -446,6 +450,20 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         dst[cp] = 0;
         return cp;
     }
+    if (n == 420) { /* e2_check_mem(src_ptr, src_len, mod_dir_ptr) -> rc (or -38 if unlinked) */
+#ifdef LARAS_HAVE_E2_LIB
+        const char *src = (const char *)(uintptr_t)a1;
+        uint64_t slen = a2;
+        const char *mdir = (const char *)(uintptr_t)a3;
+        l_cap_len = 0;
+        l_cap_buf[0] = 0;
+        int rc = laras_e2_check_buf(src, (size_t)slen, mdir, l_cap_buf, sizeof(l_cap_buf));
+        l_cap_len = (uint64_t)strlen(l_cap_buf);
+        return (uint64_t)(rc < 0 ? 1 : rc);
+#else
+        return (uint64_t)0 - 38;
+#endif
+    }
     return (uint64_t)0 - 38;
 }
 #else
@@ -770,6 +788,20 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (cp > 0) memcpy(dst, l_cap_buf, (size_t)cp);
         dst[cp] = 0;
         return cp;
+    }
+    if (n == 420) { /* e2_check_mem(src_ptr, src_len, mod_dir_ptr) -> rc (or -38 if unlinked) */
+#ifdef LARAS_HAVE_E2_LIB
+        const char *src = (const char *)(uintptr_t)a1;
+        uint64_t slen = a2;
+        const char *mdir = (const char *)(uintptr_t)a3;
+        l_cap_len = 0;
+        l_cap_buf[0] = 0;
+        int rc = laras_e2_check_buf(src, (size_t)slen, mdir, l_cap_buf, sizeof(l_cap_buf));
+        l_cap_len = (uint64_t)strlen(l_cap_buf);
+        return (uint64_t)(rc < 0 ? 1 : rc);
+#else
+        return (uint64_t)0 - 38;
+#endif
     }
     return (uint64_t)0 - 38;
 }
