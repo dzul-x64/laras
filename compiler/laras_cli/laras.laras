@@ -2305,6 +2305,65 @@ fn repl_cmd_save(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
     p_len := copy_bytes(m, B_TMP, poff, plen)
     m[B_TMP + p_len] = 0
     mut pos: u64 := 0
+    mut fi: u64 := 0
+    nf := gg(m, G_REPL_NFN)
+    while fi < nf:
+        foff := FN_BASE + fi * FN_STRIDE
+        if u64_get(m, foff + 72) != 0:
+            fnl := u64_get(m, foff + 32)
+            boff := u64_get(m, foff + 56)
+            blen := u64_get(m, foff + 64)
+            fpoff := u64_get(m, foff + 80)
+            fplen := u64_get(m, foff + 88)
+            mut has_nl: u64 := 0
+            mut bi: u64 := 0
+            while bi < blen:
+                if m[FN_STORE + boff + bi] == 10:
+                    has_nl = 1
+                bi = bi + 1
+            if pos + fnl + fplen + blen * 5 + 32 >= WORK_CAP:
+                repl_err_report(m, RE_SYNTAX)
+                return 1
+            m[WORK_BUF + pos] = 102
+            m[WORK_BUF + pos + 1] = 110
+            m[WORK_BUF + pos + 2] = 32
+            pos = pos + 3
+            pos = pos + copy_bytes(m, WORK_BUF + pos, foff, fnl)
+            m[WORK_BUF + pos] = 40
+            pos = pos + 1
+            pos = pos + copy_bytes(m, WORK_BUF + pos, FN_STORE + fpoff, fplen)
+            m[WORK_BUF + pos] = 41
+            m[WORK_BUF + pos + 1] = 58
+            pos = pos + 2
+            if has_nl == 0:
+                m[WORK_BUF + pos] = 32
+                pos = pos + 1
+                pos = pos + copy_bytes(m, WORK_BUF + pos, FN_STORE + boff, blen)
+                m[WORK_BUF + pos] = 10
+                pos = pos + 1
+            else:
+                m[WORK_BUF + pos] = 10
+                pos = pos + 1
+                mut line_start: u64 := 1
+                mut bj: u64 := 0
+                while bj < blen:
+                    cb := m[FN_STORE + boff + bj]
+                    if line_start == 1 and cb != 10:
+                        m[WORK_BUF + pos] = 32
+                        m[WORK_BUF + pos + 1] = 32
+                        m[WORK_BUF + pos + 2] = 32
+                        m[WORK_BUF + pos + 3] = 32
+                        pos = pos + 4
+                        line_start = 0
+                    m[WORK_BUF + pos] = cb
+                    pos = pos + 1
+                    if cb == 10:
+                        line_start = 1
+                    bj = bj + 1
+                if blen == 0 or m[FN_STORE + boff + blen - 1] != 10:
+                    m[WORK_BUF + pos] = 10
+                    pos = pos + 1
+        fi = fi + 1
     mut i: u64 := 0
     ns := gg(m, G_REPL_NSYM)
     while i < ns:
@@ -2413,8 +2472,30 @@ fn repl_cmd_load(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
             if m[WORK_BUF + ls] == 58:
                 skip = 1
             if skip == 0:
-                copy_bytes(m, UNIT_BUF, WORK_BUF + ls, llen)
-                if repl_exec_unit(m, llen) != 0:
+                mut ulen: u64 := copy_bytes(m, UNIT_BUF, WORK_BUF + ls, llen)
+                if llen >= 4 and m[WORK_BUF + ls] == 102 and m[WORK_BUF + ls + 1] == 110 and is_ws(m[WORK_BUF + ls + 2]) == 1 and m[WORK_BUF + le - 1] == 58:
+                    mut cont: u64 := 1
+                    while cont == 1 and off < flen:
+                        ns2 := off
+                        mut ne2 := off
+                        while ne2 < flen and m[WORK_BUF + ne2] != 10:
+                            ne2 = ne2 + 1
+                        mut trim2 := ne2
+                        if trim2 > ns2 and m[WORK_BUF + trim2 - 1] == 13:
+                            trim2 = trim2 - 1
+                        if trim2 > ns2 and (m[WORK_BUF + ns2] == 32 or m[WORK_BUF + ns2] == 9):
+                            if ulen + 1 + (trim2 - ns2) >= UNIT_CAP:
+                                repl_err_report(m, RE_OVF)
+                                return 1
+                            m[UNIT_BUF + ulen] = 10
+                            ulen = ulen + 1
+                            ulen = ulen + copy_bytes(m, UNIT_BUF + ulen, WORK_BUF + ns2, trim2 - ns2)
+                            off = ne2
+                            if off < flen and m[WORK_BUF + off] == 10:
+                                off = off + 1
+                        else:
+                            cont = 0
+                if repl_exec_unit(m, ulen) != 0:
                     return 1
     return 0
 
