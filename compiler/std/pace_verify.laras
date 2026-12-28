@@ -104,6 +104,10 @@ fn run_vectors(mem: slice<mut u8>, out: slice<mut u8>) -> u64:
         p = p + 1
     if pace.pace_checked_layout(18446744073709551615, 1, 8, out) != 1:
         return 0
+    if pace.pace_checked_layout(18446744073709551615 - 1, 1, 8, out) != 1:
+        return 0
+    if pace.pace_checked_layout(0, 18446744073709551615, 8, out) != 0 or out[0] != 0:
+        return 0
     if pace.pace_checked_layout(3, 5, 8, out) == 0 and out[0] == 16:
         mut i: u64 := 1
         while i < 8:
@@ -112,6 +116,60 @@ fn run_vectors(mem: slice<mut u8>, out: slice<mut u8>) -> u64:
             i = i + 1
         p = p + 1
     return p
+
+fn verify_multi_owner_and_grow() -> u64:
+    oa := pace.pace_open(64)
+    ob := pace.pace_open(48)
+    if oa == 0 or ob == 0:
+        return 30
+    if pace.pace_acquire(oa, 1, 0) != 0 or pace.pace_acquire(oa, 1, 6) != 0 or pace.pace_acquire(oa, 1, 16) != 0:
+        return 31
+    ta1 := pace.pace_acquire(oa, 8, 8)
+    tb1 := pace.pace_acquire(ob, 16, 4)
+    if ta1 == 0 or tb1 == 0:
+        return 32
+    ba := linux.bytes(pace.pace_borrow(oa, ta1))
+    bb := linux.bytes(pace.pace_borrow(ob, tb1))
+    ba[0] = 77
+    bb[0] = 55
+    # Grow alignment rejection and exhaustion rollback preserve ta1
+    if pace.pace_grow(oa, ta1, 12) != 0 or pace.pace_grow(oa, ta1, 64) != 0:
+        return 33
+    la := linux.bytes(oa)
+    if matches_budget(la, 56, 0, 0, 8) != 1 or ba[0] != 77:
+        return 34
+    # Valid grow 8 -> 32 (both live during copy: 8 + 32 = 40 <= 64)
+    ta2 := pace.pace_grow(oa, ta1, 32)
+    if ta2 == 0 or pace.pace_borrow(oa, ta1) != 0 or pace.pace_drop(oa, ta1) == 0:
+        return 35
+    ba2 := linux.bytes(pace.pace_borrow(oa, ta2))
+    if ba2[0] != 77 or ba2[8] != 0 or ba2[31] != 0:
+        return 36
+    if matches_budget(la, 32, 0, 0, 32) != 1 or pace.pace_acquire(oa, 8, 8) != 0:
+        return 37
+    # Closing oa while leased must fail; ob remains unaffected
+    if pace.pace_close(oa) == 0 or bb[0] != 55:
+        return 38
+    if pace.pace_drop(oa, ta2) != 0 or pace.pace_close(oa) != 0:
+        return 39
+    if bb[0] != 55 or pace.pace_drop(ob, tb1) != 0 or pace.pace_close(ob) != 0:
+        return 40
+    # Large (>4096) non-cached acquire/drop/reacquire domain
+    oc := pace.pace_open(8192)
+    if oc == 0:
+        return 41
+    tc1 := pace.pace_acquire(oc, 4104, 8)
+    if tc1 == 0 or pace.pace_drop(oc, tc1) != 0:
+        return 42
+    lc := linux.bytes(oc)
+    if pace.pace_c(lc) != 0 or pace.pace_u(lc) != 8192 or pace.pace_a(lc) != 0:
+        return 43
+    tc2 := pace.pace_acquire(oc, 4104, 8)
+    if tc2 == 0 or pace.pace_u(lc) != 4088 or pace.pace_a(lc) != 4104:
+        return 44
+    if pace.pace_drop(oc, tc2) != 0 or pace.pace_close(oc) != 0:
+        return 45
+    return 0
 
 fn verify_owner() -> u64:
     owner := pace.pace_open(64)
@@ -151,6 +209,9 @@ pub fn main() -> u64:
     result := verify_owner()
     if result != 0:
         return result
+    multi_res := verify_multi_owner_and_grow()
+    if multi_res != 0:
+        return multi_res
     match linux.alloc(64):
         ok(hm):
             mem := linux.bytes(hm)
