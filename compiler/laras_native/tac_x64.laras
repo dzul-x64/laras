@@ -998,6 +998,1086 @@ fn emit_path_call(mut code: List<u64>, op: u64, mode: u64) -> u64:
 fn elf_text_base() -> u64:
     return 4194304 + 120
 
+fn emit_rip_load_rax(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, kind: u64) -> u64:
+    # 48 8B 05 <disp32> : mov rax, [rip + disp32]
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 5)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, kind, 0)
+    return 0
+
+fn emit_rip_store_rax(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, kind: u64) -> u64:
+    # 48 89 05 <disp32> : mov [rip + disp32], rax
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 5)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, kind, 0)
+    return 0
+
+fn emit_rip_lea_rdx(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, kind: u64) -> u64:
+    # 48 8D 15 <disp32> : lea rdx, [rip + disp32]
+    b_u8(code, 72)
+    b_u8(code, 141)
+    b_u8(code, 21)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, kind, 0)
+    return 0
+
+fn emit_iat_call(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, kind: u64) -> u64:
+    # FF 15 <disp32> : call [rip + disp32]
+    b_u8(code, 255)
+    b_u8(code, 21)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, kind, 0)
+    return 0
+
+fn emit_win_cap_ensure(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # Caller must keep RSP % 16 == 0 and shadow space at [rsp+0..31].
+    # Ensures .data l_cap_ptr (kind 60) points to a 65536B RW buffer; returns ptr (or 0 on OOM) in rax.
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 60)
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192) # test rax, rax
+    b_u8(code, 117)
+    j_ok := code.len()
+    b_u8(code, 0)
+    b_u8(code, 49)
+    b_u8(code, 201) # xor ecx, ecx
+    b_u8(code, 186)
+    b_u32(code, 65536) # mov edx, 65536
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 12288) # mov r8d, MEM_COMMIT | MEM_RESERVE (0x3000)
+    b_u8(code, 65)
+    b_u8(code, 185)
+    b_u32(code, 4) # mov r9d, PAGE_READWRITE (4)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 7) # VirtualAlloc
+    emit_rip_store_rax(code, p_pos, p_kind, p_tgt, 60)
+    code.set(j_ok, rel32_diff(code.len(), j_ok + 1) & 255)
+    return 0
+
+fn emit_win_wsa_ensure(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # Caller must keep RSP % 16 == 0, shadow space at [rsp+0..31], and save live args on stack.
+    # Calls WSAStartup(0x0202, &WSADATA) once; returns 0 on success or -5 on error in rax.
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 62)
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192) # test rax, rax
+    b_u8(code, 117)
+    j_ready := code.len()
+    b_u8(code, 0)
+    b_u8(code, 185)
+    b_u32(code, 514) # mov ecx, 0x0202
+    emit_rip_lea_rdx(code, p_pos, p_kind, p_tgt, 63) # lea rdx, [rip+WSADATA]
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 40) # WSAStartup
+    b_u8(code, 133)
+    b_u8(code, 192) # test eax, eax
+    b_u8(code, 117)
+    j_fail := code.len()
+    b_u8(code, 0)
+    b_u8(code, 184)
+    b_u32(code, 1) # mov eax, 1
+    emit_rip_store_rax(code, p_pos, p_kind, p_tgt, 62)
+    ready_pos := code.len()
+    code.set(j_ready, rel32_diff(ready_pos, j_ready + 1) & 255)
+    b_u8(code, 49)
+    b_u8(code, 192) # xor eax, eax
+    b_u8(code, 235)
+    j_done := code.len()
+    b_u8(code, 0)
+    fail_pos := code.len()
+    code.set(j_fail, rel32_diff(fail_pos, j_fail + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967291) # mov rax, -5
+    code.set(j_done, rel32_diff(code.len(), j_done + 1) & 255)
+    return 0
+
+fn emit_win_net_sockaddr(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, sa_off: u64, port_off: u64) -> u64:
+    # Populate 16B sockaddr_in at [rsp+sa_off] for 127.0.0.1:port using port at [rsp+port_off].
+    b_u8(code, 139)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, port_off) # mov ecx, [rsp+port_off]
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 50) # htons
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, sa_off)
+    b_u32(code, 0) # mov qword [rsp+sa_off], 0
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, sa_off + 8)
+    b_u32(code, 0) # mov qword [rsp+sa_off+8], 0
+    b_u8(code, 102)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, sa_off)
+    b_u16(code, 2) # mov word [rsp+sa_off], AF_INET (2)
+    b_u8(code, 102)
+    b_u8(code, 137)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, sa_off + 2) # mov word [rsp+sa_off+2], ax
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, sa_off + 4)
+    b_u32(code, 16777343) # mov dword [rsp+sa_off+4], 0x0100007F (127.0.0.1)
+    return 0
+
+fn emit_rsp_st64(mut code: List<u64>, mod_reg: u64, off: u64) -> u64:
+    # 48 89 <mod_reg> 24 <disp32> (132=rax, 140=rcx, 148=rdx)
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, mod_reg)
+    b_u8(code, 36)
+    b_u32(code, off)
+    return 0
+
+fn emit_rsp_ld64(mut code: List<u64>, mod_reg: u64, off: u64) -> u64:
+    # 48 8B <mod_reg> 24 <disp32> (132=rax, 140=rcx, 148=rdx)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, mod_reg)
+    b_u8(code, 36)
+    b_u32(code, off)
+    return 0
+
+fn emit_rsp_lea(mut code: List<u64>, rex: u64, mod_reg: u64, off: u64) -> u64:
+    # <rex> 8D <mod_reg> 24 <disp32> (rex=72: 132=rax,140=rcx,148=rdx; rex=76: 132=r8,140=r9)
+    b_u8(code, rex)
+    b_u8(code, 141)
+    b_u8(code, mod_reg)
+    b_u8(code, 36)
+    b_u32(code, off)
+    return 0
+
+fn emit_rsp_st_imm32(mut code: List<u64>, off: u64, imm: u64) -> u64:
+    # 48 C7 84 24 <disp32> <imm32> : mov qword [rsp+off], imm
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, off)
+    b_u32(code, imm)
+    return 0
+
+fn emit_win_close_rsp(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, off: u64) -> u64:
+    emit_rsp_ld64(code, 140, off) # mov rcx, [rsp+off]
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 11) # CloseHandle
+    return 0
+
+fn emit_win_pipe_drain_one(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # Assumes [rsp+248]=out_r, [rsp+296]=cap_ptr, [rsp+304]=avail/got, [rsp+312..375]=drain_buf.
+    # Reads currently available bytes (non-blocking) into cap_ptr (up to 65535B) or drains into drain_buf.
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 61) # rax = l_cap_len
+    b_u8(code, 61)
+    b_u32(code, 65535) # cmp eax, 65535
+    b_u8(code, 115)
+    j_full := code.len()
+    b_u8(code, 0) # jae full
+    # Space left: rdx = cap_ptr + rax, r8d = min(avail, 65535 - rax)
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 193) # mov rcx, rax (cap_len)
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 65535) # mov r8d, 65535
+    b_u8(code, 65)
+    b_u8(code, 41)
+    b_u8(code, 200) # sub r8d, ecx (space)
+    b_u8(code, 139)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 304) # mov ecx, [rsp+304] (avail)
+    b_u8(code, 65)
+    b_u8(code, 57)
+    b_u8(code, 200) # cmp r8d, ecx
+    b_u8(code, 68)
+    b_u8(code, 15)
+    b_u8(code, 71)
+    b_u8(code, 193) # cmova r8d, ecx
+    emit_rsp_ld64(code, 148, 296) # mov rdx, [rsp+296] (cap_ptr)
+    b_u8(code, 72)
+    b_u8(code, 1)
+    b_u8(code, 194) # add rdx, rax
+    b_u8(code, 235)
+    j_do_read := code.len()
+    b_u8(code, 0)
+    full_pos := code.len()
+    code.set(j_full, rel32_diff(full_pos, j_full + 1) & 255)
+    # Full: drain up to min(avail, 64) into [rsp+312] so child never blocks
+    emit_rsp_lea(code, 72, 148, 312) # lea rdx, [rsp+312]
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 64) # mov r8d, 64
+    b_u8(code, 139)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 304) # mov ecx, [rsp+304] (avail)
+    b_u8(code, 65)
+    b_u8(code, 57)
+    b_u8(code, 200) # cmp r8d, ecx
+    b_u8(code, 68)
+    b_u8(code, 15)
+    b_u8(code, 71)
+    b_u8(code, 193) # cmova r8d, ecx
+    do_read := code.len()
+    code.set(j_do_read, rel32_diff(do_read, j_do_read + 1) & 255)
+    # ReadFile(out_r, rdx, r8d, &dw_tmp, NULL)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 0) # mov dword [rsp+304], 0
+    emit_rsp_st_imm32(code, 32, 0) # lpOverlapped = NULL
+    emit_rsp_ld64(code, 140, 248) # rcx = out_r
+    emit_rsp_lea(code, 76, 140, 304) # lea r9, [rsp+304]
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 10) # ReadFile
+    b_u8(code, 133)
+    b_u8(code, 192) # test eax, eax
+    b_u8(code, 116)
+    j_skip1 := code.len()
+    b_u8(code, 0)
+    b_u8(code, 139)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 304) # mov ecx, [rsp+304] (got)
+    b_u8(code, 133)
+    b_u8(code, 201) # test ecx, ecx
+    b_u8(code, 116)
+    j_skip2 := code.len()
+    b_u8(code, 0)
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 61) # rax = l_cap_len
+    b_u8(code, 61)
+    b_u32(code, 65535) # cmp eax, 65535
+    b_u8(code, 115)
+    j_skip3 := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 1)
+    b_u8(code, 200) # add rax, rcx
+    emit_rip_store_rax(code, p_pos, p_kind, p_tgt, 61) # l_cap_len = rax
+    emit_rsp_ld64(code, 140, 296) # rcx = cap_ptr
+    b_u8(code, 198)
+    b_u8(code, 4)
+    b_u8(code, 8)
+    b_u8(code, 0) # mov byte [rax+rcx], 0
+    skip_pos := code.len()
+    code.set(j_skip1, rel32_diff(skip_pos, j_skip1 + 1) & 255)
+    code.set(j_skip2, rel32_diff(skip_pos, j_skip2 + 1) & 255)
+    code.set(j_skip3, rel32_diff(skip_pos, j_skip3 + 1) & 255)
+    return 0
+
+fn emit_win_op_417(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # run_stdin_capture(rax={cmd,clen}, rcx={in,ilen}, rdx=in_len) -> exit_code (127 spawn err, 124 timeout)
+    # Validate cmd slice NUL-terminated and in_len <= [rcx+8].
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 80)
+    b_u8(code, 8) # mov r10, [rax+8]
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 0) # mov r8, [rax]
+    b_u8(code, 77)
+    b_u8(code, 133)
+    b_u8(code, 210) # test r10, r10
+    b_u8(code, 15)
+    b_u8(code, 132)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+    b_u8(code, 67)
+    b_u8(code, 128)
+    b_u8(code, 124)
+    b_u8(code, 16)
+    b_u8(code, 255)
+    b_u8(code, 0) # cmp byte [r8+r10-1], 0
+    b_u8(code, 15)
+    b_u8(code, 133)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+    b_u8(code, 72)
+    b_u8(code, 59)
+    b_u8(code, 81)
+    b_u8(code, 8) # cmp rdx, [rcx+8]
+    b_u8(code, 15)
+    b_u8(code, 135)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 9) # mov r9, [rcx]
+    # sub rsp, 384 (16B aligned)
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 236)
+    b_u32(code, 384)
+    # Save cmd_ptr=[rsp+264], in_ptr=[rsp+272], in_len=[rsp+280]
+    b_u8(code, 76)
+    b_u8(code, 137)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 264)
+    b_u8(code, 76)
+    b_u8(code, 137)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 272)
+    emit_rsp_st64(code, 148, 280)
+    # l_cap_len = 0; ensure 65536B l_cap_ptr
+    b_u8(code, 49)
+    b_u8(code, 192) # xor eax, eax
+    emit_rip_store_rax(code, p_pos, p_kind, p_tgt, 61)
+    emit_win_cap_ensure(code, p_pos, p_kind, p_tgt)
+    emit_rsp_st64(code, 132, 296)
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192) # test rax, rax
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_oom := code.len()
+    b_u32(code, 0)
+    b_u8(code, 198)
+    b_u8(code, 0)
+    b_u8(code, 0) # mov byte [rax], 0
+    # Zero [rsp+80..263] (184B: STARTUPINFOA, PROCESS_INFORMATION, SECURITY_ATTRIBUTES, 4 pipe handles)
+    b_u8(code, 49)
+    b_u8(code, 201) # xor ecx, ecx
+    z_lp := code.len()
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 68)
+    b_u8(code, 12)
+    b_u8(code, 80)
+    b_u32(code, 0) # mov qword [rsp+rcx+80], 0
+    b_u8(code, 131)
+    b_u8(code, 193)
+    b_u8(code, 8)
+    b_u8(code, 129)
+    b_u8(code, 249)
+    b_u32(code, 184)
+    b_u8(code, 114)
+    j_z := code.len()
+    b_u8(code, 0)
+    code.set(j_z, rel32_diff(z_lp, j_z + 1) & 255)
+    # STARTUPINFOA.cb = 104, SECURITY_ATTRIBUTES.nLength = 24, bInheritHandle = 1
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 80)
+    b_u32(code, 104)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 208)
+    b_u32(code, 24)
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 224)
+    b_u32(code, 1)
+    # CreatePipe(&in_r, &in_w, &sa, 0)
+    emit_rsp_lea(code, 72, 140, 232)
+    emit_rsp_lea(code, 72, 148, 240)
+    emit_rsp_lea(code, 76, 132, 208)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201) # xor r9d, r9d
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 31) # CreatePipe
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_fail_none := code.len()
+    b_u32(code, 0)
+    # SetHandleInformation(in_w, HANDLE_FLAG_INHERIT=1, 0)
+    emit_rsp_ld64(code, 140, 240)
+    b_u8(code, 186)
+    b_u32(code, 1)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 32) # SetHandleInformation
+    # CreatePipe(&out_r, &out_w, &sa, 0)
+    emit_rsp_lea(code, 72, 140, 248)
+    emit_rsp_lea(code, 72, 148, 256)
+    emit_rsp_lea(code, 76, 132, 208)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 31) # CreatePipe
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_fail_in := code.len()
+    b_u32(code, 0)
+    # SetHandleInformation(out_r, HANDLE_FLAG_INHERIT=1, 0)
+    emit_rsp_ld64(code, 140, 248)
+    b_u8(code, 186)
+    b_u32(code, 1)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 32) # SetHandleInformation
+    # STARTUPINFOA: dwFlags(+60) = 0x100, hStdInput(+80)=in_r, hStdOutput(+88)=out_w, hStdError(+96)=out_w
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 140)
+    b_u32(code, 256)
+    emit_rsp_ld64(code, 132, 232)
+    emit_rsp_st64(code, 132, 160)
+    emit_rsp_ld64(code, 132, 256)
+    emit_rsp_st64(code, 132, 168)
+    emit_rsp_st64(code, 132, 176)
+    # CreateProcessA(NULL, cmd_ptr, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)
+    b_u8(code, 49)
+    b_u8(code, 201) # rcx = NULL
+    emit_rsp_ld64(code, 148, 264) # rdx = cmd_ptr
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192) # r8 = NULL
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201) # r9 = NULL
+    emit_rsp_st_imm32(code, 32, 1) # bInheritHandles = TRUE
+    emit_rsp_st_imm32(code, 40, 134217728) # CREATE_NO_WINDOW (0x08000000)
+    emit_rsp_st_imm32(code, 48, 0)
+    emit_rsp_st_imm32(code, 56, 0)
+    emit_rsp_lea(code, 72, 132, 80)
+    emit_rsp_st64(code, 132, 64) # &si
+    emit_rsp_lea(code, 72, 132, 184)
+    emit_rsp_st64(code, 132, 72) # &pi
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 27) # CreateProcessA
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_fail_all := code.len()
+    b_u32(code, 0)
+    # Close child ends in parent: in_r, out_w
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 232)
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 256)
+    # Write stdin loop: [rsp+288] = sent = 0
+    emit_rsp_st_imm32(code, 288, 0)
+    wr_lp := code.len()
+    emit_rsp_ld64(code, 132, 288) # sent
+    emit_rsp_ld64(code, 140, 280) # in_len
+    b_u8(code, 72)
+    b_u8(code, 57)
+    b_u8(code, 200) # cmp rax, rcx
+    b_u8(code, 15)
+    b_u8(code, 131)
+    j_wr_done := code.len()
+    b_u32(code, 0) # jae wr_done
+    b_u8(code, 72)
+    b_u8(code, 41)
+    b_u8(code, 193) # sub rcx, rax (remaining)
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 4096) # mov r8d, 4096
+    b_u8(code, 73)
+    b_u8(code, 57)
+    b_u8(code, 200) # cmp r8, rcx
+    b_u8(code, 76)
+    b_u8(code, 15)
+    b_u8(code, 71)
+    b_u8(code, 193) # cmova r8, rcx
+    emit_rsp_ld64(code, 148, 272) # rdx = in_ptr
+    b_u8(code, 72)
+    b_u8(code, 1)
+    b_u8(code, 194) # add rdx, rax (sent)
+    emit_rsp_ld64(code, 140, 240) # rcx = in_w
+    emit_rsp_lea(code, 76, 140, 304) # r9 = &wrote
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 0) # wrote = 0
+    emit_rsp_st_imm32(code, 32, 0) # lpOverlapped = NULL
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 6) # WriteFile
+    b_u8(code, 133)
+    b_u8(code, 192) # test eax, eax
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_wr_e1 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 139)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 304) # mov ecx, [rsp+304]
+    b_u8(code, 133)
+    b_u8(code, 201) # test ecx, ecx
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_wr_e2 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 1)
+    b_u8(code, 140)
+    b_u8(code, 36)
+    b_u32(code, 288) # add [rsp+288], rcx
+    b_u8(code, 233)
+    j_wr_lp := code.len()
+    b_u32(code, 0)
+    patch_u32_at(code, j_wr_lp, rel32_diff(wr_lp, j_wr_lp + 4))
+    wr_done := code.len()
+    patch_u32_at(code, j_wr_done, rel32_diff(wr_done, j_wr_done + 4))
+    patch_u32_at(code, j_wr_e1, rel32_diff(wr_done, j_wr_e1 + 4))
+    patch_u32_at(code, j_wr_e2, rel32_diff(wr_done, j_wr_e2 + 4))
+    # Close in_w so child sees EOF on stdin
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 240)
+    # Record start_ms = GetTickCount64() in [rsp+288]
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 14) # GetTickCount64
+    emit_rsp_st64(code, 132, 288)
+    # Poll/drain stdout until exit or 5000ms timeout
+    rd_lp := code.len()
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 0) # avail = 0
+    emit_rsp_ld64(code, 140, 248) # rcx = out_r
+    b_u8(code, 49)
+    b_u8(code, 210) # rdx = NULL
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192) # r8 = 0
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201) # r9 = NULL
+    emit_rsp_lea(code, 72, 132, 304)
+    emit_rsp_st64(code, 132, 32) # lpTotalBytesAvail = &dw_tmp
+    emit_rsp_st_imm32(code, 40, 0) # lpBytesLeftThisMessage = NULL
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 33) # PeekNamedPipe
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_wait1 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 131)
+    b_u8(code, 188)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u8(code, 0) # cmp dword [rsp+304], 0
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_wait2 := code.len()
+    b_u32(code, 0)
+    emit_win_pipe_drain_one(code, p_pos, p_kind, p_tgt)
+    b_u8(code, 233)
+    j_rd_lp := code.len()
+    b_u32(code, 0)
+    patch_u32_at(code, j_rd_lp, rel32_diff(rd_lp, j_rd_lp + 4))
+    wait_step := code.len()
+    patch_u32_at(code, j_wait1, rel32_diff(wait_step, j_wait1 + 4))
+    patch_u32_at(code, j_wait2, rel32_diff(wait_step, j_wait2 + 4))
+    emit_rsp_ld64(code, 140, 184) # hProcess
+    b_u8(code, 186)
+    b_u32(code, 10) # 10ms
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 28) # WaitForSingleObject
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_exited := code.len()
+    b_u32(code, 0)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 14) # GetTickCount64
+    b_u8(code, 72)
+    b_u8(code, 43)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 288) # sub rax, [rsp+288]
+    b_u8(code, 72)
+    b_u8(code, 61)
+    b_u32(code, 5000) # cmp rax, 5000
+    b_u8(code, 15)
+    b_u8(code, 130)
+    j_rd_retry := code.len()
+    b_u32(code, 0)
+    patch_u32_at(code, j_rd_retry, rel32_diff(rd_lp, j_rd_retry + 4))
+    # Timeout: TerminateProcess(hProcess, 124) + WaitForSingleObject(hProcess, 1000)
+    emit_rsp_ld64(code, 140, 184)
+    b_u8(code, 186)
+    b_u32(code, 124)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 30) # TerminateProcess
+    emit_rsp_ld64(code, 140, 184)
+    b_u8(code, 186)
+    b_u32(code, 1000)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 28) # WaitForSingleObject
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 124)
+    b_u8(code, 233)
+    j_to_cl := code.len()
+    b_u32(code, 0)
+    # Process exited: drain any remaining stdout bytes
+    ex_drain := code.len()
+    patch_u32_at(code, j_exited, rel32_diff(ex_drain, j_exited + 4))
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 0)
+    emit_rsp_ld64(code, 140, 248)
+    b_u8(code, 49)
+    b_u8(code, 210)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201)
+    emit_rsp_lea(code, 72, 132, 304)
+    emit_rsp_st64(code, 132, 32)
+    emit_rsp_st_imm32(code, 40, 0)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 33) # PeekNamedPipe
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_ec1 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 131)
+    b_u8(code, 188)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u8(code, 0)
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_ec2 := code.len()
+    b_u32(code, 0)
+    emit_win_pipe_drain_one(code, p_pos, p_kind, p_tgt)
+    b_u8(code, 233)
+    j_ex_lp := code.len()
+    b_u32(code, 0)
+    patch_u32_at(code, j_ex_lp, rel32_diff(ex_drain, j_ex_lp + 4))
+    get_code := code.len()
+    patch_u32_at(code, j_ec1, rel32_diff(get_code, j_ec1 + 4))
+    patch_u32_at(code, j_ec2, rel32_diff(get_code, j_ec2 + 4))
+    b_u8(code, 199)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304)
+    b_u32(code, 1) # mov dword [rsp+304], 1
+    emit_rsp_ld64(code, 140, 184)
+    emit_rsp_lea(code, 72, 148, 304)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 29) # GetExitCodeProcess
+    cleanup_proc := code.len()
+    patch_u32_at(code, j_to_cl, rel32_diff(cleanup_proc, j_to_cl + 4))
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 248)
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 192)
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 184)
+    b_u8(code, 139)
+    b_u8(code, 132)
+    b_u8(code, 36)
+    b_u32(code, 304) # mov eax, [rsp+304]
+    b_u8(code, 235)
+    j_done1 := code.len()
+    b_u8(code, 0)
+    fail_all := code.len()
+    patch_u32_at(code, j_fail_all, rel32_diff(fail_all, j_fail_all + 4))
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 248)
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 256)
+    fail_in := code.len()
+    patch_u32_at(code, j_fail_in, rel32_diff(fail_in, j_fail_in + 4))
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 232)
+    emit_win_close_rsp(code, p_pos, p_kind, p_tgt, 240)
+    fail_none := code.len()
+    patch_u32_at(code, j_oom, rel32_diff(fail_none, j_oom + 4))
+    patch_u32_at(code, j_fail_none, rel32_diff(fail_none, j_fail_none + 4))
+    b_u8(code, 184)
+    b_u32(code, 127)
+    done_417 := code.len()
+    code.set(j_done1, rel32_diff(done_417, j_done1 + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 196)
+    b_u32(code, 384)
+    return 0
+
+fn emit_win_op_418(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # read_capture(rax={dst,dcap}, rcx=cap) -> bytes copied
+    b_u8(code, 72)
+    b_u8(code, 59)
+    b_u8(code, 72)
+    b_u8(code, 8) # cmp rcx, [rax+8]
+    b_u8(code, 15)
+    b_u8(code, 135)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 0) # mov r8, [rax]
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 201) # test rcx, rcx
+    b_u8(code, 116)
+    j_rz := code.len()
+    b_u8(code, 0)
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 201) # mov r9, rcx
+    b_u8(code, 73)
+    b_u8(code, 255)
+    b_u8(code, 201) # dec r9 (cap - 1)
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 61) # rax = l_cap_len
+    b_u8(code, 76)
+    b_u8(code, 57)
+    b_u8(code, 200) # cmp rax, r9
+    b_u8(code, 73)
+    b_u8(code, 15)
+    b_u8(code, 71)
+    b_u8(code, 193) # cmova rax, r9
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 194) # mov r10, rax (cp)
+    emit_rip_load_rax(code, p_pos, p_kind, p_tgt, 60) # rax = l_cap_ptr
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192) # test rax, rax
+    b_u8(code, 116)
+    j_np := code.len()
+    b_u8(code, 0)
+    b_u8(code, 49)
+    b_u8(code, 201) # xor ecx, ecx
+    cp_lp := code.len()
+    b_u8(code, 76)
+    b_u8(code, 57)
+    b_u8(code, 209) # cmp rcx, r10
+    b_u8(code, 115)
+    j_cd := code.len()
+    b_u8(code, 0)
+    b_u8(code, 138)
+    b_u8(code, 20)
+    b_u8(code, 8) # mov dl, [rax+rcx]
+    b_u8(code, 65)
+    b_u8(code, 136)
+    b_u8(code, 20)
+    b_u8(code, 8) # mov [r8+rcx], dl
+    b_u8(code, 72)
+    b_u8(code, 255)
+    b_u8(code, 193) # inc rcx
+    b_u8(code, 235)
+    j_cl := code.len()
+    b_u8(code, 0)
+    code.set(j_cl, rel32_diff(cp_lp, j_cl + 1) & 255)
+    cd_pos := code.len()
+    code.set(j_cd, rel32_diff(cd_pos, j_cd + 1) & 255)
+    b_u8(code, 67)
+    b_u8(code, 198)
+    b_u8(code, 4)
+    b_u8(code, 16)
+    b_u8(code, 0) # mov byte [r8+r10], 0
+    b_u8(code, 76)
+    b_u8(code, 137)
+    b_u8(code, 208) # mov rax, r10
+    b_u8(code, 235)
+    j_d1 := code.len()
+    b_u8(code, 0)
+    np_pos := code.len()
+    code.set(j_np, rel32_diff(np_pos, j_np + 1) & 255)
+    b_u8(code, 65)
+    b_u8(code, 198)
+    b_u8(code, 0)
+    b_u8(code, 0) # mov byte [r8], 0
+    rz_pos := code.len()
+    code.set(j_rz, rel32_diff(rz_pos, j_rz + 1) & 255)
+    b_u8(code, 49)
+    b_u8(code, 192) # xor eax, eax
+    code.set(j_d1, rel32_diff(code.len(), j_d1 + 1) & 255)
+    return 0
+
+fn emit_win_op_423_427(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_listen: u64) -> u64:
+    # 423 listen_localhost(port) or 427 connect_localhost(port) -> raw SOCKET or -errno
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192) # test rax, rax
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_iv1 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 61)
+    b_u32(code, 65535) # cmp rax, 65535
+    b_u8(code, 15)
+    b_u8(code, 135)
+    j_iv2 := code.len()
+    b_u32(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 236)
+    b_u32(code, 96) # sub rsp, 96 (16B aligned)
+    emit_rsp_st64(code, 132, 40) # [rsp+40] = port
+    emit_win_wsa_ensure(code, p_pos, p_kind, p_tgt)
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 133)
+    j_fe1 := code.len()
+    b_u32(code, 0)
+    # socket(AF_INET=2, SOCK_STREAM=1, IPPROTO_TCP=6)
+    b_u8(code, 185)
+    b_u32(code, 2)
+    b_u8(code, 186)
+    b_u32(code, 1)
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 6)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 41) # socket
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 248)
+    b_u8(code, 255) # cmp rax, -1
+    b_u8(code, 15)
+    b_u8(code, 132)
+    j_fe2 := code.len()
+    b_u32(code, 0)
+    emit_rsp_st64(code, 132, 48) # [rsp+48] = sock
+    mut j_fe3 := 0
+    mut j_fe4 := 0
+    if is_listen == 1:
+        b_u8(code, 199)
+        b_u8(code, 132)
+        b_u8(code, 36)
+        b_u32(code, 56)
+        b_u32(code, 1) # opt = 1
+        emit_rsp_ld64(code, 140, 48)
+        b_u8(code, 186)
+        b_u32(code, 65535) # SOL_SOCKET
+        b_u8(code, 65)
+        b_u8(code, 184)
+        b_u32(code, 4) # SO_REUSEADDR
+        emit_rsp_lea(code, 76, 140, 56)
+        emit_rsp_st_imm32(code, 32, 4)
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 42) # setsockopt
+    emit_win_net_sockaddr(code, p_pos, p_kind, p_tgt, 64, 40)
+    emit_rsp_ld64(code, 140, 48) # sock
+    emit_rsp_lea(code, 72, 148, 64) # &sa
+    b_u8(code, 65)
+    b_u8(code, 184)
+    b_u32(code, 16) # sizeof(sockaddr_in)
+    if is_listen == 1:
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 43) # bind
+        b_u8(code, 133)
+        b_u8(code, 192)
+        b_u8(code, 15)
+        b_u8(code, 133)
+        j_fe3 = code.len()
+        b_u32(code, 0)
+        emit_rsp_ld64(code, 140, 48)
+        b_u8(code, 186)
+        b_u32(code, 16) # backlog = 16
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 44) # listen
+        b_u8(code, 133)
+        b_u8(code, 192)
+        b_u8(code, 15)
+        b_u8(code, 133)
+        j_fe4 = code.len()
+        b_u32(code, 0)
+    else:
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 46) # connect
+        b_u8(code, 133)
+        b_u8(code, 192)
+        b_u8(code, 15)
+        b_u8(code, 133)
+        j_fe3 = code.len()
+        b_u32(code, 0)
+    emit_rsp_ld64(code, 132, 48) # return sock
+    b_u8(code, 235)
+    j_ok := code.len()
+    b_u8(code, 0)
+    fail_cl := code.len()
+    patch_u32_at(code, j_fe3, rel32_diff(fail_cl, j_fe3 + 4))
+    if is_listen == 1:
+        patch_u32_at(code, j_fe4, rel32_diff(fail_cl, j_fe4 + 4))
+    emit_rsp_ld64(code, 140, 48)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 49) # closesocket
+    if is_listen == 0:
+        b_u8(code, 72)
+        b_u8(code, 199)
+        b_u8(code, 192)
+        b_u32(code, 4294967185) # mov rax, -111 (ECONNREFUSED)
+        b_u8(code, 235)
+        j_fc := code.len()
+        b_u8(code, 0)
+        fail_eio := code.len()
+        patch_u32_at(code, j_fe1, rel32_diff(fail_eio, j_fe1 + 4))
+        patch_u32_at(code, j_fe2, rel32_diff(fail_eio, j_fe2 + 4))
+        b_u8(code, 72)
+        b_u8(code, 199)
+        b_u8(code, 192)
+        b_u32(code, 4294967291) # mov rax, -5
+        code.set(j_fc, rel32_diff(code.len(), j_fc + 1) & 255)
+    else:
+        fail_eio := code.len()
+        patch_u32_at(code, j_fe1, rel32_diff(fail_eio, j_fe1 + 4))
+        patch_u32_at(code, j_fe2, rel32_diff(fail_eio, j_fe2 + 4))
+        b_u8(code, 72)
+        b_u8(code, 199)
+        b_u8(code, 192)
+        b_u32(code, 4294967291) # mov rax, -5
+    ok_pos := code.len()
+    code.set(j_ok, rel32_diff(ok_pos, j_ok + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 196)
+    b_u32(code, 96)
+    b_u8(code, 235)
+    j_end := code.len()
+    b_u8(code, 0)
+    iv_pos := code.len()
+    patch_u32_at(code, j_iv1, rel32_diff(iv_pos, j_iv1 + 4))
+    patch_u32_at(code, j_iv2, rel32_diff(iv_pos, j_iv2 + 4))
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967274) # mov rax, -22 (EINVAL)
+    code.set(j_end, rel32_diff(code.len(), j_end + 1) & 255)
+    return 0
+
+fn emit_win_op_424(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # accept_stream(rax=listener_sock) -> client SOCKET or -errno
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 248)
+    b_u8(code, 255) # cmp rax, -1
+    b_u8(code, 116)
+    j_bad := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 236)
+    b_u8(code, 48) # sub rsp, 48
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 193) # mov rcx, rax
+    b_u8(code, 49)
+    b_u8(code, 210) # xor edx, edx
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 192) # xor r8d, r8d
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 45) # accept
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 248)
+    b_u8(code, 255)
+    b_u8(code, 117)
+    j_ok := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967291) # mov rax, -5
+    code.set(j_ok, rel32_diff(code.len(), j_ok + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 196)
+    b_u8(code, 48)
+    b_u8(code, 235)
+    j_end := code.len()
+    b_u8(code, 0)
+    code.set(j_bad, rel32_diff(code.len(), j_bad + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967287) # mov rax, -9 (EBADF)
+    code.set(j_end, rel32_diff(code.len(), j_end + 1) & 255)
+    return 0
+
+fn emit_win_op_425_426(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_send: u64) -> u64:
+    # 425 receive_bytes / 426 send_bytes: rax={buf,cap}, rcx=sock, rdx=len -> nbytes or -errno
+    b_u8(code, 72)
+    b_u8(code, 59)
+    b_u8(code, 80)
+    b_u8(code, 8) # cmp rdx, [rax+8]
+    b_u8(code, 15)
+    b_u8(code, 135)
+    emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 210) # test rdx, rdx
+    b_u8(code, 116)
+    j_rz := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 249)
+    b_u8(code, 255) # cmp rcx, -1
+    b_u8(code, 116)
+    j_bad := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 250)
+    b_u32(code, 65536) # cmp rdx, 65536
+    b_u8(code, 118)
+    b_u8(code, 5) # jbe +5
+    b_u8(code, 186)
+    b_u32(code, 65536) # mov edx, 65536
+    b_u8(code, 65)
+    b_u8(code, 137)
+    b_u8(code, 208) # mov r8d, edx
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 16) # mov rdx, [rax]
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 201) # xor r9d, r9d
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 236)
+    b_u8(code, 48) # sub rsp, 48
+    if is_send == 1:
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 47) # send
+    else:
+        emit_iat_call(code, p_pos, p_kind, p_tgt, 48) # recv
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 196)
+    b_u8(code, 48)
+    b_u8(code, 131)
+    b_u8(code, 248)
+    b_u8(code, 255) # cmp eax, -1
+    b_u8(code, 117)
+    j_ok := code.len()
+    b_u8(code, 0)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967291) # mov rax, -5
+    b_u8(code, 235)
+    j_d1 := code.len()
+    b_u8(code, 0)
+    code.set(j_ok, rel32_diff(code.len(), j_ok + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 99)
+    b_u8(code, 192) # movsxd rax, eax
+    b_u8(code, 235)
+    j_d2 := code.len()
+    b_u8(code, 0)
+    code.set(j_bad, rel32_diff(code.len(), j_bad + 1) & 255)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967287) # mov rax, -9
+    b_u8(code, 235)
+    j_d3 := code.len()
+    b_u8(code, 0)
+    code.set(j_rz, rel32_diff(code.len(), j_rz + 1) & 255)
+    b_u8(code, 49)
+    b_u8(code, 192) # xor eax, eax
+    end_pos := code.len()
+    code.set(j_d1, rel32_diff(end_pos, j_d1 + 1) & 255)
+    code.set(j_d2, rel32_diff(end_pos, j_d2 + 1) & 255)
+    code.set(j_d3, rel32_diff(end_pos, j_d3 + 1) & 255)
+    return 0
+
 pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>, entry_fn_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
     # Entry stub: call entry_fn_id; on Linux: mov edi, eax; mov eax, 60; syscall; on Win64: ret
     # When str_lens.len() > 0, patches RIP-relative/abs addresses for .rodata/.rdata prints.
@@ -1018,7 +2098,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
         sop := ops.get(si_chk).or(0)
         if tac.host_service(sop) == 1:
             if is_linux != 1:
-                if sop != 401 and sop != 402 and sop != 403 and sop != 404 and sop != 405 and sop != 406 and sop != 407 and sop != 408 and sop != 410 and sop != 411 and sop != 413 and sop != 414 and sop != 415 and sop != 419 and sop != 421 and sop != 422:
+                if sop != 401 and sop != 402 and sop != 403 and sop != 404 and sop != 405 and sop != 406 and sop != 407 and sop != 408 and sop != 410 and sop != 411 and sop != 413 and sop != 414 and sop != 415 and sop != 417 and sop != 418 and sop != 419 and sop != 421 and sop != 422 and sop != 423 and sop != 424 and sop != 425 and sop != 426 and sop != 427:
                     return 70
             else:
                 has_services = 1
@@ -4144,6 +5224,20 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                     patch_u32_at(code, j_cf_ex, rel32_diff(cf_ex, j_cf_ex + 4))
                     patch_u32_at(code, j_cf_cl, rel32_diff(cf_cl, j_cf_cl + 4))
                     code.set(j_cf_d, rel32_diff(cf_done, j_cf_d + 1) & 255)
+                elif op == 417:
+                    emit_win_op_417(code, p_pos, p_kind, p_tgt)
+                elif op == 418:
+                    emit_win_op_418(code, p_pos, p_kind, p_tgt)
+                elif op == 423:
+                    emit_win_op_423_427(code, p_pos, p_kind, p_tgt, 1)
+                elif op == 424:
+                    emit_win_op_424(code, p_pos, p_kind, p_tgt)
+                elif op == 425:
+                    emit_win_op_425_426(code, p_pos, p_kind, p_tgt, 0)
+                elif op == 426:
+                    emit_win_op_425_426(code, p_pos, p_kind, p_tgt, 1)
+                elif op == 427:
+                    emit_win_op_423_427(code, p_pos, p_kind, p_tgt, 0)
                 else:
                     if host_x64.dispatch_win(code, op) != 0:
                         return 70
@@ -5897,10 +6991,13 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
         # No silent fallback on unsupported opcodes
         return 71
 
-    # Compute section layout for RIP-relative .rodata / .rdata patches
+    # Compute section layout for RIP-relative .rodata / .rdata / .data patches
     ro_code_end := code.len()
     txt_sz := ((ro_code_end + 511) / 512) * 512
     rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
+    rd_raw_len := pe_str_off() + str_bytes.len()
+    rd_sz := ((rd_raw_len + 511) / 512) * 512
+    data_rva := rdata_rva + ((rd_sz + 4095) / 4096) * 4096
 
     # Resolve each relocation directly in the finished code buffer.
     mut pk := 0
@@ -5917,24 +7014,20 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             if is_linux == 1:
                 rel = ((ro_code_end + str_offs.get(tgt).or(0)) - (pos + 4)) & 4294967295
             else:
-                rel = ((rdata_rva + 1536 + str_offs.get(tgt).or(0)) - (4096 + pos + 4)) & 4294967295
+                rel = ((rdata_rva + pe_str_off() + str_offs.get(tgt).or(0)) - (4096 + pos + 4)) & 4294967295
+        elif kind >= 60 and kind <= 63:
+            rel = ((data_rva + (kind - 60) * 8) - (4096 + pos + 4)) & 4294967295
+        elif kind >= 40 and kind <= 50:
+            rel = ((rdata_rva + pe_ws2_iat_off() + (kind - 40) * 8) - (4096 + pos + 4)) & 4294967295
         else:
             if kind == 5:
-                rel = ((rdata_rva + 264) - (4096 + pos + 4)) & 4294967295
+                rel = ((rdata_rva + pe_k32_iat_off()) - (4096 + pos + 4)) & 4294967295
             elif kind == 6:
-                rel = ((rdata_rva + 272) - (4096 + pos + 4)) & 4294967295
-            elif kind == 7:
-                rel = ((rdata_rva + 288) - (4096 + pos + 4)) & 4294967295
-            elif kind == 8:
-                rel = ((rdata_rva + 296) - (4096 + pos + 4)) & 4294967295
-            elif kind == 9:
-                rel = ((rdata_rva + 304) - (4096 + pos + 4)) & 4294967295
-            elif kind == 10:
-                rel = ((rdata_rva + 312) - (4096 + pos + 4)) & 4294967295
-            elif kind == 11:
-                rel = ((rdata_rva + 320) - (4096 + pos + 4)) & 4294967295
-            elif kind >= 13 and kind <= 30:
-                rel = ((rdata_rva + 328 + (kind - 13) * 8) - (4096 + pos + 4)) & 4294967295
+                rel = ((rdata_rva + pe_k32_iat_off() + 8) - (4096 + pos + 4)) & 4294967295
+            elif kind >= 7 and kind <= 11:
+                rel = ((rdata_rva + pe_k32_iat_off() + (kind - 4) * 8) - (4096 + pos + 4)) & 4294967295
+            elif kind >= 13 and kind <= 33:
+                rel = ((rdata_rva + pe_k32_iat_off() + (kind - 5) * 8) - (4096 + pos + 4)) & 4294967295
             else:
                 mut t_off := trap_off
                 if kind == 1:
@@ -6035,187 +7128,274 @@ fn pad_to_b(mut b: List<u64>, target: u64) -> u64:
         b.add(0)
     return 0
 
+fn pe_k32_ilt_off() -> u64:
+    return 64
+
+fn pe_k32_iat_off() -> u64:
+    return 320
+
+fn pe_ws2_ilt_off() -> u64:
+    return 576
+
+fn pe_ws2_iat_off() -> u64:
+    return 704
+
+fn pe_dll_names_off() -> u64:
+    return 832
+
+fn pe_hn_off() -> u64:
+    return 864
+
+fn pe_str_off() -> u64:
+    return 2048
+
 fn add_hn_b(mut hn: List<u64>, mut offs: List<u64>, rdata_rva: u64, name: string) -> u64:
     if (hn.len() & 1) != 0:
         hn.add(0)
-    offs.add(rdata_rva + 504 + hn.len())
+    offs.add(rdata_rva + pe_hn_off() + hn.len())
     b_u16(hn, 0)
     add_cstr_b(hn, name)
     return 0
 
 pub fn pack_pe32plus_rdata(code: List<u64>, str_bytes: List<u64>, mut out: List<u64>) -> u64:
-    # Pack standalone x86-64 code + .rdata (26 kernel32 IAT imports + string pool) into Windows PE32+.
+    # Pack standalone x86-64 code + .rdata (kernel32 + ws2_32 IATs + string pool) + .data (RW globals).
     txt_sz := ((code.len() + 511) / 512) * 512
     rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
 
-    # Build Hint/Name entries dynamically starting at .rdata + 504
+    # Build Hint/Name entries dynamically starting at .rdata + pe_hn_off()
     mut hn: List<u64> := []
-    mut offs: List<u64> := []
-    add_hn_b(hn, offs, rdata_rva, "GetStdHandle")
-    add_hn_b(hn, offs, rdata_rva, "WriteFile")
-    add_hn_b(hn, offs, rdata_rva, "ExitProcess")
-    add_hn_b(hn, offs, rdata_rva, "VirtualAlloc")
-    add_hn_b(hn, offs, rdata_rva, "VirtualFree")
-    add_hn_b(hn, offs, rdata_rva, "CreateFileA")
-    add_hn_b(hn, offs, rdata_rva, "ReadFile")
-    add_hn_b(hn, offs, rdata_rva, "CloseHandle")
-    add_hn_b(hn, offs, rdata_rva, "GetCommandLineA")
-    add_hn_b(hn, offs, rdata_rva, "GetTickCount64")
-    add_hn_b(hn, offs, rdata_rva, "GetCurrentDirectoryA")
-    add_hn_b(hn, offs, rdata_rva, "GetTempPathA")
-    add_hn_b(hn, offs, rdata_rva, "RemoveDirectoryA")
-    add_hn_b(hn, offs, rdata_rva, "GetEnvironmentVariableA")
-    add_hn_b(hn, offs, rdata_rva, "GetConsoleMode")
-    add_hn_b(hn, offs, rdata_rva, "GetModuleFileNameA")
-    add_hn_b(hn, offs, rdata_rva, "GetFileAttributesA")
-    add_hn_b(hn, offs, rdata_rva, "SetConsoleCtrlHandler")
-    add_hn_b(hn, offs, rdata_rva, "GetFileInformationByHandle")
-    add_hn_b(hn, offs, rdata_rva, "GetCurrentProcessId")
-    add_hn_b(hn, offs, rdata_rva, "MoveFileExA")
-    add_hn_b(hn, offs, rdata_rva, "DeleteFileA")
-    add_hn_b(hn, offs, rdata_rva, "CreateProcessA")
-    add_hn_b(hn, offs, rdata_rva, "WaitForSingleObject")
-    add_hn_b(hn, offs, rdata_rva, "GetExitCodeProcess")
-    add_hn_b(hn, offs, rdata_rva, "TerminateProcess")
+    mut k32_offs: List<u64> := []
+    add_hn_b(hn, k32_offs, rdata_rva, "GetStdHandle")
+    add_hn_b(hn, k32_offs, rdata_rva, "WriteFile")
+    add_hn_b(hn, k32_offs, rdata_rva, "ExitProcess")
+    add_hn_b(hn, k32_offs, rdata_rva, "VirtualAlloc")
+    add_hn_b(hn, k32_offs, rdata_rva, "VirtualFree")
+    add_hn_b(hn, k32_offs, rdata_rva, "CreateFileA")
+    add_hn_b(hn, k32_offs, rdata_rva, "ReadFile")
+    add_hn_b(hn, k32_offs, rdata_rva, "CloseHandle")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetCommandLineA")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetTickCount64")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetCurrentDirectoryA")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetTempPathA")
+    add_hn_b(hn, k32_offs, rdata_rva, "RemoveDirectoryA")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetEnvironmentVariableA")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetConsoleMode")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetModuleFileNameA")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetFileAttributesA")
+    add_hn_b(hn, k32_offs, rdata_rva, "SetConsoleCtrlHandler")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetFileInformationByHandle")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetCurrentProcessId")
+    add_hn_b(hn, k32_offs, rdata_rva, "MoveFileExA")
+    add_hn_b(hn, k32_offs, rdata_rva, "DeleteFileA")
+    add_hn_b(hn, k32_offs, rdata_rva, "CreateProcessA")
+    add_hn_b(hn, k32_offs, rdata_rva, "WaitForSingleObject")
+    add_hn_b(hn, k32_offs, rdata_rva, "GetExitCodeProcess")
+    add_hn_b(hn, k32_offs, rdata_rva, "TerminateProcess")
+    add_hn_b(hn, k32_offs, rdata_rva, "CreatePipe")
+    add_hn_b(hn, k32_offs, rdata_rva, "SetHandleInformation")
+    add_hn_b(hn, k32_offs, rdata_rva, "PeekNamedPipe")
 
-    # Build .rdata section (string pool starts at +1536)
-    rd_raw_len := 1536 + str_bytes.len()
+    mut ws2_offs: List<u64> := []
+    add_hn_b(hn, ws2_offs, rdata_rva, "WSAStartup")
+    add_hn_b(hn, ws2_offs, rdata_rva, "socket")
+    add_hn_b(hn, ws2_offs, rdata_rva, "setsockopt")
+    add_hn_b(hn, ws2_offs, rdata_rva, "bind")
+    add_hn_b(hn, ws2_offs, rdata_rva, "listen")
+    add_hn_b(hn, ws2_offs, rdata_rva, "accept")
+    add_hn_b(hn, ws2_offs, rdata_rva, "connect")
+    add_hn_b(hn, ws2_offs, rdata_rva, "send")
+    add_hn_b(hn, ws2_offs, rdata_rva, "recv")
+    add_hn_b(hn, ws2_offs, rdata_rva, "closesocket")
+    add_hn_b(hn, ws2_offs, rdata_rva, "htons")
+
+    # Guard against Hint/Name overflow into string pool
+    mut hn_ok := 1
+    if pe_hn_off() + hn.len() > pe_str_off():
+        hn_ok = 0
+
+    # Build .rdata section (string pool starts at pe_str_off() = +2048)
+    rd_raw_len := pe_str_off() + str_bytes.len()
     rd_sz := ((rd_raw_len + 511) / 512) * 512
-    img_sz := rdata_rva + ((rd_sz + 4095) / 4096) * 4096
+    data_rva := rdata_rva + ((rd_sz + 4095) / 4096) * 4096
+    img_sz := data_rva + 4096
 
     mut rd: List<u64> := []
-    # +0: Import Descriptor for kernel32.dll (20B) + null (20B)
-    b_u32(rd, rdata_rva + 40)
+    # +0: Import Descriptor for kernel32.dll (20B)
+    b_u32(rd, rdata_rva + pe_k32_ilt_off())
     b_u32(rd, 0)
     b_u32(rd, 0)
-    b_u32(rd, rdata_rva + 488)
-    b_u32(rd, rdata_rva + 264)
-    pad_to_b(rd, 40)
-    # +40: ILT (26 entries + null = 216B, padded to +264)
+    b_u32(rd, rdata_rva + pe_dll_names_off())
+    b_u32(rd, rdata_rva + pe_k32_iat_off())
+    # +20: Import Descriptor for ws2_32.dll (20B)
+    b_u32(rd, rdata_rva + pe_ws2_ilt_off())
+    b_u32(rd, 0)
+    b_u32(rd, 0)
+    b_u32(rd, rdata_rva + pe_dll_names_off() + 13)
+    b_u32(rd, rdata_rva + pe_ws2_iat_off())
+    # +40: Null terminator descriptor (20B), pad to +64
+    pad_to_b(rd, pe_k32_ilt_off())
+    # kernel32 ILT
     mut ii := 0
-    while ii < offs.len():
-        b_u64(rd, offs.get(ii).or(0))
+    while ii < k32_offs.len():
+        b_u64(rd, k32_offs.get(ii).or(0))
         ii = ii + 1
     b_u64(rd, 0)
-    pad_to_b(rd, 264)
-    # +264: IAT (26 entries + null = 216B, padded to +488)
+    pad_to_b(rd, pe_k32_iat_off())
+    # kernel32 IAT
     ii = 0
-    while ii < offs.len():
-        b_u64(rd, offs.get(ii).or(0))
+    while ii < k32_offs.len():
+        b_u64(rd, k32_offs.get(ii).or(0))
         ii = ii + 1
     b_u64(rd, 0)
-    pad_to_b(rd, 488)
-    # +488: "kernel32.dll\0"
+    pad_to_b(rd, pe_ws2_ilt_off())
+    # ws2_32 ILT
+    ii = 0
+    while ii < ws2_offs.len():
+        b_u64(rd, ws2_offs.get(ii).or(0))
+        ii = ii + 1
+    b_u64(rd, 0)
+    pad_to_b(rd, pe_ws2_iat_off())
+    # ws2_32 IAT
+    ii = 0
+    while ii < ws2_offs.len():
+        b_u64(rd, ws2_offs.get(ii).or(0))
+        ii = ii + 1
+    b_u64(rd, 0)
+    pad_to_b(rd, pe_dll_names_off())
+    # DLL names: "kernel32.dll\0" (13B) + "ws2_32.dll\0" (11B)
     add_cstr_b(rd, "kernel32.dll")
-    pad_to_b(rd, 504)
-    # +504: Hint/Name table
+    add_cstr_b(rd, "ws2_32.dll")
+    pad_to_b(rd, pe_hn_off())
+    # Hint/Name table
     mut hi := 0
     while hi < hn.len():
         b_u8(rd, hn.get(hi).or(0))
         hi = hi + 1
     hn.free()
-    offs.free()
-    pad_to_b(rd, 1536)
-    mut si := 0
-    while si < str_bytes.len():
-        b_u8(rd, str_bytes.get(si).or(0))
-        si = si + 1
-    pad_to_b(rd, rd_sz)
+    k32_offs.free()
+    ws2_offs.free()
+    mut out_len := 0
+    if hn_ok == 1:
+        pad_to_b(rd, pe_str_off())
+        mut si := 0
+        while si < str_bytes.len():
+            b_u8(rd, str_bytes.get(si).or(0))
+            si = si + 1
+        pad_to_b(rd, rd_sz)
 
-    # DOS + PE32+ headers (512B)
-    b_u8(out, 77)
-    b_u8(out, 90)
-    pad_to_b(out, 60)
-    b_u32(out, 64)
-    b_u8(out, 80)
-    b_u8(out, 69)
-    b_u16(out, 0)
-    b_u16(out, 34404)
-    b_u16(out, 2)
-    b_u32(out, 0)
-    b_u32(out, 0)
-    b_u32(out, 0)
-    b_u16(out, 240)
-    b_u16(out, 34)
-    b_u16(out, 523)
-    b_u8(out, 14)
-    b_u8(out, 0)
-    b_u32(out, txt_sz)
-    b_u32(out, rd_sz)
-    b_u32(out, 0)
-    b_u32(out, 4096)
-    b_u32(out, 4096)
-    b_u64(out, 5368709120)
-    b_u32(out, 4096)
-    b_u32(out, 512)
-    b_u16(out, 6)
-    b_u16(out, 0)
-    b_u16(out, 0)
-    b_u16(out, 0)
-    b_u16(out, 6)
-    b_u16(out, 0)
-    b_u32(out, 0)
-    b_u32(out, img_sz)
-    b_u32(out, 512)
-    b_u32(out, 0)
-    b_u16(out, 3)
-    b_u16(out, 0)
-    b_u64(out, 1048576)
-    b_u64(out, 4096)
-    b_u64(out, 1048576)
-    b_u64(out, 4096)
-    b_u32(out, 0)
-    b_u32(out, 16)
-    b_u64(out, 0)
-    b_u32(out, rdata_rva)
-    b_u32(out, 40)
-    pad_to_b(out, 328)
-    # .text section header
-    b_u8(out, 46)
-    b_u8(out, 116)
-    b_u8(out, 101)
-    b_u8(out, 120)
-    b_u8(out, 116)
-    pad_to_b(out, 336)
-    b_u32(out, txt_sz)
-    b_u32(out, 4096)
-    b_u32(out, txt_sz)
-    b_u32(out, 512)
-    b_u32(out, 0)
-    b_u32(out, 0)
-    b_u16(out, 0)
-    b_u16(out, 0)
-    b_u32(out, 1610612768)
-    # .rdata section header
-    b_u8(out, 46)
-    b_u8(out, 114)
-    b_u8(out, 100)
-    b_u8(out, 97)
-    b_u8(out, 116)
-    b_u8(out, 97)
-    pad_to_b(out, 376)
-    b_u32(out, rd_sz)
-    b_u32(out, rdata_rva)
-    b_u32(out, rd_sz)
-    b_u32(out, 512 + txt_sz)
-    b_u32(out, 0)
-    b_u32(out, 0)
-    b_u16(out, 0)
-    b_u16(out, 0)
-    b_u32(out, 1073741888)
-    pad_to_b(out, 512)
+        # DOS + PE32+ headers (512B)
+        b_u8(out, 77)
+        b_u8(out, 90)
+        pad_to_b(out, 60)
+        b_u32(out, 64)
+        b_u8(out, 80)
+        b_u8(out, 69)
+        b_u16(out, 0)
+        b_u16(out, 34404)
+        b_u16(out, 3)
+        b_u32(out, 0)
+        b_u32(out, 0)
+        b_u32(out, 0)
+        b_u16(out, 240)
+        b_u16(out, 34)
+        b_u16(out, 523)
+        b_u8(out, 14)
+        b_u8(out, 0)
+        b_u32(out, txt_sz)
+        b_u32(out, rd_sz + 512)
+        b_u32(out, 0)
+        b_u32(out, 4096)
+        b_u32(out, 4096)
+        b_u64(out, 5368709120)
+        b_u32(out, 4096)
+        b_u32(out, 512)
+        b_u16(out, 6)
+        b_u16(out, 0)
+        b_u16(out, 0)
+        b_u16(out, 0)
+        b_u16(out, 6)
+        b_u16(out, 0)
+        b_u32(out, 0)
+        b_u32(out, img_sz)
+        b_u32(out, 512)
+        b_u32(out, 0)
+        b_u16(out, 3)
+        b_u16(out, 0)
+        b_u64(out, 1048576)
+        b_u64(out, 4096)
+        b_u64(out, 1048576)
+        b_u64(out, 4096)
+        b_u32(out, 0)
+        b_u32(out, 16)
+        b_u64(out, 0)
+        b_u32(out, rdata_rva)
+        b_u32(out, 60)
+        pad_to_b(out, 328)
+        # .text section header
+        b_u8(out, 46)
+        b_u8(out, 116)
+        b_u8(out, 101)
+        b_u8(out, 120)
+        b_u8(out, 116)
+        pad_to_b(out, 336)
+        b_u32(out, txt_sz)
+        b_u32(out, 4096)
+        b_u32(out, txt_sz)
+        b_u32(out, 512)
+        b_u32(out, 0)
+        b_u32(out, 0)
+        b_u16(out, 0)
+        b_u16(out, 0)
+        b_u32(out, 1610612768)
+        # .rdata section header
+        b_u8(out, 46)
+        b_u8(out, 114)
+        b_u8(out, 100)
+        b_u8(out, 97)
+        b_u8(out, 116)
+        b_u8(out, 97)
+        pad_to_b(out, 376)
+        b_u32(out, rd_sz)
+        b_u32(out, rdata_rva)
+        b_u32(out, rd_sz)
+        b_u32(out, 512 + txt_sz)
+        b_u32(out, 0)
+        b_u32(out, 0)
+        b_u16(out, 0)
+        b_u16(out, 0)
+        b_u32(out, 1073741888)
+        # .data section header (RW globals: l_cap_ptr, l_cap_len, l_wsa_init, WSADATA)
+        b_u8(out, 46)
+        b_u8(out, 100)
+        b_u8(out, 97)
+        b_u8(out, 116)
+        b_u8(out, 97)
+        pad_to_b(out, 416)
+        b_u32(out, 4096)
+        b_u32(out, data_rva)
+        b_u32(out, 512)
+        b_u32(out, 512 + txt_sz + rd_sz)
+        b_u32(out, 0)
+        b_u32(out, 0)
+        b_u16(out, 0)
+        b_u16(out, 0)
+        b_u32(out, 3221225536)
+        pad_to_b(out, 512)
 
-    mut ci := 0
-    while ci < code.len():
-        b_u8(out, code.get(ci).or(0))
-        ci = ci + 1
-    pad_to_b(out, 512 + txt_sz)
-    mut ri := 0
-    while ri < rd.len():
-        b_u8(out, rd.get(ri).or(0))
-        ri = ri + 1
+        mut ci := 0
+        while ci < code.len():
+            b_u8(out, code.get(ci).or(0))
+            ci = ci + 1
+        pad_to_b(out, 512 + txt_sz)
+        mut ri := 0
+        while ri < rd.len():
+            b_u8(out, rd.get(ri).or(0))
+            ri = ri + 1
+        # Emit zeroed 512B raw .data section
+        pad_to_b(out, 512 + txt_sz + rd_sz + 512)
+        out_len = out.len()
     rd.free()
-    return out.len()
+    return out_len
 
 pub fn pack_elf64(code: List<u64>, mut out: List<u64>) -> u64:
     # Pack standalone x86-64 machine code into a valid Linux ELF64 executable (no linker/gcc/python).
