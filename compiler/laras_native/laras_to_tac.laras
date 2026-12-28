@@ -438,15 +438,27 @@ pub fn tk_to_tac_op(tk: u64) -> u64:
         return tac.op_cmp_ge()
     return 0
 
-pub fn intern_str_raw(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
-    # Unescape string token (including quotes [st .. st+ln)) WITHOUT trailing '\n'
+fn intern_str_body(src: string, st: u64, ln: u64, append_nl: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    # Supports "...", r"...", """...""", r"""...""".
     sid := str_lens.len()
     base := str_bytes.len()
+    mut is_raw := 0
     mut i := st + 1
-    end := st + ln - 1
+    mut end := st + ln - 1
+    if ln >= 7 and str.at(src, st) == 114 and str.at(src, st + 1) == 34 and str.at(src, st + 2) == 34 and str.at(src, st + 3) == 34:
+        is_raw = 1
+        i = st + 4
+        end = st + ln - 3
+    elif ln >= 3 and str.at(src, st) == 114 and str.at(src, st + 1) == 34:
+        is_raw = 1
+        i = st + 2
+        end = st + ln - 1
+    elif ln >= 6 and str.at(src, st) == 34 and str.at(src, st + 1) == 34 and str.at(src, st + 2) == 34:
+        i = st + 3
+        end = st + ln - 3
     while i < end:
         c := str.at(src, i)
-        if c == 92 and i + 1 < end:
+        if is_raw == 0 and c == 92 and i + 1 < end:
             ec := str.at(src, i + 1)
             if ec == 110:
                 str_bytes.add(10)
@@ -457,16 +469,194 @@ pub fn intern_str_raw(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, m
                     if ec == 116:
                         str_bytes.add(9)
                     else:
-                        str_bytes.add(ec)
+                        if ec == 48:
+                            str_bytes.add(0)
+                        else:
+                            str_bytes.add(ec)
             i = i + 2
         else:
             str_bytes.add(c)
             i = i + 1
+    if append_nl == 1:
+        str_bytes.add(10)
     str_offs.add(base)
     str_lens.add(str_bytes.len() - base)
     # Hidden NUL terminator so string pointer can be passed directly to openat/CreateFileA
     str_bytes.add(0)
     return sid
+
+pub fn intern_str_raw(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    return intern_str_body(src, st, ln, 0, str_bytes, str_offs, str_lens)
+
+fn emit_sb_lit_byte(b: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    bv := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), bv, b, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, bv, 0, rules.ty_u64())
+    return 0
+
+fn emit_sb_u64_dec(val_r: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    # Emit unsigned decimal digits of val_r into global sb without u64 overflow.
+    ten := fresh_vreg(st_buf)
+    zero := fresh_vreg(st_buf)
+    z48 := fresh_vreg(st_buf)
+    pow_v := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ten, 10, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zero, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), z48, 48, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), pow_v, 1, 0, rules.ty_u64())
+    l_p := fresh_lbl(st_buf)
+    l_pd := fresh_lbl(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_p, 0, 0, 0)
+    q1 := fresh_vreg(st_buf)
+    c1 := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), q1, val_r, pow_v, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_ge(), c1, q1, ten, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_pd, c1, rules.ty_bool())
+    np := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_mul(), np, pow_v, ten, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), pow_v, np, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_p, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_pd, 0, 0, 0)
+    l_d := fresh_lbl(st_buf)
+    l_dd := fresh_lbl(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_d, 0, 0, 0)
+    c2 := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_gt(), c2, pow_v, zero, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_dd, c2, rules.ty_bool())
+    q2 := fresh_vreg(st_buf)
+    dig := fresh_vreg(st_buf)
+    ch := fresh_vreg(st_buf)
+    np2 := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), q2, val_r, pow_v, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_mod(), dig, q2, ten, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), ch, z48, dig, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, ch, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_div(), np2, pow_v, ten, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), pow_v, np2, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_d, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_dd, 0, 0, 0)
+    return 0
+
+fn emit_sb_str_val(val_r: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    slen := fresh_vreg(st_buf)
+    idx := fresh_vreg(st_buf)
+    one := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_len(), slen, val_r, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), idx, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), one, 1, 0, rules.ty_u64())
+    l_s := fresh_lbl(st_buf)
+    l_sd := fresh_lbl(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_s, 0, 0, 0)
+    cs := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cs, idx, slen, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_sd, cs, rules.ty_bool())
+    ch := fresh_vreg(st_buf)
+    ni := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_at(), ch, val_r, idx, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_byte(), 0, ch, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), ni, idx, one, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), idx, ni, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_s, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_sd, 0, 0, 0)
+    return 0
+
+fn emit_sb_bool_val(val_r: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    l_f := fresh_lbl(st_buf)
+    l_d := fresh_lbl(st_buf)
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_f, val_r, rules.ty_bool())
+    emit_sb_lit_byte(116, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(114, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(117, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(101, st_buf, ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_d, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_f, 0, 0, 0)
+    emit_sb_lit_byte(102, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(97, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(108, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(115, st_buf, ops, dsts, a1s, a2s, tys)
+    emit_sb_lit_byte(101, st_buf, ops, dsts, a1s, a2s, tys)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_d, 0, 0, 0)
+    return 0
+
+fn parse_fstring(src: string, st: u64, ln: u64, sym_h: List<u64>, sym_v: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    # Lower f"..." / f"""...""" with {ident} placeholders into global sb buffer.
+    mut i := st + 2
+    mut end := st + ln - 1
+    if ln >= 7 and str.at(src, st + 2) == 34 and str.at(src, st + 3) == 34:
+        i = st + 4
+        end = st + ln - 3
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_reset(), 0, 0, 0, 0)
+    while i < end:
+        c := str.at(src, i)
+        if c == 92 and i + 1 < end:
+            ec := str.at(src, i + 1)
+            if ec == 110:
+                emit_sb_lit_byte(10, st_buf, ops, dsts, a1s, a2s, tys)
+            elif ec == 114:
+                emit_sb_lit_byte(13, st_buf, ops, dsts, a1s, a2s, tys)
+            elif ec == 116:
+                emit_sb_lit_byte(9, st_buf, ops, dsts, a1s, a2s, tys)
+            elif ec == 48:
+                emit_sb_lit_byte(0, st_buf, ops, dsts, a1s, a2s, tys)
+            else:
+                emit_sb_lit_byte(ec, st_buf, ops, dsts, a1s, a2s, tys)
+            i = i + 2
+        elif c == 123:
+            if i + 1 < end and str.at(src, i + 1) == 123:
+                emit_sb_lit_byte(123, st_buf, ops, dsts, a1s, a2s, tys)
+                i = i + 2
+            else:
+                mut j := i + 1
+                while j < end and str.at(src, j) != 125:
+                    j = j + 1
+                if j >= end or j == i + 1:
+                    st_set(st_buf, 3, 14)
+                    return 0
+                # Trim spaces around identifier inside {...}
+                mut ns := i + 1
+                mut ne := j
+                while ns < ne and str.at(src, ns) == 32:
+                    ns = ns + 1
+                while ne > ns and str.at(src, ne - 1) == 32:
+                    ne = ne - 1
+                if ns >= ne:
+                    st_set(st_buf, 3, 14)
+                    return 0
+                mut k := ns
+                while k < ne:
+                    if tokens.is_ident_char(str.at(src, k)) == 0:
+                        st_set(st_buf, 3, 14)
+                        return 0
+                    k = k + 1
+                vh := consts.hash_span(src, ns, ne - ns)
+                vv := find_sym_vreg(sym_h, sym_v, vh)
+                if vv == 999999:
+                    st_set(st_buf, 3, 83)
+                    return 0
+                vt := register_type(st_buf, ops, dsts, tys, vv)
+                if vt == rules.ty_string():
+                    emit_sb_str_val(vv, st_buf, ops, dsts, a1s, a2s, tys)
+                elif vt == rules.ty_bool():
+                    emit_sb_bool_val(vv, st_buf, ops, dsts, a1s, a2s, tys)
+                elif vt == rules.ty_u64() or vt == rules.ty_i64():
+                    emit_sb_u64_dec(vv, st_buf, ops, dsts, a1s, a2s, tys)
+                else:
+                    st_set(st_buf, 3, 40)
+                    return 0
+                i = j + 1
+        elif c == 125:
+            if i + 1 < end and str.at(src, i + 1) == 125:
+                emit_sb_lit_byte(125, st_buf, ops, dsts, a1s, a2s, tys)
+                i = i + 2
+            else:
+                st_set(st_buf, 3, 14)
+                return 0
+        else:
+            emit_sb_lit_byte(c, st_buf, ops, dsts, a1s, a2s, tys)
+            i = i + 1
+    out_v := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), out_v, 0, 0, rules.ty_string())
+    return out_v
 
 fn parameter_index(src: string, sts: List<u64>, lens: List<u64>, state: List<u64>, base: u64, name: u64) -> u64:
     count := st_get(state, base + 2)
@@ -791,6 +981,9 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             sid := intern_str_raw(src, sts.get(p).or(0), lens.get(p).or(0), str_bytes, str_offs, str_lens)
             lhs_v = fresh_vreg(st_buf)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_lit(), lhs_v, sid, 0, rules.ty_string())
+            st_set(st_buf, 0, p + 1)
+        elif tk == 73:
+            lhs_v = parse_fstring(src, sts.get(p).or(0), lens.get(p).or(0), sym_h, sym_v, st_buf, ops, dsts, a1s, a2s, tys)
             st_set(st_buf, 0, p + 1)
         else:
             if tk == 14:
@@ -1197,35 +1390,7 @@ fn merge_bindings(mut parent: List<u64>, child: List<u64>) -> u64:
     return 0
 
 pub fn intern_str_lit(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
-    # Unescape string token (including quotes [st .. st+ln)) and append '\n' for println
-    sid := str_lens.len()
-    base := str_bytes.len()
-    mut i := st + 1
-    end := st + ln - 1
-    while i < end:
-        c := str.at(src, i)
-        if c == 92 and i + 1 < end:
-            ec := str.at(src, i + 1)
-            if ec == 110:
-                str_bytes.add(10)
-            else:
-                if ec == 114:
-                    str_bytes.add(13)
-                else:
-                    if ec == 116:
-                        str_bytes.add(9)
-                    else:
-                        str_bytes.add(ec)
-            i = i + 2
-        else:
-            str_bytes.add(c)
-            i = i + 1
-    str_bytes.add(10)
-    str_offs.add(base)
-    str_lens.add(str_bytes.len() - base)
-    # Hidden NUL terminator so string pointer can be passed directly to openat/CreateFileA
-    str_bytes.add(0)
-    return sid
+    return intern_str_body(src, st, ln, 1, str_bytes, str_offs, str_lens)
 
 fn parse_result_match(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
     p := st_get(st_buf, 0)
