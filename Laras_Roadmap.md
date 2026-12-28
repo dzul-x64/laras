@@ -19,7 +19,34 @@ Kontrak ini melengkapi M1–M16 dan S00–S20. Status lama adalah riwayat. Setia
 | B11 | B07,B09 | Windows x64 native dan Zed aktual sesuai HELIUM.md. Rekam hasil setiap fitur dan konsumsi resource. |
 | B12 | B10–11 | Satu Playground bisnis lokal dengan CLI interaktif, pengguna, inventori, transaksi persisten, API HTTP, JSON/CSV, concurrency, log, errors, docs, profiling dan cleanup. Stok 5, dua pembelian simultan masing-masing 4 menghasilkan satu sukses, stok 1 sesudah restart dan satu transaksi. Cocokkan CLI, HTTP dan ekspor di kedua OS. |
 
-Urutan input berlaku untuk penutupan. Siapkan bagian independen lebih awal. Helium Medium menangani B11 dan sisi Windows B12. Pelaksana utama menangani B01–B10 dan integrasi B12.
+Urutan input berlaku untuk penutupan. Siapkan bagian independen lebih awal. Pelaksana aktif menangani seluruh jalur yang tersedia. HELIUM.md adalah referensi pengujian platform historis. Penundaan B11 tidak dapat dianggap lulus.
+
+## Jalur setelah B12 • CVN lebih dahulu • 28 Desember 2026
+
+**PLANNED.** Urutan ini menggantikan prioritas produk terdahulu. Seluruh kriteria B01–B12, termasuk WASM B08 dan inventori B12, tetap wajib. Tabel berikut memisahkan hasil produk dari perluasan target. Gunakan ulang kemampuan yang sudah terbukti.
+
+| Urutan | Hasil yang dapat dipakai | Bukti selesai |
+|---|---|---|
+| 1. Fondasi minimum | Jalankan satu proyek CVN dari checkout bersih lewat CLI Native. Pakai workspace, package manager, lockfile dan build deterministik yang ada. | Sumber dan dependensi yang sama menghasilkan perilaku yang sama. Input berubah memengaruhi hasil. Build tanpa perubahan menghindari penulisan ulang. |
+| 2. CVN pertama | CLI menerima satu keluarga rumus, konteks dan data. Tampilkan sumber, struktur operasi, penjelasan kontekstual, visual sederhana dan kode Laras yang dapat dijalankan. | Jalankan contoh di bawah dari input nyata hingga hasil. Variasikan nama, data dan konteks. Bandingkan kode hasil kompilasi dengan perhitungan acuan yang independen. |
+| 3. Perluasan CVN | Tambah cakupan rumus berdasarkan kebutuhan. Impor dan ekspor subset Typst/LaTeX dengan metadata semantik. | Uji round trip makna, prioritas operator, binding, unit, identitas simbol dan pelaporan kehilangan informasi. Tandai bagian dinamis yang tidak dapat diinterpretasikan. |
+| 4. Distribusi | Gunakan WASM untuk playground interaktif dan C untuk portabilitas saat ada konsumen. Keduanya dapat dikembangkan terpisah dari CLI. | Jalankan artefak aktual pada host yang dituju. Periksa hasil, kegagalan dan batas akses. Kegagalan satu target tidak menurunkan syarat target lain. |
+
+### Contoh penerimaan CVN
+
+Masukan berupa jumlah nilai dibagi banyaknya nilai, dengan indeks 1 sampai n, n sama dengan jumlah elemen dan n positif. Untuk 70, 80, 90, tampilkan asal 240, pembagi 3 dan rata-rata 80 beserta satuan. Uji 1 dan 2 untuk memperoleh 1,5 dalam domain rasional tanpa pembagian integer diam-diam. Tolak pembagi nol, panjang berbeda dan satuan tak kompatibel. Bila simbol belum terikat, pertahankan ekspresi simbolik dan jelaskan konteks yang kurang. Jangan mengarang arti simbol. Uji pemahaman pengguna terpisah dari kesetaraan numerik.
+
+### Kualifikasi tiga target
+
+Gunakan sumber dan IR tervalidasi yang sama untuk fitur bersama. Native menghasilkan ELF/PE dan mempertahankan regenerasi G2/G3. C menghasilkan sumber mandiri dari compiler Laras, lalu kompilasi hasilnya dengan toolchain C yang tersedia untuk pengujian terpisah. WASM menghasilkan modul tervalidasi yang diinstansiasi dan dijalankan dengan impor yang tercatat. Bandingkan tiap hasil dengan ekspektasi independen, termasuk batas integer, overflow, short-circuit, urutan efek, lifetime dan cleanup. Periksa penolakan fitur tanpa dukungan, tanpa publikasi output baru. Catat target, ABI, host, toolchain dan batas cakupan. Pisahkan cache antar target.
+
+### Eksperimen GPMDI di atas PACE
+
+Gunakan satu beban nyata dengan pola akses berubah. Mulai dengan representasi tetap sebagai kontrol dan satu alternatif yang kompatibel. Bandingkan setiap operasi dengan model referensi independen. Uji mutasi, alias aktif, kegagalan alokasi di tengah migrasi, rollback dan pergantian pola berulang. Untuk persistensi tambahkan penghentian paksa dan pemulihan. Ukur latensi ekor, throughput, puncak byte PACE, biaya migrasi dan write amplification. Tetapkan batas penerimaan sebelum pengukuran. Pertahankan status eksperimental jika manfaat bersih atau integritas belum terbukti. Promosi default memerlukan keputusan terpisah.
+
+### Cadangan jangka panjang
+
+Setelah kebutuhan CVN terbukti, pilih satu produk berikut berdasarkan pengguna dan komponen yang dapat dipakai ulang. Jalur bisnis mencakup runtime async, web framework, akses SQLite, aplikasi inventori full-stack lalu database sendiri. Jalur visual mencakup matematika, window/input, rendering dan teks, UI deklaratif lalu game engine. Scientific computing dan visualisasi dapat memakai fondasi CVN. Tidak ada kewajiban membangun seluruh jalur sekaligus.
 
 ## Jalur sebelumnya • Pematangan M6–M16 • 27 Desember 2026
 
