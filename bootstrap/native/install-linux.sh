@@ -12,7 +12,7 @@ work=$(mktemp -d -- "$(dirname -- "$dest")/.laras-install.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -- "$work/bin" "$work/src" "$work/bin/lib"
-for module in business collections conc config core data encoding http ml money net numeric os owned pace pace_coord pkg regex sql url wasm
+for module in business collections conc config core data encoding http ml money net numeric os owned pace pace_coord pkg regex sql sync url wasm
 do
     cp -- "$source_tree/std/$module.laras" "$work/bin/lib/"
 done
