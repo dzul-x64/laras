@@ -1990,6 +1990,69 @@ fn emit_win_op_424(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u
     code.set(j_end, rel32_diff(code.len(), j_end + 1) & 255)
     return 0
 
+fn emit_win_op_close(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
+    # Input: rax = SOCKET or HANDLE. Try closesocket first, then CloseHandle; return 0 or -9 (EBADF).
+    # sub rsp, 48 (48 % 16 == 0, 32B shadow + saved fd at [rsp+32])
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 236)
+    b_u8(code, 48)
+    # mov [rsp+32], rax
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 68)
+    b_u8(code, 36)
+    b_u8(code, 32)
+    # mov rcx, rax
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 193)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 49) # closesocket
+    # test eax, eax
+    b_u8(code, 133)
+    b_u8(code, 192)
+    # je .ok
+    b_u8(code, 116)
+    j_ok1 := code.len()
+    b_u8(code, 0)
+    # mov rcx, [rsp+32]
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 76)
+    b_u8(code, 36)
+    b_u8(code, 32)
+    emit_iat_call(code, p_pos, p_kind, p_tgt, 11) # CloseHandle
+    # test eax, eax
+    b_u8(code, 133)
+    b_u8(code, 192)
+    # jne .ok
+    b_u8(code, 117)
+    j_ok2 := code.len()
+    b_u8(code, 0)
+    # mov rax, -9 (EBADF)
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u32(code, 4294967287)
+    # jmp .done
+    b_u8(code, 235)
+    j_done := code.len()
+    b_u8(code, 0)
+    ok_pos := code.len()
+    code.set(j_ok1, rel32_diff(ok_pos, j_ok1 + 1) & 255)
+    code.set(j_ok2, rel32_diff(ok_pos, j_ok2 + 1) & 255)
+    # xor eax, eax
+    b_u8(code, 49)
+    b_u8(code, 192)
+    done_pos := code.len()
+    code.set(j_done, rel32_diff(done_pos, j_done + 1) & 255)
+    # add rsp, 48
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 196)
+    b_u8(code, 48)
+    return 0
+
 fn emit_win_op_425_426(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_send: u64) -> u64:
     # 425 receive_bytes / 426 send_bytes: rax={buf,cap}, rcx=sock, rdx=len -> nbytes or -errno
     b_u8(code, 72)
@@ -5414,6 +5477,12 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
 
         if op >= tac.op_read() and op <= tac.op_stat_path():
             if is_linux != 1:
+                if op == tac.op_close():
+                    emit_mov_rax_slot(code, a1)
+                    emit_win_op_close(code, p_pos, p_kind, p_tgt)
+                    emit_mov_slot_rax(code, d)
+                    i = i + 1
+                    continue
                 return 70
             emit_mov_rax_slot(code, a1)
             if op == tac.op_read() or op == tac.op_write_all():
