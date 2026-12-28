@@ -1343,6 +1343,184 @@ fn field_slot(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, de
         field = field + 4
     return 0
 
+# Enum layout at token decl (tk_at(decl)==59):
+#   59, Name(10), :(22), NL(90), INDENT(91), { Variant(10) [( Type(10) )] NL(90) }*, DEDENT(92)
+fn enum_variant_count(kinds: List<u64>, decl: u64) -> u64:
+    mut vp := decl + 5
+    mut count := 0
+    while tk_at(kinds, vp) == 10:
+        count = count + 1
+        if tk_at(kinds, vp + 1) == 20:
+            vp = vp + 5
+        else:
+            vp = vp + 2
+    return count
+
+# Returns 0 if missing; otherwise ((tag + 1) << 8) | payload_ty (payload_ty == 0 means unit variant).
+fn enum_variant_find(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, decl: u64, name: u64) -> u64:
+    mut vp := decl + 5
+    mut tag := 0
+    while tk_at(kinds, vp) == 10:
+        if same_name(src, sts, lens, vp, name) == 1:
+            mut pt := 0
+            if tk_at(kinds, vp + 1) == 20:
+                pt = resolve_ty_annotation(src, kinds, sts, lens, vp + 2)
+            return ((tag + 1) << 8) | (pt & 255)
+        tag = tag + 1
+        if tk_at(kinds, vp + 1) == 20:
+            vp = vp + 5
+        else:
+            vp = vp + 2
+    return 0
+
+fn construct_enum(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, decl: u64, start: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    # start: x(10) :=(24) EnumName(10) .(27) Variant(10) [( expr )]
+    if tk_at(kinds, start + 3) != 27 or tk_at(kinds, start + 4) != 10:
+        return 81
+    info := enum_variant_find(src, kinds, sts, lens, decl, start + 4)
+    if info == 0:
+        return 42
+    vtag := (info >> 8) - 1
+    pty := info & 255
+    mut cursor := start + 5
+    mut payload_reg := 0
+    mut val_ty := pty
+    if pty == 0:
+        if tk_at(kinds, cursor) == 20:
+            return 40
+        payload_reg = fresh_vreg(st_buf)
+        val_ty = rules.ty_u64()
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), payload_reg, 0, 0, rules.ty_u64())
+    else:
+        if tk_at(kinds, cursor) != 20:
+            return 40
+        st_set(st_buf, 0, cursor + 1)
+        raw := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        cerr := check_value(st_buf, ops, dsts, a1s, tys, raw, pty)
+        if cerr != 0:
+            return cerr
+        cursor = st_get(st_buf, 0)
+        if tk_at(kinds, cursor) != 21:
+            return 81
+        cursor = cursor + 1
+        payload_reg = fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), payload_reg, raw, 0, pty)
+    tag_reg := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), tag_reg, vtag, 0, rules.ty_u64())
+    sym_h.add(consts.hash_span(src, sts.get(start).or(0), lens.get(start).or(0)))
+    bind_register(sym_v, 4294967296 + decl, 0)
+    sym_h.add(18446744073709551615)
+    bind_register(sym_v, tag_reg, 0)
+    sym_h.add(18446744073709551615)
+    bind_register(sym_v, payload_reg, 0)
+    st_set(st_buf, 0, cursor)
+    return 0
+
+fn parse_enum_match(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    p := st_get(st_buf, 0)
+    mv_key := consts.hash_span(src, sts.get(p + 1).or(0), lens.get(p + 1).or(0))
+    base := binding_index(sym_h, mv_key)
+    decl := sym_v.get(base).or(0) / 4 - 4294967296
+    mut cursor := p + 3
+    while tk_at(kinds, cursor) == 90:
+        cursor = cursor + 1
+    if tk_at(kinds, cursor) != 91:
+        return 98
+    cursor = cursor + 1
+    tag_reg := sym_v.get(base + 1).or(0) / 4
+    val_reg := sym_v.get(base + 2).or(0) / 4
+    total := enum_variant_count(kinds, decl)
+    l_end := fresh_lbl(st_buf)
+    mut seen_mask := 0
+    mut covered := 0
+    mut has_wild := 0
+    while tk_at(kinds, cursor) != 92 and tk_at(kinds, cursor) != 99:
+        while tk_at(kinds, cursor) == 90:
+            cursor = cursor + 1
+        if tk_at(kinds, cursor) == 92 or tk_at(kinds, cursor) == 99:
+            break
+        if tk_at(kinds, cursor) != 10:
+            return 81
+        mut vn := cursor
+        if tk_at(kinds, cursor + 1) == 27 and tk_at(kinds, cursor + 2) == 10:
+            vn = cursor + 2
+            cursor = cursor + 3
+        else:
+            cursor = cursor + 1
+        is_wild := tok_word_eq(src, sts, lens, vn, "_")
+        mut vtag := 0
+        mut pty := 0
+        if is_wild == 1:
+            if has_wild == 1:
+                return 46
+            has_wild = 1
+        else:
+            info := enum_variant_find(src, kinds, sts, lens, decl, vn)
+            if info == 0:
+                return 42
+            vtag = (info >> 8) - 1
+            pty = info & 255
+            if vtag < 64:
+                bit := 1 << vtag
+                if (seen_mask & bit) != 0:
+                    return 46
+                seen_mask = seen_mask | bit
+            covered = covered + 1
+        mut has_bind := 0
+        mut bind_tok := 0
+        if tk_at(kinds, cursor) == 20:
+            if is_wild == 1 or pty == 0:
+                return 40
+            if tk_at(kinds, cursor + 1) != 10 or tk_at(kinds, cursor + 2) != 21:
+                return 81
+            has_bind = 1
+            bind_tok = cursor + 1
+            cursor = cursor + 3
+        if tk_at(kinds, cursor) != 22:
+            return 86
+        cursor = cursor + 1
+        while tk_at(kinds, cursor) == 90:
+            cursor = cursor + 1
+        if tk_at(kinds, cursor) != 91:
+            return 98
+        cursor = cursor + 1
+        mut l_next := 0
+        if is_wild == 0:
+            k_reg := fresh_vreg(st_buf)
+            cmp_reg := fresh_vreg(st_buf)
+            l_next = fresh_lbl(st_buf)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), k_reg, vtag, 0, rules.ty_u64())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_eq(), cmp_reg, tag_reg, k_reg, rules.ty_bool())
+            tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_next, cmp_reg, rules.ty_bool())
+        mut arm_h: List<u64> := []
+        mut arm_v: List<u64> := []
+        inherit_bindings(sym_h, arm_h)
+        inherit_bindings(sym_v, arm_v)
+        if has_bind == 1:
+            arm_h.add(consts.hash_span(src, sts.get(bind_tok).or(0), lens.get(bind_tok).or(0)))
+            bind_register(arm_v, val_reg, 0)
+        st_set(st_buf, 0, cursor)
+        parse_block(src, kinds, vals, sts, lens, fn_names, modules, arm_h, arm_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        arm_h.free()
+        arm_v.free()
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        cursor = st_get(st_buf, 0)
+        if tk_at(kinds, cursor) == 92:
+            cursor = cursor + 1
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_end, 0, 0, 0)
+        if is_wild == 0:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_next, 0, 0, 0)
+    if tk_at(kinds, cursor) == 92:
+        cursor = cursor + 1
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_end, 0, 0, 0)
+    if has_wild == 0 and covered < total:
+        return 46
+    st_set(st_buf, 0, cursor)
+    return 0
+
 # Reserve the upper half of the register namespace for local record descriptors.
 # A descriptor never reaches TAC. Its fields are ordinary typed scalar registers.
 fn construct_record(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, decl: u64, start: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
@@ -1551,6 +1729,19 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
         if tk == 92 or tk == 99:
             break
         if tk == 50:
+            if tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 22:
+                mv_key := consts.hash_span(src, sts.get(p + 1).or(0), lens.get(p + 1).or(0))
+                mv_idx := binding_index(sym_h, mv_key)
+                if mv_idx != 999999:
+                    raw_desc := sym_v.get(mv_idx).or(0) / 4
+                    if raw_desc >= 4294967296:
+                        mv_decl := raw_desc - 4294967296
+                        if tk_at(kinds, mv_decl) == 59:
+                            em_st := parse_enum_match(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                            if em_st != 0:
+                                st_set(st_buf, 3, em_st)
+                                return 0
+                            continue
             read_status := parse_result_match(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
             if read_status != 0:
                 st_set(st_buf, 3, read_status)
@@ -1796,6 +1987,12 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                 if shape != 0 and tk_at(kinds, shape - 1) == 58:
                     record_status := construct_record(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, shape - 1, np, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                     st_set(st_buf, 3, record_status)
+                    continue
+            if tk_at(kinds, np + 1) == 24 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 27:
+                eshape := find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), np + 2)
+                if eshape != 0 and tk_at(kinds, eshape - 1) == 59:
+                    enum_status := construct_enum(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, eshape - 1, np, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    st_set(st_buf, 3, enum_status)
                     continue
             mut call_open := np + 1
             if tk_at(kinds, call_open) == 27 and tk_at(kinds, np + 3) == 20:
@@ -2211,6 +2408,33 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
         st_set(st_buf, 0, p)
         if tk_at(kinds, p) == 99:
             break
+        if tk_at(kinds, p) == 59:
+            if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tk_at(kinds, p + 3) != 90 or tk_at(kinds, p + 4) != 91:
+                return 92
+            if find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), p + 1) != 0:
+                return 92
+            mut vp := p + 5
+            mut vidx := 0
+            while tk_at(kinds, vp) == 10:
+                if (enum_variant_find(src, kinds, sts, lens, p, vp) >> 8) != vidx + 1:
+                    return 49
+                if tk_at(kinds, vp + 1) == 20:
+                    if tk_at(kinds, vp + 3) != 21 or tk_at(kinds, vp + 4) != 90:
+                        return 92
+                    pt := resolve_ty_annotation(src, kinds, sts, lens, vp + 2)
+                    if pt >= rules.ty_bytes() and pt != rules.ty_string():
+                        return 40
+                    vp = vp + 5
+                else:
+                    if tk_at(kinds, vp + 1) != 90:
+                        return 92
+                    vp = vp + 2
+                vidx = vidx + 1
+            if vp == p + 5 or tk_at(kinds, vp) != 92:
+                return 92
+            st_buf.add(p + 1)
+            st_set(st_buf, 0, vp + 1)
+            continue
         if tk_at(kinds, p) == 58:
             if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tk_at(kinds, p + 3) != 90 or tk_at(kinds, p + 4) != 91:
                 return 92
