@@ -17,6 +17,7 @@ mkdir "$work/self" "$work/frontend"
 "$work/seed/native2" "$src/sysroot/linux" build "$src/e2/main.laras" "$work/g0"
 cp "$src"/e2/selfhost/*.laras "$src/typed_ir/rules.laras" "$work/self/"
 cp "$src"/typed_ir/{tac,source_graph}.laras "$src"/laras_native/laras_to_tac.laras "$work/self/"
+gcc -O1 -c "$src/laras_cli/laras_host.c" -o "$work/host.o"
 (
     cd "$work/self"
     cp main.laras input.laras
@@ -26,7 +27,7 @@ cp "$src"/typed_ir/{tac,source_graph}.laras "$src"/laras_native/laras_to_tac.lar
         "./g$i"
         next=$((i+1))
         mv output.c "g$next.c"
-        gcc -std=c11 -O0 -x c - <"g$next.c" -o "g$next"
+        gcc -std=c11 -O0 -x c - -x none "$work/host.o" <"g$next.c" -o "g$next"
     done
     cmp g2.c g3.c
     cmp g2 g3
@@ -35,7 +36,6 @@ sh "$base/stage-compiler.sh" "$src" "$work/frontend"
 (
     cd "$work/frontend"
     ../self/g3 emit-c native_cc.laras frontend.c
-    gcc -O1 -c "$src/laras_cli/laras_host.c" -o host.o
-    gcc -std=c11 -O0 frontend.c host.o -o ../seed-native
+    gcc -std=c11 -O0 frontend.c "$work/host.o" -o ../seed-native
 )
 "$base/install-linux.sh" "$work/seed-native" "$1"

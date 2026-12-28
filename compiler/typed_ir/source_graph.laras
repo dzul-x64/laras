@@ -63,73 +63,72 @@ fn try_read_in_dir(dir: string, dlen: u64, text: string, start: u64, size: u64, 
     # Returns 0 if loaded, 9 if not found, 97 if buffer overflow.
     if dlen == 0 or dlen + size + 7 > 511:
         return 9
-    p_h := linux.alloc(512)
-    if p_h == 0:
-        return 97
-    pm := linux.bytes(p_h)
-    mut o := 0
-    while o < dlen:
-        pm[o] = str.at(dir, o)
-        o = o + 1
-    mut j := 0
-    while j < size:
-        ch := str.at(text, start + j)
-        if ch == 46:
-            pm[o] = 47
-        else:
-            pm[o] = ch
-        o = o + 1
-        j = j + 1
-    pm[o] = 46
-    pm[o + 1] = 108
-    pm[o + 2] = 97
-    pm[o + 3] = 114
-    pm[o + 4] = 97
-    pm[o + 5] = 115
-    o = o + 6
-    pm[o] = 0
-    mut status := 9
-    match linux.open_path(slice(pm, 0, o)):
-        ok(fd):
-            base := sb.len()
-            if base > 1048574:
-                status = 97
-            else:
-                modules.set(index + 2, base)
-                b_h := linux.alloc(4096)
-                if b_h == 0:
-                    status = 97
+    match linux.alloc(4608):
+        ok(buf):
+            pm := linux.bytes(buf)
+            mut o := 0
+            while o < dlen:
+                pm[o] = str.at(dir, o) as u8
+                o = o + 1
+            mut j := 0
+            while j < size:
+                ch := str.at(text, start + j)
+                if ch == 46:
+                    pm[o] = 47
                 else:
-                    bm := linux.bytes(b_h)
-                    mut done := 0
-                    status = 0
-                    while done == 0 and status == 0:
-                        match linux.read(fd, slice(bm, 0, 4096)):
-                            ok(n):
-                                if n == 0:
-                                    done = 1
-                                elif sb.len() + n > 1048574:
-                                    status = 97
-                                else:
-                                    mut k := 0
-                                    while k < n:
-                                        sb.byte(bm[k])
-                                        k = k + 1
-                            err(re):
-                                status = 9
-                    linux.free(b_h)
-                if status == 0:
-                    sb.byte(10)
-                    status = collect_edges(modules, index)
-            match linux.close(fd):
-                ok(cd):
-                    status = status
-                err(ce):
-                    status = status
-        err(oe):
-            status = 9
-    linux.free(p_h)
-    return status
+                    pm[o] = ch as u8
+                o = o + 1
+                j = j + 1
+            pm[o] = 46
+            pm[o + 1] = 108
+            pm[o + 2] = 97
+            pm[o + 3] = 114
+            pm[o + 4] = 97
+            pm[o + 5] = 115
+            o = o + 6
+            pm[o] = 0
+            mut status := 9
+            match linux.open_path(slice(pm, 0, o)):
+                ok(fd):
+                    base := sb.len()
+                    if base > 1048574:
+                        status = 97
+                    else:
+                        modules.set(index + 2, base)
+                        mut done := 0
+                        status = 0
+                        while done == 0 and status == 0:
+                            match linux.read(fd, slice(pm, 512, 4096)):
+                                ok(n):
+                                    if n == 0:
+                                        done = 1
+                                    elif sb.len() + n > 1048574:
+                                        status = 97
+                                    else:
+                                        mut k := 0
+                                        while k < n:
+                                            sb.byte(pm[512 + k] as u64)
+                                            k = k + 1
+                                err(re):
+                                    status = 9
+                        if status == 0:
+                            sb.byte(10)
+                            status = collect_edges(modules, index)
+                    match linux.close(fd):
+                        ok(cd):
+                            status = status
+                        err(ce):
+                            status = status
+                err(oe):
+                    status = 9
+            match linux.free(buf):
+                ok(z):
+                    return status
+                err(fe):
+                    return status
+        err(ae):
+            return 97
+    return 9
 
 fn load_sibling(root_path: string, root_dlen: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
     match fs.read_text(str.mod_path(text, start, size)):
