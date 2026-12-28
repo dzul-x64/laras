@@ -2741,7 +2741,7 @@ fn has_generic_or_trait(kinds: List<u64>) -> u64:
         tk := tk_at(kinds, i)
         if tk == 68 or tk == 69:
             return 1
-        if tk == 2 and tk_at(kinds, i + 1) == 10 and tk_at(kinds, i + 2) == 42:
+        if (tk == 2 or tk == 58) and tk_at(kinds, i + 1) == 10 and tk_at(kinds, i + 2) == 42:
             return 1
         i = i + 1
     return 0
@@ -2788,6 +2788,11 @@ fn emit_buf_slice(orig: List<u64>, st: u64, en: u64) -> u64:
         i = i + 1
     return 0
 
+fn is_ty_arg_tok(tk: u64) -> u64:
+    if tk == 10 or tk == 4 or tk == 53 or tk == 55:
+        return 1
+    return 0
+
 fn emit_gen_name(inst_id: u64) -> u64:
     sb.str("__lg_")
     sb.u64(inst_id)
@@ -2812,25 +2817,30 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
     mut imp_tr: List<u64> := []
     mut imp_st: List<u64> := []
     mut imp_ln: List<u64> := []
-    # Generic fn templates: (decl_start_tok, fn_tok, name_tok, tparam_tok, bound_tok, gt_tok, end_tok)
+    # Generic fn/struct templates: (decl_start_tok, kw_tok, name_tok, tp0, tpn, gt_tok, end_tok, is_struct)
     mut g_dst: List<u64> := []
     mut g_fnt: List<u64> := []
     mut g_nmt: List<u64> := []
-    mut g_tpt: List<u64> := []
-    mut g_bdt: List<u64> := []
+    mut g_tp0: List<u64> := []
+    mut g_tpn: List<u64> := []
     mut g_gtt: List<u64> := []
     mut g_ent: List<u64> := []
+    mut g_ist: List<u64> := []
+    # Flat type parameter table: (param_tok, bound_tok_or_0)
+    mut tp_tok: List<u64> := []
+    mut tp_bd: List<u64> := []
     # Removed byte ranges for trait/impl/generic blocks: (b_st, b_en, gen_idx_plus_1)
     mut rm_st: List<u64> := []
     mut rm_en: List<u64> := []
     mut rm_gk: List<u64> := []
-    # Call-site rewrites: (b_st, b_en, inst_id)
+    # Call/type-site rewrites: (b_st, b_en, inst_id)
     mut cw_st: List<u64> := []
     mut cw_en: List<u64> := []
     mut cw_id: List<u64> := []
-    # Unique instantiations: (gen_idx, ty_tok)
+    # Unique instantiations: (gen_idx, ia0) with concrete arg tokens in ia_tok
     mut in_gi: List<u64> := []
-    mut in_tt: List<u64> := []
+    mut in_a0: List<u64> := []
+    mut ia_tok: List<u64> := []
 
     mut err := 0
     mut p := 0
@@ -2949,22 +2959,42 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
             rm_gk.add(0)
             p = tend
             continue
-        if (tk == 2 and tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 42) or (tk == 1 and tk_at(kinds, p + 1) == 2 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 42):
+        if ((tk == 2 or tk == 58) and tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 42) or (tk == 1 and (tk_at(kinds, p + 1) == 2 or tk_at(kinds, p + 1) == 58) and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 42):
             mut fn_t := p
             if tk == 1:
                 fn_t = p + 1
+            mut is_st := 0
+            if tk_at(kinds, fn_t) == 58:
+                is_st = 1
             nm_t := fn_t + 1
-            tp_t := fn_t + 3
-            if tk_at(kinds, tp_t) != 10:
+            tp0 := tp_tok.len()
+            mut cur_t := fn_t + 3
+            mut gt_t := 0
+            while cur_t < kinds.len() and err == 0:
+                if tk_at(kinds, cur_t) != 10:
+                    err = 92
+                    break
+                mut bd_t := 0
+                mut nx_t := cur_t + 1
+                if tk_at(kinds, nx_t) == 22:
+                    if tk_at(kinds, nx_t + 1) != 10:
+                        err = 92
+                        break
+                    bd_t = nx_t + 1
+                    nx_t = nx_t + 2
+                tp_tok.add(cur_t)
+                tp_bd.add(bd_t)
+                if tk_at(kinds, nx_t) == 26:
+                    cur_t = nx_t + 1
+                    continue
+                if tk_at(kinds, nx_t) == 44:
+                    gt_t = nx_t
+                    break
                 err = 92
                 break
-            mut bd_t := 0
-            mut gt_t := fn_t + 4
-            if tk_at(kinds, fn_t + 4) == 22 and tk_at(kinds, fn_t + 5) == 10 and tk_at(kinds, fn_t + 6) == 44:
-                bd_t = fn_t + 5
-                gt_t = fn_t + 6
-            elif tk_at(kinds, fn_t + 4) != 44:
-                err = 92
+            if err != 0 or gt_t == 0 or tp_tok.len() == tp0:
+                if err == 0:
+                    err = 92
                 break
             mut scan := gt_t + 1
             while scan < kinds.len() and tk_at(kinds, scan) != 90 and tk_at(kinds, scan) != 99:
@@ -2977,10 +3007,11 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
             g_dst.add(p)
             g_fnt.add(fn_t)
             g_nmt.add(nm_t)
-            g_tpt.add(tp_t)
-            g_bdt.add(bd_t)
+            g_tp0.add(tp0)
+            g_tpn.add(tp_tok.len() - tp0)
             g_gtt.add(gt_t)
             g_ent.add(fend)
+            g_ist.add(is_st)
             rm_st.add(sts.get(p).or(0))
             rm_en.add(next_real_byte_start(kinds, sts, fend, orig_len))
             rm_gk.add(gi + 1)
@@ -2995,14 +3026,14 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                 continue
         p = p + 1
 
-    # Second pass: find generic call sites `name<ConcreteType>(` outside removed ranges.
+    # Second pass: find generic call/struct sites `Name<ConcreteType, ...>` outside removed ranges.
     if err == 0 and g_dst.len() > 0:
         mut q := 0
         while q < kinds.len() and err == 0:
             qtk := tk_at(kinds, q)
             if qtk == 99:
                 break
-            if qtk == 10 and tk_at(kinds, q + 1) == 42 and tk_at(kinds, q + 3) == 44 and tk_at(kinds, q + 4) == 20:
+            if qtk == 10 and tk_at(kinds, q + 1) == 42:
                 qbs := sts.get(q).or(0)
                 mut in_rm := 0
                 mut rmi := 0
@@ -3021,50 +3052,96 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                             break
                         gi = gi + 1
                     if match_g != 999999:
-                        ty_t := q + 2
-                        ty_s := sts.get(ty_t).or(0)
-                        ty_l := lens.get(ty_t).or(0)
-                        bd_t := g_bdt.get(match_g).or(0)
-                        if bd_t != 0:
-                            bd_s := sts.get(bd_t).or(0)
-                            bd_l := lens.get(bd_t).or(0)
-                            mut tid := 999999
-                            mut ti := 0
-                            while ti < tr_st.len():
-                                if buf_span_eq(orig, tr_st.get(ti).or(0), tr_ln.get(ti).or(0), bd_s, bd_l) == 1:
-                                    tid = ti
-                                    break
-                                ti = ti + 1
-                            if tid == 999999:
+                        mut args_t: List<u64> := []
+                        mut at := q + 2
+                        mut close_gt := 0
+                        while at < kinds.len() and err == 0:
+                            if is_ty_arg_tok(tk_at(kinds, at)) == 0:
                                 err = 92
                                 break
-                            mut has_imp := 0
-                            mut ii := 0
-                            while ii < imp_tr.len():
-                                if imp_tr.get(ii).or(0) == tid and buf_span_eq(orig, imp_st.get(ii).or(0), imp_ln.get(ii).or(0), ty_s, ty_l) == 1:
-                                    has_imp = 1
+                            args_t.add(at)
+                            if tk_at(kinds, at + 1) == 26:
+                                at = at + 2
+                                continue
+                            if tk_at(kinds, at + 1) == 44:
+                                close_gt = at + 1
+                                break
+                            err = 92
+                            break
+                        if err == 0 and close_gt == 0:
+                            err = 92
+                        tp0 := g_tp0.get(match_g).or(0)
+                        tpn := g_tpn.get(match_g).or(0)
+                        if err == 0 and args_t.len() != tpn:
+                            err = 40
+                        if err == 0 and g_ist.get(match_g).or(0) == 0 and tk_at(kinds, close_gt + 1) != 20:
+                            err = 92
+                        # Check trait bounds for every type parameter.
+                        mut pk := 0
+                        while pk < tpn and err == 0:
+                            bd_t := tp_bd.get(tp0 + pk).or(0)
+                            if bd_t != 0:
+                                ty_t := args_t.get(pk).or(0)
+                                ty_s := sts.get(ty_t).or(0)
+                                ty_l := lens.get(ty_t).or(0)
+                                bd_s := sts.get(bd_t).or(0)
+                                bd_l := lens.get(bd_t).or(0)
+                                mut tid := 999999
+                                mut ti := 0
+                                while ti < tr_st.len():
+                                    if buf_span_eq(orig, tr_st.get(ti).or(0), tr_ln.get(ti).or(0), bd_s, bd_l) == 1:
+                                        tid = ti
+                                        break
+                                    ti = ti + 1
+                                if tid == 999999:
+                                    err = 92
                                     break
-                                ii = ii + 1
-                            if has_imp == 0:
-                                err = 40
-                                break
-                        # Deduplicate instantiation (match_g, ty_span).
-                        mut inst_id := 999999
-                        mut ii2 := 0
-                        while ii2 < in_gi.len():
-                            prev_tt := in_tt.get(ii2).or(0)
-                            if in_gi.get(ii2).or(0) == match_g and buf_span_eq(orig, sts.get(prev_tt).or(0), lens.get(prev_tt).or(0), ty_s, ty_l) == 1:
-                                inst_id = ii2
-                                break
-                            ii2 = ii2 + 1
-                        if inst_id == 999999:
-                            inst_id = in_gi.len()
-                            in_gi.add(match_g)
-                            in_tt.add(ty_t)
-                        cw_st.add(qbs)
-                        cw_en.add(sts.get(q + 3).or(0) + lens.get(q + 3).or(0))
-                        cw_id.add(inst_id)
-                        q = q + 4
+                                mut has_imp := 0
+                                mut ii := 0
+                                while ii < imp_tr.len():
+                                    if imp_tr.get(ii).or(0) == tid and buf_span_eq(orig, imp_st.get(ii).or(0), imp_ln.get(ii).or(0), ty_s, ty_l) == 1:
+                                        has_imp = 1
+                                        break
+                                    ii = ii + 1
+                                if has_imp == 0:
+                                    err = 40
+                                    break
+                            pk = pk + 1
+                        if err == 0:
+                            # Deduplicate instantiation (match_g, args_t[0..tpn]).
+                            mut inst_id := 999999
+                            mut ii2 := 0
+                            while ii2 < in_gi.len():
+                                if in_gi.get(ii2).or(0) == match_g:
+                                    prev_a0 := in_a0.get(ii2).or(0)
+                                    mut same := 1
+                                    mut ak := 0
+                                    while ak < tpn:
+                                        prev_tt := ia_tok.get(prev_a0 + ak).or(0)
+                                        cur_tt := args_t.get(ak).or(0)
+                                        if buf_span_eq(orig, sts.get(prev_tt).or(0), lens.get(prev_tt).or(0), sts.get(cur_tt).or(0), lens.get(cur_tt).or(0)) == 0:
+                                            same = 0
+                                            break
+                                        ak = ak + 1
+                                    if same == 1:
+                                        inst_id = ii2
+                                        break
+                                ii2 = ii2 + 1
+                            if inst_id == 999999:
+                                inst_id = in_gi.len()
+                                in_gi.add(match_g)
+                                in_a0.add(ia_tok.len())
+                                mut ak2 := 0
+                                while ak2 < tpn:
+                                    ia_tok.add(args_t.get(ak2).or(0))
+                                    ak2 = ak2 + 1
+                            cw_st.add(qbs)
+                            cw_en.add(sts.get(close_gt).or(0) + lens.get(close_gt).or(0))
+                            cw_id.add(inst_id)
+                        args_t.free()
+                        if err != 0:
+                            break
+                        q = close_gt + 1
                         continue
             q = q + 1
 
@@ -3100,24 +3177,21 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                 gi := gk - 1
                 d_tok := g_dst.get(gi).or(0)
                 nm_tok := g_nmt.get(gi).or(0)
-                tp_tok := g_tpt.get(gi).or(0)
+                tp0 := g_tp0.get(gi).or(0)
+                tpn := g_tpn.get(gi).or(0)
                 gt_tok := g_gtt.get(gi).or(0)
                 en_tok := g_ent.get(gi).or(0)
                 b_start := sts.get(d_tok).or(0)
                 b_end := rm_en.get(ri).or(0)
                 nm_s := sts.get(nm_tok).or(0)
                 nm_l := lens.get(nm_tok).or(0)
-                tp_s := sts.get(tp_tok).or(0)
-                tp_l := lens.get(tp_tok).or(0)
                 lt_s := sts.get(g_fnt.get(gi).or(0) + 2).or(0)
                 gt_e := sts.get(gt_tok).or(0) + lens.get(gt_tok).or(0)
                 mut ii := 0
                 while ii < in_gi.len():
                     if in_gi.get(ii).or(0) == gi:
-                        tt := in_tt.get(ii).or(0)
-                        ty_s := sts.get(tt).or(0)
-                        ty_l := lens.get(tt).or(0)
-                        # Emit fn header prefix -> __lg_id -> skip <T...> -> rest with T->ty
+                        ia0 := in_a0.get(ii).or(0)
+                        # Emit header prefix -> __lg_id -> skip <T...> -> rest with each param->arg
                         emit_buf_slice(orig, b_start, nm_s)
                         emit_gen_name(ii)
                         emit_buf_slice(orig, nm_s + nm_l, lt_s)
@@ -3128,10 +3202,21 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                             if ktk == 10 and (kt == 0 or tk_at(kinds, kt - 1) != 27):
                                 ks := sts.get(kt).or(0)
                                 kl := lens.get(kt).or(0)
-                                if ks >= cur_b and buf_span_eq(orig, ks, kl, tp_s, tp_l) == 1:
-                                    emit_buf_slice(orig, cur_b, ks)
-                                    emit_buf_slice(orig, ty_s, ty_s + ty_l)
-                                    cur_b = ks + kl
+                                if ks >= cur_b:
+                                    mut rep_t := 999999
+                                    mut pk := 0
+                                    while pk < tpn:
+                                        tp_t := tp_tok.get(tp0 + pk).or(0)
+                                        if buf_span_eq(orig, ks, kl, sts.get(tp_t).or(0), lens.get(tp_t).or(0)) == 1:
+                                            rep_t = ia_tok.get(ia0 + pk).or(0)
+                                            break
+                                        pk = pk + 1
+                                    if rep_t != 999999:
+                                        emit_buf_slice(orig, cur_b, ks)
+                                        rs := sts.get(rep_t).or(0)
+                                        rl := lens.get(rep_t).or(0)
+                                        emit_buf_slice(orig, rs, rs + rl)
+                                        cur_b = ks + kl
                             kt = kt + 1
                         emit_buf_slice(orig, cur_b, b_end)
                         sb.byte(10)
@@ -3151,10 +3236,13 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
     g_dst.free()
     g_fnt.free()
     g_nmt.free()
-    g_tpt.free()
-    g_bdt.free()
+    g_tp0.free()
+    g_tpn.free()
     g_gtt.free()
     g_ent.free()
+    g_ist.free()
+    tp_tok.free()
+    tp_bd.free()
     rm_st.free()
     rm_en.free()
     rm_gk.free()
@@ -3162,7 +3250,8 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
     cw_en.free()
     cw_id.free()
     in_gi.free()
-    in_tt.free()
+    in_a0.free()
+    ia_tok.free()
     out_rc.add(err)
     return 0
 
