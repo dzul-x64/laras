@@ -1,5 +1,6 @@
 use:
     linux
+    pace
 
 
 fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
@@ -12,9 +13,9 @@ fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
 
 fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 1:
-        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64 or windows-x64\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
+        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  lint <file>                check source and report trailing whitespace\n  fix <file>                 trim trailing whitespace in checked source\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  bench [file|dir]            time five successful runs after one build\n  clean [file|dir]            remove only an exact default build match\n  doctor                     test native execution and installed LSP\n  verify std                 run library and example programs from the source root\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64 or windows-x64\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
     if sid == 2:
-        return put_str(dst, doff, "laras 0.9.0-alpha.1 (self-hosted E1, zero Rust)\n")
+        return put_str(dst, doff, "laras 0.9.0-alpha.1\n")
     if sid == 3:
         return put_str(dst, doff, "laras.toml")
     if sid == 4:
@@ -30,7 +31,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 9:
         return put_str(dst, doff, "profile = \"e1\"\ntarget = \"x86_64\"\nos = \"linux\"\nabi = \"sysv\"\nfeatures = \"none\"\nopt = \"none\"\nroot = \"src\"\nkind = \"bin\"\nentry = \"main.laras\"\npolicy = \"default\"\ndep = \"\"\nnative = \"\"\ncaps = \"\"\n")
     if sid == 10:
-        return put_str(dst, doff, "import linux\n\npub fn main() -> u64:\n    mut msg: [u8; 14] := [72, 101, 108, 108, 111, 44, 32, 76, 65, 82, 65, 83, 33, 10]\n    match linux.write_all(linux.stdout(), slice(msg, 0, 14)):\n        ok(n):\n            return 0\n        err(e):\n            return 1\n")
+        return put_str(dst, doff, "pub fn main() -> u64:\n    println(\"Hello, Laras!\")\n    return 0\n")
     if sid == 11:
         return put_str(dst, doff, ">>> ")
     if sid == 12:
@@ -146,7 +147,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
 # (zero Rust/Cargo required).
 # ===========================================================================
 
-# Memory arena offsets (allocated via linux.alloc(ARENA_CAP))
+# Memory arena offsets (one PACE allocation)
 const ARENA_CAP: u64 = 1048576
 const IO_CAP: u64 = 524288
 
@@ -199,6 +200,7 @@ const G_VC_UNS: u64 = 44
 const G_REPL_SP: u64 = 45
 const G_REPL_NO_EXEC: u64 = 46
 const G_REPL_HIST_N: u64 = 47
+const G_NATIVE_LEN: u64 = 50
 const G_E2_LEN: u64 = 48
 const G_REPL_SRC_LEN: u64 = 49
 
@@ -223,6 +225,7 @@ const B_VAL: u64 = 9216
 const B_TDIR: u64 = 9728
 const B_MSG: u64 = 10240
 const B_LINE: u64 = 12288
+const B_NATIVE: u64 = 14848
 const B_E2: u64 = 14336
 
 # REPL symbol table: MAX_SYM = 128, stride 64B = 8192B
@@ -301,6 +304,7 @@ const RE_ARITY: u64 = 8
 
 # Host OS virtual syscalls (provided by laras_host.h)
 const OP_ISATTY: u64 = 401
+const OP_MONOTONIC_NS: u64 = 419
 const OP_EXE_PATH: u64 = 402
 const OP_GETCWD: u64 = 403
 const OP_GETENV: u64 = 404
@@ -312,6 +316,8 @@ const OP_RSS: u64 = 409
 const OP_CHECK_ALIAS: u64 = 410
 const OP_UNIQUE_ID: u64 = 411
 const OP_FILE_EQUAL: u64 = 412
+const OP_RUN_COMMAND: u64 = 422
+const OP_RUNNABLE: u64 = 421
 const OP_REPLACE_IF_DIFF: u64 = 413
 const OP_READ_BYTE: u64 = 414
 const OP_RUN_CAPTURE: u64 = 415
@@ -413,22 +419,19 @@ fn is_sep(c: u8) -> u64:
         return 1
     return 0
 
-fn fmt_u64(dst: slice<mut u8>, off: u64, v: u64) -> u64:
-    if v == 0:
-        dst[off] = 48
-        return 1
-    mut tmp: [u8; 24] := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-    mut n: u64 := 0
-    mut x: u64 := v
-    while x > 0:
-        tmp[n] = (48 + (x % 10)) as u8
-        x = x / 10
-        n = n + 1
-    mut i: u64 := 0
-    while i < n:
-        dst[off + i] = tmp[n - 1 - i]
-        i = i + 1
-    return n
+fn fmt_u64(dst: slice<mut u8>, off: u64, value: u64) -> u64:
+    mut width := 1
+    mut remaining := value
+    while remaining >= 10:
+        width = width + 1
+        remaining = remaining / 10
+    remaining = value
+    mut pos := width
+    while pos > 0:
+        pos = pos - 1
+        dst[off + pos] = (48 + remaining % 10) as u8
+        remaining = remaining / 10
+    return width
 
 fn fmt_i64(dst: slice<mut u8>, off: u64, v: u64) -> u64:
     sign_bit: u64 := 9223372036854775808
@@ -578,12 +581,21 @@ fn read_all_file(m: slice<mut u8>, poff: u64, plen: u64, dst: u64, cap: u64) -> 
                         else:
                             got = got + k
                     err(e):
-                        done = 1
+                        done = 2
+            if done == 0:
+                match linux.read(f, slice(m, B_REV, 1)):
+                    ok(extra):
+                        if extra != 0:
+                            done = 2
+                    err(read_error):
+                        done = 2
             match linux.close(f):
                 ok(z):
-                    return got
+                    if done != 2:
+                        return got
+                    return 18446744073709551615
                 err(e):
-                    return got
+                    return 18446744073709551615
         err(e):
             return 18446744073709551615
     return 18446744073709551615
@@ -591,23 +603,35 @@ fn read_all_file(m: slice<mut u8>, poff: u64, plen: u64, dst: u64, cap: u64) -> 
 fn write_file_new(m: slice<mut u8>, poff: u64, plen: u64, data_off: u64, data_len: u64) -> u64:
     match linux.create_file(slice(m, poff, plen)):
         ok(f):
-            mut rc: u64 := 0
+            mut complete := 0
             match linux.write_all(f, slice(m, data_off, data_len)):
                 ok(w):
-                    rc = 0
-                err(e):
-                    rc = 1
+                    if w == data_len:
+                        complete = 1
+                err(write_error):
+                    complete = 0
             match linux.close(f):
-                ok(z):
-                    return rc
-                err(e):
+                ok(closed):
+                    if complete == 1:
+                        return 0
+                err(close_error):
+                    complete = 0
+            match linux.unlink_at(slice(m, poff, plen)):
+                ok(removed):
+                    return 1
+                err(cleanup_error):
                     return 1
         err(e):
             return 1
     return 1
 
 fn write_file_replace(m: slice<mut u8>, poff: u64, plen: u64, data_off: u64, data_len: u64) -> u64:
-    # Unique per-run staging sibling + identical-write guard + atomic replace
+    if plen == 0 or plen + 5 + 64 > 512:
+        return 1
+    if path_exists(m, poff, plen) == 1 and data_len <= 512:
+        existing := read_all_file(m, poff, plen, B_LINE, 512)
+        if existing == data_len and eq_bytes(m, data_off, B_LINE, data_len) == 1:
+            return 0
     mut tlen: u64 := copy_bytes(m, B_TMP2, poff, plen)
     m[B_TMP2 + tlen] = 46
     m[B_TMP2 + tlen + 1] = 116
@@ -652,6 +676,14 @@ fn init_host(m: slice<mut u8>) -> u64:
         gs(m, G_TGT, 2)
     else:
         gs(m, G_TGT, 1)
+    # Only a compiler installed beside this executable selects native mode.
+    # A failed native check or build must never retry through the recovery path.
+    gs(m, G_NATIVE_LEN, 0)
+    if gg(m, G_IS_WIN) == 0 and dl > 0 and dl < 240:
+        nn := put_str(m, B_NAME, "laras-native")
+        nl := path_join(m, B_NATIVE, (B_EXEDIR << 16) | dl, (B_NAME << 16) | nn)
+        if path_exists(m, B_NATIVE, nl) == 1:
+            gs(m, G_NATIVE_LEN, nl)
     # Check env LARAS_E2 (preferred semantic authority) or sibling e2(.exe)
     m[B_NAME] = 76
     m[B_NAME + 1] = 65
@@ -755,7 +787,7 @@ fn cmd_append(m: slice<mut u8>, pos: u64, src_off: u64, src_len: u64, quote: u64
     mut i: u64 := 0
     while i < src_len:
         c := m[src_off + i]
-        if quote == 1 and c == 34:
+        if quote == 1 and (c == 34 or (gg(m, G_IS_WIN) == 0 and (c == 36 or c == 96 or c == 92))):
             m[CMD_BUF + p] = 92
             p = p + 1
         m[CMD_BUF + p] = c
@@ -769,16 +801,10 @@ fn cmd_append(m: slice<mut u8>, pos: u64, src_off: u64, src_len: u64, quote: u64
 
 fn run_cmd_buf(m: slice<mut u8>, clen: u64) -> u64:
     m[CMD_BUF + clen] = 0
-    match linux.run_cmd(slice(m, CMD_BUF, clen + 1), 0, clen + 1):
-        ok(code):
-            return code
-        err(e):
-            return 127
-    return 127
+    return linux.host_op(OP_RUN_COMMAND, linux.buf_addr(slice(m, CMD_BUF, clen + 1)), 0, clen + 1)
 
 # ===========================================================================
-# Simple deterministic SHA-256-like portable digest (FNV-1a 256-bit cascade)
-# Wait: for portable lockfile identity (R06/R07), let's emit 64 hex chars!
+# Portable lockfile fingerprint. This is not an authenticity check.
 # ===========================================================================
 fn hash_update(m: slice<mut u8>, data_off: u64, data_len: u64) -> u64:
     mut h0 := u64_get(m, SHA_BUF)
@@ -976,7 +1002,7 @@ fn cmd_new(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> u64:
         emit_err(m, 17)
         return 1
     m[dir_off + dir_len] = 0
-    match linux.make_dir(slice(m, dir_off, dir_len + 1)):
+    match linux.make_dir(slice(m, dir_off, dir_len)):
         ok(z):
             z2 := 0
         err(e):
@@ -985,7 +1011,7 @@ fn cmd_new(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> u64:
     sn := copy_str(m, B_NAME, 8)
     sl := path_join(m, B_TMP, ((dir_off) << 16) | (dir_len), ((B_NAME) << 16) | (sn))
     m[B_TMP + sl] = 0
-    match linux.make_dir(slice(m, B_TMP, sl + 1)):
+    match linux.make_dir(slice(m, B_TMP, sl)):
         ok(z):
             z2 := 0
         err(e):
@@ -1019,13 +1045,17 @@ fn cmd_lock(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> u64:
         return 1
     hash_init(m)
     mlen := read_all_file(m, B_MAN, gg(m, G_MAN_LEN), MAN_BUF, MAN_CAP - 1)
-    if mlen != 18446744073709551615:
-        hash_update(m, MAN_BUF, mlen)
+    if mlen == 18446744073709551615:
+        emit_err(m, 22)
+        return 1
+    hash_update(m, MAN_BUF, mlen)
     slen := read_all_file(m, B_SRC, gg(m, G_SRC_LEN), WORK_BUF, WORK_CAP - 1)
-    if slen != 18446744073709551615:
-        hash_update(m, WORK_BUF, slen)
+    if slen == 18446744073709551615:
+        emit_err(m, 22)
+        return 1
+    hash_update(m, WORK_BUF, slen)
     mut p: u64 := FMT_BUF
-    # Portable lockfile (relative paths only, NO absolute machine paths!)
+    # The digest excludes absolute machine paths.
     # "digest = <64 hex>\n"
     m[p] = 100
     m[p + 1] = 105
@@ -1057,6 +1087,76 @@ fn cmd_lock(m: slice<mut u8>, dir_off: u64, dir_len: u64) -> u64:
 # ===========================================================================
 # R06: Canonical Formatter (migrated from formatter.rs)
 # ===========================================================================
+# Apply only token-preserving edits to checked single-line source. Preserve
+# indentation, literals, comments, line endings and the final newline policy.
+fn lint_source(m: slice<mut u8>, repair: u64) -> u64:
+    size := gg(m, G_SRC_LEN)
+    n := read_all_file(m, B_SRC, size, WORK_BUF, WORK_CAP - 1)
+    if n == 18446744073709551615:
+        emit_err(m, 22)
+        return 1
+    mut i := 0
+    mut out := 0
+    mut line := 1
+    mut first_line := 0
+    mut column := 0
+    while i < n:
+        start := i
+        while i < n and m[WORK_BUF + i] != 10:
+            if m[WORK_BUF + i] == 0:
+                return 1
+            i = i + 1
+        mut end := i
+        if end > start and m[WORK_BUF + end - 1] == 13:
+            end = end - 1
+        mut keep := end
+        while keep > start and is_ws(m[WORK_BUF + keep - 1]) == 1:
+            keep = keep - 1
+        if keep != end and first_line == 0:
+            first_line = line
+            column = keep - start + 1
+        out = out + copy_bytes(m, FMT_BUF + out, WORK_BUF + start, keep - start)
+        if i < n:
+            i = i + 1
+        out = out + copy_bytes(m, FMT_BUF + out, WORK_BUF + end, i - end)
+        line = line + 1
+    if first_line != 0 and repair == 0:
+        mut p := put_str(m, B_MSG, "LARAS_W001 trailing whitespace at ")
+        if gg(m, G_JSON) == 1:
+            p = put_str(m, B_MSG, "{\"ok\":false,\"code\":\"LARAS_W001\",\"message\":\"Trailing whitespace\",\"line\":")
+        p = p + fmt_u64(m, B_MSG + p, first_line)
+        if gg(m, G_JSON) == 1:
+            p = p + put_str(m, B_MSG + p, ",\"byteColumn\":")
+        else:
+            p = p + put_str(m, B_MSG + p, ":")
+        p = p + fmt_u64(m, B_MSG + p, column)
+        if gg(m, G_JSON) == 1:
+            p = p + put_str(m, B_MSG + p, "}")
+        m[B_MSG + p] = 10
+        write_bytes(linux.stdout(), m, B_MSG, p + 1)
+        return 1
+    if first_line != 0:
+        current := read_all_file(m, B_SRC, size, SCRATCH_BUF, WORK_CAP - 1)
+        if current != n or eq_bytes(m, WORK_BUF, SCRATCH_BUF, n) != 1:
+            return 1
+        if write_file_replace(m, B_SRC, size, FMT_BUF, out) != 0:
+            emit_err(m, 23)
+            return 1
+    if gg(m, G_JSON) == 1:
+        return write_str(linux.stdout(), m, 54)
+    return 0
+
+fn cmd_lint(m: slice<mut u8>, length: u64, repair: u64) -> u64:
+    if length == 0 or resolve_target_input(m, B_ARG1, length) != 0:
+        return 1
+    if gg(m, G_NATIVE_LEN) == 0:
+        emit_err(m, 18)
+        return 98
+    status := invoke_native(m, 0, 0, 0)
+    if status != 0:
+        return status
+    return lint_source(m, repair)
+
 fn cmd_fmt(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u64:
     n := read_all_file(m, path_off, path_len, WORK_BUF, WORK_CAP - 1)
     if n == 18446744073709551615:
@@ -1084,6 +1184,9 @@ fn cmd_fmt(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
             else:
                 spaces = spaces + 1
             p = p + 1
+        if o + spaces + (le - p) + 1 >= FMT_CAP - 4:
+            emit_err(m, 23)
+            return 1
         if p == le:
             # Blank line: collapse consecutive blanks to max 1
             if o > 0 and blanks == 0:
@@ -1123,6 +1226,9 @@ fn cmd_fmt(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
                 m[FMT_BUF + o] = c
                 o = o + 1
                 p = p + 1
+            if instr == 1:
+                emit_err(m, 23)
+                return 1
             m[FMT_BUF + o] = 10
             o = o + 1
     # Ensure single trailing newline
@@ -1472,7 +1578,7 @@ fn repl_err_report(m: slice<mut u8>, code: u64) -> u64:
         write_str(linux.stderr(), m, 32)
     return 1
 
-fn repl_skip_ws(m: slice<u8>) -> u64:
+fn repl_skip_ws(m: slice<mut u8>) -> u64:
     mut p := gg(m, G_REPL_EXPR_POS)
     e := gg(m, G_REPL_EXPR_END)
     while p < e and (m[p] == 32 or m[p] == 9 or m[p] == 13):
@@ -2308,15 +2414,7 @@ fn repl_e2_check_stmt(m: slice<mut u8>, s: u64, e: u64) -> u64:
         return 0
     # Wrap session statements inside pub fn main() -> u64: (use FMT_BUF to avoid aliasing WORK_BUF in repl_cmd_load)
     mut wp: u64 := 0
-    mut hdr: [u8; 20] := [112,117,98,32,102,110,32,109,97,105,110,40,41,32,45,62,32,117,54,52]
-    mut hi: u64 := 0
-    while hi < 20:
-        m[FMT_BUF + wp] = hdr[hi]
-        wp = wp + 1
-        hi = hi + 1
-    m[FMT_BUF + wp] = 58
-    m[FMT_BUF + wp + 1] = 10
-    wp = wp + 2
+    wp = put_str(m, FMT_BUF, "pub fn main() -> u64:\n")
     wp = wp + copy_bytes(m, FMT_BUF + wp, REPL_SRC_BUF, prev)
     m[FMT_BUF + wp] = 32
     m[FMT_BUF + wp + 1] = 32
@@ -2326,23 +2424,12 @@ fn repl_e2_check_stmt(m: slice<mut u8>, s: u64, e: u64) -> u64:
     wp = wp + copy_bytes(m, FMT_BUF + wp, s, ulen)
     m[FMT_BUF + wp] = 10
     wp = wp + 1
-    mut ret_line: [u8; 13] := [32,32,32,32,114,101,116,117,114,110,32,48,10]
-    mut ri: u64 := 0
-    while ri < 13:
-        m[FMT_BUF + wp] = ret_line[ri]
-        wp = wp + 1
-        ri = ri + 1
+    wp = wp + put_str(m, FMT_BUF + wp, "    return 0\n")
 
     # Unique temp paths in B_TMP (.laras) and B_TMP2 (.diag)
     td := linux.host_op(OP_TEMPDIR, linux.buf_addr(slice(m, B_TMP, 256)), 256, 0)
     uid := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_NAME, 32)), 32, 0)
-    mut pfx: [u8; 11] := [108,97,114,97,115,95,114,101,112,108,95]
-    mut tp: u64 := td
-    mut pi: u64 := 0
-    while pi < 11:
-        m[B_TMP + tp] = pfx[pi]
-        tp = tp + 1
-        pi = pi + 1
+    mut tp := td + put_str(m, B_TMP + td, "laras_repl_")
     tp = tp + copy_bytes(m, B_TMP + tp, B_NAME, uid)
     copy_bytes(m, B_TMP2, B_TMP, tp)
     mut dp: u64 := tp
@@ -2804,7 +2891,7 @@ fn cmd_repl(m: slice<mut u8>) -> u64:
     gs(m, G_REPL_TTY, tty)
     gs(m, G_REPL_QUIT, 0)
     gs(m, G_REPL_HAS_ERR, 0)
-    linux.host_op(OP_SIGINT, 0, 0, 0)
+    ignored_status := linux.host_op(OP_SIGINT, 0, 0, 0)
     if tty == 1:
         write_str(linux.stderr(), m, 14)
     mut in_block: u64 := 0
@@ -2884,9 +2971,63 @@ fn resolve_target_input(m: slice<mut u8>, off: u64, ln: u64) -> u64:
     gs(m, G_SRC_LEN, ln)
     return 0
 
+fn invoke_native(m: slice<mut u8>, stage_len: u64, out_off: u64, out_len: u64) -> u64:
+    mut n := cmd_append(m, 0, B_NATIVE, gg(m, G_NATIVE_LEN), 1)
+    n = cmd_append(m, n, B_SRC, gg(m, G_SRC_LEN), 1)
+    mut target_len := put_str(m, B_NAME, "linux-x64")
+    if gg(m, G_TGT) == 2:
+        target_len = put_str(m, B_NAME, "windows-x64")
+    n = cmd_append(m, n, B_NAME, target_len, 1)
+    mut compared := 0
+    if stage_len == 0 and out_len != 0:
+        n = cmd_append(m, n, B_NAME, 0, 1)
+        n = cmd_append(m, n, out_off, out_len, 1)
+        compared = 1
+    if stage_len != 0:
+        n = cmd_append(m, n, B_TMP, stage_len, 1)
+        if gg(m, G_TGT) == 2 or gg(m, G_IS_WIN) == 1 or linux.host_op(OP_RUNNABLE, linux.buf_addr(slice(m, out_off, out_len + 1)), 0, 0) == 1:
+            n = cmd_append(m, n, out_off, out_len, 1)
+            compared = 1
+    if gg(m, G_JSON) == 1:
+        if stage_len == 0 and compared == 0:
+            n = cmd_append(m, n, B_NAME, 0, 1)
+        if compared == 0:
+            n = cmd_append(m, n, B_NAME, 0, 1)
+        json_size := put_str(m, B_NAME, "--json")
+        n = cmd_append(m, n, B_NAME, json_size, 1)
+    return run_cmd_buf(m, n)
+
+fn publish_image(m: slice<mut u8>, out_off: u64, out_len: u64, tl: u64) -> u64:
+    # Re-check alias before atomic publication, then replace ONLY if bytes differ.
+    pub_alias := linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_SRC, gg(m, G_SRC_LEN) + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
+    if pub_alias != 0:
+        match linux.unlink_at(slice(m, B_TMP, tl)):
+            ok(z):
+                z2 := 0
+            err(e):
+                z2 := 0
+        emit_err(m, 23)
+        return 1
+    mut require_exec := 0
+    if gg(m, G_TGT) != 2 and gg(m, G_IS_WIN) == 0:
+        require_exec = 1
+    rep_rc := linux.host_op(OP_REPLACE_IF_DIFF, linux.buf_addr(slice(m, B_TMP, tl + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), require_exec)
+    if rep_rc == 0 or rep_rc == 1:
+        return 0
+    emit_err(m, 23)
+    return 1
+
 fn cmd_check(m: slice<mut u8>, target_off: u64, target_len: u64) -> u64:
     if resolve_target_input(m, target_off, target_len) != 0:
         return 1
+    if gg(m, G_NATIVE_LEN) != 0:
+        checked := invoke_native(m, 0, 0, 0)
+        if checked == 0:
+            if gg(m, G_JSON) == 1:
+                write_str(linux.stdout(), m, 54)
+            else:
+                write_str(linux.stdout(), m, 42)
+        return checked
     if gg(m, G_E2_LEN) == 0:
         emit_err(m, 18)
         return 98
@@ -2907,28 +3048,77 @@ fn cmd_check(m: slice<mut u8>, target_off: u64, target_len: u64) -> u64:
             write_str(linux.stdout(), m, 42)
     return rc2
 
+# Existing destinations must be executable images and must not name a tool.
+fn replaceable_image(m: slice<mut u8>, path: u64, size: u64) -> u64:
+    if size == 0 or size >= 512:
+        return 0
+    if path_exists(m, path, size) == 0:
+        return 1
+    if linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_EXE, gg(m, G_EXE_LEN) + 1)), linux.buf_addr(slice(m, path, size + 1)), 0) != 0:
+        return 0
+    if gg(m, G_NATIVE_LEN) != 0:
+        if linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_NATIVE, gg(m, G_NATIVE_LEN) + 1)), linux.buf_addr(slice(m, path, size + 1)), 0) != 0:
+            return 0
+    server_len := server_path(m, B_LINE)
+    if server_len != 0 and path_exists(m, B_LINE, server_len) == 1:
+        if linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_LINE, server_len + 1)), linux.buf_addr(slice(m, path, size + 1)), 0) != 0:
+            return 0
+    mut valid := 0
+    match linux.open_path(slice(m, path, size)):
+        ok(file):
+            match linux.read(file, slice(m, B_LINE, 512)):
+                ok(count):
+                    if count >= 64 and m[B_LINE] == 127 and matches_arg(m, B_LINE + 1, 3, "ELF") == 1:
+                        if m[B_LINE + 4] == 2 and m[B_LINE + 5] == 1 and m[B_LINE + 18] == 62 and m[B_LINE + 19] == 0:
+                            valid = 1
+                    elif count >= 64 and matches_arg(m, B_LINE, 2, "MZ") == 1:
+                        pe := u64_get(m, B_LINE + 60) & 4294967295
+                        if pe + 6 <= count and matches_arg(m, B_LINE + pe, 2, "PE") == 1 and m[B_LINE + pe + 2] == 0 and m[B_LINE + pe + 3] == 0 and m[B_LINE + pe + 4] == 100 and m[B_LINE + pe + 5] == 134:
+                            valid = 1
+                err(read_error):
+                    valid = 0
+            match linux.close(file):
+                ok(closed):
+                    return valid
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+    return 0
+
 fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
     if resolve_target_input(m, src_off, src_len) != 0:
         return 1
-    if gg(m, G_E2_LEN) == 0:
+    if gg(m, G_NATIVE_LEN) == 0 and gg(m, G_E2_LEN) == 0:
         emit_err(m, 18)
         return 98
-    # F01: Guard input/output identity BEFORE invoking any child compiler.
+    # Reject source aliases before invoking the compiler.
     m[B_SRC + gg(m, G_SRC_LEN)] = 0
     m[out_off + out_len] = 0
     alias_rc := linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_SRC, gg(m, G_SRC_LEN) + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
-    if alias_rc != 0:
+    if alias_rc != 0 or replaceable_image(m, out_off, out_len) == 0:
         emit_err(m, 23)
         return 1
     tgt := gg(m, G_TGT)
-    # Unified E2 semantic path for both Linux ELF64 and Windows PE32+.
-    # Stage .c in a unique private TEMP directory with constant filename ("module.c"),
-    # compile with the target C toolchain into a staged sibling temp output, clean up
-    # staging, re-check alias, and atomically replace ONLY if bytes differ.
+    # Both drivers publish through a unique sibling with an alias check.
     uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_REV, 64)), 64, 0)
     if uid_len == 0:
         emit_err(m, 23)
         return 1
+    if out_len + uid_len + 6 > 512:
+        emit_err(m, 23)
+        return 1
+    if gg(m, G_NATIVE_LEN) != 0:
+        mut stage_len := copy_bytes(m, B_TMP, out_off, out_len)
+        stage_len = stage_len + put_str(m, B_TMP + stage_len, ".tmp-")
+        stage_len = stage_len + copy_bytes(m, B_TMP + stage_len, B_REV, uid_len)
+        m[B_TMP + stage_len] = 0
+        native_rc := invoke_native(m, stage_len, out_off, out_len)
+        if native_rc == 100:
+            return 0
+        if native_rc != 0:
+            return native_rc
+        return publish_image(m, out_off, out_len, stage_len)
     # B_NAME = "laras_pe_<uid>"
     m[B_NAME] = 108
     m[B_NAME + 1] = 97
@@ -2944,7 +3134,7 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     # B_DIR = "<TEMP>/laras_pe_<uid>"
     sd_len := path_join(m, B_DIR, (B_TDIR << 16) | gg(m, G_TMP_LEN), (B_NAME << 16) | dl)
     m[B_DIR + sd_len] = 0
-    match linux.make_dir(slice(m, B_DIR, sd_len + 1)):
+    match linux.make_dir(slice(m, B_DIR, sd_len)):
         ok(z):
             z2 := 0
         err(e):
@@ -2980,7 +3170,7 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
             err(e):
                 z2 := 0
         m[B_DIR + sd_len] = 0
-        linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
+        ignored_status := linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
         return rc
     # B_TMP = "<out>.laras-stage-<uid>.tmp"
     mut tl: u64 := copy_bytes(m, B_TMP, out_off, out_len)
@@ -3101,7 +3291,7 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
         err(e):
             z2 := 0
     m[B_DIR + sd_len] = 0
-    linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
+    ignored_status := linux.host_op(OP_RMDIR, linux.buf_addr(slice(m, B_DIR, sd_len + 1)), 0, 0)
     if rc2 != 0:
         match linux.unlink_at(slice(m, B_TMP, tl)):
             ok(z):
@@ -3109,23 +3299,58 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
             err(e):
                 z2 := 0
         return rc2
-    # Re-check alias before atomic publication, then replace ONLY if bytes differ.
-    pub_alias := linux.host_op(OP_CHECK_ALIAS, linux.buf_addr(slice(m, B_SRC, gg(m, G_SRC_LEN) + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
-    if pub_alias != 0:
-        match linux.unlink_at(slice(m, B_TMP, tl)):
-            ok(z):
-                z2 := 0
-            err(e):
-                z2 := 0
-        emit_err(m, 23)
+    return publish_image(m, out_off, out_len, tl)
+
+# Measure five complete process lifetimes, excluding compilation. Child output
+# stays on its original streams. Report timing only if every execution succeeds.
+fn measure_command(m: slice<mut u8>, size: u64) -> u64:
+    mut count := 0
+    mut total := 0
+    mut best := 18446744073709551615
+    while count < 5:
+        start := linux.host_op(OP_MONOTONIC_NS, 0, 0, 0)
+        if start == 0:
+            return 70
+        status := run_cmd_buf(m, size)
+        stop := linux.host_op(OP_MONOTONIC_NS, 0, 0, 0)
+        if status != 0:
+            return status
+        if stop <= start:
+            return 70
+        elapsed := stop - start
+        if elapsed < best:
+            best = elapsed
+        total = total + elapsed
+        count = count + 1
+    mut p := put_str(m, B_MSG, "bench runs=5 mean_ns=")
+    p = p + fmt_u64(m, B_MSG + p, total / count)
+    p = p + put_str(m, B_MSG + p, " min_ns=")
+    p = p + fmt_u64(m, B_MSG + p, best)
+    m[B_MSG + p] = 10
+    return write_bytes(linux.stderr(), m, B_MSG, p + 1)
+
+# Only the default output is eligible. Compare the complete native image
+# against the current source without publishing a replacement or a manifest.
+fn clean_default(m: slice<mut u8>, src: u64, size: u64, length: u64) -> u64:
+    if length == 0 or length > 254 or gg(m, G_NATIVE_LEN) == 0:
         return 1
-    rep_rc := linux.host_op(OP_REPLACE_IF_DIFF, linux.buf_addr(slice(m, B_TMP, tl + 1)), linux.buf_addr(slice(m, out_off, out_len + 1)), 0)
-    if rep_rc == 0 or rep_rc == 1:
+    if resolve_target_input(m, src, size) != 0:
+        return 1
+    if path_exists(m, B_OUT, length) == 0:
         return 0
-    emit_err(m, 23)
+    if replaceable_image(m, B_OUT, length) != 1:
+        return 1
+    if invoke_native(m, 0, B_OUT, length) != 100:
+        println("clean: retained output because the current build did not match")
+        return 1
+    match linux.unlink_at(slice(m, B_OUT, length)):
+        ok(done):
+            return 0
+        err(failed):
+            return 1
     return 1
 
-fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64) -> u64:
+fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64, first_arg: u64, measure: u64) -> u64:
     # Build to unique temp path OUTSIDE project directory, run, clean up temp!
     uid_len := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_REV, 64)), 64, 0)
     if uid_len == 0:
@@ -3153,15 +3378,38 @@ fn cmd_run(m: slice<mut u8>, src_off: u64, src_len: u64) -> u64:
     if rc != 0:
         return rc
     mut p: u64 := cmd_append(m, 0, B_OUT, ol, 1)
-    rrc := run_cmd_buf(m, p)
+    mut arg := first_arg
+    mut valid := 1
+    while arg < linux.argc() and valid == 1:
+        match linux.arg(arg):
+            ok(value):
+                size := linux.len(value)
+                if size >= 512 or p + size * 2 + 4 >= CMD_CAP or arg - first_arg >= 63:
+                    valid = 0
+                else:
+                    copy_arg_to(m, arg, B_NAME, 512)
+                    p = cmd_append(m, p, B_NAME, size, 1)
+            err(arg_error):
+                valid = 0
+        arg = arg + 1
+    mut rrc := 1
+    if valid == 1:
+        if measure == 1:
+            rrc = measure_command(m, p)
+        else:
+            rrc = run_cmd_buf(m, p)
+    else:
+        emit_err(m, 19)
     match linux.unlink_at(slice(m, B_OUT, ol)):
         ok(z):
-            z2 := 0
+            return rrc
         err(e):
-            z2 := 0
+            if rrc == 0:
+                emit_err(m, 23)
+                return 1
     return rrc
 
-fn lsp_out_str(m: slice<mut u8>, s: string) -> u64:
+fn write_message(m: slice<mut u8>, s: string) -> u64:
     n := put_str(m, B_MSG, s)
     match linux.write_all(linux.stdout(), slice(m, B_MSG, n)):
         ok(z):
@@ -3254,11 +3502,11 @@ fn lsp_parse_frame(m: slice<u8>, base: u64, total: u64, pos: u64) -> u64:
 
 fn lsp_report_check(m: slice<mut u8>, ok: u64, label: string) -> u64:
     if ok == 1:
-        lsp_out_str(m, "  [PASS] ")
+        write_message(m, "  [PASS] ")
     else:
-        lsp_out_str(m, "  [FAIL] ")
-    lsp_out_str(m, label)
-    lsp_out_str(m, "\n")
+        write_message(m, "  [FAIL] ")
+    write_message(m, label)
+    write_message(m, "\n")
     return ok
 
 fn lsp_has_id(m: slice<mut u8>, boff: u64, blen: u64, pat: string) -> u64:
@@ -3387,25 +3635,25 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     passed = passed + lsp_report_check(m, c_shutdown, "shutdown id=4 -> null result")
     passed = passed + lsp_report_check(m, c_exit0, "clean exit code 0")
     passed = passed + lsp_report_check(m, c_malformed, "malformed/truncated header does not hang")
-    lsp_out_str(m, "LSP_VERIFY: ")
+    write_message(m, "LSP_VERIFY: ")
     if passed == 11:
-        lsp_out_str(m, "PASS (11/11, frames=")
+        write_message(m, "PASS (11/11, frames=")
     else:
-        lsp_out_str(m, "FAIL (")
+        write_message(m, "FAIL (")
         fl0 := fmt_u64(m, B_MSG, passed)
         match linux.write_all(linux.stdout(), slice(m, B_MSG, fl0)):
             ok(z):
                 z2 := 0
             err(e):
                 z2 := 0
-        lsp_out_str(m, "/11, frames=")
+        write_message(m, "/11, frames=")
     nlen := fmt_u64(m, B_MSG, nframes)
     match linux.write_all(linux.stdout(), slice(m, B_MSG, nlen)):
         ok(z):
             z2 := 0
         err(e):
             z2 := 0
-    lsp_out_str(m, ")\n")
+    write_message(m, ")\n")
     if passed == 11:
         return 0
     return 1
@@ -3414,7 +3662,7 @@ fn doc_put_byte(m: slice<mut u8>, p: u64, b: u8) -> u64:
     if p < FMT_CAP:
         m[FMT_BUF + p] = b
         return p + 1
-    return p
+    return FMT_CAP + 1
 
 fn doc_put_str(m: slice<mut u8>, p: u64, s: string) -> u64:
     n := str.len(s)
@@ -3424,6 +3672,8 @@ fn doc_put_str(m: slice<mut u8>, p: u64, s: string) -> u64:
         m[FMT_BUF + cur] = str.at(s, i) as u8
         cur = cur + 1
         i = i + 1
+    if i != n:
+        return FMT_CAP + 1
     return cur
 
 fn doc_put_html_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
@@ -3450,32 +3700,33 @@ fn doc_put_html_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
                             m[FMT_BUF + cur] = b
                             cur = cur + 1
         i = i + 1
+    if i != n:
+        return FMT_CAP + 1
     return cur
 
 fn doc_put_json_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
     mut cur: u64 := p
     mut i: u64 := 0
-    while i < n and cur + 4 < FMT_CAP:
+    while i < n and cur < FMT_CAP:
         b := m[off + i]
         if b == 34 or b == 92:
-            m[FMT_BUF + cur] = 92
-            m[FMT_BUF + cur + 1] = b
-            cur = cur + 2
+            cur = doc_put_byte(m, cur, 92)
+            cur = doc_put_byte(m, cur, b)
+        elif b < 32:
+            cur = doc_put_str(m, cur, "\\u00")
+            cur = doc_put_byte(m, cur, str.at("0123456789abcdef", (b as u64) / 16) as u8)
+            cur = doc_put_byte(m, cur, str.at("0123456789abcdef", (b as u64) % 16) as u8)
         else:
-            if b == 10:
-                m[FMT_BUF + cur] = 92
-                m[FMT_BUF + cur + 1] = 110
-                cur = cur + 2
-            else:
-                if b == 13:
-                    m[FMT_BUF + cur] = 92
-                    m[FMT_BUF + cur + 1] = 114
-                    cur = cur + 2
-                else:
-                    m[FMT_BUF + cur] = b
-                    cur = cur + 1
+            cur = doc_put_byte(m, cur, b)
         i = i + 1
+    if i != n:
+        return FMT_CAP + 1
     return cur
+
+fn doc_number(m: slice<mut u8>, cursor: u64, number: u64) -> u64:
+    if cursor + 20 > FMT_CAP:
+        return FMT_CAP + 1
+    return cursor + fmt_u64(m, FMT_BUF + cursor, number)
 
 fn doc_is_ident(b: u8) -> u64:
     if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95:
@@ -3506,12 +3757,21 @@ fn doc_read_file(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
                         else:
                             total = total + nr
                     err(e):
-                        eof = 1
+                        eof = 2
+            if total == WORK_CAP:
+                match linux.read(fd, slice(m, B_MSG, 1)):
+                    ok(extra):
+                        if extra == 0:
+                            eof = 1
+                    err(read_error):
+                        eof = 2
             match linux.close(fd):
                 ok(z):
-                    return total
+                    if eof == 1:
+                        return total
+                    return 9999999
                 err(e):
-                    return total
+                    return 9999999
         err(e):
             return 9999999
 
@@ -3688,19 +3948,21 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
     mut out_p: u64 := 0
     mut ret_rc: u64 := 0
     if check_only == 1:
-        if orphan_count == 0 and broken_links == 0 and priv_links == 0:
+        if orphan_count == 0 and broken_links == 0 and priv_links == 0 and missing_pub_docs == 0:
             out_p = doc_put_str(m, out_p, "DOC_CHECK: OK (items=")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, it_kind.len())
+            out_p = doc_number(m, out_p, it_kind.len())
             out_p = doc_put_str(m, out_p, ", missing_pub_docs=")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, missing_pub_docs)
+            out_p = doc_number(m, out_p, missing_pub_docs)
             out_p = doc_put_str(m, out_p, ")\n")
         else:
             out_p = doc_put_str(m, out_p, "DOC_CHECK: FAIL (orphans=")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, orphan_count)
+            out_p = doc_number(m, out_p, orphan_count)
             out_p = doc_put_str(m, out_p, ", broken_links=")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, broken_links)
+            out_p = doc_number(m, out_p, broken_links)
             out_p = doc_put_str(m, out_p, ", private_links=")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, priv_links)
+            out_p = doc_number(m, out_p, priv_links)
+            out_p = doc_put_str(m, out_p, ", missing_pub_docs=")
+            out_p = doc_number(m, out_p, missing_pub_docs)
             out_p = doc_put_str(m, out_p, ")\n")
             ret_rc = 1
     if check_only == 0 and json_mode == 1:
@@ -3736,7 +3998,7 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
             out_p = doc_put_str(m, out_p, "\",\"name\":\"")
             out_p = doc_put_json_esc(m, out_p, doc_lg(it_name_s, j), doc_lg(it_name_l, j))
             out_p = doc_put_str(m, out_p, "\",\"line\":")
-            out_p = out_p + fmt_u64(m, FMT_BUF + out_p, doc_lg(it_line, j))
+            out_p = doc_number(m, out_p, doc_lg(it_line, j))
             out_p = doc_put_str(m, out_p, ",\"signature\":\"")
             out_p = doc_put_json_esc(m, out_p, doc_lg(it_sig_s, j), doc_lg(it_sig_l, j))
             out_p = doc_put_str(m, out_p, "\",\"doc\":\"")
@@ -3744,11 +4006,11 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
             out_p = doc_put_str(m, out_p, "\"}")
             j = j + 1
         out_p = doc_put_str(m, out_p, "],\"orphans\":")
-        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, orphan_count)
+        out_p = doc_number(m, out_p, orphan_count)
         out_p = doc_put_str(m, out_p, ",\"broken_links\":")
-        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, broken_links)
+        out_p = doc_number(m, out_p, broken_links)
         out_p = doc_put_str(m, out_p, ",\"private_links\":")
-        out_p = out_p + fmt_u64(m, FMT_BUF + out_p, priv_links)
+        out_p = doc_number(m, out_p, priv_links)
         out_p = doc_put_str(m, out_p, "}\n")
     if check_only == 0 and json_mode == 0:
         out_p = doc_put_str(m, out_p, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Laras Doc: ")
@@ -3795,11 +4057,16 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
             out_p = doc_put_str(m, out_p, "</section>\n")
             h = h + 1
         out_p = doc_put_str(m, out_p, "</body></html>\n")
-    match linux.write_all(linux.stdout(), slice(m, FMT_BUF, out_p)):
-        ok(z):
-            z2 := 0
-        err(e):
-            z2 := 0
+    if out_p > FMT_CAP or doc_pool_p >= STR_POOL_CAP:
+        emit_err(m, 23)
+        ret_rc = 1
+    else:
+        match linux.write_all(linux.stdout(), slice(m, FMT_BUF, out_p)):
+            ok(written):
+                if written != out_p:
+                    ret_rc = 1
+            err(write_error):
+                ret_rc = 1
     mod_starts.free()
     mod_lens.free()
     pend_starts.free()
@@ -3832,6 +4099,104 @@ fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
     write_str(linux.stdout(), m, 50)
     return 1
 
+fn matches_arg(m: slice<u8>, start: u64, length: u64, word: string) -> u64:
+    if length != str.len(word):
+        return 0
+    mut index := 0
+    while index < length:
+        if (m[start + index] as u64) != str.at(word, index):
+            return 0
+        index = index + 1
+    return 1
+
+fn server_path(m: slice<mut u8>, dst: u64) -> u64:
+    mut name_len := put_str(m, B_NAME, "laras-lsp")
+    if gg(m, G_IS_WIN) == 1:
+        name_len = put_str(m, B_NAME, "laras-lsp.exe")
+    parent := path_dirname(m, B_EXE, gg(m, G_EXE_LEN), B_EXEDIR)
+    return path_join(m, dst, (B_EXEDIR << 16) | parent, (B_NAME << 16) | name_len)
+
+fn verify_installed_server(m: slice<mut u8>) -> u64:
+    length := server_path(m, B_OUT)
+    return cmd_verify_lsp(m, B_OUT, length)
+
+# Verify an executable result as well as the server protocol. A missing tool,
+# failed compilation or unexpected exit status is a failed installation.
+fn cmd_doctor(m: slice<mut u8>) -> u64:
+    if gg(m, G_NATIVE_LEN) == 0 or gg(m, G_TGT) != 1:
+        println("doctor: native Linux toolchain unavailable")
+        return 1
+    n := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, B_NAME, 64)), 64, 0)
+    if n == 0:
+        return 1
+    size := n + put_str(m, B_NAME + n, ".laras")
+    path_size := path_join(m, B_ARG1, (B_TDIR << 16) | gg(m, G_TMP_LEN), (B_NAME << 16) | size)
+    source_size := put_str(m, WORK_BUF, "pub fn main() -> u64:\n    return 6 * 7\n")
+    if write_file_new(m, B_ARG1, path_size, WORK_BUF, source_size) != 0:
+        return 1
+    result := cmd_run(m, B_ARG1, path_size, linux.argc(), 0)
+    match linux.unlink_at(slice(m, B_ARG1, path_size)):
+        ok(done):
+            if result != 42:
+                println("doctor: native execution failed")
+                return 1
+        err(cleanup_error):
+            return 1
+    println("doctor: native execution returned 42")
+    return verify_installed_server(m)
+
+# Use the normal compiler and ephemeral executable cleanup for every case.
+# Source programs return their own failure codes. Stop on the first failure.
+fn verify_program(m: slice<mut u8>, path: string) -> u64:
+    write_message(m, path)
+    write_message(m, "\n")
+    length := put_str(m, B_ARG1, path)
+    return cmd_run(m, B_ARG1, length, linux.argc(), 0)
+
+fn verify_library(m: slice<mut u8>) -> u64:
+    mut status := 0
+    if status == 0:
+        status = verify_program(m, "compiler/typed_ir/rules_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/array_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/business_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/collections_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/conc_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/core_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/data_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/http_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/iter_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/ml_wasm_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/money_numeric_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/os_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/owned_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/pace_coord_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/pace_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/pkg_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/sql_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/url_verify.laras")
+    if status == 0:
+        status = verify_program(m, "examples/business_sim/main.laras")
+    if status == 0:
+        status = verify_program(m, "examples/embedded_blink/main.laras")
+    return status
+
 fn run_cli(m: slice<mut u8>) -> u64:
     init_host(m)
     argc := linux.argc()
@@ -3847,139 +4212,128 @@ fn run_cli(m: slice<mut u8>) -> u64:
     mut a2_len: u64 := 0
     mut fmt_check: u64 := 0
     mut i: u64 := 1
+    mut program_args := argc
     while i < argc:
-        match linux.arg(i):
-            ok(d):
-                n := linux.len(d)
-                copy_from(m, B_NAME, d, n)
-                if (n == 6 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 104 and m[B_NAME + 3] == 101 and m[B_NAME + 4] == 108 and m[B_NAME + 5] == 112) or (n == 2 and m[B_NAME] == 45 and m[B_NAME + 1] == 104):
-                    write_str(linux.stdout(), m, 1)
-                    return 0
-                if (n == 9 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 118 and m[B_NAME + 3] == 101 and m[B_NAME + 4] == 114 and m[B_NAME + 5] == 115 and m[B_NAME + 6] == 105 and m[B_NAME + 7] == 111 and m[B_NAME + 8] == 110) or (n == 2 and m[B_NAME] == 45 and m[B_NAME + 1] == 86):
-                    write_str(linux.stdout(), m, 2)
-                    return 0
-                if n == 6 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 106 and m[B_NAME + 3] == 115 and m[B_NAME + 4] == 111 and m[B_NAME + 5] == 110:
-                    gs(m, G_JSON, 1)
-                else:
-                    if n == 7 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 99 and m[B_NAME + 3] == 104 and m[B_NAME + 4] == 101 and m[B_NAME + 5] == 99 and m[B_NAME + 6] == 107:
-                        fmt_check = 1
-                    else:
-                        if n == 9 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 115 and m[B_NAME + 3] == 121 and m[B_NAME + 4] == 115 and m[B_NAME + 5] == 114 and m[B_NAME + 6] == 111 and m[B_NAME + 7] == 111 and m[B_NAME + 8] == 116:
-                            if i + 1 >= argc:
-                                emit_err(m, 19)
-                                return 1
-                            i = i + 1
-                            sl := copy_arg_to(m, i, B_SYS, 512)
-                            gs(m, G_SYS_LEN, sl)
-                            gs(m, G_HAS_SYS, 1)
-                        else:
-                            if n == 8 and m[B_NAME] == 45 and m[B_NAME + 1] == 45 and m[B_NAME + 2] == 116 and m[B_NAME + 3] == 97 and m[B_NAME + 4] == 114 and m[B_NAME + 5] == 103 and m[B_NAME + 6] == 101 and m[B_NAME + 7] == 116:
-                                if i + 1 >= argc:
-                                    emit_err(m, 20)
-                                    return 1
-                                i = i + 1
-                                tl := copy_arg_to(m, i, B_VAL, 64)
-                                if tl == 9 and m[B_VAL] == 108 and m[B_VAL + 1] == 105 and m[B_VAL + 2] == 110 and m[B_VAL + 3] == 117 and m[B_VAL + 4] == 120 and m[B_VAL + 5] == 45 and m[B_VAL + 6] == 120 and m[B_VAL + 7] == 54 and m[B_VAL + 8] == 52:
-                                    gs(m, G_TGT, 1)
-                                else:
-                                    if tl == 11 and m[B_VAL] == 119 and m[B_VAL + 1] == 105 and m[B_VAL + 2] == 110 and m[B_VAL + 3] == 100 and m[B_VAL + 4] == 111 and m[B_VAL + 5] == 119 and m[B_VAL + 6] == 115 and m[B_VAL + 7] == 45 and m[B_VAL + 8] == 120 and m[B_VAL + 9] == 54 and m[B_VAL + 10] == 52:
-                                        gs(m, G_TGT, 2)
-                                    else:
-                                        emit_err(m, 20)
-                                        return 1
-                            else:
-                                if n > 0 and m[B_NAME] == 45:
-                                    emit_err(m, 19)
-                                    return 1
-                                if pos_cmd == 0:
-                                    cmd_len = copy_arg_to(m, i, B_DIR, 512)
-                                    pos_cmd = 1
-                                else:
-                                    if pos_a1 == 0:
-                                        a1_len = copy_arg_to(m, i, B_ARG1, 512)
-                                        pos_a1 = 1
-                                    else:
-                                        if pos_a2 == 0:
-                                            a2_len = copy_arg_to(m, i, B_ARG2, 512)
-                                            pos_a2 = 1
-                                        else:
-                                            emit_err(m, 19)
-                                            return 1
-            err(e):
+        n := copy_arg_to(m, i, B_NAME, B_VAL - B_NAME)
+        if n == 0:
+            emit_err(m, 19)
+            return 1
+        if matches_arg(m, B_NAME, n, "--") == 1:
+            if matches_arg(m, B_DIR, cmd_len, "run") != 1 or pos_a2 == 1:
+                emit_err(m, 19)
                 return 1
+            program_args = i + 1
+            break
+        if matches_arg(m, B_NAME, n, "--help") == 1 or matches_arg(m, B_NAME, n, "-h") == 1:
+            return write_str(linux.stdout(), m, 1)
+        if matches_arg(m, B_NAME, n, "--version") == 1 or matches_arg(m, B_NAME, n, "-V") == 1:
+            return write_str(linux.stdout(), m, 2)
+        if matches_arg(m, B_NAME, n, "--json") == 1:
+            gs(m, G_JSON, 1)
+        elif matches_arg(m, B_NAME, n, "--check") == 1:
+            fmt_check = 1
+        elif matches_arg(m, B_NAME, n, "--sysroot") == 1:
+            i = i + 1
+            if i >= argc:
+                return 1
+            sl := copy_arg_to(m, i, B_SYS, 512)
+            if sl == 0:
+                return 1
+            gs(m, G_SYS_LEN, sl)
+            gs(m, G_HAS_SYS, 1)
+        elif matches_arg(m, B_NAME, n, "--target") == 1:
+            i = i + 1
+            if i >= argc:
+                emit_err(m, 20)
+                return 1
+            tl := copy_arg_to(m, i, B_VAL, 64)
+            if matches_arg(m, B_VAL, tl, "linux-x64") == 1:
+                gs(m, G_TGT, 1)
+            elif matches_arg(m, B_VAL, tl, "windows-x64") == 1:
+                gs(m, G_TGT, 2)
+            else:
+                emit_err(m, 20)
+                return 1
+        elif pos_cmd == 0:
+            cmd_len = copy_arg_to(m, i, B_DIR, 512)
+            pos_cmd = 1
+        elif pos_a1 == 0:
+            a1_len = copy_arg_to(m, i, B_ARG1, 512)
+            pos_a1 = 1
+        elif pos_a2 == 0:
+            a2_len = copy_arg_to(m, i, B_ARG2, 512)
+            pos_a2 = 1
+        else:
+            emit_err(m, 19)
+            return 1
         i = i + 1
     if pos_cmd == 0:
         write_str(linux.stdout(), m, 1)
         return 0
-    # Dispatch commands
-    if cmd_len == 4 and m[B_DIR] == 114 and m[B_DIR + 1] == 101 and m[B_DIR + 2] == 112 and m[B_DIR + 3] == 108:
+    if matches_arg(m, B_DIR, cmd_len, "doctor") == 1:
+        return cmd_doctor(m)
+    if matches_arg(m, B_DIR, cmd_len, "repl") == 1:
         return cmd_repl(m)
-    if cmd_len == 3 and m[B_DIR] == 110 and m[B_DIR + 1] == 101 and m[B_DIR + 2] == 119:
+    if matches_arg(m, B_DIR, cmd_len, "new") == 1:
         if pos_a1 == 0:
             emit_err(m, 19)
             return 1
         return cmd_new(m, B_ARG1, a1_len)
-    if cmd_len == 4 and m[B_DIR] == 108 and m[B_DIR + 1] == 111 and m[B_DIR + 2] == 99 and m[B_DIR + 3] == 107:
+    if matches_arg(m, B_DIR, cmd_len, "lock") == 1:
         if pos_a1 == 1:
             return cmd_lock(m, B_ARG1, a1_len)
         return cmd_lock(m, B_CWD, gg(m, G_CWD_LEN))
-    if cmd_len == 3 and m[B_DIR] == 100 and m[B_DIR + 1] == 111 and m[B_DIR + 2] == 99:
+    if matches_arg(m, B_DIR, cmd_len, "doc") == 1:
         if pos_a1 == 0:
             emit_err(m, 19)
             return 1
         return cmd_doc(m, B_ARG1, a1_len, fmt_check)
-    if cmd_len == 3 and m[B_DIR] == 102 and m[B_DIR + 1] == 109 and m[B_DIR + 2] == 116:
+    if matches_arg(m, B_DIR, cmd_len, "lint") == 1 or matches_arg(m, B_DIR, cmd_len, "fix") == 1:
+        if pos_a2 == 1 or fmt_check == 1:
+            emit_err(m, 19)
+            return 1
+        return cmd_lint(m, a1_len, matches_arg(m, B_DIR, cmd_len, "fix"))
+    if matches_arg(m, B_DIR, cmd_len, "fmt") == 1:
         if pos_a1 == 0:
             emit_err(m, 19)
             return 1
         return cmd_fmt(m, B_ARG1, a1_len, fmt_check)
-    if cmd_len == 5 and m[B_DIR] == 118 and m[B_DIR + 1] == 99 and m[B_DIR + 2] == 103 and m[B_DIR + 3] == 101 and m[B_DIR + 4] == 110:
+    if matches_arg(m, B_DIR, cmd_len, "vcgen") == 1:
         if pos_a1 == 0:
             emit_err(m, 19)
             return 1
         return cmd_vcgen(m, B_ARG1, a1_len)
-    if cmd_len == 6 and m[B_DIR] == 118 and m[B_DIR + 1] == 101 and m[B_DIR + 2] == 114 and m[B_DIR + 3] == 105 and m[B_DIR + 4] == 102 and m[B_DIR + 5] == 121:
-        if pos_a1 == 1 and a1_len == 3 and m[B_ARG1] == 108 and m[B_ARG1 + 1] == 115 and m[B_ARG1 + 2] == 112:
+    if matches_arg(m, B_DIR, cmd_len, "verify") == 1:
+        if matches_arg(m, B_ARG1, a1_len, "std") == 1:
+            if pos_a2 != 0 or fmt_check != 0 or gg(m, G_JSON) == 1 or gg(m, G_NATIVE_LEN) == 0:
+                emit_err(m, 19)
+                return 1
+            return verify_library(m)
+        if matches_arg(m, B_ARG1, a1_len, "lsp") == 1:
             if pos_a2 == 1:
                 return cmd_verify_lsp(m, B_ARG2, a2_len)
-            m[B_NAME] = 108
-            m[B_NAME + 1] = 97
-            m[B_NAME + 2] = 114
-            m[B_NAME + 3] = 97
-            m[B_NAME + 4] = 115
-            m[B_NAME + 5] = 45
-            m[B_NAME + 6] = 108
-            m[B_NAME + 7] = 115
-            m[B_NAME + 8] = 112
-            mut ln: u64 := 9
-            if gg(m, G_IS_WIN) == 1:
-                m[B_NAME + 9] = 46
-                m[B_NAME + 10] = 101
-                m[B_NAME + 11] = 120
-                m[B_NAME + 12] = 101
-                ln = 13
-            mut dl: u64 := gg(m, G_EXE_LEN)
-            while dl > 0 and m[B_EXE + dl - 1] != 47 and m[B_EXE + dl - 1] != 92:
-                dl = dl - 1
-            if dl > 0:
-                dl = dl - 1
-            copy_bytes(m, B_EXEDIR, B_EXE, dl)
-            ol := path_join(m, B_OUT, (B_EXEDIR << 16) | dl, (B_NAME << 16) | ln)
-            return cmd_verify_lsp(m, B_OUT, ol)
+            return verify_installed_server(m)
         emit_err(m, 19)
         return 1
-    if cmd_len == 7 and m[B_DIR] == 101 and m[B_DIR + 1] == 120 and m[B_DIR + 2] == 112 and m[B_DIR + 3] == 108 and m[B_DIR + 4] == 97 and m[B_DIR + 5] == 105 and m[B_DIR + 6] == 110:
+    if matches_arg(m, B_DIR, cmd_len, "explain") == 1:
         return cmd_explain(m, B_ARG1, a1_len)
-    if cmd_len == 5 and m[B_DIR] == 99 and m[B_DIR + 1] == 104 and m[B_DIR + 2] == 101 and m[B_DIR + 3] == 99 and m[B_DIR + 4] == 107:
+    if matches_arg(m, B_DIR, cmd_len, "check") == 1:
         if pos_a1 == 1:
             return cmd_check(m, B_ARG1, a1_len)
         return cmd_check(m, B_CWD, gg(m, G_CWD_LEN))
-    if cmd_len == 5 and m[B_DIR] == 98 and m[B_DIR + 1] == 117 and m[B_DIR + 2] == 105 and m[B_DIR + 3] == 108 and m[B_DIR + 4] == 100:
+    clean := matches_arg(m, B_DIR, cmd_len, "clean")
+    measure := matches_arg(m, B_DIR, cmd_len, "bench")
+    if matches_arg(m, B_DIR, cmd_len, "build") == 1 or clean == 1 or measure == 1:
+        if (clean == 1 or measure == 1) and (pos_a2 != 0 or fmt_check != 0 or gg(m, G_JSON) != 0):
+            emit_err(m, 19)
+            return 1
         mut bso: u64 := B_CWD
         mut bsl: u64 := gg(m, G_CWD_LEN)
         if pos_a1 == 1:
             bso = B_ARG1
             bsl = a1_len
+        if measure == 1:
+            return cmd_run(m, bso, bsl, argc, 1)
         if pos_a2 == 1:
             return cmd_build(m, bso, bsl, B_ARG2, a2_len)
         m[B_NAME] = 97
@@ -3993,12 +4347,14 @@ fn run_cli(m: slice<mut u8>) -> u64:
             m[B_NAME + 6] = 101
             on = 7
         ol := path_join(m, B_OUT, (B_CWD << 16) | gg(m, G_CWD_LEN), (B_NAME << 16) | on)
+        if clean == 1:
+            return clean_default(m, bso, bsl, ol)
         return cmd_build(m, bso, bsl, B_OUT, ol)
-    if cmd_len == 3 and m[B_DIR] == 114 and m[B_DIR + 1] == 117 and m[B_DIR + 2] == 110:
+    if matches_arg(m, B_DIR, cmd_len, "run") == 1:
         if pos_a1 == 1:
-            return cmd_run(m, B_ARG1, a1_len)
-        return cmd_run(m, B_CWD, gg(m, G_CWD_LEN))
-    if cmd_len == 6 and m[B_DIR] == 101 and m[B_DIR + 1] == 109 and m[B_DIR + 2] == 105 and m[B_DIR + 3] == 116 and m[B_DIR + 4] == 45 and m[B_DIR + 5] == 99:
+            return cmd_run(m, B_ARG1, a1_len, program_args, 0)
+        return cmd_run(m, B_CWD, gg(m, G_CWD_LEN), program_args, 0)
+    if matches_arg(m, B_DIR, cmd_len, "emit-c") == 1:
         if pos_a1 == 0 or pos_a2 == 0:
             emit_err(m, 19)
             return 1
@@ -4015,15 +4371,17 @@ fn run_cli(m: slice<mut u8>) -> u64:
     return 1
 
 pub fn main() -> u64:
-    match linux.alloc(ARENA_CAP):
-        ok(hm):
-            m := linux.bytes(hm)
-            rc := run_cli(m)
-            match linux.free(hm):
-                ok(z):
-                    return rc
-                err(e):
-                    return rc
-        err(e):
-            return 88
-    return 0
+    owner := pace.pace_open(ARENA_CAP)
+    if owner == 0:
+        return 88
+    ticket := pace.pace_acquire(owner, ARENA_CAP, 8)
+    mut result := 88
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            result = run_cli(linux.bytes(payload))
+        if pace.pace_drop(owner, ticket) != 0:
+            result = 88
+    if pace.pace_close(owner) != 0:
+        return 88
+    return result

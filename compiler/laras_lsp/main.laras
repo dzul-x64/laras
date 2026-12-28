@@ -1,14 +1,22 @@
-#! Laras Self-Hosted LSP Server (Stage 07).
-#! Pure Laras: zero Python, zero Rust, zero mandatory GC.
-#! Implements JSON-RPC 2.0 Content-Length framing over stdio for diagnostics,
-#! formatting, hover, signature help, and code actions.
+#! JSON-RPC language server. Only opened documents are scheduled for analysis.
 
 use:
     linux
+    pace
+    url
+    tokens
+    diag
+    rules
+    diagnostics
+    consts
+    lexer
+    source_graph
+    tac
+    laras_to_tac
+    editor
 
 const LSP_HDR_CAP: u64 = 4096
 const LSP_BODY_CAP: u64 = 1048576
-const LSP_OUT_CAP: u64 = 4096
 const LSP_ARENA: u64 = 21197312
 
 const HDR_OFF: u64 = 0
@@ -19,28 +27,15 @@ const TEXT_OFF: u64 = 3153920
 const FMT_BUF_OFF: u64 = 3678208
 const URI_OFF: u64 = 4202496
 const DIAG_OFF: u64 = 4204544
-const E2_OFF: u64 = 4212736
-const TMP_SRC_OFF: u64 = 4213760
-const TMP_DIAG_OFF: u64 = 4214784
-const CMD_OFF: u64 = 4215808
 const NAME_OFF: u64 = 4217856
-const UID_OFF: u64 = 4218112
 const VER_OFF: u64 = 4218240
 const CODE_OFF: u64 = 4218368
 const META_OFF: u64 = 4218496
 const BYTE_OFF: u64 = 4218624
 const NEWNAME_OFF: u64 = 4218640
-const ROOT_OFF: u64 = 4218896
-const DISK_OFF: u64 = 4219920
-const TMP_LIST_OFF: u64 = 4220944
-const SCAN_OFF: u64 = 4221968
-const SCAN_CAP: u64 = 130000
 
 const TEXT_CAP: u64 = 524280
 const URI_CAP: u64 = 2000
-const DIAG_CAP: u64 = 8000
-const PATH_CAP: u64 = 1000
-const CMD_CAP: u64 = 2000
 
 fn meta_set(m: slice<mut u8>, idx: u64, val: u64) -> u64:
     base := META_OFF + idx * 8
@@ -61,17 +56,6 @@ fn meta_get(m: slice<u8>, idx: u64) -> u64:
         i = i + 1
     return v
 
-const OP_EXE_PATH: u64 = 402
-const OP_GETENV: u64 = 404
-const OP_IS_WINDOWS: u64 = 407
-const OP_TEMP_DIR: u64 = 408
-const OP_UNIQUE_ID: u64 = 411
-const OP_RUN_CAPTURE: u64 = 415
-const OP_STDIN_READY: u64 = 416
-const OP_RUN_STDIN_CAPTURE: u64 = 417
-const OP_READ_CAPTURE: u64 = 418
-const OP_E2_CHECK_MEM: u64 = 420
-const LSP_CHILD_TIMEOUT_MS: u64 = 5000
 const LSP_DEBOUNCE_MS: u64 = 200
 const LSP_MAX_COALESCE: u64 = 80
 
@@ -107,22 +91,19 @@ fn read_exact(m: slice<mut u8>, off: u64, n: u64) -> u64:
                 return 1
     return 0
 
-fn fmt_u64(m: slice<mut u8>, off: u64, val: u64) -> u64:
-    if val == 0:
-        m[off] = 48
-        return 1
-    mut tmp: [u8; 24] := [0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0]
-    mut v: u64 := val
-    mut k: u64 := 0
-    while v > 0:
-        tmp[k] = (48 + (v % 10)) as u8
-        v = v / 10
-        k = k + 1
-    mut i: u64 := 0
-    while i < k:
-        m[off + i] = tmp[k - 1 - i]
-        i = i + 1
-    return k
+fn fmt_u64(dst: slice<mut u8>, off: u64, value: u64) -> u64:
+    mut width := 1
+    mut remaining := value
+    while remaining >= 10:
+        width = width + 1
+        remaining = remaining / 10
+    remaining = value
+    mut pos := width
+    while pos > 0:
+        pos = pos - 1
+        dst[off + pos] = (48 + remaining % 10) as u8
+        remaining = remaining / 10
+    return width
 
 fn put_bytes(m: slice<mut u8>, dst: u64, src: slice<u8>, n: u64) -> u64:
     mut i: u64 := 0
@@ -206,35 +187,46 @@ fn has_str(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
         return 1
     return 0
 
+# Require exactly one complete length field. Ignore unrelated header lines.
 fn parse_content_length(m: slice<u8>, hlen: u64) -> u64:
     pat := "content-length:"
-    mut i: u64 := 0
-    while i + 15 <= hlen:
-        mut matched: u64 := 1
+    mut start: u64 := 0
+    mut length: u64 := 0
+    while start + 1 < hlen:
+        mut stop := start
+        while stop + 1 < hlen and m[HDR_OFF + stop] != 13:
+            if m[HDR_OFF + stop] == 10:
+                return 0
+            stop = stop + 1
+        if stop + 1 >= hlen or m[HDR_OFF + stop + 1] != 10:
+            return 0
+        if stop == start:
+            return length
         mut j: u64 := 0
-        while j < 15:
-            mut c: u64 := m[HDR_OFF + i + j] as u64
+        while j < 15 and start + j < stop:
+            mut c := m[HDR_OFF + start + j] as u64
             if c >= 65 and c <= 90:
                 c = c + 32
             if c != str.at(pat, j):
-                matched = 0
-                j = 15
-            else:
-                j = j + 1
-        if matched == 1:
-            mut p: u64 := i + 15
-            while p < hlen and (m[HDR_OFF + p] == 32 or m[HDR_OFF + p] == 9):
-                p = p + 1
-            mut val: u64 := 0
-            mut digits: u64 := 0
-            while p < hlen and m[HDR_OFF + p] >= 48 and m[HDR_OFF + p] <= 57:
-                val = val * 10 + ((m[HDR_OFF + p] - 48) as u64)
-                digits = digits + 1
-                p = p + 1
-            if digits > 0:
-                return val
-            return 0
-        i = i + 1
+                break
+            j = j + 1
+        if j == 15:
+            if length != 0:
+                return 0
+            mut pos := start + 15
+            while pos < stop and (m[HDR_OFF + pos] == 32 or m[HDR_OFF + pos] == 9):
+                pos = pos + 1
+            while pos < stop and m[HDR_OFF + pos] >= 48 and m[HDR_OFF + pos] <= 57:
+                digit := (m[HDR_OFF + pos] - 48) as u64
+                if length > (LSP_BODY_CAP - digit) / 10:
+                    return 0
+                length = length * 10 + digit
+                pos = pos + 1
+            while pos < stop and (m[HDR_OFF + pos] == 32 or m[HDR_OFF + pos] == 9):
+                pos = pos + 1
+            if length == 0 or pos != stop:
+                return 0
+        start = stop + 2
     return 0
 
 fn send_json_rpc(m: slice<mut u8>, json_off: u64, json_len: u64) -> u64:
@@ -333,7 +325,7 @@ fn extract_json_str(m: slice<mut u8>, start: u64, end: u64, dst_kind: u64) -> u6
                                 mut digit: u64 := 2
                                 mut scalar: u64 := 0
                                 while digit < 6:
-                                    part := hex_val(m[p + digit] as u64)
+                                    part := json_hex_digit(m[p + digit] as u64)
                                     if part > 15:
                                         return 0
                                     scalar = scalar * 16 + part
@@ -400,96 +392,6 @@ fn extract_last_text(m: slice<mut u8>, blen: u64) -> u64:
         return out
     return 0
 
-fn unlink_tmp(m: slice<mut u8>, off: u64, plen: u64) -> u64:
-    match linux.unlink_at(slice(m, off, plen)):
-        ok(z):
-            return 0
-        err(e):
-            return 1
-    return 1
-
-fn file_exists(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
-    if path_len == 0 or path_len > 254:
-        return 0
-    match linux.stat_path(slice(m, path_off, path_len), 1, slice(m, DIAG_OFF, 64)):
-        ok(z):
-            return 1
-        err(e):
-            return 0
-    return 0
-
-fn resolve_e2(m: slice<mut u8>) -> u64:
-    # 1. LARAS_E2 env var
-    put_str(m, NAME_OFF, "LARAS_E2\0")
-    elen := linux.host_op(OP_GETENV, linux.buf_addr(slice(m, NAME_OFF, 16)), linux.buf_addr(slice(m, E2_OFF, PATH_CAP)), PATH_CAP)
-    if elen > 0 and file_exists(m, E2_OFF, elen) == 1:
-        return elen
-    # 2. Sibling e2.exe (Windows) or e2 (POSIX) next to this binary
-    xlen := linux.host_op(OP_EXE_PATH, linux.buf_addr(slice(m, E2_OFF, PATH_CAP)), PATH_CAP, 0)
-    if xlen > 0:
-        mut last_sep: u64 := 0
-        mut found_sep: u64 := 0
-        mut i: u64 := 0
-        while i < xlen:
-            c := m[E2_OFF + i]
-            if c == 47 or c == 92:
-                last_sep = i
-                found_sep = 1
-            i = i + 1
-        if found_sep == 1:
-            mut p: u64 := last_sep + 1
-            p = p + put_str(m, E2_OFF + p, "e2")
-            if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
-                p = p + put_str(m, E2_OFF + p, ".exe")
-            m[E2_OFF + p] = 0
-            if file_exists(m, E2_OFF, p) == 1:
-                return p
-    return 0
-
-fn write_temp_src(m: slice<mut u8>, tlen: u64, plen: u64) -> u64:
-    match linux.create_file(slice(m, TMP_SRC_OFF, plen)):
-        ok(wf):
-            mut okw: u64 := 0
-            if tlen > 0:
-                match linux.write_all(wf, slice(m, TEXT_OFF, tlen)):
-                    ok(w):
-                        okw = 1
-                    err(e):
-                        okw = 0
-            else:
-                okw = 1
-            match linux.close(wf):
-                ok(z):
-                    return okw
-                err(e):
-                    return 0
-        err(e):
-            return 0
-    return 0
-
-fn read_diag_file(m: slice<mut u8>, dplen: u64) -> u64:
-    match linux.open_path(slice(m, TMP_DIAG_OFF, dplen)):
-        ok(rf):
-            mut got: u64 := 0
-            mut reading: u64 := 1
-            while reading == 1 and got < DIAG_CAP:
-                match linux.read(rf, slice(m, DIAG_OFF + got, DIAG_CAP - got)):
-                    ok(k):
-                        if k == 0:
-                            reading = 0
-                        else:
-                            got = got + k
-                    err(e):
-                        reading = 0
-            match linux.close(rf):
-                ok(z):
-                    return got
-                err(e):
-                    return got
-        err(e):
-            return 0
-    return 0
-
 fn parse_u64_at(m: slice<u8>, start: u64, end: u64) -> u64:
     mut p: u64 := start
     mut val: u64 := 0
@@ -535,76 +437,7 @@ fn emit_publish_diag(m: slice<mut u8>, uri_len: u64, ver_len: u64, msg_off: u64,
     p = p + put_str(m, MSG_OFF + p, "\"}]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
-## Writes a human-readable message for an E2 diagnostic code into `dst` and returns its byte length.
-fn put_human_diag_msg(m: slice<mut u8>, code_num: u64, ln1: u64, col1: u64, fallback_off: u64, fallback_len: u64, dst: u64) -> u64:
-    mut o: u64 := 0
-    if code_num == 14:
-        o = put_str(m, dst, "Invalid escape sequence or unterminated string literal")
-    if code_num == 20:
-        o = put_str(m, dst, "Expected return type after '->' (e.g. '-> u64:')")
-    if code_num == 21:
-        o = put_str(m, dst, "Expected ':' after function signature")
-    if code_num == 22:
-        o = put_str(m, dst, "Expected ')' to close function parameter list")
-    if code_num == 23:
-        o = put_str(m, dst, "Expected indented function body")
-    if code_num == 24:
-        o = put_str(m, dst, "Undefined identifier")
-    if code_num == 25:
-        o = put_str(m, dst, "Unsupported slice element type")
-    if code_num == 26:
-        o = put_str(m, dst, "Expected constant name after 'const'")
-    if code_num == 27:
-        o = put_str(m, dst, "Expected '=' in const declaration")
-    if code_num == 28:
-        o = put_str(m, dst, "Expected constant value after '='")
-    if code_num == 30:
-        o = put_str(m, dst, "Unexpected trailing token")
-    if code_num == 40:
-        o = put_str(m, dst, "Value out of range for target type (e.g. u8 requires 0..255)")
-    if code_num == 41:
-        o = put_str(m, dst, "Cannot assign to immutable variable (declare with 'mut')")
-    if code_num == 42:
-        o = put_str(m, dst, "Unknown struct field")
-    if code_num == 43:
-        o = put_str(m, dst, "Duplicate target in parallel assignment")
-    if code_num == 44:
-        o = put_str(m, dst, "Mismatched arity in parallel assignment")
-    if code_num == 45:
-        o = put_str(m, dst, "Cannot return slice of local storage (would dangle)")
-    if code_num == 46:
-        o = put_str(m, dst, "Non-exhaustive match expression")
-    if code_num == 50:
-        o = put_str(m, dst, "Type mismatch in collection operation")
-    if code_num == 51:
-        o = put_str(m, dst, "Uncaptured outer variable used inside closure")
-    if code_num == 52:
-        o = put_str(m, dst, "Double free of owned collection")
-    if code_num == 53:
-        o = put_str(m, dst, "Use after free of owned collection")
-    if code_num == 61:
-        o = put_str(m, dst, "ensures postcondition is always false")
-    if code_num == 62:
-        o = put_str(m, dst, "Return value violates ensures postcondition")
-    if code_num == 63:
-        o = put_str(m, dst, "Call violates requires precondition")
-    if code_num == 95:
-        o = put_str(m, dst, "Cannot open or read source file")
-    if code_num == 96:
-        o = put_str(m, dst, "Cannot write output file (or output aliases input)")
-    if code_num == 97:
-        o = put_str(m, dst, "Source file exceeds compiler buffer limit (256 KB)")
-    if o == 0:
-        return copy_mem(m, dst, fallback_off, fallback_len)
-    if ln1 > 0:
-        o = o + put_str(m, dst + o, " (line ")
-        o = o + fmt_u64(m, dst + o, ln1)
-        o = o + put_str(m, dst + o, ", col ")
-        o = o + fmt_u64(m, dst + o, col1)
-        o = o + put_str(m, dst + o, ")")
-    return o
-
-fn hex_val(b: u64) -> u64:
+fn json_hex_digit(b: u64) -> u64:
     if b >= 48 and b <= 57:
         return b - 48
     if b >= 65 and b <= 70:
@@ -613,362 +446,94 @@ fn hex_val(b: u64) -> u64:
         return b - 87
     return 16
 
-fn uri_to_mod_dir(m: slice<mut u8>, uri_len: u64, dst: u64) -> u64:
-    if uri_len < 8:
-        return 0
-    # Require "file://"
-    if m[URI_OFF] != 102 or m[URI_OFF + 1] != 105 or m[URI_OFF + 2] != 108 or m[URI_OFF + 3] != 101 or m[URI_OFF + 4] != 58 or m[URI_OFF + 5] != 47 or m[URI_OFF + 6] != 47:
-        return 0
-    mut i: u64 := 7
-    # On Windows file:///C:/... strip the leading '/'
-    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1 and i < uri_len and m[URI_OFF + i] == 47:
-        i = i + 1
-    mut o: u64 := 0
-    mut last_sep: u64 := 0
-    mut has_sep: u64 := 0
-    while i < uri_len and o < 500:
-        c := m[URI_OFF + i] as u64
-        if c == 37 and i + 2 < uri_len:
-            hi := hex_val(m[URI_OFF + i + 1] as u64)
-            lo := hex_val(m[URI_OFF + i + 2] as u64)
-            if hi < 16 and lo < 16:
-                dec := (hi << 4) | lo
-                m[dst + o] = dec as u8
-                if dec == 47 or dec == 92:
-                    last_sep = o
-                    has_sep = 1
-                o = o + 1
-                i = i + 3
-            else:
-                m[dst + o] = c as u8
-                o = o + 1
-                i = i + 1
-        else:
-            m[dst + o] = c as u8
-            if c == 47 or c == 92:
-                last_sep = o
-                has_sep = 1
-            o = o + 1
-            i = i + 1
-    if has_sep == 0:
-        return 0
-    return last_sep + 1
+# Convert the byte cursor to LSP UTF-16 units without scanning past the document.
+# Each open URI owns a version and full-sync text. Scratch buffers are request-local.
+const DOC_BASE: u64 = 4354048
+const DOC_STRIDE: u64 = 526352
+const DOC_COUNT: u64 = 32
 
-fn uri_to_disk_path(m: slice<mut u8>, uri_off: u64, uri_len: u64, dst: u64) -> u64:
-    if uri_len < 8:
-        return 0
-    if m[uri_off] != 102 or m[uri_off + 1] != 105 or m[uri_off + 2] != 108 or m[uri_off + 3] != 101 or m[uri_off + 4] != 58 or m[uri_off + 5] != 47 or m[uri_off + 6] != 47:
-        return 0
-    mut i: u64 := 7
-    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1 and i < uri_len and m[uri_off + i] == 47:
-        i = i + 1
-    mut o: u64 := 0
-    while i < uri_len and o < 900:
-        c := m[uri_off + i] as u64
-        if c == 37 and i + 2 < uri_len:
-            hi := hex_val(m[uri_off + i + 1] as u64)
-            lo := hex_val(m[uri_off + i + 2] as u64)
-            if hi < 16 and lo < 16:
-                m[dst + o] = ((hi << 4) | lo) as u8
-                o = o + 1
-                i = i + 3
-            else:
-                m[dst + o] = c as u8
-                o = o + 1
-                i = i + 1
-        else:
-            m[dst + o] = c as u8
-            o = o + 1
-            i = i + 1
-    m[dst + o] = 0
-    return o
-
-fn disk_path_to_uri(m: slice<mut u8>, path_off: u64, path_len: u64, dst: u64) -> u64:
-    mut o: u64 := put_str(m, dst, "file://")
-    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
-        m[dst + o] = 47
-        o = o + 1
+fn doc_set(m: slice<mut u8>, idx: u64, val: u64) -> u64:
+    base := DOC_BASE + idx * 8
     mut i: u64 := 0
-    while i < path_len and o < 1900:
-        c := m[path_off + i] as u64
-        if c == 92:
-            m[dst + o] = 47
-            o = o + 1
-        else:
-            if c == 32:
-                m[dst + o] = 37
-                m[dst + o + 1] = 50
-                m[dst + o + 2] = 48
-                o = o + 3
-            else:
-                m[dst + o] = c as u8
-                o = o + 1
+    mut v: u64 := val
+    while i < 8:
+        m[base + i] = (v & 255) as u8
+        v = v >> 8
         i = i + 1
-    return o
+    return val
 
-fn extract_root_dir(m: slice<mut u8>, blen: u64) -> u64:
-    rel := find_str(m, BODY_OFF, blen, "\"rootUri\"")
-    if rel >= blen:
-        return 0
-    end := BODY_OFF + blen
-    mut p: u64 := BODY_OFF + rel + 9
-    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 58):
-        p = p + 1
-    if p >= end or m[p] != 34:
-        return 0
-    p = p + 1
-    mut ulen: u64 := 0
-    while p < end and m[p] != 34 and ulen < URI_CAP:
-        m[URI_OFF + ulen] = m[p]
-        ulen = ulen + 1
-        p = p + 1
-    return uri_to_disk_path(m, URI_OFF, ulen, ROOT_OFF)
+fn doc_get(m: slice<u8>, idx: u64) -> u64:
+    base := DOC_BASE + idx * 8
+    mut i: u64 := 0
+    mut v: u64 := 0
+    while i < 8:
+        v = v | ((m[base + i] as u64) << (i * 8))
+        i = i + 1
+    return v
 
-fn check_disk_and_publish(m: slice<mut u8>, path_off: u64, path_len: u64, uri_len: u64) -> u64:
-    e2len := resolve_e2(m)
-    if e2len == 0:
-        return 0
-    tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_DIAG_OFF, 512)), 512, 0)
-    ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
-    mut dp: u64 := tdlen + put_str(m, TMP_DIAG_OFF + tdlen, "laras_ws_")
-    dp = dp + copy_mem(m, TMP_DIAG_OFF + dp, UID_OFF, ulen)
-    dp = dp + put_str(m, TMP_DIAG_OFF + dp, ".diag")
-    m[TMP_DIAG_OFF + dp] = 0
 
-    mut cp: u64 := put_str(m, CMD_OFF, "\"")
-    cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
-    cp = cp + put_str(m, CMD_OFF + cp, "\" check \"")
-    cp = cp + copy_mem(m, CMD_OFF + cp, path_off, path_len)
-    cp = cp + put_str(m, CMD_OFF + cp, "\"")
-    m[CMD_OFF + cp] = 0
-
-    rc := linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_DIAG_OFF, dp + 1)), LSP_CHILD_TIMEOUT_MS)
-    if rc == 124:
-        unlink_tmp(m, TMP_DIAG_OFF, dp)
-        put_str(m, CODE_OFF, "E2_TIMEOUT")
-        meta_set(m, 0, 0)
-        meta_set(m, 1, 0)
-        meta_set(m, 2, 10)
-        return emit_publish_diag(m, uri_len, 0, CODE_OFF, 10)
-    if rc == 0:
-        unlink_tmp(m, TMP_DIAG_OFF, dp)
-        return emit_publish_empty(m, uri_len, 0)
-
-    dlen := read_diag_file(m, dp)
-    unlink_tmp(m, TMP_DIAG_OFF, dp)
-    mut mlen: u64 := dlen
-    mut li: u64 := 0
-    while li < dlen:
-        if m[DIAG_OFF + li] == 10 or m[DIAG_OFF + li] == 13:
-            mlen = li
-            li = dlen
-        else:
-            li = li + 1
-    rel := find_str(m, DIAG_OFF, dlen, "E2_ERR ")
-    if rel < dlen:
-        mut p: u64 := DIAG_OFF + rel + 7
-        end := DIAG_OFF + dlen
-        code_num := parse_u64_at(m, p, end)
-        code_start := DIAG_OFF + rel
-        mut cnum_end: u64 := p
-        while cnum_end < end and m[cnum_end] >= 48 and m[cnum_end] <= 57:
-            cnum_end = cnum_end + 1
-        code_len := copy_mem(m, CODE_OFF, code_start, cnum_end - code_start)
-        p = cnum_end
-        while p < end and (m[p] == 32 or m[p] == 9):
-            p = p + 1
-        ln1 := parse_u64_at(m, p, end)
-        while p < end and m[p] >= 48 and m[p] <= 57:
-            p = p + 1
-        mut col1: u64 := 1
-        if p < end and m[p] == 58:
-            p = p + 1
-            col1 = parse_u64_at(m, p, end)
-        mut ln0: u64 := 0
-        if ln1 > 0:
-            ln0 = ln1 - 1
-        mut col0: u64 := 0
-        if col1 > 0:
-            col0 = col1 - 1
-        meta_set(m, 0, ln0)
-        meta_set(m, 1, col0)
-        meta_set(m, 2, code_len)
-        hlen := put_human_diag_msg(m, code_num, ln1, col1, DIAG_OFF, mlen, DIAG_OFF + 4096)
-        return emit_publish_diag(m, uri_len, 0, DIAG_OFF + 4096, hlen)
-    put_str(m, CODE_OFF, "E2_ERR")
-    meta_set(m, 0, 0)
-    meta_set(m, 1, 0)
-    meta_set(m, 2, 6)
-    return emit_publish_diag(m, uri_len, 0, DIAG_OFF, mlen)
-
-fn should_skip_ws_path(m: slice<u8>, off: u64, n: u64) -> u64:
-    if has_str(m, off, n, "\\uncompressed\\") == 1 or has_str(m, off, n, "/uncompressed/") == 1:
-        return 1
-    if has_str(m, off, n, "\\.git\\") == 1 or has_str(m, off, n, "/.git/") == 1:
-        return 1
-    if has_str(m, off, n, "\\target\\") == 1 or has_str(m, off, n, "/target/") == 1:
-        return 1
-    if has_str(m, off, n, "\\node_modules\\") == 1 or has_str(m, off, n, "/node_modules/") == 1:
-        return 1
+# Edits and closes invalidate only roots that used this open version. An
+# opening can shadow a file previously read from disk, including a missing one.
+fn invalidate_importers(m: slice<mut u8>, changed: u64, opening: u64, size: u64) -> u64:
+    prefix := editor.directory_end(slice(m, URI_OFF, size), size)
+    mut slot := 0
+    while slot < DOC_COUNT:
+        idx := slot * DOC_STRIDE / 8
+        flags := doc_get(m, idx + 3)
+        if slot != changed and doc_get(m, idx) > 0 and (flags & 2) == 0:
+            mut shadow := 0
+            if opening == 1 and (flags & 4) != 0 and prefix > 0:
+                uri_start := DOC_BASE + slot * DOC_STRIDE + 32
+                uri_size := doc_get(m, idx)
+                if editor.directory_end(slice(m, uri_start, uri_size), uri_size) == prefix:
+                    mut j := 0
+                    while j < prefix and m[URI_OFF + j] == m[uri_start + j]:
+                        j = j + 1
+                    if j == prefix:
+                        shadow = 1
+            if (flags & (8 << changed)) != 0 or shadow == 1:
+                doc_set(m, idx + 3, flags | 1)
+        slot = slot + 1
     return 0
 
-fn read_list_file(m: slice<mut u8>, lplen: u64) -> u64:
-    match linux.open_path(slice(m, TMP_LIST_OFF, lplen)):
-        ok(rf):
-            mut got: u64 := 0
-            mut reading: u64 := 1
-            while reading == 1 and got < SCAN_CAP:
-                match linux.read(rf, slice(m, SCAN_OFF + got, SCAN_CAP - got)):
-                    ok(k):
-                        if k == 0:
-                            reading = 0
-                        else:
-                            got = got + k
-                    err(e):
-                        reading = 0
-            match linux.close(rf):
-                ok(z):
-                    return got
-                err(e):
-                    return got
-        err(e):
-            return 0
-    return 0
-
-fn scan_workspace_and_publish(m: slice<mut u8>, rlen: u64) -> u64:
-    if rlen == 0:
-        return 0
-    tdlen := linux.host_op(OP_TEMP_DIR, linux.buf_addr(slice(m, TMP_LIST_OFF, 512)), 512, 0)
-    ulen := linux.host_op(OP_UNIQUE_ID, linux.buf_addr(slice(m, UID_OFF, 32)), 32, 0)
-    mut lp: u64 := tdlen + put_str(m, TMP_LIST_OFF + tdlen, "laras_list_")
-    lp = lp + copy_mem(m, TMP_LIST_OFF + lp, UID_OFF, ulen)
-    lp = lp + put_str(m, TMP_LIST_OFF + lp, ".txt")
-    m[TMP_LIST_OFF + lp] = 0
-
-    mut cp: u64 := 0
-    if linux.host_op(OP_IS_WINDOWS, 0, 0, 0) == 1:
-        cp = put_str(m, CMD_OFF, "cmd.exe /c \"dir /s /b \"")
-        mut ri: u64 := 0
-        while ri < rlen:
-            ch := m[ROOT_OFF + ri]
-            if ch == 47:
-                m[CMD_OFF + cp] = 92
-            else:
-                m[CMD_OFF + cp] = ch
-            cp = cp + 1
-            ri = ri + 1
-        cp = cp + put_str(m, CMD_OFF + cp, "\\*.laras\"\"")
-    else:
-        cp = put_str(m, CMD_OFF, "find '")
-        cp = cp + copy_mem(m, CMD_OFF + cp, ROOT_OFF, rlen)
-        cp = cp + put_str(m, CMD_OFF + cp, "' -name '*.laras'")
-    m[CMD_OFF + cp] = 0
-
-    linux.host_op(OP_RUN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TMP_LIST_OFF, lp + 1)), 0)
-    slen := read_list_file(m, lp)
-    unlink_tmp(m, TMP_LIST_OFF, lp)
-    if slen == 0:
-        return 0
-
-    mut pos: u64 := 0
-    while pos < slen:
-        mut end: u64 := pos
-        while end < slen and m[SCAN_OFF + end] != 10 and m[SCAN_OFF + end] != 13:
-            end = end + 1
-        plen := end - pos
-        if plen > 6 and should_skip_ws_path(m, SCAN_OFF + pos, plen) == 0:
-            dplen := copy_mem(m, DISK_OFF, SCAN_OFF + pos, plen)
-            m[DISK_OFF + dplen] = 0
-            furi_len := disk_path_to_uri(m, DISK_OFF, dplen, URI_OFF)
-            check_disk_and_publish(m, DISK_OFF, dplen, furi_len)
-        while end < slen and (m[SCAN_OFF + end] == 10 or m[SCAN_OFF + end] == 13):
-            end = end + 1
-        pos = end
-    return 0
-
-fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64) -> u64:
-    # Fast path: in-process Shared Client API (OP_E2_CHECK_MEM, zero subprocess, zero temp file)
-    mdlen_mem := uri_to_mod_dir(m, uri_len, DIAG_OFF)
-    m[DIAG_OFF + mdlen_mem] = 0
-    mut rc: u64 := linux.host_op(OP_E2_CHECK_MEM, linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen, linux.buf_addr(slice(m, DIAG_OFF, mdlen_mem + 1)))
-    if rc == (0 - 38):
-        # Fallback when binary is built without LARAS_HAVE_E2_LIB
-        e2len := resolve_e2(m)
-        if e2len == 0:
-            put_str(m, CODE_OFF, "E2_NOT_FOUND")
-            meta_set(m, 0, 0)
-            meta_set(m, 1, 0)
-            meta_set(m, 2, 12)
-            return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 12)
-        mut cp: u64 := put_str(m, CMD_OFF, "\"")
-        cp = cp + copy_mem(m, CMD_OFF + cp, E2_OFF, e2len)
-        cp = cp + put_str(m, CMD_OFF + cp, "\" check -")
-        mdlen := uri_to_mod_dir(m, uri_len, DIAG_OFF)
-        if mdlen > 0:
-            cp = cp + put_str(m, CMD_OFF + cp, " --mod-dir \"")
-            cp = cp + copy_mem(m, CMD_OFF + cp, DIAG_OFF, mdlen)
-            cp = cp + put_str(m, CMD_OFF + cp, "\"")
-        m[CMD_OFF + cp] = 0
-        rc = linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_OFF, cp + 1)), linux.buf_addr(slice(m, TEXT_OFF, tlen)), tlen)
-    if rc == 124:
-        put_str(m, CODE_OFF, "E2_TIMEOUT")
-        meta_set(m, 0, 0)
-        meta_set(m, 1, 0)
-        meta_set(m, 2, 10)
-        return emit_publish_diag(m, uri_len, ver_len, CODE_OFF, 10)
-    if rc == 0:
+fn check_and_publish(m: slice<mut u8>, uri_len: u64, ver_len: u64, tlen: u64, idx: u64) -> u64:
+    mut deps: List<u64> := []
+    result := editor.analyze(slice(m, TEXT_OFF, tlen), tlen, slice(m, URI_OFF, uri_len), uri_len, slice(m, FMT_BUF_OFF, 4608), slice(m, DOC_BASE, DOC_COUNT * DOC_STRIDE), DOC_STRIDE, deps)
+    mut flags := 0
+    mut edge := 0
+    while edge < deps.len():
+        target := deps.get(edge).or(64)
+        if target == 64:
+            flags = flags | 4
+        elif target < DOC_COUNT:
+            flags = flags | (8 << target)
+        edge = edge + 1
+    deps.free()
+    doc_set(m, idx + 3, flags)
+    code := result & 65535
+    if code == 0:
         return emit_publish_empty(m, uri_len, ver_len)
-
-    dlen := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, DIAG_OFF, DIAG_CAP)), DIAG_CAP, 0)
-
-    # Extract first non-empty line as message
-    mut mlen: u64 := dlen
-    mut li: u64 := 0
-    while li < dlen:
-        if m[DIAG_OFF + li] == 10 or m[DIAG_OFF + li] == 13:
-            mlen = li
-            li = dlen
-        else:
-            li = li + 1
-
-    # Parse "E2_ERR <code> <line>:<col>"
-    rel := find_str(m, DIAG_OFF, dlen, "E2_ERR ")
-    if rel < dlen:
-        mut p: u64 := DIAG_OFF + rel + 7
-        end := DIAG_OFF + dlen
-        code_num := parse_u64_at(m, p, end)
-        code_start := DIAG_OFF + rel
-        mut cnum_end: u64 := p
-        while cnum_end < end and m[cnum_end] >= 48 and m[cnum_end] <= 57:
-            cnum_end = cnum_end + 1
-        code_len := copy_mem(m, CODE_OFF, code_start, cnum_end - code_start)
-        p = cnum_end
-        while p < end and (m[p] == 32 or m[p] == 9):
-            p = p + 1
-        ln1 := parse_u64_at(m, p, end)
-        while p < end and m[p] >= 48 and m[p] <= 57:
-            p = p + 1
-        mut col1: u64 := 1
-        if p < end and m[p] == 58:
-            p = p + 1
-            col1 = parse_u64_at(m, p, end)
-        mut ln0: u64 := 0
-        if ln1 > 0:
-            ln0 = ln1 - 1
-        mut col0: u64 := 0
-        if col1 > 0:
-            col0 = col1 - 1
-        meta_set(m, 0, ln0)
-        meta_set(m, 1, col0)
-        meta_set(m, 2, code_len)
-        hlen := put_human_diag_msg(m, code_num, ln1, col1, DIAG_OFF, mlen, DIAG_OFF + 4096)
-        return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF + 4096, hlen)
-
-    put_str(m, CODE_OFF, "E2_ERR")
-    meta_set(m, 0, 0)
-    meta_set(m, 1, 0)
-    meta_set(m, 2, 6)
-    return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF, mlen)
+    limit := result >> 16
+    mut line := 0
+    mut col := 0
+    mut i := 0
+    while i < tlen and i < limit:
+        b := m[TEXT_OFF + i] as u64
+        if b == 10:
+            line = line + 1
+            col = 0
+        elif b >= 240:
+            col = col + 2
+        elif b < 128 or b >= 192:
+            col = col + 1
+        i = i + 1
+    mut size := put_str(m, CODE_OFF, "LARAS_")
+    size = size + fmt_u64(m, CODE_OFF + size, code)
+    meta_set(m, 0, line)
+    meta_set(m, 1, col)
+    meta_set(m, 2, size)
+    n := put_str(m, DIAG_OFF, diagnostics.diagnostic_message(code))
+    return emit_publish_diag(m, uri_len, ver_len, DIAG_OFF, n)
 
 fn send_init_resp(m: slice<mut u8>, blen: u64) -> u64:
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
@@ -1385,7 +950,7 @@ fn send_signature_help_resp(m: slice<mut u8>, blen: u64) -> u64:
     return send_json_rpc(m, MSG_OFF, p)
 
 fn send_code_action_resp(m: slice<mut u8>, blen: u64) -> u64:
-    if has_str(m, BODY_OFF, blen, "E2_ERR 41") == 1:
+    if has_str(m, BODY_OFF, blen, "LARAS_49") == 1:
         mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
         p = p + find_id_digits(m, blen, MSG_OFF + p)
         p = p + put_str(m, MSG_OFF + p, ",\"result\":[{\"title\":\"Make binding mutable (add mut)\",\"kind\":\"quickfix\"}]}")
@@ -1590,31 +1155,6 @@ fn send_formatting_resp(m: slice<mut u8>, blen: u64) -> u64:
     p = p + put_str(m, MSG_OFF + p, "\"}]}")
     return send_json_rpc(m, MSG_OFF, p)
 
-# Each open URI owns a version and full-sync text. Scratch buffers are request-local.
-const DOC_BASE: u64 = 4354048
-const DOC_STRIDE: u64 = 526352
-const DOC_COUNT: u64 = 32
-
-fn doc_set(m: slice<mut u8>, idx: u64, val: u64) -> u64:
-    base := DOC_BASE + idx * 8
-    mut i: u64 := 0
-    mut v: u64 := val
-    while i < 8:
-        m[base + i] = (v & 255) as u8
-        v = v >> 8
-        i = i + 1
-    return val
-
-fn doc_get(m: slice<u8>, idx: u64) -> u64:
-    base := DOC_BASE + idx * 8
-    mut i: u64 := 0
-    mut v: u64 := 0
-    while i < 8:
-        v = v | ((m[base + i] as u64) << (i * 8))
-        i = i + 1
-    return v
-
-
 fn document_slot(m: slice<mut u8>, size: u64, create: u64) -> u64:
     if size == 0 or size >= URI_CAP:
         return DOC_COUNT
@@ -1656,6 +1196,7 @@ fn update_document(m: slice<mut u8>, blen: u64, opening: u64) -> u64:
     version := parse_u64_at(m, VER_OFF, VER_OFF + digits)
     if doc_get(m, idx) > 0 and version <= doc_get(m, idx + 1):
         return 0
+    invalidate_importers(m, slot, opening, size)
     mut size_text: u64 := 0
     if opening == 1:
         size_text = extract_json_str(m, BODY_OFF, BODY_OFF + blen, 1)
@@ -1666,7 +1207,7 @@ fn update_document(m: slice<mut u8>, blen: u64, opening: u64) -> u64:
         doc_set(m, idx, size)
         doc_set(m, idx + 1, version)
         doc_set(m, idx + 2, 0)
-        doc_set(m, idx + 3, 0)
+        doc_set(m, idx + 3, 2)
         if size > 0:
             put_str(m, CODE_OFF, "LSP_TEXT_LIMIT")
             tmlen := put_str(m, DIAG_OFF, "Document exceeds LSP buffer capacity; analysis incomplete")
@@ -1688,7 +1229,7 @@ fn has_dirty_document(m: slice<u8>) -> u64:
     mut slot: u64 := 0
     while slot < DOC_COUNT:
         idx := (slot * DOC_STRIDE) / 8
-        if doc_get(m, idx) > 0 and doc_get(m, idx + 3) == 1:
+        if doc_get(m, idx) > 0 and (doc_get(m, idx + 3) & 1) == 1:
             return 1
         slot = slot + 1
     return 0
@@ -1699,14 +1240,13 @@ fn flush_dirty_documents(m: slice<mut u8>) -> u64:
         base := slot * DOC_STRIDE
         idx := base / 8
         ulen := doc_get(m, idx)
-        if ulen > 0 and doc_get(m, idx + 3) == 1:
+        if ulen > 0 and (doc_get(m, idx + 3) & 1) == 1:
             ver := doc_get(m, idx + 1)
             tlen := doc_get(m, idx + 2)
             copy_mem(m, URI_OFF, DOC_BASE + base + 32, ulen)
             copy_mem(m, TEXT_OFF, DOC_BASE + base + 2032, tlen)
             vlen := fmt_u64(m, VER_OFF, ver)
-            doc_set(m, idx + 3, 0)
-            check_and_publish(m, ulen, vlen, tlen)
+            check_and_publish(m, ulen, vlen, tlen, idx)
         slot = slot + 1
     return 0
 
@@ -1721,111 +1261,144 @@ fn select_document(m: slice<mut u8>, blen: u64) -> u64:
         meta_set(m, 3, n)
     return size
 
+fn read_frame(m: slice<mut u8>) -> u64:
+    mut n := 0
+    while n < LSP_HDR_CAP:
+        b := read_byte(m)
+        if b == 256:
+            return 0
+        m[HDR_OFF + n] = b as u8
+        n = n + 1
+        if n >= 4 and m[n - 4] == 13 and m[n - 3] == 10 and m[n - 2] == 13 and m[n - 1] == 10:
+            length := parse_content_length(m, n)
+            if length == 0 or length > LSP_BODY_CAP:
+                return 0
+            if read_exact(m, BODY_OFF, length) != 0:
+                return 0
+            return length
+    return 0
+
+fn skip_space(m: slice<u8>, start: u64, end: u64) -> u64:
+    mut i := start
+    while i < end and (m[i] == 32 or m[i] == 9 or m[i] == 10 or m[i] == 13):
+        i = i + 1
+    return i
+
+# Only the top-level method key controls dispatch. Document text and nested
+# parameters can contain method names without triggering editor actions.
+fn method_start(m: slice<u8>, length: u64) -> u64:
+    end := BODY_OFF + length
+    mut pos := BODY_OFF
+    mut depth := 0
+    while pos < end:
+        b := m[pos]
+        if b == 123 or b == 91:
+            depth = depth + 1
+        elif b == 125 or b == 93:
+            if depth == 0:
+                return 0
+            depth = depth - 1
+        elif b == 34:
+            start := pos
+            pos = pos + 1
+            while pos < end and m[pos] != 34:
+                if m[pos] == 92:
+                    pos = pos + 1
+                pos = pos + 1
+            if depth == 1 and pos < end and pos - start == 7 and has_str(m, start + 1, 6, "method") == 1:
+                colon := skip_space(m, pos + 1, end)
+                if colon < end and m[colon] == 58:
+                    value := skip_space(m, colon + 1, end)
+                    if value < end and m[value] == 34:
+                        return value + 1
+        pos = pos + 1
+    return 0
+
+fn is_method(m: slice<u8>, pos: u64, length: u64, name: string) -> u64:
+    n := str.len(name)
+    if pos == 0 or pos + n >= BODY_OFF + length or m[pos + n] != 34:
+        return 0
+    return has_str(m, pos, n, name)
+
+fn close_document(m: slice<mut u8>, length: u64) -> u64:
+    size := extract_json_str(m, BODY_OFF, BODY_OFF + length, 0)
+    slot := document_slot(m, size, 0)
+    if slot < DOC_COUNT:
+        index := slot * DOC_STRIDE / 8
+        invalidate_importers(m, slot, 0, size)
+        doc_set(m, index, 0)
+        doc_set(m, index + 3, 0)
+    meta_set(m, 3, 0)
+    return emit_publish_empty(m, size, 0)
+
+fn document_request(m: slice<mut u8>, method: u64, length: u64) -> u64:
+    select_document(m, length)
+    if is_method(m, method, length, "textDocument/hover") == 1:
+        return send_hover_resp(m, length)
+    if is_method(m, method, length, "textDocument/definition") == 1:
+        return send_definition_resp(m, length)
+    if is_method(m, method, length, "textDocument/completion") == 1:
+        return send_completion_resp(m, length)
+    if is_method(m, method, length, "textDocument/references") == 1:
+        return send_references_resp(m, length)
+    if is_method(m, method, length, "textDocument/rename") == 1:
+        return send_rename_resp(m, length)
+    if is_method(m, method, length, "textDocument/signatureHelp") == 1:
+        return send_signature_help_resp(m, length)
+    if is_method(m, method, length, "textDocument/codeAction") == 1:
+        return send_code_action_resp(m, length)
+    if is_method(m, method, length, "textDocument/formatting") == 1:
+        return send_formatting_resp(m, length)
+    return 0
+
+fn serve(m: slice<mut u8>) -> u64:
+    mut status := 1
+    mut changes := 0
+    while status <= 1:
+        if has_dirty_document(m) == 1:
+            if changes >= LSP_MAX_COALESCE or editor.ready(LSP_DEBOUNCE_MS) == 0:
+                flush_dirty_documents(m)
+                changes = 0
+        length := read_frame(m)
+        if length == 0:
+            return status
+        method := method_start(m, length)
+        if is_method(m, method, length, "exit") == 1:
+            return status
+        if status == 0:
+            continue
+        if is_method(m, method, length, "initialize") == 1:
+            send_init_resp(m, length)
+        elif is_method(m, method, length, "initialized") == 1:
+            meta_set(m, 11, 1)
+        elif is_method(m, method, length, "textDocument/didOpen") == 1:
+            update_document(m, length, 1)
+            changes = changes + 1
+        elif is_method(m, method, length, "textDocument/didChange") == 1:
+            update_document(m, length, 0)
+            changes = changes + 1
+        elif is_method(m, method, length, "textDocument/didClose") == 1:
+            close_document(m, length)
+        elif is_method(m, method, length, "shutdown") == 1:
+            flush_dirty_documents(m)
+            status = 0
+            send_null_resp(m, length)
+        elif method != 0:
+            document_request(m, method, length)
+    return status
+
 pub fn main() -> u64:
-    match linux.alloc(LSP_ARENA):
-        ok(hm):
-            m := linux.bytes(hm)
-            mut shutdown_seen: u64 := 0
-            mut coalesce_count: u64 := 0
-            mut running: u64 := 1
-            while running == 1:
-                if has_dirty_document(m) == 1:
-                    if coalesce_count >= LSP_MAX_COALESCE or linux.host_op(OP_STDIN_READY, LSP_DEBOUNCE_MS, 0, 0) == 0:
-                        flush_dirty_documents(m)
-                        coalesce_count = 0
-                mut hlen: u64 := 0
-                mut done_hdr: u64 := 0
-                mut eof: u64 := 0
-                while done_hdr == 0 and eof == 0:
-                    b := read_byte(m)
-                    if b == 256:
-                        eof = 1
-                    else:
-                        if hlen < LSP_HDR_CAP:
-                            m[HDR_OFF + hlen] = b as u8
-                            hlen = hlen + 1
-                        if hlen >= 4 and m[HDR_OFF + hlen - 4] == 13 and m[HDR_OFF + hlen - 3] == 10 and m[HDR_OFF + hlen - 2] == 13 and m[HDR_OFF + hlen - 1] == 10:
-                            done_hdr = 1
-                if eof == 1 or done_hdr == 0:
-                    running = 0
-                else:
-                    blen := parse_content_length(m, hlen)
-                    if blen == 0 or blen > LSP_BODY_CAP:
-                        running = 0
-                    else:
-                        if read_exact(m, BODY_OFF, blen) != 0:
-                            running = 0
-                        else:
-                            if has_str(m, BODY_OFF, blen, "\"initialize\"") == 1:
-                                rlen := extract_root_dir(m, blen)
-                                meta_set(m, 10, rlen)
-                                send_init_resp(m, blen)
-                            else:
-                                if has_str(m, BODY_OFF, blen, "\"initialized\"") == 1:
-                                    # Containment (ZED.md): no recursive workspace scan or eager compile fan-out on startup.
-                                    meta_set(m, 11, 1)
-                                else:
-                                    if has_str(m, BODY_OFF, blen, "textDocument/didOpen") == 1:
-                                        update_document(m, blen, 1)
-                                        coalesce_count = coalesce_count + 1
-                                    else:
-                                        if has_str(m, BODY_OFF, blen, "textDocument/didChange") == 1:
-                                            update_document(m, blen, 0)
-                                            coalesce_count = coalesce_count + 1
-                                        else:
-                                            if has_str(m, BODY_OFF, blen, "textDocument/didClose") == 1:
-                                                ulen := extract_json_str(m, BODY_OFF, BODY_OFF + blen, 0)
-                                                closing := document_slot(m, ulen, 0)
-                                                if closing < DOC_COUNT:
-                                                    cidx := closing * DOC_STRIDE / 8
-                                                    doc_set(m, cidx, 0)
-                                                    doc_set(m, cidx + 3, 0)
-                                                meta_set(m, 3, 0)
-                                                emit_publish_empty(m, ulen, 0)
-                                            else:
-                                                select_document(m, blen)
-                                                if has_str(m, BODY_OFF, blen, "textDocument/hover") == 1:
-                                                    send_hover_resp(m, blen)
-                                                else:
-                                                    if has_str(m, BODY_OFF, blen, "textDocument/definition") == 1:
-                                                        send_definition_resp(m, blen)
-                                                    else:
-                                                        if has_str(m, BODY_OFF, blen, "textDocument/completion") == 1:
-                                                            send_completion_resp(m, blen)
-                                                        else:
-                                                            if has_str(m, BODY_OFF, blen, "textDocument/references") == 1:
-                                                                send_references_resp(m, blen)
-                                                            else:
-                                                                if has_str(m, BODY_OFF, blen, "textDocument/rename") == 1:
-                                                                    send_rename_resp(m, blen)
-                                                                else:
-                                                                    if has_str(m, BODY_OFF, blen, "textDocument/signatureHelp") == 1:
-                                                                        send_signature_help_resp(m, blen)
-                                                                    else:
-                                                                        if has_str(m, BODY_OFF, blen, "textDocument/codeAction") == 1:
-                                                                            send_code_action_resp(m, blen)
-                                                                        else:
-                                                                            if has_str(m, BODY_OFF, blen, "textDocument/formatting") == 1:
-                                                                                send_formatting_resp(m, blen)
-                                                                            else:
-                                                                                if has_str(m, BODY_OFF, blen, "\"shutdown\"") == 1:
-                                                                                    if has_dirty_document(m) == 1:
-                                                                                        flush_dirty_documents(m)
-                                                                                        coalesce_count = 0
-                                                                                    shutdown_seen = 1
-                                                                                    send_null_resp(m, blen)
-                                                                                else:
-                                                                                    if has_str(m, BODY_OFF, blen, "\"exit\"") == 1:
-                                                                                        running = 0
-            match linux.free(hm):
-                ok(z):
-                    if shutdown_seen == 1:
-                        return 0
-                    return 1
-                err(e):
-                    if shutdown_seen == 1:
-                        return 0
-                    return 1
-        err(e):
-            return 88
-    return 1
+    owner := pace.pace_open(LSP_ARENA)
+    if owner == 0:
+        return 88
+    ticket := pace.pace_acquire(owner, LSP_ARENA, 8)
+    mut result := 88
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            result = serve(linux.bytes(payload))
+        if pace.pace_drop(owner, ticket) != 0:
+            result = 88
+    if pace.pace_close(owner) != 0:
+        return 88
+    return result

@@ -94,26 +94,15 @@ pub fn propagate_effects(n_fns: u64, mut fn_eff: List<u64>, edge_src: List<u64>,
         mut e: u64 := 0
         while e < edge_src.len():
             s := edge_src.get(e).or(0)
-            d := edge_dst.get(e).or(0)
-            if s < n_fns and d < n_fns:
+            d := edge_dst.get(e).or(n_fns)
+            if s < n_fns and s < fn_eff.len():
                 old_eff := fn_eff.get(s).or(0)
-                cal_eff := fn_eff.get(d).or(0)
+                mut cal_eff := eff_unknown()
+                if d < n_fns:
+                    cal_eff = fn_eff.get(d).or(eff_unknown())
                 merged := old_eff | cal_eff
                 if merged != old_eff:
-                    mut tmp: List<u64> := List()
-                    mut i: u64 := 0
-                    while i < n_fns:
-                        if i == s:
-                            tmp.add(merged)
-                        else:
-                            tmp.add(fn_eff.get(i).or(0))
-                        i = i + 1
-                    fn_eff.free()
-                    mut j: u64 := 0
-                    while j < n_fns:
-                        fn_eff.add(tmp.get(j).or(0))
-                        j = j + 1
-                    tmp.free()
+                    fn_eff.set(s, merged)
                     changed = 1
             e = e + 1
         iters = iters + 1
@@ -131,9 +120,15 @@ pub fn check_forbid(fn_eff_mask: u64, clause_id: u64) -> u64:
         return diag_forbid_violation()
     return diag_ok()
 
+fn set_distance(mut dist: List<u64>, index: u64, hops: u64) -> u64:
+    dist.set(index, hops)
+    return 0
+
 ## Computes shortest BFS path length (in hops) from `root` to any node carrying `bad_mask`
 ## (including eff_unknown()). Returns 999999 if no violating node is reachable.
 pub fn shortest_violation_hops(n_fns: u64, root: u64, local_eff: List<u64>, edge_src: List<u64>, edge_dst: List<u64>, bad_mask: u64) -> u64:
+    if root >= n_fns:
+        return 0
     mut dist: List<u64> := List()
     mut i: u64 := 0
     while i < n_fns:
@@ -150,7 +145,7 @@ pub fn shortest_violation_hops(n_fns: u64, root: u64, local_eff: List<u64>, edge
         u := queue.get(qh).or(0)
         qh = qh + 1
         du := dist.get(u).or(999999)
-        ue := local_eff.get(u).or(0)
+        ue := local_eff.get(u).or(eff_unknown())
         if ((ue & bad_mask) != 0) or ((ue & eff_unknown()) != 0):
             if du < best:
                 best = du
@@ -158,22 +153,12 @@ pub fn shortest_violation_hops(n_fns: u64, root: u64, local_eff: List<u64>, edge
             mut e: u64 := 0
             while e < edge_src.len():
                 if edge_src.get(e).or(0) == u:
-                    v := edge_dst.get(e).or(0)
-                    if v < n_fns and dist.get(v).or(999999) > du + 1:
-                        mut tmp: List<u64> := List()
-                        mut k: u64 := 0
-                        while k < n_fns:
-                            if k == v:
-                                tmp.add(du + 1)
-                            else:
-                                tmp.add(dist.get(k).or(999999))
-                            k = k + 1
-                        dist.free()
-                        mut k2: u64 := 0
-                        while k2 < n_fns:
-                            dist.add(tmp.get(k2).or(999999))
-                            k2 = k2 + 1
-                        tmp.free()
+                    v := edge_dst.get(e).or(n_fns)
+                    if v >= n_fns:
+                        if du + 1 < best:
+                            best = du + 1
+                    elif dist.get(v).or(999999) > du + 1:
+                        set_distance(dist, v, du + 1)
                         queue.add(v)
                 e = e + 1
     dist.free()

@@ -1,20 +1,20 @@
-# Stage 5.5 (L2/L4/L5): Standalone Native Laras CLI Compiler (no Python, no gcc, no linker).
-# Usage:
-#   native_cc <input.laras> <linux-x64|windows-x64> <output_bin>
-#
-# Note: E2's main stub binds argv[1] to l_cli_in for fs.read("input.laras").
-# Reuses: lexer, tokens, consts, rules, tac (Stage 1), tac_x64 (Stage 2 + Stage 5.4 packers),
-#         laras_to_tac (Stage 5.1-5.3). Writes raw ELF64 or PE32+ bytes directly via linux.write_all.
-import alloc.list
-import linux
-import tokens
-import diag
-import rules
-import consts
-import lexer
-import tac
-import tac_x64
-import laras_to_tac
+# Emit an ELF64 or PE32+ image to a new file. The input is bound to argv[1].
+use:
+    alloc.list
+    linux
+    pace
+    tokens
+    diag
+    rules
+    diagnostics
+    consts
+    lexer
+    source_graph
+    tac
+    host_x64
+    tac_x64
+    laras_to_tac
+    native_image
 
 fn copy_bin_to_buf(bin: List<u64>, m: slice<mut u8>, off: u64) -> u64:
     mut i := 0
@@ -33,27 +33,82 @@ fn eq_arg(s: string, pat: string) -> u64:
         i = i + 1
     return 1
 
-fn write_raw_file(path: string, m: slice<u8>, nbytes: u64) -> u64:
+# Grant execution only to a completely written ELF image. Never reopen by name.
+fn write_raw_file(path: string, m: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023:
+        return 2
+    mut status := 3
     match linux.create_file(path):
         ok(wf):
             match linux.write_all(wf, slice(m, 0, nbytes)):
                 ok(w):
-                    match linux.close(wf):
-                        ok(z):
-                            return 0
-                        err(e):
-                            return 4
-                err(e):
-                    match linux.close(wf):
-                        ok(z2):
-                            return 3
-                        err(e2):
-                            return 3
-        err(e):
+                    if w == nbytes:
+                        status = 0
+                        if is_linux == 1:
+                            match linux.make_executable(wf):
+                                ok(done):
+                                    status = 0
+                                err(perm_error):
+                                    status = 5
+                err(write_error):
+                    status = 3
+            match linux.close(wf):
+                ok(closed):
+                    if status == 0:
+                        return 0
+                err(close_error):
+                    status = 4
+            # Only remove a path after exclusive creation by this invocation.
+            match linux.unlink_at(path):
+                ok(removed):
+                    return status
+                err(cleanup_error):
+                    return 4
+        err(open_error):
             return 2
     return 2
 
-fn compile_and_write(target: string, out_path: string, src: string) -> u64:
+# Reuse the output allocation as comparison scratch. A prefix match is
+# insufficient: require EOF and a successful close before reporting unchanged.
+fn compare_bytes(file: u64, scratch: slice<mut u8>, image: List<u64>) -> u64:
+    mut pos := 0
+    while pos < image.len():
+        match linux.read(file, slice(scratch, 0, image.len() - pos)):
+            ok(n):
+                if n == 0:
+                    return 0
+                mut i := 0
+                while i < n:
+                    if (scratch[i] as u64) != image.get(pos + i).or(256):
+                        return 0
+                    i = i + 1
+                pos = pos + n
+            err(e):
+                return 0
+    match linux.read(file, slice(scratch, 0, 1)):
+        ok(last):
+            if last == 0:
+                return 1
+        err(e):
+            return 0
+    return 0
+
+fn same_image(path: string, scratch: slice<mut u8>, image: List<u64>) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023 or image.len() == 0:
+        return 0
+    match linux.open_path(path):
+        ok(file):
+            same := compare_bytes(file, scratch, image)
+            match linux.close(file):
+                ok(done):
+                    return same
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+    return 0
+
+fn compile_and_write(target: string, out_path: string, src: string, modules: List<u64>) -> u64:
     mut is_linux := 2
     if eq_arg(target, "linux-x64") == 1:
         is_linux = 1
@@ -63,85 +118,63 @@ fn compile_and_write(target: string, out_path: string, src: string) -> u64:
         println("NATIVE_CC_ERR: unknown target")
         return 6
 
-    mut entry: List<u64> := []
-    mut ops: List<u64> := []
-    mut dsts: List<u64> := []
-    mut a1s: List<u64> := []
-    mut a2s: List<u64> := []
-    mut tys: List<u64> := []
-    mut str_bytes: List<u64> := []
-    mut str_offs: List<u64> := []
-    mut str_lens: List<u64> := []
-    rc := laras_to_tac.compile_src_to_tac_str(src, entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-    if rc != 0:
-        println("NATIVE_CC_ERR: frontend/TAC lowering failed")
-        return rc
-    if tac.tac_verify(ops, dsts, a1s, a2s, tys) != 0:
-        println("NATIVE_CC_ERR: TAC verification failed")
-        return 95
-
-    mut need_io := str_lens.len()
-    mut oi := 0
-    while oi < ops.len():
-        oop := ops.get(oi).or(0)
-        if oop == tac.op_print_u64() or oop == tac.op_print_str_val() or oop == tac.op_list_new() or oop == tac.op_list_free() or oop == tac.op_str_lit() or oop == tac.op_fs_write() or oop == tac.op_fs_read() or oop == tac.op_str_mod_path() or (oop >= tac.op_sb_byte() and oop <= tac.op_sb_as_str()):
-            need_io = 1
-        oi = oi + 1
-
-    mut code: List<u64> := []
-    crc := tac_x64.compile_tac_to_x64_str(ops, dsts, a1s, a2s, str_bytes, str_offs, str_lens, entry.get(0).or(0), is_linux, code)
-    tac.clear_ir(ops, dsts, a1s, a2s, tys)
-    entry.free()
-    if crc != 0:
-        println("NATIVE_CC_ERR: x64 codegen failed")
-        return crc
-
     mut bin: List<u64> := []
-    if is_linux == 1:
-        if need_io > 0:
-            tac_x64.pack_elf64_rodata(code, str_bytes, bin)
-        else:
-            tac_x64.pack_elf64(code, bin)
-    else:
-        if need_io > 0:
-            tac_x64.pack_pe32plus_rdata(code, str_bytes, bin)
-        else:
-            tac_x64.pack_pe32plus(code, bin)
-    code.free()
-    str_bytes.free()
-    str_offs.free()
-    str_lens.free()
-
-    nbytes := bin.len()
-    mut alloc_sz := nbytes
-    if alloc_sz < 4096:
-        alloc_sz = 4096
-    mut wrc := 88
-    match linux.alloc(alloc_sz):
-        ok(hm):
-            m := linux.bytes(hm)
-            copy_bin_to_buf(bin, m, 0)
-            wrc = write_raw_file(out_path, m, nbytes)
-            match linux.free(hm):
-                ok(z):
-                    wrc = wrc
-                err(e):
-                    wrc = wrc
-        err(e):
-            wrc = 88
+    mut structured := 0
+    if linux.argc() == 6:
+        structured = 1
+    built := native_image.build_image(is_linux, src, modules, bin, structured)
+    mut result := built
+    if built == 0 and (str.len(out_path) != 0 or (linux.argc() >= 5 and str.len(linux.arg(4)) != 0)):
+        result = publish(out_path, bin, is_linux, structured)
     bin.free()
-    if wrc != 0:
-        println("NATIVE_CC_ERR: write output failed")
+    return result
+
+fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> u64:
+    nbytes := bin.len()
+    mut wrc := 88
+    owner := pace.pace_open(nbytes)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, nbytes, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            m := linux.bytes(payload)
+            mut unchanged := 0
+            if linux.argc() >= 5 and str.len(linux.arg(4)) != 0:
+                unchanged = same_image(linux.arg(4), m, bin)
+            if unchanged == 1:
+                wrc = 100
+            elif str.len(out_path) == 0:
+                wrc = 2
+            else:
+                copy_bin_to_buf(bin, m, 0)
+                wrc = write_raw_file(out_path, m, nbytes, is_linux)
+            if pace.pace_drop(owner, ticket) != 0:
+                wrc = 88
+        if pace.pace_close(owner) != 0:
+            wrc = 88
+    if wrc != 0 and wrc != 100:
+        return native_image.emit_diagnostic(wrc, 0, 0, 0, structured)
     return wrc
 
 pub fn main() -> u64:
-    if linux.argc() < 4:
-        println("usage: native_cc <input.laras> <linux-x64|windows-x64> <output_bin>")
+    if linux.argc() < 3 or linux.argc() > 6:
+        println("usage: laras-native <input.laras> <linux-x64|windows-x64> [output_bin [compare_to]]")
         return 1
-    match fs.read("input.laras"):
-        ok(s):
-            return compile_and_write(linux.arg(2), linux.arg(3), s)
-        err(e):
-            println("NATIVE_CC_ERR: cannot read input")
-            return 2
-    return 2
+    mut structured := 0
+    if linux.argc() == 6:
+        if eq_arg(linux.arg(5), "--json") != 1:
+            return 1
+        structured = 1
+    mut modules: List<u64> := []
+    mut status := source_graph.read_modules(linux.arg(1), modules)
+    if status == 0:
+        if linux.argc() == 3 or (linux.argc() >= 5 and str.len(linux.arg(3)) == 0):
+            status = compile_and_write(linux.arg(2), "", sb.as_str(), modules)
+        elif str.len(linux.arg(3)) == 0:
+            status = 2
+        else:
+            status = compile_and_write(linux.arg(2), linux.arg(3), sb.as_str(), modules)
+    else:
+        native_image.emit_diagnostic(status, 0, 0, 0, structured)
+    modules.free()
+    return status

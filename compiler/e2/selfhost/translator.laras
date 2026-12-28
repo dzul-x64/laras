@@ -1,0 +1,1461 @@
+#! Private C translation stage for recovering the Laras compiler.
+
+use:
+    std.fs
+    alloc.list
+    tokens
+    rules
+    diag
+    consts
+    lexer
+    preamble
+    emit_c
+    emit_col
+    emit_decl
+
+fn valid_set_args(kinds: List<u64>, start: u64) -> u64:
+    if kinds.get(start).or(99) != 20:
+        return 0
+    mut cursor := start + 1
+    mut depth := 0
+    mut comma := 0
+    while cursor < kinds.len():
+        token := kinds.get(cursor).or(99)
+        if token == 90 or token == 99 or token == 60:
+            return 0
+        if token == 20:
+            depth = depth + 1
+        if token == 21:
+            if depth == 0:
+                if comma > start + 1 and cursor > comma + 1:
+                    return 1
+                return 0
+            depth = depth - 1
+        if token == 26 and depth == 0:
+            if comma != 0:
+                return 0
+            comma = cursor
+        cursor = cursor + 1
+    return 0
+
+fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_fn_masks: List<u64>) -> u64:
+    mut kinds := List<u64>()
+    mut vals := List<u64>()
+    mut sts := List<u64>()
+    mut lens := List<u64>()
+    trc := lexer.tokenize(src, kinds, vals, sts, lens)
+    if trc != 0:
+        if trc == 11:
+            println("E2_SELF_ERR: unterminated char")
+            return 1
+        if trc == 12:
+            println("E2_SELF_ERR: expected closing quote")
+            return 1
+        if trc == 13:
+            println("E2_SELF_ERR: illegal character")
+            return 1
+        println("E2_SELF_ERR: invalid string literal")
+        return trc
+
+    if kinds.len() < 2:
+        println("E2_SELF_ERR: truncated source")
+        return 2
+
+    if emit_decl.emit_fn_fwd_decls(src, kinds, sts, lens) != 0:
+        println("E2_SELF_ERR: unsupported slice element type")
+        return 1
+
+    _mlc := lexer.scan_mut_list_fns(src, kinds, sts, lens, ml_fn_hashes, ml_fn_masks)
+
+    mut pos := 0
+    mut st_sts := List<u64>()
+    mut st_lns := List<u64>()
+    mut sf_st_sts := List<u64>()
+    mut sf_st_lns := List<u64>()
+    mut sf_fl_sts := List<u64>()
+    mut sf_fl_lns := List<u64>()
+    mut en_sts := List<u64>()
+    mut en_lns := List<u64>()
+    mut ev_sts := List<u64>()
+    mut ev_lns := List<u64>()
+    mut ev_cnt := 0
+    mut req_fn_sts := List<u64>()
+    mut req_fn_lns := List<u64>()
+    mut req_lim := List<u64>()
+    mut gconst_sts := List<u64>()
+    mut gconst_lns := List<u64>()
+    mut gconst_vals := List<u64>()
+    mut cfn_sts := List<u64>()
+    mut cfn_lns := List<u64>()
+    mut cfn_ops := List<u64>()
+    mut cfn_rhs := List<u64>()
+    mut cfn_rmode := List<u64>()
+    mut ex_sts := List<u64>()
+    mut ex_lns := List<u64>()
+    mut tr_sts := List<u64>()
+    mut tr_lns := List<u64>()
+    mut tm_tr_sts := List<u64>()
+    mut tm_tr_lns := List<u64>()
+    mut tm_m_sts := List<u64>()
+    mut tm_m_lns := List<u64>()
+    mut impl_tr_sts := List<u64>()
+    mut impl_tr_lns := List<u64>()
+    mut impl_ty_sts := List<u64>()
+    mut impl_ty_lns := List<u64>()
+    mut imp_sts := List<u64>()
+    mut imp_lns := List<u64>()
+    while pos < kinds.len() and kinds.get(pos).or(99) != 99:
+        pos = consts.skip_nl(kinds, pos)
+        if kinds.get(pos).or(99) == 99:
+            break
+        if kinds.get(pos).or(99) == 17:
+            pos = pos + 1
+            if pos < kinds.len() and kinds.get(pos).or(99) == 10:
+                ims := sts.get(pos).or(0)
+                iml := lens.get(pos).or(0)
+                if consts.str_eq(src, ims, iml, "linux") == 1:
+                    _lrz := preamble.emit_linux_rt()
+                else:
+                    imp_sts.add(ims)
+                    imp_lns.add(iml)
+            pos = consts.skip_to_nl(kinds, pos)
+            continue
+        if kinds.get(pos).or(99) == 67:
+            # H13/H21 canonical `use:` indented block with real module registration
+            pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after use")
+                return 3
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented use block")
+                return 5
+            pos = pos + 1
+            if kinds.get(pos).or(99) == 92:
+                println("E2_SELF_ERR: empty use block")
+                return 5
+            mut saw_linux := List<u64>()
+            pos = emit_decl.parse_use_block(src, kinds, sts, lens, imp_sts, imp_lns, saw_linux, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: invalid use block entry")
+                return 5
+            if saw_linux.len() > 0:
+                _lrz := preamble.emit_linux_rt()
+            continue
+        if kinds.get(pos).or(99) == 68:
+            # H14/H19 nominal `trait Name:` block validation & method recording
+            pos = pos + 1
+            if kinds.get(pos).or(99) != 10:
+                println("E2_SELF_ERR: expected trait name")
+                return 3
+            cur_tr_st := sts.get(pos).or(0)
+            cur_tr_ln := lens.get(pos).or(0)
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after trait header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented trait block")
+                return 5
+            pos = pos + 1
+            pos = emit_decl.parse_trait_block(src, kinds, sts, lens, cur_tr_st, cur_tr_ln, tm_tr_sts, tm_tr_lns, tm_m_sts, tm_m_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: invalid or empty trait block")
+                return 5
+            tr_sts.add(cur_tr_st)
+            tr_lns.add(cur_tr_ln)
+            continue
+        if kinds.get(pos).or(99) == 69:
+            # H14/H19 nominal `impl Trait for Type:` contract & coherence check
+            pos = pos + 1
+            if kinds.get(pos).or(99) != 10:
+                println("E2_SELF_ERR: expected impl target")
+                return 3
+            im_tr_st := sts.get(pos).or(0)
+            im_tr_ln := lens.get(pos).or(0)
+            pos = pos + 1
+            mut im_ty_st := im_tr_st
+            mut im_ty_ln := im_tr_ln
+            mut has_for := 0
+            if kinds.get(pos).or(99) == 18 and kinds.get(pos + 1).or(99) == 10:
+                has_for = 1
+                im_ty_st = sts.get(pos + 1).or(0)
+                im_ty_ln = lens.get(pos + 1).or(0)
+                pos = pos + 2
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after impl header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented impl block")
+                return 5
+            if has_for == 1:
+                if consts.has_span(src, tr_sts, tr_lns, im_tr_st, im_tr_ln) == 0:
+                    println("E2_SELF_ERR: impl references unknown trait")
+                    return 6
+                mut ovi := 0
+                while ovi < impl_tr_sts.len():
+                    ov_tr_ln := impl_tr_lns.get(ovi).or(0)
+                    ov_ty_ln := impl_ty_lns.get(ovi).or(0)
+                    if ov_tr_ln == im_tr_ln and ov_ty_ln == im_ty_ln and consts.span_eq(src, impl_tr_sts.get(ovi).or(0), im_tr_st, im_tr_ln) == 1 and consts.span_eq(src, impl_ty_sts.get(ovi).or(0), im_ty_st, im_ty_ln) == 1:
+                        println("E2_SELF_ERR: duplicate overlapping impl")
+                        return 6
+                    ovi = ovi + 1
+            pos = pos + 1
+            pos = emit_decl.parse_impl_block(src, kinds, sts, lens, im_tr_st, im_tr_ln, tm_tr_sts, tm_tr_lns, tm_m_sts, tm_m_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: impl missing required trait method")
+                return 6
+            if has_for == 1:
+                impl_tr_sts.add(im_tr_st)
+                impl_tr_lns.add(im_tr_ln)
+                impl_ty_sts.add(im_ty_st)
+                impl_ty_lns.add(im_ty_ln)
+            continue
+        if kinds.get(pos).or(99) == 72:
+            # M11 F01 `extern "C":` / `extern:` C11 prototype emission + call tracking
+            pos = pos + 1
+            while pos < kinds.len() and kinds.get(pos).or(99) != 22 and kinds.get(pos).or(99) != 90 and kinds.get(pos).or(99) != 99:
+                pos = pos + 1
+            if kinds.get(pos).or(99) != 22:
+                println("E2_SELF_ERR: expected ':' after extern header")
+                return 4
+            pos = consts.skip_nl(kinds, pos + 1)
+            if kinds.get(pos).or(99) != 91:
+                println("E2_SELF_ERR: expected indented extern block")
+                return 5
+            pos = pos + 1
+            if kinds.get(pos).or(99) == 92:
+                println("E2_SELF_ERR: empty extern block")
+                return 5
+            pos = emit_decl.emit_extern_block(src, kinds, sts, lens, ex_sts, ex_lns, pos)
+            if pos == 0:
+                println("E2_SELF_ERR: invalid extern declaration")
+                return 5
+            continue
+        if kinds.get(pos).or(99) == 64:
+            # H15/H18/H20 `const fn` OR `const NAME: TYPE = VALUE` (prior-const & const-fn folding)
+            if kinds.get(pos + 1).or(99) != 2:
+                pos = pos + 1
+                cn_s := sts.get(pos).or(0)
+                cn_l := lens.get(pos).or(0)
+                pos = emit_decl.emit_const_decl(src, kinds, vals, sts, lens, gconst_sts, gconst_lns, gconst_vals, cfn_sts, cfn_lns, cfn_ops, cfn_rhs, cfn_rmode, pos)
+                if pos == 0:
+                    println("E2_SELF_ERR: invalid const declaration")
+                    return 1
+                gconst_sts.add(cn_s)
+                gconst_lns.add(cn_l)
+                continue
+        if kinds.get(pos).or(99) == 58:
+            # struct Name:
+            pos = pos + 1
+            cur_sn_st := sts.get(pos).or(0)
+            cur_sn_ln := lens.get(pos).or(0)
+            st_sts.add(cur_sn_st)
+            st_lns.add(cur_sn_ln)
+            mut sfp := pos
+            while sfp < kinds.len() and kinds.get(sfp).or(99) != 91 and kinds.get(sfp).or(99) != 99:
+                sfp = sfp + 1
+            sfp = sfp + 1
+            while sfp < kinds.len() and kinds.get(sfp).or(99) != 92 and kinds.get(sfp).or(99) != 99:
+                if kinds.get(sfp).or(99) == 10:
+                    sf_st_sts.add(cur_sn_st)
+                    sf_st_lns.add(cur_sn_ln)
+                    sf_fl_sts.add(sts.get(sfp).or(0))
+                    sf_fl_lns.add(lens.get(sfp).or(0))
+                while sfp < kinds.len() and kinds.get(sfp).or(99) != 90 and kinds.get(sfp).or(99) != 92 and kinds.get(sfp).or(99) != 99:
+                    sfp = sfp + 1
+                if kinds.get(sfp).or(99) == 90:
+                    sfp = sfp + 1
+            pos = emit_decl.emit_struct_decl(src, kinds, sts, lens, pos)
+            continue
+        if kinds.get(pos).or(99) == 59:
+            # enum Name:
+            ev_prev := ev_sts.len()
+            pos = emit_decl.collect_enum_decl(kinds, sts, lens, en_sts, en_lns, ev_sts, ev_lns, pos)
+            ev_cnt = ev_sts.len() - ev_prev
+            continue
+        if kinds.get(pos).or(99) == 1:
+            pos = pos + 1
+        mut is_const_fn := 0
+        if kinds.get(pos).or(99) == 64 and kinds.get(pos + 1).or(99) == 2:
+            is_const_fn = 1
+            pos = pos + 1
+        if kinds.get(pos).or(99) != 2:
+            println("E2_SELF_ERR: expected fn")
+            return 3
+        pos = pos + 1
+        if kinds.get(pos).or(99) != 10:
+            println("E2_SELF_ERR: expected fn name")
+            return 3
+        _abi := emit_decl.emit_result_prefix(kinds, pos + 1)
+        fn_st := sts.get(pos).or(0)
+        fn_ln := lens.get(pos).or(0)
+        _fz := consts.emit_slice(src, fn_st, fn_ln)
+        pos = pos + 1
+        mut is_gen_fn := 0
+        if kinds.get(pos).or(99) == 42:
+            is_gen_fn = 1
+            pos = consts.skip_to_tok(kinds, pos, 44)
+            pos = pos + 1
+        if kinds.get(pos).or(99) != 20:
+            println("E2_SELF_ERR: expected '('")
+            return 4
+        pos = pos + 1
+        sb.str("(")
+        mut fp_st := 0
+        mut fp_ln := 0
+        mut def_sts := List<u64>()
+        mut def_lns := List<u64>()
+        mut p_u8_sts := List<u64>()
+        mut p_u8_lns := List<u64>()
+        mut p_u64_sts := List<u64>()
+        mut p_u64_lns := List<u64>()
+        mut p_i64_sts := List<u64>()
+        mut p_i64_lns := List<u64>()
+        mut ml_p_sts := List<u64>()
+        mut ml_p_lns := List<u64>()
+        pos = emit_decl.emit_fn_params(src, kinds, sts, lens, def_sts, def_lns, p_u8_sts, p_u8_lns, p_u64_sts, p_u64_lns, p_i64_sts, p_i64_lns, ml_p_sts, ml_p_lns, pos)
+        if pos == 0:
+            println("E2_SELF_ERR: unsupported slice element type")
+            return 1
+        if def_sts.len() > 0:
+            fp_st = def_sts.get(0).or(0)
+            fp_ln = def_lns.get(0).or(0)
+        if kinds.get(pos).or(99) != 21:
+            _ep := diag.emit_span(src, sts.get(pos).or(0), 22)
+            println("E2_SELF_ERR: expected ')'")
+            return 4
+        pos = pos + 1
+        sb.str("){\n")
+        if kinds.get(pos).or(99) == 23:
+            pos = pos + 1
+            rt_tk := kinds.get(pos).or(99)
+            if rt_tk == 22 or rt_tk == 90 or rt_tk == 99:
+                _er := diag.emit_span(src, sts.get(pos).or(0), 20)
+                println("E2_SELF_ERR: expected return type after '->'")
+                return 4
+            pos = pos + 1
+            if kinds.get(pos).or(99) == 42:
+                pos = consts.skip_to_tok(kinds, pos, 44)
+                pos = pos + 1
+        if kinds.get(pos).or(99) != 22:
+            _ec := diag.emit_span(src, sts.get(pos).or(0), 21)
+            println("E2_SELF_ERR: expected ':'")
+            return 4
+        pos = consts.skip_nl(kinds, pos + 1)
+        if kinds.get(pos).or(99) != 91:
+            _eb := diag.emit_span(src, sts.get(pos).or(0), 23)
+            println("E2_SELF_ERR: expected indented body")
+            return 5
+        pos = pos + 1
+        if is_const_fn == 1 and def_sts.len() == 1:
+            _cfz := emit_decl.record_const_fn(src, kinds, vals, sts, lens, fn_st, fn_ln, fp_st, fp_ln, pos, cfn_sts, cfn_lns, cfn_ops, cfn_rhs, cfn_rmode)
+        _mld := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 0)
+        mut pending_ml_mask := 0
+        mut cur_ml_mask := 0
+        mut cur_ml_arg := 0
+        mut cur_ml_par := 0
+        mut ml_stk_mask := List<u64>()
+        mut ml_stk_arg := List<u64>()
+        mut ml_stk_par := List<u64>()
+        mut depth := 1
+        mut str_sts := List<u64>()
+        mut str_lns := List<u64>()
+        mut set_sts := List<u64>()
+        mut set_lns := List<u64>()
+        mut map_sts := List<u64>()
+        mut map_lns := List<u64>()
+        mut slist_sts := List<u64>()
+        mut slist_lns := List<u64>()
+        mut slist_tsts := List<u64>()
+        mut slist_tlns := List<u64>()
+        mut nlist_sts := List<u64>()
+        mut nlist_lns := List<u64>()
+        mut sset_sts := List<u64>()
+        mut sset_lns := List<u64>()
+        mut sset_tsts := List<u64>()
+        mut sset_tlns := List<u64>()
+        mut smap_sts := List<u64>()
+        mut smap_lns := List<u64>()
+        mut smap_tsts := List<u64>()
+        mut smap_tlns := List<u64>()
+        mut imm_sts := List<u64>()
+        mut imm_lns := List<u64>()
+        mut u8_sts := List<u64>()
+        mut u8_lns := List<u64>()
+        mut freed_sts := List<u64>()
+        mut freed_lns := List<u64>()
+        mut reinit_sts := List<u64>()
+        mut reinit_lns := List<u64>()
+        mut svar_sts := List<u64>()
+        mut svar_lns := List<u64>()
+        mut svar_tsts := List<u64>()
+        mut svar_tlns := List<u64>()
+        mut cv_sts := List<u64>()
+        mut cv_lns := List<u64>()
+        mut cv_vals := List<u64>()
+        mut cur_match_kind := 0
+        mut ens_has := 0
+        mut ens_add := 0
+        mut loop_mask := 0
+
+        while pos < kinds.len() and kinds.get(pos).or(99) != 99 and depth > 0:
+            tk := kinds.get(pos).or(99)
+            if tk == 90:
+                pos = pos + 1
+                continue
+            if tk == 92:
+                if depth < 63 and (loop_mask & (1 << depth)) != 0:
+                    loop_mask = loop_mask - (1 << depth)
+                sb.str("}\n")
+                depth = depth - 1
+                pos = pos + 1
+                continue
+            if tk == 15:
+                if loop_mask == 0:
+                    println("E2_SELF_ERR: break outside loop")
+                    _eb := diag.emit_span(src, sts.get(pos).or(0), 46)
+                    return 1
+                sb.str("break;\n")
+                pos = pos + 1
+                continue
+            if tk == 16:
+                if loop_mask == 0:
+                    println("E2_SELF_ERR: continue outside loop")
+                    _ec := diag.emit_span(src, sts.get(pos).or(0), 46)
+                    return 1
+                sb.str("continue;\n")
+                pos = pos + 1
+                continue
+            mut mode := 0
+            mut stmt_is_loop := 0
+            mut cur_fv_st := 0
+            mut cur_fv_ln := 0
+            if tk == 50:
+                # match fs.read_text("...")  OR  match enum_var:
+                if kinds.get(pos + 2).or(99) == 22:
+                    em_pos := emit_c.emit_enum_match(src, kinds, vals, sts, lens, ev_sts, ev_lns, ev_cnt, pos)
+                    if em_pos == 0:
+                        println("E2_SELF_ERR: non-exhaustive match")
+                        return 1
+                    pos = em_pos
+                    continue
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10:
+                    m_obj_st := sts.get(pos + 1).or(0)
+                    m_obj_ln := lens.get(pos + 1).or(0)
+                    m_fn_st := sts.get(pos + 3).or(0)
+                    m_fn_ln := lens.get(pos + 3).or(0)
+                    if consts.str_eq(src, m_obj_st, m_obj_ln, "linux") == 1:
+                        pos = pos + 4
+                        if consts.str_eq(src, m_fn_st, m_fn_ln, "arg") == 1:
+                            cur_match_kind = 2
+                            sb.str("{\nl_lsv=l_linux_arg")
+                        else:
+                            if consts.str_eq(src, m_fn_st, m_fn_ln, "free") == 1:
+                                cur_match_kind = 4
+                                sb.str("{\nl_lval=l_linux_free")
+                            else:
+                                if consts.str_eq(src, m_fn_st, m_fn_ln, "alloc") == 1:
+                                    cur_match_kind = 1
+                                    sb.str("{\nl_lval=l_linux_alloc")
+                                else:
+                                    cur_match_kind = 3
+                                    # Temporary argument views must expire before either arm.
+                                    sb.str("{\nuint64_t l_view_mark=l_si;\nl_lval=l_linux_")
+                                    _lfn := consts.emit_slice(src, m_fn_st, m_fn_ln)
+                        mode = 5
+                if mode == 0:
+                    cur_match_kind = 0
+                    pos = emit_c.emit_match_fs_read(src, kinds, sts, lens, pos)
+                    depth = depth + 1
+                    continue
+            if tk == 56:
+                # requires <param> < <int> OR H14 `requires:` block
+                if kinds.get(pos + 1).or(99) == 22:
+                    pos = consts.skip_nl(kinds, pos + 2)
+                    if kinds.get(pos).or(99) != 91:
+                        println("E2_SELF_ERR: expected indented requires block")
+                        return 5
+                    pos = pos + 1
+                    if kinds.get(pos).or(99) == 92:
+                        println("E2_SELF_ERR: empty requires block")
+                        return 5
+                    mut rq_d := 1
+                    while pos < kinds.len() and rq_d > 0 and kinds.get(pos).or(99) != 99:
+                        rq_tk := kinds.get(pos).or(99)
+                        if rq_tk == 91:
+                            rq_d = rq_d + 1
+                        if rq_tk == 92:
+                            rq_d = rq_d - 1
+                        pos = pos + 1
+                    continue
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 42 and kinds.get(pos + 3).or(99) == 11:
+                    req_fn_sts.add(fn_st)
+                    req_fn_lns.add(fn_ln)
+                    req_lim.add(vals.get(pos + 3).or(0))
+                pos = consts.skip_to_nl(kinds, pos)
+                continue
+            if tk == 70 or tk == 71:
+                # H14 `forbid` / `invariant` block or clause
+                if kinds.get(pos + 1).or(99) == 22:
+                    pos = consts.skip_nl(kinds, pos + 2)
+                    if kinds.get(pos).or(99) != 91:
+                        println("E2_SELF_ERR: expected indented contract block")
+                        return 5
+                    pos = pos + 1
+                    if kinds.get(pos).or(99) == 92:
+                        println("E2_SELF_ERR: empty contract block")
+                        return 5
+                    mut ct_d := 1
+                    while pos < kinds.len() and ct_d > 0 and kinds.get(pos).or(99) != 99:
+                        ct_tk := kinds.get(pos).or(99)
+                        if ct_tk == 91:
+                            ct_d = ct_d + 1
+                        if ct_tk == 92:
+                            ct_d = ct_d - 1
+                        pos = pos + 1
+                    continue
+                pos = consts.skip_to_nl(kinds, pos)
+                continue
+            if tk == 57:
+                # ensures <expr> — reject constant false like `1 == 2`, record `result == <param> + K`
+                if kinds.get(pos + 1).or(99) == 11 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 11:
+                    lv := vals.get(pos + 1).or(0)
+                    rv := vals.get(pos + 3).or(0)
+                    if rules.ir_verify_obligation(rules.obl_lit_eq(), lv, rv, 1) != rules.proof_verified():
+                        err_off_61 := sts.get(pos).or(0)
+                        _ed := diag.emit_span(src, err_off_61, 61)
+                        println("E2_SELF_ERR: ensures postcondition is always false")
+                        return 1
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 40 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 30 and kinds.get(pos + 5).or(99) == 11:
+                    ens_has = 1
+                    ens_add = vals.get(pos + 5).or(0)
+                pos = consts.skip_to_nl(kinds, pos)
+                continue
+            if tk == 51:
+                # ok(v):
+                pos = pos + 2
+                ok_st := sts.get(pos).or(0)
+                ok_ln := lens.get(pos).or(0)
+                def_sts.add(ok_st)
+                def_lns.add(ok_ln)
+                if cur_match_kind != 1 and cur_match_kind != 3 and cur_match_kind != 4:
+                    str_sts.add(ok_st)
+                    str_lns.add(ok_ln)
+                _oka := emit_c.emit_c_match_ok_arm(src, ok_st, ok_ln, cur_match_kind)
+                pos = consts.skip_to_tok(kinds, pos, 91)
+                pos = pos + 1
+                depth = depth + 1
+                continue
+            if tk == 52:
+                # err(e):
+                if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 10:
+                    err_st := sts.get(pos + 2).or(0)
+                    err_ln := lens.get(pos + 2).or(0)
+                    def_sts.add(err_st)
+                    def_lns.add(err_ln)
+                    sb.str("else{\nuint64_t v_")
+                    _errz := consts.emit_slice(src, err_st, err_ln)
+                    if cur_match_kind == 3:
+                        sb.str("=(errno>0?(uint64_t)errno:1ULL);\n")
+                    else:
+                        sb.str("=1ULL;\n")
+                else:
+                    sb.str("else{\n")
+                pos = consts.skip_to_tok(kinds, pos, 91)
+                pos = pos + 1
+                depth = depth + 1
+                continue
+            if tk == 3:
+                if kinds.get(pos + 1).or(99) == 10 and (kinds.get(pos + 2).or(99) == 30 or kinds.get(pos + 2).or(99) == 31 or kinds.get(pos + 2).or(99) == 32 or kinds.get(pos + 2).or(99) == 33) and kinds.get(pos + 3).or(99) == 10:
+                    if emit_c.check_mixed_sign_arith(src, p_i64_sts, p_i64_lns, p_u64_sts, p_u64_lns, p_u8_sts, p_u8_lns, sts.get(pos + 1).or(0), lens.get(pos + 1).or(0), sts.get(pos + 3).or(0), lens.get(pos + 3).or(0), sts.get(pos + 2).or(0)) != 0:
+                        println("E2_SELF_ERR: mixed signed/unsigned arithmetic")
+                        return 1
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 20:
+                    rs_st := sts.get(pos + 1).or(0)
+                    rs_ln := lens.get(pos + 1).or(0)
+                    if consts.str_eq(src, rs_st, rs_ln, "slice") == 1:
+                        _ed := diag.emit_span(src, rs_st, 45)
+                        println("E2_SELF_ERR: cannot return slice of local storage")
+                        return 1
+                if ens_has == 1 and kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 30 and kinds.get(pos + 3).or(99) == 11:
+                    if rules.ir_verify_obligation(rules.obl_ensures_add(), vals.get(pos + 3).or(0), ens_add, 1) != rules.proof_verified():
+                        err_off_62 := sts.get(pos).or(0)
+                        _ed := diag.emit_span(src, err_off_62, 62)
+                        println("E2_SELF_ERR: return value violates ensures postcondition")
+                        return 1
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 27 and kinds.get(pos + 3).or(99) == 10 and kinds.get(pos + 4).or(99) == 20 and kinds.get(pos + 5).or(99) == 2:
+                    fm_st := sts.get(pos + 3).or(0)
+                    fm_ln := lens.get(pos + 3).or(0)
+                    if consts.str_eq(src, fm_st, fm_ln, "filter") == 1:
+                        fm_pos := emit_c.emit_filter_map_closure(src, kinds, vals, sts, lens, pos)
+                        if fm_pos == 0:
+                            println("E2_SELF_ERR: uncaptured outer variable in closure")
+                            return 1
+                        pos = fm_pos
+                        continue
+                sb.str("return ")
+                pos = pos + 1
+                mode = 3
+            if tk == 9:
+                _po := emit_c.emit_println_open(src, kinds, sts, lens, str_sts, str_lns, pos)
+                pos = pos + 1
+                mode = 1
+            if tk == 6:
+                if kinds.get(pos + 1).or(99) == 10 and kinds.get(pos + 2).or(99) == 22:
+                    cs_st := sts.get(pos + 1).or(0)
+                    cs_ln := lens.get(pos + 1).or(0)
+                    if consts.has_span(src, p_u8_sts, p_u8_lns, cs_st, cs_ln) == 1 or consts.has_span(src, u8_sts, u8_lns, cs_st, cs_ln) == 1:
+                        if rules.ir_check_branch_cond(rules.ty_u8()) != rules.code_ok():
+                            _enb := diag.emit_span(src, cs_st, rules.err_non_bool_cond())
+                            println("E2_SELF_ERR: non-bool branch condition")
+                            return 1
+                sb.str("if(")
+                pos = pos + 1
+                mode = 2
+            if tk == 66:
+                sb.str("else if(")
+                pos = pos + 1
+                mode = 2
+            if tk == 8:
+                sb.str("while(")
+                pos = pos + 1
+                mode = 2
+                stmt_is_loop = 1
+            if tk == 18:
+                # for <var> in <lo>..<hi>:  OR  for <var> in [a, b, c]:
+                pos = pos + 1
+                cur_fv_st = sts.get(pos).or(0)
+                cur_fv_ln = lens.get(pos).or(0)
+                def_sts.add(cur_fv_st)
+                def_lns.add(cur_fv_ln)
+                pos = pos + 2
+                if kinds.get(pos).or(99) == 46:
+                    pos = emit_c.emit_for_arr_lit(src, kinds, vals, cur_fv_st, cur_fv_ln, pos)
+                    depth = depth + 1
+                    if depth < 63:
+                        loop_mask = loop_mask | (1 << depth)
+                    continue
+                # Evaluate both bounds once, before the loop variable shadows an outer name.
+                sb.str("for(uint64_t l_begin=(")
+                mode = 4
+            if tk == 7:
+                pos = consts.skip_nl(kinds, pos + 2)
+                pos = pos + 1
+                depth = depth + 1
+                sb.str("else{\n")
+                continue
+            if tk == 5:
+                mut_st := sts.get(pos).or(0)
+                pos = pos + 1
+                id_st := sts.get(pos).or(0)
+                id_ln := lens.get(pos).or(0)
+                def_sts.add(id_st)
+                def_lns.add(id_ln)
+                if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 55:
+                    # mut name: u8 := <expr>
+                    if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 4, mut_st) == 1:
+                        println("E2_SELF_ERR: u8 literal out of range")
+                        return 1
+                    u8_sts.add(id_st)
+                    u8_lns.add(id_ln)
+                    sb.str("uint8_t v_")
+                    _z := consts.emit_slice(src, id_st, id_ln)
+                    sb.str("=")
+                    pos = pos + 4
+                    mode = 3
+                else:
+                    if kinds.get(pos + 1).or(99) == 22 and kinds.get(pos + 2).or(99) == 46:
+                        # mut name: [u8|u64; N] := [...]
+                        pos = emit_c.emit_typed_arr_decl(src, kinds, vals, id_st, id_ln, pos)
+                        continue
+                    else:
+                        col_tok := kinds.get(pos + 2).or(99)
+                        if col_tok == 54 or col_tok == 62 or col_tok == 63:
+                            mut tp_off := pos + 4
+                            if col_tok == 63:
+                                tp_off = pos + 6
+                            mut matched_st := 0
+                            mut mst_st := 0
+                            mut mst_ln := 0
+                            if kinds.get(tp_off).or(99) == 10:
+                                elt_st := sts.get(tp_off).or(0)
+                                elt_ln := lens.get(tp_off).or(0)
+                                if consts.has_span(src, st_sts, st_lns, elt_st, elt_ln) == 1:
+                                    matched_st = 1
+                                    mst_st = elt_st
+                                    mst_ln = elt_ln
+                            if col_tok == 54:
+                                if matched_st == 1:
+                                    slist_sts.add(id_st)
+                                    slist_lns.add(id_ln)
+                                    slist_tsts.add(mst_st)
+                                    slist_tlns.add(mst_ln)
+                                    sb.str("l_list_s_")
+                                    _stz := consts.emit_slice(src, mst_st, mst_ln)
+                                    sb.str(" v_")
+                                else:
+                                    if kinds.get(tp_off).or(99) == 54:
+                                        nlist_sts.add(id_st)
+                                        nlist_lns.add(id_ln)
+                                        sb.str("l_list_lu64 v_")
+                                    else:
+                                        if kinds.get(tp_off).or(99) == 53:
+                                            str_sts.add(id_st)
+                                            str_lns.add(id_ln)
+                                            sb.str("l_list_str v_")
+                                        else:
+                                            sb.str("l_list_u64 v_")
+                            if col_tok == 62:
+                                if matched_st == 1:
+                                    sset_sts.add(id_st)
+                                    sset_lns.add(id_ln)
+                                    sset_tsts.add(mst_st)
+                                    sset_tlns.add(mst_ln)
+                                    sb.str("l_set_s_")
+                                    _ssz := consts.emit_slice(src, mst_st, mst_ln)
+                                    sb.str(" v_")
+                                else:
+                                    set_sts.add(id_st)
+                                    set_lns.add(id_ln)
+                                    sb.str("l_set_u64 v_")
+                            if col_tok == 63:
+                                if matched_st == 1:
+                                    smap_sts.add(id_st)
+                                    smap_lns.add(id_ln)
+                                    smap_tsts.add(mst_st)
+                                    smap_tlns.add(mst_ln)
+                                    sb.str("l_map_s_")
+                                    _smz := consts.emit_slice(src, mst_st, mst_ln)
+                                    sb.str(" v_")
+                                else:
+                                    map_sts.add(id_st)
+                                    map_lns.add(id_ln)
+                                    sb.str("l_map_u64 v_")
+                            pos = emit_col.emit_col_var_tail(src, kinds, id_st, id_ln, pos)
+                            continue
+                        if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 20:
+                            rhs_st := sts.get(pos + 2).or(0)
+                            rhs_ln := lens.get(pos + 2).or(0)
+                            if consts.has_span(src, st_sts, st_lns, rhs_st, rhs_ln) == 1:
+                                svar_sts.add(id_st)
+                                svar_lns.add(id_ln)
+                                svar_tsts.add(rhs_st)
+                                svar_tlns.add(rhs_ln)
+                                sb.str("s_")
+                                _rsz := consts.emit_slice(src, rhs_st, rhs_ln)
+                                sb.str(" v_")
+                                _rvz := consts.emit_slice(src, id_st, id_ln)
+                                sb.str("=")
+                                pos = pos + 2
+                                mode = 3
+                                continue
+                        sb.str("uint64_t v_")
+                        _z := consts.emit_slice(src, id_st, id_ln)
+                        sb.str("=")
+                        pos = pos + 2
+                        mode = 3
+            if tk == 10:
+                if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 21 and kinds.get(pos + 4).or(99) == 22:
+                    arm_st := sts.get(pos).or(0)
+                    arm_ln := lens.get(pos).or(0)
+                    if consts.str_eq(src, arm_st, arm_ln, "some") == 1:
+                        bv_st := sts.get(pos + 2).or(0)
+                        bv_ln := lens.get(pos + 2).or(0)
+                        def_sts.add(bv_st)
+                        def_lns.add(bv_ln)
+                        _soz := emit_col.emit_some_arm(src, bv_st, bv_ln)
+                        pos = consts.skip_nl(kinds, pos + 5)
+                        if kinds.get(pos).or(99) == 91:
+                            pos = pos + 1
+                            depth = depth + 1
+                        continue
+                if kinds.get(pos + 1).or(99) == 22:
+                    arm_st2 := sts.get(pos).or(0)
+                    arm_ln2 := lens.get(pos).or(0)
+                    if consts.str_eq(src, arm_st2, arm_ln2, "none") == 1:
+                        pos = emit_col.emit_none_arm(kinds, pos)
+                        if kinds.get(pos).or(99) == 91:
+                            pos = pos + 1
+                            depth = depth + 1
+                        continue
+                nxk := kinds.get(pos + 1).or(99)
+                if nxk == 26:
+                    pos = emit_c.emit_parallel_assign(src, kinds, vals, sts, lens, def_sts, def_lns, imm_sts, imm_lns, pos)
+                    if pos == 0:
+                        println("E2_SELF_ERR: invalid parallel assignment")
+                        return 1
+                    continue
+                if nxk == 27 or nxk == 46 or nxk == 20:
+                    if nxk == 27 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 25:
+                        fid_st := sts.get(pos).or(0)
+                        fid_ln := lens.get(pos).or(0)
+                        if emit_c.immutable_here(src, kinds, sts, lens, imm_sts, imm_lns, pos, fid_st, fid_ln) == 1:
+                            _ed := diag.emit_span(src, fid_st, 41)
+                            println("E2_SELF_ERR: cannot assign to immutable variable")
+                            return 1
+                    # Standalone method/module/fn call or slice index assignment: sb.reset(), fn(x), s[i] = v
+                    mode = 3
+                else:
+                    id_st := sts.get(pos).or(0)
+                    id_ln := lens.get(pos).or(0)
+                    if nxk == 24:
+                        def_sts.add(id_st)
+                        def_lns.add(id_ln)
+                    if nxk == 24 and kinds.get(pos + 2).or(99) == 60:
+                        str_sts.add(id_st)
+                        str_lns.add(id_ln)
+                        sb.str("const char* v_")
+                        _z := consts.emit_slice(src, id_st, id_ln)
+                        sb.str("=")
+                        pos = pos + 2
+                        mode = 3
+                    else:
+                        if nxk == 24 and kinds.get(pos + 2).or(99) == 46:
+                            pos = emit_c.emit_u64_arr_decl(src, kinds, vals, id_st, id_ln, pos)
+                            continue
+                        else:
+                            if nxk == 24 and kinds.get(pos + 2).or(99) == 10:
+                                sl_st := sts.get(pos + 2).or(0)
+                                sl_ln := lens.get(pos + 2).or(0)
+                                # Check if RHS is a struct constructor `StructName(field = val, ...)`
+                                if consts.has_span(src, st_sts, st_lns, sl_st, sl_ln) == 1:
+                                    imm_sts.add(id_st)
+                                    imm_lns.add(id_ln)
+                                    svar_sts.add(id_st)
+                                    svar_lns.add(id_ln)
+                                    svar_tsts.add(sl_st)
+                                    svar_tlns.add(sl_ln)
+                                    pos = emit_c.emit_struct_ctor(src, kinds, vals, sts, lens, id_st, id_ln, sl_st, sl_ln, pos)
+                                    continue
+                                # Check if RHS is an enum constructor `EnumName.Variant[(val)]`
+                                if consts.has_span(src, en_sts, en_lns, sl_st, sl_ln) == 1:
+                                    pos = emit_c.emit_enum_ctor(src, kinds, vals, sts, lens, ev_sts, ev_lns, id_st, id_ln, pos)
+                                    continue
+                                if kinds.get(pos + 3).or(99) == 20 and consts.str_eq(src, sl_st, sl_ln, "slice") == 1:
+                                    pos = emit_c.emit_slice_ctor(src, kinds, vals, sts, lens, id_st, id_ln, pos)
+                                    continue
+                            if nxk == 25:
+                                if emit_c.immutable_here(src, kinds, sts, lens, imm_sts, imm_lns, pos, id_st, id_ln) == 1:
+                                    _ed := diag.emit_span(src, id_st, 41)
+                                    println("E2_SELF_ERR: cannot assign to immutable variable")
+                                    return 1
+                                if consts.has_span(src, u8_sts, u8_lns, id_st, id_ln) == 1:
+                                    if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 2, id_st) == 1:
+                                        println("E2_SELF_ERR: u8 literal out of range")
+                                        return 1
+                            if nxk == 22 and (kinds.get(pos + 2).or(99) == 55 or kinds.get(pos + 2).or(99) == 4):
+                                # name: u8|u64 := <expr>
+                                if kinds.get(pos + 3).or(99) != 24:
+                                    _eui := diag.emit_span(src, id_st, 41)
+                                    println("E2_SELF_ERR: uninitialized local declaration")
+                                    return 1
+                                mut is_u8_imm := 0
+                                if kinds.get(pos + 2).or(99) == 55:
+                                    is_u8_imm = 1
+                                if is_u8_imm == 1:
+                                    if consts.check_u8_rhs_overflow(src, kinds, sts, lens, cv_sts, cv_lns, cv_vals, u8_sts, u8_lns, pos + 4, id_st) == 1:
+                                        println("E2_SELF_ERR: u8 literal out of range")
+                                        return 1
+                                    u8_sts.add(id_st)
+                                    u8_lns.add(id_ln)
+                                    sb.str("uint8_t v_")
+                                else:
+                                    sb.str("uint64_t v_")
+                                imm_sts.add(id_st)
+                                imm_lns.add(id_ln)
+                                def_sts.add(id_st)
+                                def_lns.add(id_ln)
+                                _z := consts.emit_slice(src, id_st, id_ln)
+                                sb.str("=")
+                                pos = pos + 4
+                                mode = 3
+                            else:
+                                if nxk == 22 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 42:
+                                    tgp := consts.skip_angle_args(kinds, pos + 4)
+                                    if tgp != 0 and kinds.get(tgp).or(99) == 24:
+                                        imm_sts.add(id_st)
+                                        imm_lns.add(id_ln)
+                                        def_sts.add(id_st)
+                                        def_lns.add(id_ln)
+                                        sb.str("uint64_t v_")
+                                        _z := consts.emit_slice(src, id_st, id_ln)
+                                        sb.str("=")
+                                        pos = tgp + 1
+                                        mode = 3
+                                if mode == 0:
+                                    if nxk == 24:
+                                        imm_sts.add(id_st)
+                                        imm_lns.add(id_ln)
+                                        cv_opt := consts.eval_u8_const_opt(src, sts.get(pos + 2).or(0))
+                                        if cv_opt < 999999999999:
+                                            cv_sts.add(id_st)
+                                            cv_lns.add(id_ln)
+                                            cv_vals.add(cv_opt)
+                                        mut is_lbytes := 0
+                                        if kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10:
+                                            lb_o_st := sts.get(pos + 2).or(0)
+                                            lb_o_ln := lens.get(pos + 2).or(0)
+                                            lb_m_st := sts.get(pos + 4).or(0)
+                                            lb_m_ln := lens.get(pos + 4).or(0)
+                                            if consts.str_eq(src, lb_o_st, lb_o_ln, "linux") == 1 and consts.str_eq(src, lb_m_st, lb_m_ln, "bytes") == 1:
+                                                is_lbytes = 1
+                                        if is_lbytes == 1:
+                                            sb.str("uint8_t* v_")
+                                        else:
+                                            sb.str("uint64_t v_")
+                                        _z := consts.emit_slice(src, id_st, id_ln)
+                                        sb.str("=")
+                                        pos = pos + 2
+                                        mode = 3
+                                    else:
+                                        if nxk == 25:
+                                            sb.str("v_")
+                                            _z := consts.emit_slice(src, id_st, id_ln)
+                                            sb.str("=")
+                                            pos = pos + 2
+                                            mode = 3
+            if mode == 0:
+                println("E2_SELF_ERR: unexpected statement")
+                return 7
+            mut paren := 0
+            mut prev_val := 0
+            mut nz_open := 0
+            mut nz_p := 0
+            while pos < kinds.len():
+                et := kinds.get(pos).or(99)
+                if et == 90 or et == 22 or et == 99:
+                    break
+                if mode == 4 and et == 28 and paren == 0:
+                    sb.str("),l_limit=(")
+                    prev_val = 0
+                    pos = pos + 1
+                    continue
+                mut cur_val := 0
+                if et == 60 or et == 11 or et == 10:
+                    cur_val = 1
+                if prev_val == 1 and cur_val == 1 and mode == 3:
+                    err_off_30 := sts.get(pos).or(0)
+                    _ed := diag.emit_span(src, err_off_30, 30)
+                    println("E2_SELF_ERR: unexpected trailing token")
+                    return 1
+                prev_val = cur_val
+                if et == 60:
+                    s_st := sts.get(pos).or(0)
+                    s_ln := lens.get(pos).or(0)
+                    _sz := consts.emit_slice(src, s_st, s_ln)
+                if et == 2:
+                    mut cp := pos + 1
+                    if kinds.get(cp).or(99) == 46:
+                        while cp < kinds.len() and kinds.get(cp).or(99) != 47 and kinds.get(cp).or(99) != 99:
+                            cp = cp + 1
+                        cp = cp + 1
+                    if kinds.get(cp).or(99) == 20:
+                        cp = cp + 1
+                        while cp < kinds.len() and kinds.get(cp).or(99) != 21 and kinds.get(cp).or(99) != 99:
+                            if kinds.get(cp).or(99) == 10:
+                                def_sts.add(sts.get(cp).or(0))
+                                def_lns.add(lens.get(cp).or(0))
+                            cp = cp + 1
+                if et == 11:
+                    sb.u64(vals.get(pos).or(0))
+                    sb.str("ULL")
+                if et == 10:
+                    if kinds.get(pos + 1).or(99) == 27:
+                        obj_st := sts.get(pos).or(0)
+                        obj_ln := lens.get(pos).or(0)
+                        mem_st := sts.get(pos + 2).or(0)
+                        mem_ln := lens.get(pos + 2).or(0)
+                        is_sb := consts.str_eq(src, obj_st, obj_ln, "sb")
+                        is_str := consts.str_eq(src, obj_st, obj_ln, "str")
+                        mut is_linux := consts.str_eq(src, obj_st, obj_ln, "linux")
+                        if consts.str_eq(src, obj_st, obj_ln, "slice") == 1 and consts.str_eq(src, mem_st, mem_ln, "len") == 1:
+                            is_linux = 1
+                        is_tok := consts.has_span(src, imp_sts, imp_lns, obj_st, obj_ln)
+                        if is_linux == 1:
+                            sb.str("l_linux_")
+                            _mz := consts.emit_slice(src, mem_st, mem_ln)
+                            pos = pos + 2
+                        if is_sb == 1 and is_linux == 0:
+                            sb.str("l_sb_")
+                            _mz := consts.emit_slice(src, mem_st, mem_ln)
+                            pos = pos + 2
+                        if is_linux == 0 and is_sb == 0:
+                            if is_str == 1:
+                                sb.str("l_str_")
+                                _mz := consts.emit_slice(src, mem_st, mem_ln)
+                                pos = pos + 2
+                            else:
+                                if is_tok == 1:
+                                    mhh := consts.hash_span(src, mem_st, mem_ln)
+                                    mlfm := consts.find_u64(ml_fn_hashes, mhh)
+                                    if mlfm != 0:
+                                        pending_ml_mask = ml_fn_masks.get(mlfm - 1).or(0)
+                                    sb.str("fn_")
+                                    _mz := consts.emit_slice(src, mem_st, mem_ln)
+                                    pos = pos + 2
+                                else:
+                                    is_add := consts.str_eq(src, mem_st, mem_ln, "add")
+                                    is_len := consts.str_eq(src, mem_st, mem_ln, "len")
+                                    is_get := consts.str_eq(src, mem_st, mem_ln, "get")
+                                    is_set := consts.str_eq(src, mem_st, mem_ln, "set")
+                                    is_sum := consts.str_eq(src, mem_st, mem_ln, "sum")
+                                    is_ins := consts.str_eq(src, mem_st, mem_ln, "insert")
+                                    is_put := consts.str_eq(src, mem_st, mem_ln, "put")
+                                    is_free := consts.str_eq(src, mem_st, mem_ln, "free")
+                                    mut col_kind := 0
+                                    mut col_tst := 0
+                                    mut col_tln := 0
+                                    slf := consts.find_span(src, slist_sts, slist_lns, obj_st, obj_ln)
+                                    if slf != 0:
+                                        col_kind = 1
+                                        col_tst = slist_tsts.get(slf - 1).or(0)
+                                        col_tln = slist_tlns.get(slf - 1).or(0)
+                                    if col_kind == 0:
+                                        ssf := consts.find_span(src, sset_sts, sset_lns, obj_st, obj_ln)
+                                        if ssf != 0:
+                                            col_kind = 2
+                                            col_tst = sset_tsts.get(ssf - 1).or(0)
+                                            col_tln = sset_tlns.get(ssf - 1).or(0)
+                                    if col_kind == 0:
+                                        smf := consts.find_span(src, smap_sts, smap_lns, obj_st, obj_ln)
+                                        if smf != 0:
+                                            col_kind = 3
+                                            col_tst = smap_tsts.get(smf - 1).or(0)
+                                            col_tln = smap_tlns.get(smf - 1).or(0)
+                                    if col_kind == 0 and consts.has_span(src, nlist_sts, nlist_lns, obj_st, obj_ln) == 1:
+                                        col_kind = 4
+                                    if col_kind == 0 and consts.has_span(src, set_sts, set_lns, obj_st, obj_ln) == 1:
+                                        col_kind = 5
+                                    if col_kind == 0 and consts.has_span(src, map_sts, map_lns, obj_st, obj_ln) == 1:
+                                        col_kind = 6
+                                    if col_kind == 0 and consts.has_span(src, str_sts, str_lns, obj_st, obj_ln) == 1:
+                                        col_kind = 7
+                                    mut col_op := 0
+                                    if is_ins == 1 and (col_kind == 2 or col_kind == 5):
+                                        if col_kind == 2 and kinds.get(pos + 4).or(99) != 10:
+                                            println("E2_SELF_ERR: type mismatch inserting non-struct into Set<Struct>")
+                                            return 8
+                                        col_op = 1
+                                    if is_put == 1 and (col_kind == 3 or col_kind == 6):
+                                        if col_kind == 3:
+                                            mut ck := pos + 4
+                                            while ck < kinds.len() and kinds.get(ck).or(99) != 26 and kinds.get(ck).or(99) != 21 and kinds.get(ck).or(99) != 99:
+                                                ck = ck + 1
+                                            if kinds.get(ck + 1).or(99) != 10:
+                                                println("E2_SELF_ERR: type mismatch putting non-struct into Map<u64, Struct>")
+                                                return 8
+                                        col_op = 2
+                                    if (col_kind == 2 or col_kind == 5) and consts.str_eq(src, mem_st, mem_ln, "contains") == 1:
+                                        col_op = 3
+                                    if consts.str_eq(src, mem_st, mem_ln, "remove") == 1:
+                                        col_op = 4
+                                    if col_op != 0:
+                                        _cmz := emit_col.emit_col_mut_call(src, col_op, col_kind, col_tst, col_tln, obj_st, obj_ln)
+                                        pos = pos + 4
+                                        paren = paren + 1
+                                        prev_val = 0
+                                        continue
+                                    if is_free == 1:
+                                        mut f_cnt := 0
+                                        mut fdi := 0
+                                        while fdi < freed_sts.len():
+                                            if consts.span_eq(src, freed_sts.get(fdi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(fdi).or(0) == obj_ln:
+                                                f_cnt = f_cnt + 1
+                                            fdi = fdi + 1
+                                        mut r_cnt := 0
+                                        mut rdi := 0
+                                        while rdi < reinit_sts.len():
+                                            if consts.span_eq(src, reinit_sts.get(rdi).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(rdi).or(0) == obj_ln:
+                                                r_cnt = r_cnt + 1
+                                            rdi = rdi + 1
+                                        if f_cnt > r_cnt:
+                                            _drc := rules.ir_drop(3)
+                                            _edr := diag.emit_span(src, obj_st, 52)
+                                            println("E2_SELF_ERR: double free of owned collection")
+                                            return 1
+                                        freed_sts.add(obj_st)
+                                        freed_lns.add(obj_ln)
+                                        _frz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 0)
+                                        pos = pos + 5
+                                        prev_val = 1
+                                        continue
+                                    if is_add == 1:
+                                        mut af_cnt := 0
+                                        mut afi := 0
+                                        while afi < freed_sts.len():
+                                            if consts.span_eq(src, freed_sts.get(afi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(afi).or(0) == obj_ln:
+                                                af_cnt = af_cnt + 1
+                                            afi = afi + 1
+                                        mut ar_cnt := 0
+                                        mut ari := 0
+                                        while ari < reinit_sts.len():
+                                            if consts.span_eq(src, reinit_sts.get(ari).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(ari).or(0) == obj_ln:
+                                                ar_cnt = ar_cnt + 1
+                                            ari = ari + 1
+                                        if af_cnt > ar_cnt:
+                                            reinit_sts.add(obj_st)
+                                            reinit_lns.add(obj_ln)
+                                        add_rc := emit_col.emit_col_add_call(src, kinds, sts, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
+                                        if add_rc != 0:
+                                            if add_rc == 8:
+                                                println("E2_SELF_ERR: type mismatch adding non-struct to List<Struct>")
+                                                return 8
+                                            if add_rc == 9:
+                                                println("E2_SELF_ERR: type mismatch adding non-list to List<List<u64>>")
+                                                return 8
+                                            println("E2_SELF_ERR: type mismatch adding string to List<u64>")
+                                            return add_rc
+                                        pos = pos + 4
+                                        paren = paren + 1
+                                        prev_val = 0
+                                        continue
+                                    else:
+                                        if is_len == 1 or is_get == 1 or is_sum == 1 or is_set == 1:
+                                            mut uf_cnt := 0
+                                            mut ufi := 0
+                                            while ufi < freed_sts.len():
+                                                if consts.span_eq(src, freed_sts.get(ufi).or(0), obj_st, obj_ln) == 1 and freed_lns.get(ufi).or(0) == obj_ln:
+                                                    uf_cnt = uf_cnt + 1
+                                                ufi = ufi + 1
+                                            mut ur_cnt := 0
+                                            mut uri := 0
+                                            while uri < reinit_sts.len():
+                                                if consts.span_eq(src, reinit_sts.get(uri).or(0), obj_st, obj_ln) == 1 and reinit_lns.get(uri).or(0) == obj_ln:
+                                                    ur_cnt = ur_cnt + 1
+                                                uri = uri + 1
+                                            if uf_cnt > ur_cnt:
+                                                _mrc := rules.ir_move(3)
+                                                _euaf := diag.emit_span(src, obj_st, 53)
+                                                println("E2_SELF_ERR: use after free of owned collection")
+                                                return 1
+                                        if is_set == 1:
+                                            if col_kind != 0 or consts.has_span(src, ml_p_sts, ml_p_lns, obj_st, obj_ln) == 0:
+                                                println("E2_SELF_ERR: set requires a mutable List<u64> parameter")
+                                                return 8
+                                            if valid_set_args(kinds, pos + 3) == 0:
+                                                println("E2_SELF_ERR: set expects index and value")
+                                                return 8
+                                            sb.str("l_lu_set(&v_")
+                                            _set_name := consts.emit_slice(src, obj_st, obj_ln)
+                                            sb.str(",")
+                                            pos = pos + 4
+                                            paren = paren + 1
+                                            prev_val = 0
+                                            continue
+                                        if is_len == 1:
+                                            _lnz := emit_col.emit_col_unary_call(src, col_kind, col_tst, col_tln, obj_st, obj_ln, 1)
+                                            pos = pos + 5
+                                            prev_val = 1
+                                            continue
+                                        else:
+                                            if is_sum == 1:
+                                                sb.str("l_lu_sum(&v_")
+                                                _oz := consts.emit_slice(src, obj_st, obj_ln)
+                                                sb.str(")")
+                                                pos = pos + 5
+                                                prev_val = 1
+                                                continue
+                                            else:
+                                                if is_get == 1:
+                                                    pos = emit_col.emit_col_get_call(src, kinds, col_kind, col_tst, col_tln, obj_st, obj_ln, pos)
+                                                    paren = paren + 1
+                                                    prev_val = 0
+                                                    continue
+                                                else:
+                                                    if kinds.get(pos + 3).or(99) == 20:
+                                                        sb.str("fn_")
+                                                        _mz := consts.emit_slice(src, mem_st, mem_ln)
+                                                        pos = pos + 2
+                                                    else:
+                                                        if kinds.get(pos + 3).or(99) == 27 and kinds.get(pos + 4).or(99) == 10 and kinds.get(pos + 5).or(99) == 20:
+                                                            sub_st := sts.get(pos + 4).or(0)
+                                                            sub_ln := lens.get(pos + 4).or(0)
+                                                            if consts.str_eq(src, sub_st, sub_ln, "len") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_len(&v_")
+                                                                _ozl := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzl := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "sum") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_sum(&v_")
+                                                                _ozs := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzs := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "free") == 1 and kinds.get(pos + 6).or(99) == 21:
+                                                                sb.str("l_lu_free(&v_")
+                                                                _ozf := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fzf := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(")")
+                                                                pos = pos + 7
+                                                                prev_val = 1
+                                                                continue
+                                                            if consts.str_eq(src, sub_st, sub_ln, "add") == 1:
+                                                                sb.str("l_lu_add(&v_")
+                                                                _oza := consts.emit_slice(src, obj_st, obj_ln)
+                                                                sb.str(".f_")
+                                                                _fza := consts.emit_slice(src, mem_st, mem_ln)
+                                                                sb.str(",")
+                                                                pos = pos + 6
+                                                                paren = paren + 1
+                                                                prev_val = 0
+                                                                continue
+                                                        sv_idx := consts.find_span(src, svar_sts, svar_lns, obj_st, obj_ln)
+                                                        if sv_idx != 0:
+                                                            sv_tst := svar_tsts.get(sv_idx - 1).or(0)
+                                                            sv_tln := svar_tlns.get(sv_idx - 1).or(0)
+                                                            mut sf_ok := 0
+                                                            mut sfi := 0
+                                                            while sfi < sf_st_sts.len():
+                                                                if consts.span_eq(src, sf_st_sts.get(sfi).or(0), sv_tst, sv_tln) == 1 and sf_st_lns.get(sfi).or(0) == sv_tln:
+                                                                    if consts.span_eq(src, sf_fl_sts.get(sfi).or(0), mem_st, mem_ln) == 1 and sf_fl_lns.get(sfi).or(0) == mem_ln:
+                                                                        sf_ok = 1
+                                                                sfi = sfi + 1
+                                                            if sf_ok == 0:
+                                                                _ebd := diag.emit_span(src, mem_st, 42)
+                                                                println("E2_SELF_ERR: unknown struct field")
+                                                                return 1
+                                                        sb.str("v_")
+                                                        _oz := consts.emit_slice(src, obj_st, obj_ln)
+                                                        sb.str(".f_")
+                                                        _fz3 := consts.emit_slice(src, mem_st, mem_ln)
+                                                        pos = pos + 3
+                                                        prev_val = 1
+                                                        continue
+                    else:
+                        if kinds.get(pos + 1).or(99) == 25 and mode == 3:
+                            # Named argument label: `price = 14` -> skip `price =`
+                            pos = pos + 2
+                            prev_val = 0
+                            continue
+                        if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 60 and kinds.get(pos + 3).or(99) == 21 and kinds.get(pos + 4).or(99) == 40 and kinds.get(pos + 5).or(99) == 60:
+                            # generic_fn("a") == "b" -> l_str_eq(fn_generic_fn_s("a"), "b")
+                            pos = emit_c.emit_gen_fn_str_eq(src, sts, lens, pos)
+                            prev_val = 1
+                            continue
+                        if kinds.get(pos + 1).or(99) == 40 and kinds.get(pos + 2).or(99) == 60:
+                            pos = emit_c.emit_id_str_eq(src, sts, lens, pos)
+                            continue
+                        if kinds.get(pos + 1).or(99) == 20:
+                            # Check if this identifier is a user struct constructor inside an expression
+                            cs_st := sts.get(pos).or(0)
+                            cs_ln := lens.get(pos).or(0)
+                            if consts.has_span(src, st_sts, st_lns, cs_st, cs_ln) == 1:
+                                pos = emit_c.emit_expr_struct_ctor(src, kinds, vals, sts, lens, cs_st, cs_ln, pos)
+                                prev_val = 1
+                                continue
+                            if kinds.get(pos + 2).or(99) == 11 and kinds.get(pos + 3).or(99) == 21:
+                                carg := vals.get(pos + 2).or(0)
+                                rf := consts.find_span(src, req_fn_sts, req_fn_lns, cs_st, cs_ln)
+                                if rf != 0 and rules.ir_verify_obligation(rules.obl_requires_lt(), carg, req_lim.get(rf - 1).or(0), 1) != rules.proof_verified():
+                                    err_off_63 := sts.get(pos).or(0)
+                                    _ed := diag.emit_span(src, err_off_63, 63)
+                                    println("E2_SELF_ERR: call violates requires precondition")
+                                    return 1
+                            csh := consts.hash_span(src, cs_st, cs_ln)
+                            mlf := consts.find_u64(ml_fn_hashes, csh)
+                            if mlf != 0:
+                                pending_ml_mask = ml_fn_masks.get(mlf - 1).or(0)
+                            if consts.has_span(src, ex_sts, ex_lns, cs_st, cs_ln) == 0:
+                                sb.str("fn_")
+                        else:
+                            uid_st := sts.get(pos).or(0)
+                            uid_ln := lens.get(pos).or(0)
+                            if consts.str_eq(src, uid_st, uid_ln, "true") == 1:
+                                sb.str("1ULL")
+                                pos = pos + 1
+                                continue
+                            if consts.str_eq(src, uid_st, uid_ln, "false") == 1 or consts.str_eq(src, uid_st, uid_ln, "none") == 1:
+                                sb.str("0ULL")
+                                pos = pos + 1
+                                continue
+                            if kinds.get(pos + 1).or(99) == 42:
+                                gp := consts.skip_angle_args(kinds, pos + 2)
+                                if gp != 0 and kinds.get(gp).or(99) == 20:
+                                    sb.str("fn_")
+                                    _gz := consts.emit_slice(src, uid_st, uid_ln)
+                                    pos = gp
+                                    continue
+                            if consts.has_span(src, def_sts, def_lns, uid_st, uid_ln) == 0 and consts.has_span(src, gconst_sts, gconst_lns, uid_st, uid_ln) == 0:
+                                err_off_24 := sts.get(pos).or(0)
+                                _ed := diag.emit_span(src, err_off_24, 24)
+                                println("E2_SELF_ERR: undefined identifier")
+                                return 1
+                            if cur_ml_mask != 0 and paren == cur_ml_par and cur_ml_arg < 63 and (cur_ml_mask & (1 << cur_ml_arg)) != 0:
+                                sb.str("&v_")
+                            else:
+                                sb.str("v_")
+                        id_st := sts.get(pos).or(0)
+                        id_ln := lens.get(pos).or(0)
+                        _z := consts.emit_slice(src, id_st, id_ln)
+                if et == 20:
+                    sb.str("(")
+                    paren = paren + 1
+                    if pending_ml_mask != 0:
+                        if cur_ml_mask != 0:
+                            ml_stk_mask.add(cur_ml_mask)
+                            ml_stk_arg.add(cur_ml_arg)
+                            ml_stk_par.add(cur_ml_par)
+                        cur_ml_mask = pending_ml_mask
+                        cur_ml_arg = 0
+                        cur_ml_par = paren
+                        pending_ml_mask = 0
+                if et == 21:
+                    if kinds.get(pos + 1).or(99) == 27 and kinds.get(pos + 2).or(99) == 13:
+                        sb.str(",")
+                        pos = pos + 4
+                        continue
+                    if paren == 0:
+                        println("E2_SELF_ERR: unmatched closing paren")
+                        return 6
+                    if cur_ml_mask != 0 and paren == cur_ml_par:
+                        if ml_stk_mask.len() > 0:
+                            top_i := ml_stk_mask.len() - 1
+                            cur_ml_mask = ml_stk_mask.get(top_i).or(0)
+                            cur_ml_arg = ml_stk_arg.get(top_i).or(0)
+                            cur_ml_par = ml_stk_par.get(top_i).or(0)
+                            mut nm := List<u64>()
+                            mut na := List<u64>()
+                            mut np := List<u64>()
+                            for sk in 0..top_i:
+                                nm.add(ml_stk_mask.get(sk).or(0))
+                                na.add(ml_stk_arg.get(sk).or(0))
+                                np.add(ml_stk_par.get(sk).or(0))
+                            ml_stk_mask = nm
+                            ml_stk_arg = na
+                            ml_stk_par = np
+                        else:
+                            cur_ml_mask = 0
+                    sb.str(")")
+                    paren = paren - 1
+                if et == 26 and cur_ml_mask != 0 and paren == cur_ml_par:
+                    cur_ml_arg = cur_ml_arg + 1
+                _opz := emit_c.emit_c_op(et)
+                if et == 33:
+                    sb.str("/l_nz(")
+                    nz_open = 1
+                    nz_p = paren
+                if et == 34:
+                    sb.str("%l_nz(")
+                    nz_open = 1
+                    nz_p = paren
+                if et == 65:
+                    # Widen `as u64` cleanly via `+0ULL` to avoid 32-bit C int shift UB; skip `as u8`
+                    if kinds.get(pos + 1).or(99) == 4:
+                        sb.str("+0ULL")
+                    pos = pos + 1
+                if et == 25 and mode == 3:
+                    sb.str("=")
+                if nz_open == 1 and paren == nz_p:
+                    if et == 11:
+                        sb.str(")")
+                        nz_open = 0
+                    if et == 10:
+                        nx_nz := kinds.get(pos + 1).or(99)
+                        if nx_nz != 20 and nx_nz != 27 and nx_nz != 46:
+                            sb.str(")")
+                            nz_open = 0
+                    if et == 21:
+                        sb.str(")")
+                        nz_open = 0
+                pos = pos + 1
+            if nz_open == 1:
+                sb.str(")")
+                nz_open = 0
+            if paren != 0:
+                println("E2_SELF_ERR: unclosed paren")
+                return 7
+            if mode == 1:
+                sb.str(");\n")
+            if mode == 3:
+                sb.str(";\n")
+            if mode == 2 or mode == 4 or mode == 5:
+                if kinds.get(pos).or(99) != 22:
+                    println("E2_SELF_ERR: expected colon")
+                    return 7
+                pos = consts.skip_nl(kinds, pos + 1)
+                if kinds.get(pos).or(99) != 91:
+                    println("E2_SELF_ERR: expected indented block")
+                    return 7
+                pos = pos + 1
+                depth = depth + 1
+                if mode == 2:
+                    if stmt_is_loop == 1 and depth < 63:
+                        loop_mask = loop_mask | (1 << depth)
+                    sb.str("){\n")
+                if mode == 4:
+                    if depth < 63:
+                        loop_mask = loop_mask | (1 << depth)
+                    sb.str("),v_")
+                    _fv1 := consts.emit_slice(src, cur_fv_st, cur_fv_ln)
+                    sb.str("=l_begin;v_")
+                    _fv2 := consts.emit_slice(src, cur_fv_st, cur_fv_ln)
+                    sb.str("<l_limit;v_")
+                    _fv3 := consts.emit_slice(src, cur_fv_st, cur_fv_ln)
+                    sb.str("++){\n")
+                if mode == 5:
+                    _mok := emit_c.emit_c_match_ok(cur_match_kind)
+        while depth > 0:
+            sb.str("}\n")
+            depth = depth - 1
+        _mlu := emit_decl.emit_fn_ml_macros(src, ml_p_sts, ml_p_lns, 1)
+        if is_gen_fn == 1 and def_sts.len() == 1:
+            sb.str("static const char* fn_")
+            _gfs := consts.emit_slice(src, fn_st, fn_ln)
+            sb.str("_s(const char* v){return v;}\n")
+
+    if is_main == 1:
+        _msz := preamble.emit_main_stub()
+        if sb.write("output.c") == 0:
+            return 4
+    return 0
+
+pub fn translate() -> u64:
+    mut imp_st := List<u64>()
+    mut imp_ln := List<u64>()
+    mut ml_fn_hashes := List<u64>()
+    mut ml_fn_masks := List<u64>()
+    sb.reset()
+    _pz := preamble.emit_preamble()
+    match fs.read_text("input.laras"):
+        ok(src0):
+            if lexer.scan_imports(src0, imp_st, imp_ln) == 0:
+                return compile_unit(src0, 1, ml_fn_hashes, ml_fn_masks)
+        err(e):
+            return 3
+    mut k := 0
+    while k < imp_st.len():
+        kst := imp_st.get(k).or(0)
+        kln := imp_ln.get(k).or(0)
+        match fs.read_text("input.laras"):
+            ok(src_r):
+                match fs.read_text(str.mod_path(src_r, kst, kln)):
+                    ok(msrc):
+                        rc := compile_unit(msrc, 0, ml_fn_hashes, ml_fn_masks)
+                        if rc != 0:
+                            return rc
+                    err(e):
+                        println("E2_SELF_ERR: missing module")
+                        return 9
+            err(e):
+                println("E2_SELF_ERR: cannot read input.laras")
+                return 8
+        k = k + 1
+    match fs.read_text("input.laras"):
+        ok(msrc):
+            return compile_unit(msrc, 1, ml_fn_hashes, ml_fn_masks)
+        err(e):
+            return 3

@@ -1,4 +1,4 @@
-# Laras Collections Module (Stage 03)
+#! Fixed-capacity collections over caller-owned storage.
 # Single explicit caller-owned byte buffer (slice<mut u8>) with 8-byte LE u64 slots:
 #   zero global allocator, zero GC, full 64-bit value safety under E1.
 #
@@ -18,10 +18,12 @@ const SLOT_EMPTY: u64 = 0
 const SLOT_USED: u64 = 1
 const SLOT_TOMB: u64 = 2
 
+## Reads an in-range eight-byte slot as a little-endian integer.
 pub fn col_get(m: slice<u8>, slot: u64) -> u64:
     off := slot * 8
     return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
 
+## Writes an in-range little-endian slot and returns zero.
 pub fn col_set(m: slice<mut u8>, slot: u64, v: u64) -> u64:
     off := slot * 8
     m[off] = (v & 255) as u8
@@ -34,6 +36,7 @@ pub fn col_set(m: slice<mut u8>, slot: u64, v: u64) -> u64:
     m[off + 7] = ((v >> 56) & 255) as u8
     return 0
 
+## Computes the probe seed for a key.
 pub fn col_hash(k: u64) -> u64:
     # Overflow-free bit-mixing hash (safe under checked u64 arithmetic).
     mut h := k ^ 1469598103934665603
@@ -42,16 +45,41 @@ pub fn col_hash(k: u64) -> u64:
     h = h ^ ((h << 17) | (h >> 47))
     return h
 
+# Divide before comparing so even a maximal requested capacity cannot wrap.
+fn fits(buf: slice<u8>, header: u64, width: u64, capacity: u64) -> u64:
+    slots := slice.len(buf) / 8
+    if slots < header:
+        return 0
+    maximum := (slots - header) / width
+    if capacity > maximum:
+        return 0
+    return 1
+
+fn valid_table(buf: slice<u8>, width: u64) -> u64:
+    if slice.len(buf) < 16:
+        return 0
+    cap := col_get(buf, 1)
+    if col_get(buf, 0) > cap:
+        return 0
+    return fits(buf, 2, width, cap)
+
 # --- List ---
+## Initializes an empty list in at least (2 + cap) slots.
 pub fn list_init(buf: slice<mut u8>, cap: u64) -> u64:
+    if fits(buf, 2, 1, cap) == 0:
+        return COL_ERR_BOUNDS
     col_set(buf, 0, 0)
     col_set(buf, 1, cap)
     return COL_OK
 
+## Returns the number of stored elements.
 pub fn list_len(buf: slice<u8>) -> u64:
     return col_get(buf, 0)
 
+## Appends one value or returns 1 without changing a full list.
 pub fn list_push(buf: slice<mut u8>, val: u64) -> u64:
+    if valid_table(buf, 1) == 0:
+        return COL_ERR_BOUNDS
     n := col_get(buf, 0)
     cap := col_get(buf, 1)
     if n >= cap:
@@ -60,11 +88,15 @@ pub fn list_push(buf: slice<mut u8>, val: u64) -> u64:
     col_set(buf, 0, n + 1)
     return COL_OK
 
+## Reads an element at an index strictly below list_len.
 pub fn list_get(buf: slice<u8>, idx: u64) -> u64:
     return col_get(buf, 2 + idx)
 
 # --- Set ---
+## Initializes an empty set in at least (2 + 2 * cap) slots.
 pub fn set_init(buf: slice<mut u8>, cap: u64) -> u64:
+    if fits(buf, 2, 2, cap) == 0:
+        return COL_ERR_BOUNDS
     col_set(buf, 0, 0)
     col_set(buf, 1, cap)
     mut i: u64 := 0
@@ -73,9 +105,11 @@ pub fn set_init(buf: slice<mut u8>, cap: u64) -> u64:
         i = i + 1
     return COL_OK
 
+## Returns the number of distinct keys.
 pub fn set_len(buf: slice<u8>) -> u64:
     return col_get(buf, 0)
 
+## Returns 1 when the key exists and 0 otherwise.
 pub fn set_contains(buf: slice<u8>, key: u64) -> u64:
     cap := col_get(buf, 1)
     if cap == 0:
@@ -92,7 +126,10 @@ pub fn set_contains(buf: slice<u8>, key: u64) -> u64:
         step = step + 1
     return 0
 
+## Inserts a distinct key once. Returns 1 when no slot is available for a new key.
 pub fn set_insert(buf: slice<mut u8>, key: u64) -> u64:
+    if valid_table(buf, 2) == 0:
+        return COL_ERR_BOUNDS
     cap := col_get(buf, 1)
     if cap == 0:
         return COL_ERR_FULL
@@ -122,7 +159,10 @@ pub fn set_insert(buf: slice<mut u8>, key: u64) -> u64:
         return COL_OK
     return COL_ERR_FULL
 
+## Removes a key or returns 2 when absent.
 pub fn set_remove(buf: slice<mut u8>, key: u64) -> u64:
+    if valid_table(buf, 2) == 0:
+        return COL_ERR_BOUNDS
     cap := col_get(buf, 1)
     if cap == 0:
         return COL_ERR_NOT_FOUND
@@ -141,7 +181,10 @@ pub fn set_remove(buf: slice<mut u8>, key: u64) -> u64:
     return COL_ERR_NOT_FOUND
 
 # --- Map ---
+## Initializes an empty map in at least (2 + 3 * cap) slots.
 pub fn map_init(buf: slice<mut u8>, cap: u64) -> u64:
+    if fits(buf, 2, 3, cap) == 0:
+        return COL_ERR_BOUNDS
     col_set(buf, 0, 0)
     col_set(buf, 1, cap)
     mut i: u64 := 0
@@ -150,9 +193,11 @@ pub fn map_init(buf: slice<mut u8>, cap: u64) -> u64:
         i = i + 1
     return COL_OK
 
+## Returns the number of live entries.
 pub fn map_len(buf: slice<u8>) -> u64:
     return col_get(buf, 0)
 
+## Finds the occupied slot or returns capacity when absent.
 pub fn map_find_slot(buf: slice<u8>, key: u64) -> u64:
     cap := col_get(buf, 1)
     if cap == 0:
@@ -169,11 +214,15 @@ pub fn map_find_slot(buf: slice<u8>, key: u64) -> u64:
         step = step + 1
     return cap
 
+## Reads the value at a live slot returned by map_find_slot.
 pub fn map_val_at(buf: slice<u8>, slot: u64) -> u64:
     cap := col_get(buf, 1)
     return col_get(buf, 2 + cap + cap + slot)
 
+## Updates or inserts a binding. Returns 1 if a new key cannot fit.
 pub fn map_put(buf: slice<mut u8>, key: u64, val: u64) -> u64:
+    if valid_table(buf, 3) == 0:
+        return COL_ERR_BOUNDS
     cap := col_get(buf, 1)
     if cap == 0:
         return COL_ERR_FULL
@@ -206,7 +255,10 @@ pub fn map_put(buf: slice<mut u8>, key: u64, val: u64) -> u64:
         return COL_OK
     return COL_ERR_FULL
 
+## Removes a binding or returns 2 when absent.
 pub fn map_remove(buf: slice<mut u8>, key: u64) -> u64:
+    if valid_table(buf, 3) == 0:
+        return COL_ERR_BOUNDS
     cap := col_get(buf, 1)
     if cap == 0:
         return COL_ERR_NOT_FOUND
@@ -223,3 +275,53 @@ pub fn map_remove(buf: slice<mut u8>, key: u64) -> u64:
             return COL_OK
         step = step + 1
     return COL_ERR_NOT_FOUND
+
+## Initializes a bounded FIFO. Supply at least (3 + capacity) eight-byte slots.
+## The header contains the head index, live count and capacity in that order.
+pub fn queue_init(buf: slice<mut u8>, capacity: u64) -> u64:
+    if fits(buf, 3, 1, capacity) == 0:
+        return COL_ERR_BOUNDS
+    col_set(buf, 0, 0)
+    col_set(buf, 1, 0)
+    col_set(buf, 2, capacity)
+    return COL_OK
+
+## Returns the number of values awaiting removal.
+pub fn queue_len(buf: slice<u8>) -> u64:
+    return col_get(buf, 1)
+
+fn valid_queue(buf: slice<u8>) -> u64:
+    if slice.len(buf) < 24:
+        return 0
+    head := col_get(buf, 0)
+    cap := col_get(buf, 2)
+    if queue_len(buf) > cap or (cap == 0 and head != 0) or (cap != 0 and head >= cap):
+        return 0
+    return fits(buf, 3, 1, cap)
+
+## Append in constant time. Return 1 without changing a full or zero-capacity queue.
+pub fn queue_push(buf: slice<mut u8>, value: u64) -> u64:
+    if valid_queue(buf) == 0:
+        return COL_ERR_BOUNDS
+    count := queue_len(buf)
+    capacity := col_get(buf, 2)
+    if count >= capacity:
+        return COL_ERR_FULL
+    tail := (col_get(buf, 0) + count) % capacity
+    col_set(buf, 3 + tail, value)
+    col_set(buf, 1, count + 1)
+    return COL_OK
+
+## Remove the oldest value into a separate eight-byte little-endian output.
+## Return 2 on empty and leave both buffers unchanged.
+pub fn queue_pop(buf: slice<mut u8>, out: slice<mut u8>) -> u64:
+    if valid_queue(buf) == 0 or slice.len(out) < 8:
+        return COL_ERR_BOUNDS
+    count := queue_len(buf)
+    if count == 0:
+        return COL_ERR_NOT_FOUND
+    head := col_get(buf, 0)
+    col_set(out, 0, col_get(buf, 3 + head))
+    col_set(buf, 0, (head + 1) % col_get(buf, 2))
+    col_set(buf, 1, count - 1)
+    return COL_OK

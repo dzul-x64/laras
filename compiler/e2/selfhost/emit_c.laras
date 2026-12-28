@@ -2,6 +2,7 @@
 #! Pure emission module: declarations live in `emit_decl`, collections in `emit_col`.
 
 use:
+    consts
     diag
 
 ## Emits a C11 loop for `return <obj>.filter(fn[cap](x) => ...)[.map(fn(y) => ...)].sum()`.
@@ -248,10 +249,10 @@ pub fn emit_c_match_ok(kind: u64) -> u64:
         sb.str(";int _l_ok=(l_lsv!=0);\n")
         return 1
     if kind == 4:
-        sb.str(";int _l_ok=1;\n")
+        sb.str(";int _l_ok=(l_lval==0);\n")
         return 1
     if kind == 3:
-        sb.str(";int _l_ok=(l_lval!=(uint64_t)-1);\n")
+        sb.str(";l_si=l_view_mark;int _l_ok=(l_lval!=(uint64_t)-1);\n")
         return 1
     sb.str(";int _l_ok=(l_lval!=0);\n")
     return 1
@@ -358,6 +359,8 @@ pub fn emit_match_fs_read(src: string, kinds: List<u64>, sts: List<u64>, lens: L
         _mc := consts.emit_slice(src, mc_s, mc_l)
         sb.str(")")
     else:
+        if kinds.get(pos).or(99) == 10:
+            sb.str("v_")
         path_st := sts.get(pos).or(0)
         path_ln := lens.get(pos).or(0)
         _mp := consts.emit_slice(src, path_st, path_ln)
@@ -532,6 +535,32 @@ pub fn emit_expr_struct_ctor(src: string, kinds: List<u64>, vals: List<u64>, sts
     sb.str("}")
     return pos
 
+# An immutable name in a completed sibling block cannot restrict later writes.
+# Walk backwards only on a name collision, skipping closed blocks.
+pub fn immutable_here(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, imm_sts: List<u64>, imm_lns: List<u64>, pos: u64, name: u64, size: u64) -> u64:
+    if consts.has_span(src, imm_sts, imm_lns, name, size) == 0:
+        return 0
+    mut cursor := pos
+    mut closed := 0
+    while cursor > 0:
+        cursor = cursor - 1
+        kind := kinds.get(cursor).or(99)
+        if kind == 2:
+            break
+        if kind == 92:
+            closed = closed + 1
+        if kind == 91 and closed > 0:
+            closed = closed - 1
+        if closed == 0 and kind == 10 and lens.get(cursor).or(0) == size:
+            start := sts.get(cursor).or(0)
+            if consts.span_eq(src, start, name, size) == 1:
+                if kinds.get(cursor + 1).or(99) == 24 or kinds.get(cursor + 1).or(99) == 22:
+                    if kinds.get(cursor - 1).or(99) == 5:
+                        return 0
+                if consts.find_u64(imm_sts, start) != 0:
+                    return 1
+    return 0
+
 ## Emits parallel assignment (`a, b = rhs1, rhs2`) or multi-declaration (`a, b := rhs1, rhs2`)
 ## using stack temporaries so targets are written only after all RHS expressions evaluate.
 ## Returns `pos` after the statement newline, or 0 on semantic error (E2_ERR 41/43/44).
@@ -573,7 +602,7 @@ pub fn emit_parallel_assign(src: string, kinds: List<u64>, vals: List<u64>, sts:
             if consts.has_span(src, def_sts, def_lns, tts, ttl) == 0:
                 _eu := diag.emit_span(src, tts, 24)
                 return 0
-            if consts.has_span(src, imm_sts, imm_lns, tts, ttl) == 1:
+            if immutable_here(src, kinds, sts, lens, imm_sts, imm_lns, start_pos, tts, ttl) == 1:
                 _ei := diag.emit_span(src, tts, 41)
                 return 0
             ti = ti + 1
@@ -714,7 +743,13 @@ pub fn emit_typed_arr_decl(src: string, kinds: List<u64>, vals: List<u64>, id_st
     sb.str("[]={")
     while pos < kinds.len() and kinds.get(pos).or(99) != 24 and kinds.get(pos).or(99) != 99:
         pos = pos + 1
-    return emit_arr_lit_body(kinds, vals, pos + 2)
+    after := emit_arr_lit_body(kinds, vals, pos + 2)
+    sb.str("fn_slice(v_")
+    _binding := consts.emit_slice(src, id_st, id_ln)
+    sb.str(",0,")
+    sb.u64(vals.get(start_pos + 5).or(0))
+    sb.str("ULL);\n")
+    return after
 
 pub fn emit_u64_arr_decl(src: string, kinds: List<u64>, vals: List<u64>, id_st: u64, id_ln: u64, start_pos: u64) -> u64:
     sb.str("uint64_t v_")

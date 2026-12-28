@@ -1,14 +1,9 @@
-# Stage 2 (L2/L4/L5): General Multi-Function x86-64 Stack-Frame Codegen from TAC.
-# Compiles linear Typed IR (compiler/typed_ir/tac.laras) directly to standalone
-# Linux x64 ELF64 and Windows x64 PE32+ machine code with:
-#   - Standard prologue/epilogue (push rbp; mov rbp, rsp; sub rsp, 288)
-#   - Spill-first [rbp - 8*(vreg+1)] local stack slots (up to 32 vregs/fn)
-#   - Win64 (rcx, rdx, r8, r9 + 32B shadow) & SysV (rdi, rsi, rdx, rcx) ABIs
-#   - Centralized 32-bit rel32 label & call patching (supports loops, branches, recursion)
-#   - Checked add/sub/mul/div/mod trapping with exit code 136
-import alloc.list
-import rules
-import tac
+# Encode stack-based x64 instructions and link local branches in place.
+use:
+    alloc.list
+    rules
+    tac
+    host_x64
 
 fn clear_list(mut xs: List<u64>) -> u64:
     xs.free()
@@ -36,30 +31,11 @@ pub fn b_u64(mut buf: List<u64>, v: u64) -> u64:
     return 8
 
 pub fn patch_u32_at(mut buf: List<u64>, pos: u64, val: u64) -> u64:
-    # Build replacement copy without requiring List.set (keeps runtime minimal)
-    mut out: List<u64> := []
-    mut i := 0
-    while i < buf.len():
-        if i == pos:
-            out.add(val & 255)
-        else:
-            if i == pos + 1:
-                out.add((val >> 8) & 255)
-            else:
-                if i == pos + 2:
-                    out.add((val >> 16) & 255)
-                else:
-                    if i == pos + 3:
-                        out.add((val >> 24) & 255)
-                    else:
-                        out.add(buf.get(i).or(0))
-        i = i + 1
-    buf.free()
-    mut j := 0
-    while j < out.len():
-        buf.add(out.get(j).or(0))
-        j = j + 1
-    out.free()
+    # Validate the last slot first so a short buffer traps before any write.
+    buf.set(pos + 3, (val >> 24) & 255)
+    buf.set(pos + 2, (val >> 16) & 255)
+    buf.set(pos + 1, (val >> 8) & 255)
+    buf.set(pos, val & 255)
     return 0
 
 pub fn disp8_slot(vreg: u64) -> u64:
@@ -110,7 +86,7 @@ pub fn emit_mov_rax_imm64(mut code: List<u64>, imm: u64) -> u64:
     return 0
 
 pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot: u64) -> u64:
-    # Store incoming ABI arg_idx (0..7) into [rbp - 8*(slot+1)]
+    # Store incoming ABI arg_idx into [rbp - 8*(slot+1)]
     if is_linux == 1:
         if arg_idx >= 6:
             # SysV stack arg: [rbp + 16 + 8*(arg_idx - 6)] (fits disp8 up to arg_idx=19)
@@ -175,7 +151,7 @@ pub fn emit_store_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot
     return 0
 
 pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, arg_idx: u64, slot: u64) -> u64:
-    # Load [rbp - 8*(slot+1)] into outgoing ABI arg_idx (0..7)
+    # Load [rbp - 8*(slot+1)] into outgoing ABI arg_idx
     if is_linux == 1:
         if arg_idx >= 6:
             emit_mov_rax_slot(code, slot)
@@ -282,7 +258,7 @@ pub fn fn_max_vreg(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u6
         if sop == tac.op_fn_begin():
             if sa1 > mx:
                 mx = sa1
-        elif sop == tac.op_iconst() or sop == tac.op_call() or sop == tac.op_str_lit() or sop == tac.op_list_new() or sop == tac.op_sb_len() or sop == tac.op_sb_as_str():
+        elif sop == tac.op_iconst() or sop == tac.op_stack_words() or sop == tac.op_stack_bytes() or sop == tac.op_call() or sop == tac.op_str_lit() or sop == tac.op_list_new() or sop == tac.op_sb_len() or sop == tac.op_sb_as_str():
             if sd > mx:
                 mx = sd
         elif sop == tac.op_copy() or sop == tac.op_str_len() or sop == tac.op_list_add() or sop == tac.op_list_len() or sop == tac.op_list_sum() or sop == tac.op_fs_read():
@@ -359,6 +335,462 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
     mut empty_l: List<u64> := []
     return compile_tac_to_x64_str(ops, dsts, a1s, a2s, empty_b, empty_o, empty_l, entry_fn_id, is_linux, code)
 
+# Convert the kernel argument vector to borrowed string descriptors once.
+# r12 retains argc, r13 points to descriptors below the initial stack.
+fn emit_linux_arguments(mut code: List<u64>) -> u64:
+    # mov    r12,QWORD PTR [rsp]
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 36)
+    b_u8(code, 36)
+    # lea    rsi,[rsp+0x8]
+    b_u8(code, 72)
+    b_u8(code, 141)
+    b_u8(code, 116)
+    b_u8(code, 36)
+    b_u8(code, 8)
+    # mov    rax,r12
+    b_u8(code, 76)
+    b_u8(code, 137)
+    b_u8(code, 224)
+    # shl    rax,0x4
+    b_u8(code, 72)
+    b_u8(code, 193)
+    b_u8(code, 224)
+    b_u8(code, 4)
+    # sub    rsp,rax
+    b_u8(code, 72)
+    b_u8(code, 41)
+    b_u8(code, 196)
+    # mov    r13,rsp
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 229)
+    # mov    rdx,rsp
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 226)
+    # mov    r8,r12
+    b_u8(code, 77)
+    b_u8(code, 137)
+    b_u8(code, 224)
+    # test   r8,r8
+    b_u8(code, 77)
+    b_u8(code, 133)
+    b_u8(code, 192)
+    # je     47 <done>
+    b_u8(code, 116)
+    b_u8(code, 38)
+    # lods   rax,QWORD PTR ds:[rsi]
+    b_u8(code, 72)
+    b_u8(code, 173)
+    # mov    QWORD PTR [rdx],rax
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 2)
+    # mov    rdi,rax
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 199)
+    # xor    eax,eax
+    b_u8(code, 49)
+    b_u8(code, 192)
+    # mov    rcx,0xffffffffffffffff
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 193)
+    b_u8(code, 255)
+    b_u8(code, 255)
+    b_u8(code, 255)
+    b_u8(code, 255)
+    # repnz scas al,BYTE PTR es:[rdi]
+    b_u8(code, 242)
+    b_u8(code, 174)
+    # not    rcx
+    b_u8(code, 72)
+    b_u8(code, 247)
+    b_u8(code, 209)
+    # dec    rcx
+    b_u8(code, 72)
+    b_u8(code, 255)
+    b_u8(code, 201)
+    # mov    QWORD PTR [rdx+0x8],rcx
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 74)
+    b_u8(code, 8)
+    # add    rdx,0x10
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 194)
+    b_u8(code, 16)
+    # dec    r8
+    b_u8(code, 73)
+    b_u8(code, 255)
+    b_u8(code, 200)
+    # jne    21 <next>
+    b_u8(code, 117)
+    b_u8(code, 218)
+    return 0
+
+# Copy a length-delimited name into a 1024-byte stack slot.
+# Empty names, embedded NULs and truncation return EINVAL before the syscall.
+fn emit_path_copy(mut code: List<u64>) -> u64:
+    # mov    rsi,QWORD PTR [rax]
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 48)
+    # mov    rcx,QWORD PTR [rax+0x8]
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 72)
+    b_u8(code, 8)
+    # mov    rax,0xffffffffffffffea
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 192)
+    b_u8(code, 234)
+    b_u8(code, 255)
+    b_u8(code, 255)
+    b_u8(code, 255)
+    # test   rcx,rcx
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 201)
+    # je     34 <finish>
+    b_u8(code, 116)
+    b_u8(code, 33)
+    # cmp    rcx,0x3ff
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 249)
+    b_u8(code, 255)
+    b_u8(code, 3)
+    b_u8(code, 0)
+    b_u8(code, 0)
+    # ja     34 <finish>
+    b_u8(code, 119)
+    b_u8(code, 24)
+    # mov    dl,BYTE PTR [rsi]
+    b_u8(code, 138)
+    b_u8(code, 22)
+    # test   dl,dl
+    b_u8(code, 132)
+    b_u8(code, 210)
+    # je     34 <finish>
+    b_u8(code, 116)
+    b_u8(code, 18)
+    # mov    BYTE PTR [rdi],dl
+    b_u8(code, 136)
+    b_u8(code, 23)
+    # inc    rsi
+    b_u8(code, 72)
+    b_u8(code, 255)
+    b_u8(code, 198)
+    # inc    rdi
+    b_u8(code, 72)
+    b_u8(code, 255)
+    b_u8(code, 199)
+    # dec    rcx
+    b_u8(code, 72)
+    b_u8(code, 255)
+    b_u8(code, 201)
+    # jne    1c <again>
+    b_u8(code, 117)
+    b_u8(code, 237)
+    # mov    BYTE PTR [rdi],0x0
+    b_u8(code, 198)
+    b_u8(code, 7)
+    b_u8(code, 0)
+    # xor    eax,eax
+    b_u8(code, 49)
+    b_u8(code, 192)
+    # test   rax,rax
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192)
+    b_u8(code, 15)
+    b_u8(code, 136)
+    patch := code.len()
+    b_u32(code, 0)
+    return patch
+
+fn emit_path_call(mut code: List<u64>, op: u64, mode: u64) -> u64:
+    # sub    rsp,0x800
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 236)
+    b_u8(code, 0)
+    b_u8(code, 8)
+    b_u8(code, 0)
+    b_u8(code, 0)
+    # mov    r9,rcx
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 201)
+    # mov    rdi,rsp
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 231)
+    first := emit_path_copy(code)
+    mut second := 0
+    if op == tac.op_rename_at() or op == tac.op_rename_noreplace():
+        # mov    rax,r9
+        b_u8(code, 76)
+        b_u8(code, 137)
+        b_u8(code, 200)
+        # lea    rdi,[rsp+0x400]
+        b_u8(code, 72)
+        b_u8(code, 141)
+        b_u8(code, 188)
+        b_u8(code, 36)
+        b_u8(code, 0)
+        b_u8(code, 4)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        second = emit_path_copy(code)
+        if op == tac.op_rename_at():
+            # mov    rdi,rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            # lea    rsi,[rsp+0x400]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 180)
+            b_u8(code, 36)
+            b_u8(code, 0)
+            b_u8(code, 4)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    eax,0x52
+            b_u8(code, 184)
+            b_u8(code, 82)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+        else:
+            # mov    rdi,0xffffffffffffff9c
+            b_u8(code, 72)
+            b_u8(code, 199)
+            b_u8(code, 199)
+            b_u8(code, 156)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            # mov    rsi,rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 230)
+            # mov    rdx,0xffffffffffffff9c
+            b_u8(code, 72)
+            b_u8(code, 199)
+            b_u8(code, 194)
+            b_u8(code, 156)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            # lea    r10,[rsp+0x400]
+            b_u8(code, 76)
+            b_u8(code, 141)
+            b_u8(code, 148)
+            b_u8(code, 36)
+            b_u8(code, 0)
+            b_u8(code, 4)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    r8d,0x1
+            b_u8(code, 65)
+            b_u8(code, 184)
+            b_u8(code, 1)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    eax,0x13c
+            b_u8(code, 184)
+            b_u8(code, 60)
+            b_u8(code, 1)
+            b_u8(code, 0)
+            b_u8(code, 0)
+    elif op == tac.op_make_dir():
+        # mov    rdi,rsp
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 231)
+        # mov    esi,0x1ed
+        b_u8(code, 190)
+        b_u8(code, 237)
+        b_u8(code, 1)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # mov    eax,0x53
+        b_u8(code, 184)
+        b_u8(code, 83)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+    elif op == tac.op_stat_path():
+        # Use private kernel storage. Only the portable mode and size fields
+        # are copied to the caller, after checking its complete output view.
+        # cmp    QWORD PTR [r9+0x8],0x40
+        b_u8(code, 73)
+        b_u8(code, 131)
+        b_u8(code, 121)
+        b_u8(code, 8)
+        b_u8(code, 64)
+        # jae    10 <good>
+        b_u8(code, 115)
+        b_u8(code, 9)
+        # mov    rax,0xffffffffffffffea
+        b_u8(code, 72)
+        b_u8(code, 199)
+        b_u8(code, 192)
+        b_u8(code, 234)
+        b_u8(code, 255)
+        b_u8(code, 255)
+        b_u8(code, 255)
+        # jmp    49 <end>
+        b_u8(code, 235)
+        b_u8(code, 57)
+        # mov    rdi,rsp
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 231)
+        # lea    rsi,[rsp+0x400]
+        b_u8(code, 72)
+        b_u8(code, 141)
+        b_u8(code, 180)
+        b_u8(code, 36)
+        b_u8(code, 0)
+        b_u8(code, 4)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # mov    eax,0x4
+        b_u8(code, 184)
+        b_u8(code, 4)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # syscall
+        b_u8(code, 15)
+        b_u8(code, 5)
+        # test   rax,rax
+        b_u8(code, 72)
+        b_u8(code, 133)
+        b_u8(code, 192)
+        # js     49 <end>
+        b_u8(code, 120)
+        b_u8(code, 34)
+        # mov    rdi,QWORD PTR [r9]
+        b_u8(code, 73)
+        b_u8(code, 139)
+        b_u8(code, 57)
+        # mov    ecx,0x8
+        b_u8(code, 185)
+        b_u8(code, 8)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # rep stos QWORD PTR es:[rdi],rax
+        b_u8(code, 243)
+        b_u8(code, 72)
+        b_u8(code, 171)
+        # mov    edx,DWORD PTR [rsp+0x418]
+        b_u8(code, 139)
+        b_u8(code, 148)
+        b_u8(code, 36)
+        b_u8(code, 24)
+        b_u8(code, 4)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # mov    QWORD PTR [rdi-0x28],rdx
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 87)
+        b_u8(code, 216)
+        # mov    rdx,QWORD PTR [rsp+0x430]
+        b_u8(code, 72)
+        b_u8(code, 139)
+        b_u8(code, 148)
+        b_u8(code, 36)
+        b_u8(code, 48)
+        b_u8(code, 4)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # mov    QWORD PTR [rdi-0x10],rdx
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 87)
+        b_u8(code, 240)
+    elif op == tac.op_unlink_at():
+        # mov    rdi,rsp
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 231)
+        # mov    eax,0x57
+        b_u8(code, 184)
+        b_u8(code, 87)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+    elif op == tac.op_open_path():
+        # mov    rdi,rsp
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 231)
+        # Open regular inputs without following links or blocking on named pipes.
+        b_u8(code, 190)
+        b_u32(code, 133120)
+        # mov    eax,0x2
+        b_u8(code, 184)
+        b_u8(code, 2)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+    else:
+        # mov    rdi,rsp
+        b_u8(code, 72)
+        b_u8(code, 137)
+        b_u8(code, 231)
+        b_u8(code, 190)
+        if mode == 2:
+            # Append to an existing file only. Never follow a final symlink.
+            b_u32(code, 138241)
+        else:
+            # Exclusive creation, refusing existing paths.
+            b_u32(code, 193)
+        # mov    edx,0x180
+        b_u8(code, 186)
+        b_u8(code, 128)
+        b_u8(code, 1)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        # mov    eax,0x2
+        b_u8(code, 184)
+        b_u8(code, 2)
+        b_u8(code, 0)
+        b_u8(code, 0)
+        b_u8(code, 0)
+    if op != tac.op_stat_path():
+        # syscall
+        b_u8(code, 15)
+        b_u8(code, 5)
+    patch_u32_at(code, first, rel32_diff(code.len(), first + 4))
+    if second != 0:
+        patch_u32_at(code, second, rel32_diff(code.len(), second + 4))
+    # add    rsp,0x800
+    b_u8(code, 72)
+    b_u8(code, 129)
+    b_u8(code, 196)
+    b_u8(code, 0)
+    b_u8(code, 8)
+    b_u8(code, 0)
+    b_u8(code, 0)
+    return 0
+
+fn elf_text_base() -> u64:
+    return 4194304 + 120
+
 pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>, entry_fn_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
     # Entry stub: call entry_fn_id; on Linux: mov edi, eax; mov eax, 60; syscall; on Win64: ret
     # When str_lens.len() > 0, patches RIP-relative/abs addresses for .rodata/.rdata prints.
@@ -371,14 +803,30 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     mut lbl_offs: List<u64> := []
     has_str := str_lens.len()
 
+    mut has_services := 0
+    mut has_args := 0
     mut has_sb := 0
     mut si_chk := 0
     while si_chk < ops.len():
         sop := ops.get(si_chk).or(0)
+        if tac.host_service(sop) == 1:
+            if is_linux != 1:
+                return 70
+            has_services = 1
+        if sop == tac.op_argc() or sop == tac.op_arg():
+            if is_linux != 1:
+                return 70
+            has_args = 1
         if sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_str():
             has_sb = 1
         si_chk = si_chk + 1
 
+    if has_services == 1:
+        host_x64.save_environment(code)
+    if has_args == 1:
+        emit_linux_arguments(code)
+    if has_services == 1:
+        host_x64.setup(code)
     # Entry stub (16-byte aligned: Windows PE enters with RSP%16==8)
     # Win64: push r15 (8B); mov r15, rsp; sub rsp, 32 (total 40B -> RSP%16==0 before call)
     if is_linux == 0:
@@ -510,6 +958,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     mut pending_dst: List<u64> := []
     mut pending_src: List<u64> := []
     mut cur_fn := 0
+    mut view_slot := 0
 
     mut i := 0
     while i < ops.len():
@@ -523,9 +972,23 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             fn_keys.add(cur_fn)
             fn_offs.add(code.len())
             mx_v := fn_max_vreg(ops, dsts, a1s, a2s, i)
-            frame_sz := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16
+            # Borrowed slice descriptors live in the current frame, including in loops.
+            view_slot = mx_v + 2
+            mut view_count := 0
+            mut scan := i + 1
+            while scan < ops.len() and ops.get(scan).or(0) != tac.op_fn_end():
+                if ops.get(scan).or(0) == tac.op_tail_view() or ops.get(scan).or(0) == tac.op_word_tail():
+                    view_count = view_count + 1
+                elif ops.get(scan).or(0) == tac.op_stack_words():
+                    view_count = view_count + 1 + (a1s.get(scan).or(0) + 1) / 2
+                elif ops.get(scan).or(0) == tac.op_stack_bytes():
+                    view_count = view_count + 1 + (a1s.get(scan).or(0) + 15) / 16
+                elif ops.get(scan).or(0) == tac.op_list_new():
+                    view_count = view_count + 2
+                scan = scan + 1
+            frame_sz := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16
             emit_prologue_sz(code, frame_sz)
-            if a1 > 20:
+            if a1 > tac.max_arguments():
                 return 70
             mut pi := 0
             while pi < a1:
@@ -547,6 +1010,23 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             i = i + 1
             continue
 
+        if op == tac.op_stack_bytes() or op == tac.op_stack_words():
+            # The descriptor precedes the payload in ascending address order.
+            mut words := (a1 + 15) / 16 * 2
+            if op == tac.op_stack_words():
+                words = (a1 + 1) / 2 * 2
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 133)
+            b_u32(code, disp32_slot(view_slot + words))
+            view_slot = view_slot + words + 2
+            emit_mov_slot_rax(code, d)
+            mut width := 1
+            if op == tac.op_stack_words():
+                width = 8
+            host_x64.init_array(code, a1, width)
+            i = i + 1
+            continue
         if op == tac.op_iconst():
             emit_mov_rax_imm64(code, a1)
             emit_mov_slot_rax(code, d)
@@ -729,13 +1209,15 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             continue
 
         if op == tac.op_param():
+            if d != pending_dst.len() or d >= tac.max_arguments():
+                return 70
             pending_dst.add(d)
             pending_src.add(a1)
             i = i + 1
             continue
 
         if op == tac.op_call():
-            if a2 > 20:
+            if a2 > tac.max_arguments() or pending_dst.len() != a2:
                 return 70
             mut ci := 0
             while ci < pending_dst.len():
@@ -947,58 +1429,13 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 131)
             b_u8(code, 236)
             b_u8(code, 64)
-            # mov rbx, 64 (header page)
-            b_u8(code, 187)
-            b_u32(code, 64)
-            if is_linux == 1:
-                b_u8(code, 184)
-                b_u32(code, 9)
-                b_u8(code, 49)
-                b_u8(code, 255)
-                b_u8(code, 72)
-                b_u8(code, 137)
-                b_u8(code, 222)
-                b_u8(code, 186)
-                b_u32(code, 3)
-                b_u8(code, 65)
-                b_u8(code, 186)
-                b_u32(code, 34)
-                b_u8(code, 73)
-                b_u8(code, 199)
-                b_u8(code, 192)
-                b_u32(code, 4294967295)
-                b_u8(code, 69)
-                b_u8(code, 49)
-                b_u8(code, 201)
-                b_u8(code, 15)
-                b_u8(code, 5)
-                b_u8(code, 72)
-                b_u8(code, 133)
-                b_u8(code, 192)
-                b_u8(code, 15)
-                b_u8(code, 136)
-                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
-            else:
-                b_u8(code, 49)
-                b_u8(code, 201)
-                b_u8(code, 72)
-                b_u8(code, 137)
-                b_u8(code, 218)
-                b_u8(code, 65)
-                b_u8(code, 184)
-                b_u32(code, 12288)
-                b_u8(code, 65)
-                b_u8(code, 185)
-                b_u32(code, 4)
-                b_u8(code, 255)
-                b_u8(code, 21)
-                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 7, 0)
-                b_u8(code, 72)
-                b_u8(code, 133)
-                b_u8(code, 192)
-                b_u8(code, 15)
-                b_u8(code, 132)
-                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            # The non-escaping list descriptor lives in this frame. The
+            # backing allocation is independently resized and released.
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 133)
+            b_u32(code, disp32_slot(view_slot + 2))
+            view_slot = view_slot + 4
             # Save header ptr in [rsp+32]
             b_u8(code, 72)
             b_u8(code, 137)
@@ -1370,6 +1807,29 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             i = i + 1
             continue
 
+        if op == tac.op_list_set():
+            # Guard the index before dereferencing the backing allocation.
+            emit_mov_rax_slot(code, d)
+            emit_mov_rcx_slot(code, a1)
+            b_u8(code, 72)
+            b_u8(code, 59)
+            b_u8(code, 72)
+            b_u8(code, 8)
+            b_u8(code, 15)
+            b_u8(code, 131)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            # rdx = list.data, rdx[index] = value
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 16)
+            emit_mov_rax_slot(code, a2)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 4)
+            b_u8(code, 202)
+            i = i + 1
+            continue
+
         if op == tac.op_list_get():
             # dst = (a2 < len) ? ptr[a2] : 0
             emit_mov_rax_slot(code, a1)
@@ -1514,6 +1974,25 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             i = i + 1
             continue
 
+        if op == tac.op_str_lit() and is_linux == 1:
+            # ELF64 uses a fixed load address. Store one immutable string
+            # descriptor per literal site, outside the execution path.
+            if a1 >= str_lens.len() or a1 >= str_offs.len():
+                return 72
+            b_u8(code, 235)
+            b_u8(code, 16)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 12, a1)
+            b_u32(code, 0)
+            b_u64(code, str_lens.get(a1).or(0))
+            # lea rax, [rip - 23]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 5)
+            b_u32(code, 4294967273)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
         if op == tac.op_str_lit():
             # Allocate 16B fat string header {ptr, len} pointing to .rodata/.rdata string a1
             slen := str_lens.get(a1).or(0)
@@ -1633,7 +2112,611 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             i = i + 1
             continue
 
-        if op == tac.op_fs_write():
+        if op == tac.op_alloc():
+            # Each owner holds a descriptor followed by its zero-filled payload.
+            emit_mov_rax_slot(code, a1)
+            if is_linux == 1:
+                # mov    rsi,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 198)
+                # add    rsi,0x10
+                b_u8(code, 72)
+                b_u8(code, 131)
+                b_u8(code, 198)
+                b_u8(code, 16)
+                # jb     2c <failure>
+                b_u8(code, 114)
+                b_u8(code, 35)
+                # xor    edi,edi
+                b_u8(code, 49)
+                b_u8(code, 255)
+                # mov    edx,0x3
+                b_u8(code, 186)
+                b_u8(code, 3)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # mov    r10d,0x22
+                b_u8(code, 65)
+                b_u8(code, 186)
+                b_u8(code, 34)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # mov    r8,0xffffffffffffffff
+                b_u8(code, 73)
+                b_u8(code, 199)
+                b_u8(code, 192)
+                b_u8(code, 255)
+                b_u8(code, 255)
+                b_u8(code, 255)
+                b_u8(code, 255)
+                # xor    r9d,r9d
+                b_u8(code, 69)
+                b_u8(code, 49)
+                b_u8(code, 201)
+                # mov    eax,0x9
+                b_u8(code, 184)
+                b_u8(code, 9)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
+                b_u8(code, 15)
+                b_u8(code, 5)
+                # test   rax,rax
+                b_u8(code, 72)
+                b_u8(code, 133)
+                b_u8(code, 192)
+                # jns    2e <done>
+                b_u8(code, 121)
+                b_u8(code, 2)
+                # xor    eax,eax
+                b_u8(code, 49)
+                b_u8(code, 192)
+            else:
+                # mov    rdx,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 194)
+                # xor    eax,eax
+                b_u8(code, 49)
+                b_u8(code, 192)
+                # add    rdx,0x10
+                b_u8(code, 72)
+                b_u8(code, 131)
+                b_u8(code, 194)
+                b_u8(code, 16)
+                b_u8(code, 15)
+                b_u8(code, 130)
+                skip_alloc := code.len()
+                b_u32(code, 0)
+                # xor    ecx,ecx
+                b_u8(code, 49)
+                b_u8(code, 201)
+                # mov    r8d,0x3000
+                b_u8(code, 65)
+                b_u8(code, 184)
+                b_u8(code, 0)
+                b_u8(code, 48)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # mov    r9d,0x4
+                b_u8(code, 65)
+                b_u8(code, 185)
+                b_u8(code, 4)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 255)
+                b_u8(code, 21)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 7, 0)
+                patch_u32_at(code, skip_alloc, rel32_diff(code.len(), skip_alloc + 4))
+            emit_mov_rcx_slot(code, a1)
+            # test   rax,rax
+            b_u8(code, 72)
+            b_u8(code, 133)
+            b_u8(code, 192)
+            # je     10 <done>
+            b_u8(code, 116)
+            b_u8(code, 11)
+            # lea    rdx,[rax+0x10]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 80)
+            b_u8(code, 16)
+            # mov    QWORD PTR [rax],rdx
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 16)
+            # mov    QWORD PTR [rax+0x8],rcx
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 72)
+            b_u8(code, 8)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op == tac.op_release():
+            emit_mov_rax_slot(code, a1)
+            if is_linux == 1:
+                # test   rax,rax
+                b_u8(code, 72)
+                b_u8(code, 133)
+                b_u8(code, 192)
+                # je     20 <done>
+                b_u8(code, 116)
+                b_u8(code, 27)
+                # mov    rdi,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 199)
+                # mov    rsi,QWORD PTR [rax+0x8]
+                b_u8(code, 72)
+                b_u8(code, 139)
+                b_u8(code, 112)
+                b_u8(code, 8)
+                # add    rsi,0x10
+                b_u8(code, 72)
+                b_u8(code, 131)
+                b_u8(code, 198)
+                b_u8(code, 16)
+                # mov    eax,0xb
+                b_u8(code, 184)
+                b_u8(code, 11)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
+                b_u8(code, 15)
+                b_u8(code, 5)
+                # test   rax,rax
+                b_u8(code, 72)
+                b_u8(code, 133)
+                b_u8(code, 192)
+                # sete   al
+                b_u8(code, 15)
+                b_u8(code, 148)
+                b_u8(code, 192)
+                # movzx  eax,al
+                b_u8(code, 15)
+                b_u8(code, 182)
+                b_u8(code, 192)
+            else:
+                # mov    rcx,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 193)
+                # xor    edx,edx
+                b_u8(code, 49)
+                b_u8(code, 210)
+                # mov    r8d,0x8000
+                b_u8(code, 65)
+                b_u8(code, 184)
+                b_u8(code, 0)
+                b_u8(code, 128)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 255)
+                b_u8(code, 21)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 8, 0)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op == tac.op_bytes() or op == tac.op_narrow_u8():
+            emit_mov_rax_slot(code, a1)
+            if op == tac.op_bytes():
+                # test   rax,rax
+                b_u8(code, 72)
+                b_u8(code, 133)
+                b_u8(code, 192)
+                b_u8(code, 15)
+                b_u8(code, 132)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            else:
+                # cmp    rax,0xff
+                b_u8(code, 72)
+                b_u8(code, 61)
+                b_u8(code, 255)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 15)
+                b_u8(code, 135)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op == tac.op_byte_get() or op == tac.op_byte_set() or op == tac.op_word_get() or op == tac.op_word_set():
+            if op == tac.op_byte_get() or op == tac.op_word_get():
+                emit_mov_rax_slot(code, a1)
+                emit_mov_rcx_slot(code, a2)
+            else:
+                emit_mov_rax_slot(code, d)
+                emit_mov_rcx_slot(code, a1)
+            # cmp    rcx,QWORD PTR [rax+0x8]
+            b_u8(code, 72)
+            b_u8(code, 59)
+            b_u8(code, 72)
+            b_u8(code, 8)
+            b_u8(code, 15)
+            b_u8(code, 131)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            # mov    rdx,QWORD PTR [rax]
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 16)
+            if op == tac.op_word_get():
+                host_x64.load_word(code)
+                emit_mov_slot_rax(code, d)
+            elif op == tac.op_word_set():
+                emit_mov_rax_slot(code, a2)
+                host_x64.store_word(code)
+            elif op == tac.op_byte_get():
+                # movzx  eax,BYTE PTR [rdx+rcx*1]
+                b_u8(code, 15)
+                b_u8(code, 182)
+                b_u8(code, 4)
+                b_u8(code, 10)
+                emit_mov_slot_rax(code, d)
+            else:
+                emit_mov_rax_slot(code, a2)
+                # mov    BYTE PTR [rdx+rcx*1],al
+                b_u8(code, 136)
+                b_u8(code, 4)
+                b_u8(code, 10)
+            i = i + 1
+            continue
+
+        if tac.host_service(op) == 1:
+            emit_mov_rax_slot(code, d)
+            # mov rdx,rax
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 194)
+            emit_mov_rax_slot(code, a1)
+            emit_mov_rcx_slot(code, a2)
+            if host_x64.dispatch(code, op) != 0:
+                return 70
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+        if op == tac.op_stdin_ready():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            # poll stdin for POLLIN. Clamp the timeout before narrowing to int.
+            # mov    edx,0x7fffffff
+            b_u8(code, 186)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            b_u8(code, 255)
+            b_u8(code, 127)
+            # cmp    rax,rdx
+            b_u8(code, 72)
+            b_u8(code, 57)
+            b_u8(code, 208)
+            # cmovb  edx,eax
+            b_u8(code, 15)
+            b_u8(code, 66)
+            b_u8(code, 208)
+            # sub    rsp,0x8
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 236)
+            b_u8(code, 8)
+            # mov    DWORD PTR [rsp],0x0
+            b_u8(code, 199)
+            b_u8(code, 4)
+            b_u8(code, 36)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    DWORD PTR [rsp+0x4],0x1
+            b_u8(code, 199)
+            b_u8(code, 68)
+            b_u8(code, 36)
+            b_u8(code, 4)
+            b_u8(code, 1)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    rdi,rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            # mov    esi,0x1
+            b_u8(code, 190)
+            b_u8(code, 1)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # mov    eax,0x7
+            b_u8(code, 184)
+            b_u8(code, 7)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            b_u8(code, 0)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # add    rsp,0x8
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 196)
+            b_u8(code, 8)
+            # test   rax,rax
+            b_u8(code, 72)
+            b_u8(code, 133)
+            b_u8(code, 192)
+            # setg   al
+            b_u8(code, 15)
+            b_u8(code, 159)
+            b_u8(code, 192)
+            # movzx  eax,al
+            b_u8(code, 15)
+            b_u8(code, 182)
+            b_u8(code, 192)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+        if op == tac.op_argc():
+            # mov    rax,r12
+            b_u8(code, 76)
+            b_u8(code, 137)
+            b_u8(code, 224)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+        if op == tac.op_arg() and a2 == 1:
+            emit_mov_rax_slot(code, a1)
+            # cmp    rax,r12
+            b_u8(code, 76)
+            b_u8(code, 57)
+            b_u8(code, 224)
+            # jb     9 <valid>
+            b_u8(code, 114)
+            b_u8(code, 4)
+            # xor    eax,eax
+            b_u8(code, 49)
+            b_u8(code, 192)
+            # jmp    10 <done>
+            b_u8(code, 235)
+            b_u8(code, 7)
+            # shl    rax,0x4
+            b_u8(code, 72)
+            b_u8(code, 193)
+            b_u8(code, 224)
+            b_u8(code, 4)
+            # add    rax,r13
+            b_u8(code, 76)
+            b_u8(code, 1)
+            b_u8(code, 232)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op == tac.op_tail_view() or op == tac.op_limit_view() or op == tac.op_word_tail():
+            emit_mov_rax_slot(code, a1)
+            emit_mov_rcx_slot(code, a2)
+            # cmp    rcx,QWORD PTR [rax+0x8]
+            b_u8(code, 72)
+            b_u8(code, 59)
+            b_u8(code, 72)
+            b_u8(code, 8)
+            b_u8(code, 15)
+            b_u8(code, 135)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            if op == tac.op_tail_view() or op == tac.op_word_tail():
+                # mov    rdx,QWORD PTR [rax+0x8]
+                b_u8(code, 72)
+                b_u8(code, 139)
+                b_u8(code, 80)
+                b_u8(code, 8)
+                # sub    rdx,rcx
+                b_u8(code, 72)
+                b_u8(code, 41)
+                b_u8(code, 202)
+                if op == tac.op_word_tail():
+                    host_x64.scale_word_index(code)
+                # add    rcx,QWORD PTR [rax]
+                b_u8(code, 72)
+                b_u8(code, 3)
+                b_u8(code, 8)
+                # lea rax, [rbp + descriptor]
+                b_u8(code, 72)
+                b_u8(code, 141)
+                b_u8(code, 133)
+                b_u32(code, disp32_slot(view_slot))
+                view_slot = view_slot + 2
+                # mov    QWORD PTR [rax],rcx
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 8)
+                # mov    QWORD PTR [rax+0x8],rdx
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 80)
+                b_u8(code, 8)
+            else:
+                # mov    QWORD PTR [rax+0x8],rcx
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 72)
+                b_u8(code, 8)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op >= tac.op_read() and op <= tac.op_stat_path():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            if op == tac.op_read() or op == tac.op_write_all():
+                emit_mov_rcx_slot(code, a2)
+                # mov    rdi,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 199)
+                # mov    rsi,QWORD PTR [rcx]
+                b_u8(code, 72)
+                b_u8(code, 139)
+                b_u8(code, 49)
+                # mov    rdx,QWORD PTR [rcx+0x8]
+                b_u8(code, 72)
+                b_u8(code, 139)
+                b_u8(code, 81)
+                b_u8(code, 8)
+                if op == tac.op_read():
+                    # xor    eax,eax
+                    b_u8(code, 49)
+                    b_u8(code, 192)
+                    # syscall
+                    b_u8(code, 15)
+                    b_u8(code, 5)
+                    # cmp    rax,0xfffffffffffffffc
+                    b_u8(code, 72)
+                    b_u8(code, 131)
+                    b_u8(code, 248)
+                    b_u8(code, 252)
+                    # je     0 <retry>
+                    b_u8(code, 116)
+                    b_u8(code, 246)
+                else:
+                    # mov    r8,rdx
+                    b_u8(code, 73)
+                    b_u8(code, 137)
+                    b_u8(code, 208)
+                    # test   rdx,rdx
+                    b_u8(code, 72)
+                    b_u8(code, 133)
+                    b_u8(code, 210)
+                    # je     2d <done>
+                    b_u8(code, 116)
+                    b_u8(code, 37)
+                    # mov    eax,0x1
+                    b_u8(code, 184)
+                    b_u8(code, 1)
+                    b_u8(code, 0)
+                    b_u8(code, 0)
+                    b_u8(code, 0)
+                    # syscall
+                    b_u8(code, 15)
+                    b_u8(code, 5)
+                    # cmp    rax,0xfffffffffffffffc
+                    b_u8(code, 72)
+                    b_u8(code, 131)
+                    b_u8(code, 248)
+                    b_u8(code, 252)
+                    # je     3 <retry>
+                    b_u8(code, 116)
+                    b_u8(code, 238)
+                    # test   rax,rax
+                    b_u8(code, 72)
+                    b_u8(code, 133)
+                    b_u8(code, 192)
+                    # js     30 <finish>
+                    b_u8(code, 120)
+                    b_u8(code, 22)
+                    # je     24 <shortwrite>
+                    b_u8(code, 116)
+                    b_u8(code, 8)
+                    # add    rsi,rax
+                    b_u8(code, 72)
+                    b_u8(code, 1)
+                    b_u8(code, 198)
+                    # sub    rdx,rax
+                    b_u8(code, 72)
+                    b_u8(code, 41)
+                    b_u8(code, 194)
+                    # jmp    3 <retry>
+                    b_u8(code, 235)
+                    b_u8(code, 223)
+                    # mov    rax,0xfffffffffffffffb
+                    b_u8(code, 72)
+                    b_u8(code, 199)
+                    b_u8(code, 192)
+                    b_u8(code, 251)
+                    b_u8(code, 255)
+                    b_u8(code, 255)
+                    b_u8(code, 255)
+                    # jmp    30 <finish>
+                    b_u8(code, 235)
+                    b_u8(code, 3)
+                    # mov    rax,r8
+                    b_u8(code, 76)
+                    b_u8(code, 137)
+                    b_u8(code, 192)
+            elif op == tac.op_close():
+                # mov    rdi,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 199)
+                # mov    eax,0x3
+                b_u8(code, 184)
+                b_u8(code, 3)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
+                b_u8(code, 15)
+                b_u8(code, 5)
+            elif op == tac.op_make_executable():
+                # mov    rdi,rax
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 199)
+                # mov    esi,0x1c0
+                b_u8(code, 190)
+                b_u8(code, 192)
+                b_u8(code, 1)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # mov    eax,0x5b
+                b_u8(code, 184)
+                b_u8(code, 91)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
+                b_u8(code, 15)
+                b_u8(code, 5)
+            else:
+                # Copy bounded path slices to terminated stack strings before syscalls.
+                if op == tac.op_stat_path() or op == tac.op_rename_at() or op == tac.op_rename_noreplace():
+                    emit_mov_rcx_slot(code, a2)
+                emit_path_call(code, op, a2)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+
+        if op == tac.op_arg():
+            emit_mov_rax_slot(code, a1)
+            # cmp    rax,r12
+            b_u8(code, 76)
+            b_u8(code, 57)
+            b_u8(code, 224)
+            b_u8(code, 15)
+            b_u8(code, 131)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            # shl    rax,0x4
+            b_u8(code, 72)
+            b_u8(code, 193)
+            b_u8(code, 224)
+            b_u8(code, 4)
+            # add    rax,r13
+            b_u8(code, 76)
+            b_u8(code, 1)
+            b_u8(code, 232)
+            emit_mov_slot_rax(code, d)
+            i = i + 1
+            continue
+        if op == tac.op_fs_write() or op == tac.op_write_exec():
             # dst = fs_write(a1=path_str_hdr, a2=content_str_hdr); returns 0 on ok, 1 on error
             emit_mov_rax_slot(code, a1)
             emit_mov_rcx_slot(code, a2)
@@ -1654,7 +2737,7 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 36)
             b_u8(code, 64)
             if is_linux == 1:
-                # openat(AT_FDCWD=-100, path=[rax], flags=0x241(577), mode=0644(420))
+                # openat(AT_FDCWD=-100, path=[rax], flags=O_WRONLY|O_CREAT|O_EXCL, mode=0600)
                 b_u8(code, 72)
                 b_u8(code, 139)
                 b_u8(code, 52)
@@ -1674,10 +2757,10 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                 b_u8(code, 139)
                 b_u8(code, 54)
                 b_u8(code, 186)
-                b_u32(code, 577)
+                b_u32(code, 193)
                 b_u8(code, 65)
                 b_u8(code, 186)
-                b_u32(code, 420)
+                b_u32(code, 384)
                 b_u8(code, 15)
                 b_u8(code, 5)
                 # if rax < 0 -> error (1)
@@ -1716,18 +2799,89 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                 b_u32(code, 1)
                 b_u8(code, 15)
                 b_u8(code, 5)
-                # close(fd)
+                # A short write or failed close must not be published.
+                # cmp    rax,rdx
+                b_u8(code, 72)
+                b_u8(code, 57)
+                b_u8(code, 208)
+                # setne  r8b
+                b_u8(code, 65)
+                b_u8(code, 15)
+                b_u8(code, 149)
+                b_u8(code, 192)
+                # movzx  r8d,r8b
+                b_u8(code, 69)
+                b_u8(code, 15)
+                b_u8(code, 182)
+                b_u8(code, 192)
+                if op == tac.op_write_exec():
+                    # test   r8d,r8d
+                    b_u8(code, 69)
+                    b_u8(code, 133)
+                    b_u8(code, 192)
+                    # jne    1d <skip>
+                    b_u8(code, 117)
+                    b_u8(code, 24)
+                    # mov    rdi,QWORD PTR [rsp+0x48]
+                    b_u8(code, 72)
+                    b_u8(code, 139)
+                    b_u8(code, 124)
+                    b_u8(code, 36)
+                    b_u8(code, 72)
+                    # mov    esi,0x1c0
+                    b_u8(code, 190)
+                    b_u8(code, 192)
+                    b_u8(code, 1)
+                    b_u8(code, 0)
+                    b_u8(code, 0)
+                    # mov    eax,0x5b
+                    b_u8(code, 184)
+                    b_u8(code, 91)
+                    b_u8(code, 0)
+                    b_u8(code, 0)
+                    b_u8(code, 0)
+                    # syscall
+                    b_u8(code, 15)
+                    b_u8(code, 5)
+                    # test   rax,rax
+                    b_u8(code, 72)
+                    b_u8(code, 133)
+                    b_u8(code, 192)
+                    # setne  r8b
+                    b_u8(code, 65)
+                    b_u8(code, 15)
+                    b_u8(code, 149)
+                    b_u8(code, 192)
+                # mov    rdi,QWORD PTR [rsp+0x48]
                 b_u8(code, 72)
                 b_u8(code, 139)
                 b_u8(code, 124)
                 b_u8(code, 36)
                 b_u8(code, 72)
+                # mov    eax,0x3
                 b_u8(code, 184)
-                b_u32(code, 3)
+                b_u8(code, 3)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
                 b_u8(code, 15)
                 b_u8(code, 5)
-                # success: rax = 0; jmp done
-                b_u8(code, 49)
+                # test   rax,rax
+                b_u8(code, 72)
+                b_u8(code, 133)
+                b_u8(code, 192)
+                # setne  al
+                b_u8(code, 15)
+                b_u8(code, 149)
+                b_u8(code, 192)
+                # or     al,r8b
+                b_u8(code, 68)
+                b_u8(code, 8)
+                b_u8(code, 192)
+                # movzx  eax,al
+                b_u8(code, 15)
+                b_u8(code, 182)
                 b_u8(code, 192)
                 b_u8(code, 233)
                 j_fw_ok_l := code.len()
@@ -1953,13 +3107,16 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 68)
             b_u8(code, 36)
             b_u8(code, 72)
-            # Zero-init [rsp+80] (bytes read)
+            # A negative count marks failure for a checked read.
             b_u8(code, 72)
             b_u8(code, 199)
             b_u8(code, 68)
             b_u8(code, 36)
             b_u8(code, 80)
-            b_u32(code, 0)
+            if a2 == 1:
+                b_u32(code, 4294967295)
+            else:
+                b_u32(code, 0)
             if is_linux == 1:
                 # openat(AT_FDCWD, path.ptr, O_RDONLY=0, 0)
                 b_u8(code, 184)
@@ -2110,6 +3267,30 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                 b_u8(code, 255)
                 b_u8(code, 21)
                 emit_rel32_patch(code, p_pos, p_kind, p_tgt, 10, 0)
+                if a2 == 1:
+                    # Zero-extend the DWORD on success. Preserve -1 for failed ReadFile.
+                    b_u8(code, 133)
+                    b_u8(code, 192)
+                    b_u8(code, 139)
+                    b_u8(code, 68)
+                    b_u8(code, 36)
+                    b_u8(code, 80)
+                    b_u8(code, 72)
+                    b_u8(code, 199)
+                    b_u8(code, 193)
+                    b_u8(code, 255)
+                    b_u8(code, 255)
+                    b_u8(code, 255)
+                    b_u8(code, 255)
+                    b_u8(code, 72)
+                    b_u8(code, 15)
+                    b_u8(code, 68)
+                    b_u8(code, 193)
+                    b_u8(code, 72)
+                    b_u8(code, 137)
+                    b_u8(code, 68)
+                    b_u8(code, 36)
+                    b_u8(code, 80)
                 # CloseHandle(handle)
                 b_u8(code, 72)
                 b_u8(code, 139)
@@ -2144,6 +3325,19 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 137)
             b_u8(code, 72)
             b_u8(code, 8)
+            if a2 == 1:
+                # Return a null result on failure, including truncated input.
+                b_u8(code, 72)
+                b_u8(code, 129)
+                b_u8(code, 249)
+                b_u8(code, 255)
+                b_u8(code, 255)
+                b_u8(code, 15)
+                b_u8(code, 0)
+                b_u8(code, 114)
+                b_u8(code, 2)
+                b_u8(code, 49)
+                b_u8(code, 192)
             b_u8(code, 72)
             b_u8(code, 131)
             b_u8(code, 196)
@@ -2669,6 +3863,105 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 69)
             b_u8(code, 49)
             b_u8(code, 192)
+            if has_args == 1:
+                # Copy through the last slash. Reserve 256 bytes for the name.
+                # xor    r9d,r9d
+                b_u8(code, 69)
+                b_u8(code, 49)
+                b_u8(code, 201)
+                # cmp    r12,0x2
+                b_u8(code, 73)
+                b_u8(code, 131)
+                b_u8(code, 252)
+                b_u8(code, 2)
+                # jb     4b <finished>
+                b_u8(code, 114)
+                b_u8(code, 66)
+                # mov    r10,QWORD PTR [r13+0x10]
+                b_u8(code, 77)
+                b_u8(code, 139)
+                b_u8(code, 85)
+                b_u8(code, 16)
+                # mov    r11,QWORD PTR [r13+0x18]
+                b_u8(code, 77)
+                b_u8(code, 139)
+                b_u8(code, 93)
+                b_u8(code, 24)
+                # test   r11,r11
+                b_u8(code, 77)
+                b_u8(code, 133)
+                b_u8(code, 219)
+                # je     4b <finished>
+                b_u8(code, 116)
+                b_u8(code, 53)
+                # cmp    BYTE PTR [r10+r11*1-0x1],0x2f
+                b_u8(code, 67)
+                b_u8(code, 128)
+                b_u8(code, 124)
+                b_u8(code, 26)
+                b_u8(code, 255)
+                b_u8(code, 47)
+                # je     23 <found>
+                b_u8(code, 116)
+                b_u8(code, 5)
+                # dec    r11
+                b_u8(code, 73)
+                b_u8(code, 255)
+                b_u8(code, 203)
+                # jmp    11 <scan>
+                b_u8(code, 235)
+                b_u8(code, 238)
+                # cmp    r11,0x100
+                b_u8(code, 73)
+                b_u8(code, 129)
+                b_u8(code, 251)
+                b_u8(code, 0)
+                b_u8(code, 1)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # jbe    38 <copy>
+                b_u8(code, 118)
+                b_u8(code, 12)
+                # mov    edi,0x61
+                b_u8(code, 191)
+                b_u8(code, 97)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # mov    eax,0x3c
+                b_u8(code, 184)
+                b_u8(code, 60)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                b_u8(code, 0)
+                # syscall
+                b_u8(code, 15)
+                b_u8(code, 5)
+                # mov    al,BYTE PTR [r10+r9*1]
+                b_u8(code, 67)
+                b_u8(code, 138)
+                b_u8(code, 4)
+                b_u8(code, 10)
+                # mov    BYTE PTR [rdi+r9*1],al
+                b_u8(code, 66)
+                b_u8(code, 136)
+                b_u8(code, 4)
+                b_u8(code, 15)
+                # inc    r9
+                b_u8(code, 73)
+                b_u8(code, 255)
+                b_u8(code, 193)
+                # cmp    r9,r11
+                b_u8(code, 77)
+                b_u8(code, 57)
+                b_u8(code, 217)
+                # jb     38 <copy>
+                b_u8(code, 114)
+                b_u8(code, 240)
+                # add    rdi,r9
+                b_u8(code, 76)
+                b_u8(code, 1)
+                b_u8(code, 207)
             # mp_top: cmp r8, rcx; jae mp_done
             mp_top := code.len()
             b_u8(code, 73)
@@ -2737,6 +4030,17 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 15)
             b_u8(code, 6)
             b_u8(code, 0)
+            if has_args == 1:
+                # sub    rdi,r9
+                b_u8(code, 76)
+                b_u8(code, 41)
+                b_u8(code, 207)
+                # add    rcx,r9
+                b_u8(code, 76)
+                b_u8(code, 1)
+                b_u8(code, 201)
+                if is_linux == 1:
+                    host_x64.installed_module(code)
             # hdr = [rsp+32]; [hdr]=rdi; [hdr+8]=rcx+6
             b_u8(code, 72)
             b_u8(code, 139)
@@ -2833,15 +4137,18 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     txt_sz := ((ro_code_end + 511) / 512) * 512
     rdata_rva := 4096 + ((txt_sz + 4095) / 4096) * 4096
 
-    # Centralized O(N+P) rel32 patching pass (p_pos is strictly increasing)
-    mut p_vals: List<u64> := []
+    # Resolve each relocation directly in the finished code buffer.
     mut pk := 0
     while pk < p_pos.len():
         pos := p_pos.get(pk).or(0)
         kind := p_kind.get(pk).or(0)
         tgt := p_tgt.get(pk).or(0)
         mut rel := 0
-        if kind == 4:
+        if kind == 12:
+            rel = elf_text_base() + ro_code_end + str_offs.get(tgt).or(0)
+            if rel > 4294967295:
+                return 72
+        elif kind == 4:
             if is_linux == 1:
                 rel = ((ro_code_end + str_offs.get(tgt).or(0)) - (pos + 4)) & 4294967295
             else:
@@ -2876,33 +4183,10 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
                                         if t_off == 999999:
                                             return 72
                                         rel = rel32_diff(t_off, pos + 4)
-        p_vals.add(rel)
+        if pos > code.len() or code.len() - pos < 4:
+            return 72
+        patch_u32_at(code, pos, rel)
         pk = pk + 1
-
-    mut patched: List<u64> := []
-    mut ci := 0
-    mut pj := 0
-    while ci < code.len():
-        if pj < p_pos.len():
-            pp := p_pos.get(pj).or(0)
-            if ci == pp:
-                pv := p_vals.get(pj).or(0)
-                patched.add(pv & 255)
-                patched.add((pv >> 8) & 255)
-                patched.add((pv >> 16) & 255)
-                patched.add((pv >> 24) & 255)
-                ci = ci + 4
-                pj = pj + 1
-                continue
-        patched.add(code.get(ci).or(0))
-        ci = ci + 1
-    code.free()
-    mut cj := 0
-    while cj < patched.len():
-        code.add(patched.get(cj).or(0))
-        cj = cj + 1
-    patched.free()
-    p_vals.free()
 
     p_pos.free()
     p_kind.free()
@@ -2949,7 +4233,7 @@ pub fn pack_elf64_rodata(code: List<u64>, str_bytes: List<u64>, mut out: List<u6
     b_u16(out, 2)
     b_u16(out, 62)
     b_u32(out, 1)
-    b_u64(out, 4194424)
+    b_u64(out, elf_text_base())
     b_u64(out, 64)
     b_u64(out, 0)
     b_u32(out, 0)
@@ -3171,7 +4455,7 @@ pub fn pack_elf64(code: List<u64>, mut out: List<u64>) -> u64:
     b_u16(out, 2)
     b_u16(out, 62)
     b_u32(out, 1)
-    b_u64(out, 4194424)
+    b_u64(out, elf_text_base())
     b_u64(out, 64)
     b_u64(out, 0)
     b_u32(out, 0)

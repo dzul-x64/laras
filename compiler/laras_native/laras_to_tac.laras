@@ -1,39 +1,25 @@
-# Stage 5.1 (L2/L4/L5): Pure-Laras Source -> Tokens -> TAC -> x86-64 Compiler Pipeline.
-# Reuses shared lexer.tokenize, tokens, consts, rules, tac (Stage 1), and tac_x64 (Stage 2)
-# with zero duplication and zero C11 backend fallback.
-import alloc.list
-import tokens
-import rules
-import consts
-import lexer
-import tac
-import tac_x64
+# Lower source expressions and statements to typed linear instructions.
+use:
+    alloc.list
+    tokens
+    rules
+    consts
+    lexer
+    tac
 
 # Compiler state packed in parallel mut List<u64> arrays:
 #   st_buf[0] = token cursor pos
 #   st_buf[1] = next vreg id
 #   st_buf[2] = next label id
 #   st_buf[3] = error code (0 = ok)
-#   st_buf[4] = entry fn_id ("main")
+#   st_buf[4] = entry function ID
+#   st_buf[5] = active signature offset, followed by signatures
 
 pub fn st_get(st_buf: List<u64>, idx: u64) -> u64:
     return st_buf.get(idx).or(0)
 
 pub fn st_set(mut st_buf: List<u64>, idx: u64, val: u64) -> u64:
-    mut tmp: List<u64> := []
-    mut i := 0
-    while i < st_buf.len():
-        if i == idx:
-            tmp.add(val)
-        else:
-            tmp.add(st_buf.get(i).or(0))
-        i = i + 1
-    st_buf.free()
-    mut j := 0
-    while j < tmp.len():
-        st_buf.add(tmp.get(j).or(0))
-        j = j + 1
-    tmp.free()
+    st_buf.set(idx, val)
     return val
 
 pub fn fresh_vreg(mut st_buf: List<u64>) -> u64:
@@ -63,10 +49,12 @@ pub fn resolve_ty_annotation(src: string, kinds: List<u64>, sts: List<u64>, lens
     if tok_word_eq(src, sts, lens, p, "bool") == 1:
         return rules.ty_bool()
     if tok_word_eq(src, sts, lens, p, "string") == 1:
-        return rules.ty_u64()
+        return rules.ty_string()
     if tk_at(kinds, p) == 54 and tk_at(kinds, p + 1) == 42:
-        return rules.ty_u64()
-    # Unsupported type annotation (e.g. i8, u16, unknown type): reject explicitly
+        return rules.ty_list()
+    if tok_word_eq(src, sts, lens, p, "WriteHandle") == 1:
+        return rules.ty_write_handle()
+    # Unknown type names must never fall back to integer slots.
     return 999
 
 pub fn last_def_idx(ops: List<u64>, dsts: List<u64>, vreg: u64) -> u64:
@@ -76,7 +64,7 @@ pub fn last_def_idx(ops: List<u64>, dsts: List<u64>, vreg: u64) -> u64:
         op := ops.get(i).or(0)
         if op == tac.op_fn_begin():
             return 999999
-        if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_fn_end() and op != tac.op_print_str() and op != tac.op_print_u64() and op != tac.op_print_str_val() and op != tac.op_list_add() and op != tac.op_list_free() and op != tac.op_sb_byte() and op != tac.op_sb_str() and op != tac.op_sb_flush() and op != tac.op_sb_reset():
+        if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_fn_end() and op != tac.op_print_str() and op != tac.op_print_u64() and op != tac.op_print_str_val() and op != tac.op_byte_set() and op != tac.op_word_set() and op != tac.op_list_set() and op != tac.op_list_add() and op != tac.op_list_free() and op != tac.op_sb_byte() and op != tac.op_sb_str() and op != tac.op_sb_flush() and op != tac.op_sb_reset():
             if dsts.get(i).or(0) == vreg:
                 return i
     return 999999
@@ -99,29 +87,248 @@ pub fn tok_word_eq(src: string, sts: List<u64>, lens: List<u64>, p: u64, pat: st
         i = i + 1
     return 1
 
-pub fn find_sym_vreg(keys: List<u64>, vals: List<u64>, h: u64) -> u64:
+# Each scope tracks the register plus two independent state bits:
+# writable binding and released collection.
+fn bind_register(mut bindings: List<u64>, reg: u64, writable: u64) -> u64:
+    bindings.add(reg * 4 + writable)
+    return 0
+
+fn binding_index(keys: List<u64>, h: u64) -> u64:
     mut i := keys.len()
     while i > 0:
         i = i - 1
         if keys.get(i).or(0) == h:
-            return vals.get(i).or(0)
+            return i
     return 999999
 
-pub fn prescan_fns(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut fn_hashes: List<u64>, mut fn_ids: List<u64>, mut st_buf: List<u64>) -> u64:
+pub fn find_sym_vreg(keys: List<u64>, vals: List<u64>, h: u64) -> u64:
+    index := binding_index(keys, h)
+    if index == 999999:
+        return index
+    return vals.get(index).or(0) / 4
+
+# Each signature stores body position, result type, arity and pairs
+# of parameter name hashes and types for the shared native argument limit.
+fn signature_offset(fid: u64) -> u64:
+    return 6 + (fid - 1) * (3 + 4 * tac.max_arguments())
+
+# Keep declaration tokens for exact named lookup, and zero for an absent default.
+fn parameter_token(base: u64, position: u64) -> u64:
+    return base + 3 + 2 * tac.max_arguments() + position * 2
+
+fn valid_default(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, token: u64, expected: u64) -> u64:
+    kind := tk_at(kinds, token)
+    if kind == 11:
+        return rules.ir_check_assign(expected, rules.ty_u64(), 1, vals.get(token).or(0))
+    if kind == 60:
+        return rules.ir_check_assign(expected, rules.ty_string(), 0, 0)
+    if kind == 10 and (tok_word_eq(src, sts, lens, token, "true") == 1 or tok_word_eq(src, sts, lens, token, "false") == 1):
+        return rules.ir_check_assign(expected, rules.ty_bool(), 0, 0)
+    return 93
+
+fn scan_signature(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start: u64, mut state: List<u64>) -> u64:
+    if tk_at(kinds, start) != 20:
+        return 93
+    base := state.len()
+    mut slot := 0
+    while slot < 3 + 4 * tac.max_arguments():
+        state.add(0)
+        slot = slot + 1
+    mut cursor := start + 1
+    mut count := 0
+    while tk_at(kinds, cursor) != 21:
+        mut writable := 0
+        if tk_at(kinds, cursor) == 5:
+            writable = 1
+            cursor = cursor + 1
+        if count >= tac.max_arguments() or tk_at(kinds, cursor) != 10 or tk_at(kinds, cursor + 1) != 22:
+            return 93
+        header := parameter_token(base, count)
+        state.set(header, cursor)
+        name := consts.hash_span(src, sts.get(cursor).or(0), lens.get(cursor).or(0))
+        mut j := 0
+        while j < count:
+            if st_get(state, base + 3 + j * 2) == name:
+                return 93
+            j = j + 1
+        cursor = cursor + 2
+        mut ty := resolve_ty_annotation(src, kinds, sts, lens, cursor)
+        if tok_word_eq(src, sts, lens, cursor, "slice") == 1 and tk_at(kinds, cursor + 1) == 42:
+            cursor = cursor + 2
+            ty = rules.ty_bytes()
+            if tk_at(kinds, cursor) == 5:
+                cursor = cursor + 1
+                ty = rules.ty_mut_bytes()
+            if tk_at(kinds, cursor) == 4:
+                if ty == rules.ty_mut_bytes():
+                    ty = rules.ty_mut_words()
+                else:
+                    ty = rules.ty_words()
+            elif tk_at(kinds, cursor) != 55:
+                return 93
+            if tk_at(kinds, cursor + 1) != 44:
+                return 93
+            cursor = cursor + 1
+        if ty == rules.ty_list() and writable == 1:
+            ty = rules.ty_mut_list()
+        if ty == 999:
+            return 93
+        state.set(base + 3 + count * 2, name)
+        state.set(base + 4 + count * 2, ty)
+        count = count + 1
+        if tk_at(kinds, cursor) == 54:
+            if tok_word_eq(src, sts, lens, cursor + 2, "u64") == 0 or tk_at(kinds, cursor + 3) != 44:
+                return 93
+            cursor = cursor + 3
+        cursor = cursor + 1
+        if tk_at(kinds, cursor) == 25:
+            if writable == 1 or valid_default(src, kinds, vals, sts, lens, cursor + 1, ty) != 0:
+                return 93
+            state.set(header + 1, cursor + 1)
+            cursor = cursor + 2
+        elif count > 1 and st_get(state, header - 1) != 0:
+            return 93
+        if tk_at(kinds, cursor) == 26:
+            cursor = cursor + 1
+        else:
+            if tk_at(kinds, cursor) != 21:
+                return 93
+    if tk_at(kinds, cursor + 1) != 23 or tk_at(kinds, cursor + 3) != 22:
+        return 93
+    result := resolve_ty_annotation(src, kinds, sts, lens, cursor + 2)
+    if result == 999:
+        return 93
+    state.set(base, cursor + 4)
+    state.set(base + 1, result)
+    state.set(base + 2, count)
+    return 0
+
+fn register_type(state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64) -> u64:
+    idx := last_def_idx(ops, dsts, reg)
+    if idx != 999999:
+        return tys.get(idx).or(999)
+    base := st_get(state, 5)
+    if reg >= st_get(state, base + 2):
+        return 999
+    return st_get(state, base + 4 + reg * 2)
+
+fn check_value(state: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>, reg: u64, expected: u64) -> u64:
+    idx := last_def_idx(ops, dsts, reg)
+    if idx == 999999:
+        base := st_get(state, 5)
+        if reg >= st_get(state, base + 2):
+            return 93
+        return rules.ir_check_assign(expected, st_get(state, base + 4 + reg * 2), 0, 0)
+    mut literal := 0
+    if ops.get(idx).or(0) == tac.op_iconst():
+        literal = 1
+    return rules.ir_check_assign(expected, tys.get(idx).or(999), literal, a1s.get(idx).or(0))
+
+# Validate intrinsic arguments before their representation is dereferenced.
+fn require_intrinsic(mut state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64, expected: u64) -> u64:
+    if st_get(state, 3) != 0:
+        return st_get(state, 3)
+    actual := register_type(state, ops, dsts, tys, reg)
+    if actual == expected or (expected == rules.ty_bytes() and actual == rules.ty_mut_bytes()):
+        return 0
+    st_set(state, 3, rules.err_type_mismatch())
+    return rules.err_type_mismatch()
+
+fn require_condition(mut state: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>, reg: u64) -> u64:
+    if st_get(state, 3) != 0:
+        return st_get(state, 3)
+    err := check_value(state, ops, dsts, a1s, tys, reg, rules.ty_bool())
+    if err != 0:
+        st_set(state, 3, err)
+    return err
+
+## Locate the source containing the given byte offset in the joined buffer.
+pub fn source_start(modules: List<u64>, offset: u64) -> u64:
+    mut base := 0
+    mut i := 4
+    while i < modules.len():
+        start := modules.get(i + 2).or(0)
+        if start > base and start <= offset:
+            base = start
+        i = i + 4
+    return base
+
+fn imported_source(src: string, modules: List<u64>, offset: u64, length: u64) -> u64:
+    base := source_start(modules, offset)
+    mut i := 4
+    while i < modules.len():
+        parent := modules.get(i + 3).or(0)
+        if modules.get(parent + 2).or(0) == base and modules.get(i + 1).or(0) == length:
+            if consts.span_eq(src, modules.get(i).or(0), offset, length) == 1:
+                return modules.get(i + 2).or(0)
+        i = i + 4
+    return 0
+
+fn resolve_function(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, names: List<u64>, modules: List<u64>, pos: u64) -> u64:
+    offset := sts.get(pos).or(0)
+    mut base := source_start(modules, offset)
+    mut name := pos
+    if tk_at(kinds, pos + 1) == 27:
+        base = imported_source(src, modules, offset, lens.get(pos).or(0))
+        if base == 0:
+            return 999999
+        name = pos + 2
+    mut i := 0
+    while i < names.len():
+        decl := names.get(i).or(0)
+        start := sts.get(decl).or(0)
+        size := lens.get(decl).or(0)
+        if size == lens.get(name).or(0) and source_start(modules, start) == base:
+            if consts.span_eq(src, start, sts.get(name).or(0), size) == 1:
+                if name != pos and (decl < 2 or tk_at(kinds, decl - 2) != 1):
+                    return 999999
+                return i + 1
+        i = i + 1
+    return 999999
+
+# Parse the header separately from function bodies. Reject malformed names.
+fn after_import(kinds: List<u64>, start: u64) -> u64:
+    mut p := start + 1
+    mut grouped := 0
+    if tk_at(kinds, start) == 67:
+        if tk_at(kinds, p) != 22 or tk_at(kinds, p + 1) != 90 or tk_at(kinds, p + 2) != 91:
+            return 0
+        grouped = 1
+        p = p + 3
+    while p < kinds.len():
+        if tk_at(kinds, p) != 10:
+            return 0
+        p = p + 1
+        while tk_at(kinds, p) == 27:
+            if tk_at(kinds, p + 1) != 10:
+                return 0
+            p = p + 2
+        if tk_at(kinds, p) != 90:
+            return 0
+        p = p + 1
+        if grouped == 0:
+            return p
+        if tk_at(kinds, p) == 92:
+            return p + 1
+    return 0
+
+pub fn prescan_fns(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut fn_names: List<u64>, modules: List<u64>, mut st_buf: List<u64>) -> u64:
     mut next_id := 1
     mut i := 0
     while i < kinds.len():
         if tk_at(kinds, i) == 2 and tk_at(kinds, i + 1) == 10:
+            st_set(st_buf, 0, i + 1)
             ns := sts.get(i + 1).or(0)
             nl := lens.get(i + 1).or(0)
-            nh := consts.hash_span(src, ns, nl)
-            fn_hashes.add(nh)
-            fn_ids.add(next_id)
-            if consts.span_eq(src, ns, 0, nl) == 999999:
-                # never taken
-                next_id = next_id
+            if resolve_function(src, kinds, sts, lens, fn_names, modules, i + 1) != 999999:
+                return 93
+            if scan_signature(src, kinds, vals, sts, lens, i + 2, st_buf) != 0:
+                return 93
+            fn_names.add(i + 1)
             # Check exact name "main"
-            if nl == 4 and str.at(src, ns) == 109 and str.at(src, ns + 1) == 97 and str.at(src, ns + 2) == 105 and str.at(src, ns + 3) == 110:
+            if source_start(modules, ns) == 0 and nl == 4 and str.at(src, ns) == 109 and str.at(src, ns + 1) == 97 and str.at(src, ns + 2) == 105 and str.at(src, ns + 3) == 110:
+                if st_get(st_buf, signature_offset(next_id) + 2) != 0:
+                    return 93
                 st_set(st_buf, 4, next_id)
             next_id = next_id + 1
         i = i + 1
@@ -214,12 +421,320 @@ pub fn intern_str_raw(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, m
     str_bytes.add(0)
     return sid
 
-pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_hashes: List<u64>, fn_ids: List<u64>, sym_h: List<u64>, sym_v: List<u64>, min_prec: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+fn parameter_index(src: string, sts: List<u64>, lens: List<u64>, state: List<u64>, base: u64, name: u64) -> u64:
+    count := st_get(state, base + 2)
+    mut i := 0
+    while i < count:
+        token := st_get(state, parameter_token(base, i))
+        if lens.get(token).or(0) == lens.get(name).or(0):
+            if consts.span_eq(src, sts.get(token).or(0), sts.get(name).or(0), lens.get(name).or(0)) == 1:
+                return i
+        i = i + 1
+    return count
+
+# Evaluate explicit expressions once in lexical order, then bind registers in ABI order.
+fn parse_call(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, fid: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    callee := signature_offset(fid)
+    mut arg_vs: List<u64> := []
+    argc := st_get(st_buf, callee + 2)
+    while arg_vs.len() < argc:
+        arg_vs.add(0)
+    mut supplied := 0
+    mut named := 0
+    while tk_at(kinds, st_get(st_buf, 0)) != 21:
+        at := st_get(st_buf, 0)
+        mut slot := supplied
+        if tk_at(kinds, at) == 10 and tk_at(kinds, at + 1) == 22:
+            named = 1
+            slot = parameter_index(src, sts, lens, st_buf, callee, at)
+            st_set(st_buf, 0, at + 2)
+        elif named == 1:
+            st_set(st_buf, 3, 81)
+            break
+        if slot >= argc or arg_vs.get(slot).or(0) != 0:
+            st_set(st_buf, 3, 81)
+            break
+        av := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if st_get(st_buf, 3) != 0:
+            break
+        expected := st_get(st_buf, callee + 4 + slot * 2)
+        arg_err := check_value(st_buf, ops, dsts, a1s, tys, av, expected)
+        if arg_err != 0:
+            st_set(st_buf, 3, arg_err)
+            break
+        st_set(arg_vs, slot, av + 1)
+        supplied = supplied + 1
+        if tk_at(kinds, st_get(st_buf, 0)) == 26:
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+        else:
+            if tk_at(kinds, st_get(st_buf, 0)) != 21:
+                st_set(st_buf, 3, 81)
+                break
+    closing := st_get(st_buf, 0)
+    mut missing := 0
+    while missing < argc and st_get(st_buf, 3) == 0:
+        if arg_vs.get(missing).or(0) == 0:
+            token := st_get(st_buf, parameter_token(callee, missing) + 1)
+            if token == 0:
+                st_set(st_buf, 3, 81)
+                break
+            st_set(st_buf, 0, token)
+            fallback := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            st_set(arg_vs, missing, fallback + 1)
+            st_set(st_buf, 0, closing)
+        missing = missing + 1
+    arg_error := st_get(st_buf, 3)
+    if arg_error == 0:
+        st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+        mut ai := 0
+        while ai < argc:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), ai, arg_vs.get(ai).or(0) - 1, 0, st_get(st_buf, callee + 4 + ai * 2))
+            ai = ai + 1
+    arg_vs.free()
+    if arg_error != 0:
+        return 0
+    result := fresh_vreg(st_buf)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), result, fid, argc, st_get(st_buf, callee + 1))
+    return result
+
+# Constant declaration token positions follow the signature table.
+fn find_constant(src: string, sts: List<u64>, lens: List<u64>, modules: List<u64>, state: List<u64>, first: u64, pos: u64) -> u64:
+    offset := sts.get(pos).or(0)
+    size := lens.get(pos).or(0)
+    base := source_start(modules, offset)
+    mut i := first
+    while i < state.len():
+        decl := st_get(state, i)
+        start := sts.get(decl).or(0)
+        if size == lens.get(decl).or(0) and source_start(modules, start) == base:
+            if consts.span_eq(src, offset, start, size) == 1:
+                return decl
+        i = i + 1
+    return 0
+
+# Keep bounded buffer views intact across the host ABI. Raw integers cannot
+# supply a pointer argument. The service is selected statically at lowering.
+fn parse_service(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, result: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    pos := st_get(st_buf, 0)
+    decl := find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), pos)
+    if decl == 0 or tk_at(kinds, decl - 1) != 64:
+        return 83
+    service := vals.get(decl + 4).or(0)
+    if tac.host_service(service) == 0:
+        return 83
+    mut count := 0
+    mut first := 0
+    mut second := 0
+    mut cursor := pos + 1
+    while count < 3:
+        if tk_at(kinds, cursor) != 26:
+            return 81
+        cursor = cursor + 1
+        mut buffer := 0
+        if count == 0 and service != 401 and service != 406 and service != 407 and service != 414 and service != 419 and service != 423 and service != 424 and service != 427:
+            buffer = 1
+        if count == 1 and (service == 404 or service == 410 or service == 413 or service == 415 or service == 417):
+            buffer = 1
+        if buffer == 1:
+            if tok_word_eq(src, sts, lens, cursor, "linux") == 0 or tk_at(kinds, cursor + 1) != 27 or tok_word_eq(src, sts, lens, cursor + 2, "buf_addr") == 0 or tk_at(kinds, cursor + 3) != 20:
+                return 40
+            cursor = cursor + 4
+        st_set(st_buf, 0, cursor)
+        argument := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        cursor = st_get(st_buf, 0)
+        mut expected := rules.ty_u64()
+        if buffer == 1:
+            expected = rules.ty_mut_bytes()
+            if tk_at(kinds, cursor) != 21:
+                return 81
+            cursor = cursor + 1
+        if register_type(st_buf, ops, dsts, tys, argument) != expected:
+            return 40
+        if count == 0:
+            first = argument
+        elif count == 1:
+            second = argument
+        else:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), result, argument, 0, rules.ty_u64())
+        count = count + 1
+    if tk_at(kinds, cursor) != 21:
+        return 81
+    st_set(st_buf, 0, cursor)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, service, result, first, second, rules.ty_u64())
+    return 0
+
+# Parse the chain before emitting a loop so an invalid callback cannot reach
+# the backend. Each entry is a function id and its checked result type.
+fn iterator_plan(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, names: List<u64>, modules: List<u64>, mut state: List<u64>, mut steps: List<u64>) -> u64:
+    mut cursor := st_get(state, 0) + 5
+    while tk_at(kinds, cursor) == 27:
+        method := cursor + 1
+        st_set(state, 0, method)
+        if tk_at(kinds, method) != 10 or tk_at(kinds, method + 1) != 20:
+            return 0
+        cursor = method + 2
+        if tk_at(kinds, cursor) == 21:
+            st_set(state, 0, cursor + 1)
+            if tok_word_eq(src, sts, lens, method, "sum") == 1:
+                return 1
+            if tok_word_eq(src, sts, lens, method, "count") == 1:
+                return 2
+            if tok_word_eq(src, sts, lens, method, "collect") == 1:
+                return 3
+            return 0
+        if tk_at(kinds, cursor) != 10:
+            return 0
+        fid := resolve_function(src, kinds, sts, lens, names, modules, cursor)
+        if fid == 999999:
+            st_set(state, 3, 82)
+            return 0
+        if tk_at(kinds, cursor + 1) == 27:
+            cursor = cursor + 2
+        if tk_at(kinds, cursor + 1) != 21:
+            return 0
+        cursor = cursor + 2
+        mut expected := rules.ty_bool()
+        if tok_word_eq(src, sts, lens, method, "map") == 1:
+            expected = rules.ty_u64()
+        elif tok_word_eq(src, sts, lens, method, "filter") != 1 and tok_word_eq(src, sts, lens, method, "any") != 1 and tok_word_eq(src, sts, lens, method, "all") != 1:
+            return 0
+        base := signature_offset(fid)
+        if st_get(state, base + 2) != 1 or st_get(state, base + 4) != rules.ty_u64() or st_get(state, base + 1) != expected:
+            st_set(state, 3, 40)
+            return 0
+        steps.add(fid)
+        steps.add(expected)
+        if tok_word_eq(src, sts, lens, method, "any") == 1:
+            st_set(state, 0, cursor)
+            return 4
+        if tok_word_eq(src, sts, lens, method, "all") == 1:
+            st_set(state, 0, cursor)
+            return 5
+    return 0
+
+# Fuse all transformations into one pass. Only collect creates a second list.
+fn iterator_loop(input: u64, terminal: u64, steps: List<u64>, mut state: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    result := fresh_vreg(state)
+    index := fresh_vreg(state)
+    length := fresh_vreg(state)
+    more := fresh_vreg(state)
+    one := fresh_vreg(state)
+    begin := fresh_lbl(state)
+    advance := fresh_lbl(state)
+    done := fresh_lbl(state)
+    if terminal == 3:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), result, 0, 0, rules.ty_mut_list())
+    elif terminal >= 4:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), result, terminal - 4, 0, rules.ty_bool())
+    else:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), result, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), index, 0, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), one, 1, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_len(), length, input, 0, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), begin, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), more, index, length, rules.ty_bool())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_br_false(), done, more, 0, rules.ty_bool())
+    mut current := fresh_vreg(state)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), current, input, index, rules.ty_u64())
+    mut i := 0
+    while i < steps.len():
+        mapped := fresh_vreg(state)
+        ty := steps.get(i + 1).or(0)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), 0, current, 0, rules.ty_u64())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), mapped, steps.get(i).or(0), 1, ty)
+        if ty == rules.ty_u64():
+            current = mapped
+        elif terminal == 5 and i + 2 == steps.len():
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), result, mapped, 0, rules.ty_bool())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_br_false(), done, result, 0, rules.ty_bool())
+        else:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_br_false(), advance, mapped, 0, rules.ty_bool())
+        i = i + 2
+    if terminal == 1:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), result, result, current, rules.ty_u64())
+    elif terminal == 2:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), result, result, one, rules.ty_u64())
+    elif terminal == 3:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_add(), result, current, 0, rules.ty_u64())
+    elif terminal == 4:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), result, 1, 0, rules.ty_bool())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), done, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), advance, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), index, index, one, rules.ty_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), begin, 0, 0, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), done, 0, 0, 0)
+    return result
+
+fn parse_list_method(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, sv: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    p := st_get(st_buf, 0)
+    mut lhs_v := 0
+    if tok_word_eq(src, sts, lens, p + 2, "iter") == 1 and tk_at(kinds, p + 4) == 21:
+        mut steps: List<u64> := []
+        terminal := iterator_plan(src, kinds, sts, lens, fn_names, modules, st_buf, steps)
+        if terminal != 0:
+            lhs_v = iterator_loop(sv, terminal, steps, st_buf, ops, dsts, a1s, a2s, tys)
+        elif st_get(st_buf, 3) == 0:
+            st_set(st_buf, 3, 81)
+        steps.free()
+    elif tok_word_eq(src, sts, lens, p + 2, "len") == 1 and tk_at(kinds, p + 4) == 21:
+        lhs_v = fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_len(), lhs_v, sv, 0, rules.ty_u64())
+        st_set(st_buf, 0, p + 5)
+    elif tok_word_eq(src, sts, lens, p + 2, "sum") == 1 and tk_at(kinds, p + 4) == 21:
+        lhs_v = fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_sum(), lhs_v, sv, 0, rules.ty_u64())
+        st_set(st_buf, 0, p + 5)
+    elif tok_word_eq(src, sts, lens, p + 2, "get") == 1:
+        st_set(st_buf, 0, p + 4)
+        idx_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if tk_at(kinds, st_get(st_buf, 0)) == 21:
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+        else:
+            st_set(st_buf, 3, 81)
+        gp := st_get(st_buf, 0)
+        if tk_at(kinds, gp) == 27 and tk_at(kinds, gp + 1) == 13 and tk_at(kinds, gp + 2) == 20:
+            # .get(idx).or(def): guarded bounds check
+            st_set(st_buf, 0, gp + 3)
+            def_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if tk_at(kinds, st_get(st_buf, 0)) == 21:
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            else:
+                st_set(st_buf, 3, 81)
+            len_v := fresh_vreg(st_buf)
+            cmp_v := fresh_vreg(st_buf)
+            out_v := fresh_vreg(st_buf)
+            l_oob := fresh_lbl(st_buf)
+            l_ok := fresh_lbl(st_buf)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_len(), len_v, sv, 0, rules.ty_u64())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cmp_v, idx_v, len_v, rules.ty_bool())
+            tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_oob, cmp_v, rules.ty_bool())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), out_v, sv, idx_v, rules.ty_u64())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_ok, 0, 0, 0)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_oob, 0, 0, 0)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), out_v, def_v, 0, rules.ty_u64())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_ok, 0, 0, 0)
+            lhs_v = out_v
+        else:
+            lhs_v = fresh_vreg(st_buf)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), lhs_v, sv, idx_v, rules.ty_u64())
+    else:
+        st_set(st_buf, 3, 83)
+        return 0
+    return lhs_v
+
+pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, min_prec: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
     p := st_get(st_buf, 0)
     tk := tk_at(kinds, p)
     mut lhs_v := 0
 
-    if tk == 11:
+    if tk == 10 and (tok_word_eq(src, sts, lens, p, "true") == 1 or tok_word_eq(src, sts, lens, p, "false") == 1):
+        lhs_v = fresh_vreg(st_buf)
+        truth := tok_word_eq(src, sts, lens, p, "true")
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), lhs_v, truth, 0, rules.ty_bool())
+        st_set(st_buf, 0, p + 1)
+    elif tk == 11:
         lhs_v = fresh_vreg(st_buf)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), lhs_v, vals.get(p).or(0), 0, rules.ty_u64())
         st_set(st_buf, 0, p + 1)
@@ -228,13 +743,15 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             # String literal value -> fat {ptr, len} header
             sid := intern_str_raw(src, sts.get(p).or(0), lens.get(p).or(0), str_bytes, str_offs, str_lens)
             lhs_v = fresh_vreg(st_buf)
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_lit(), lhs_v, sid, 0, rules.ty_u64())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_lit(), lhs_v, sid, 0, rules.ty_string())
             st_set(st_buf, 0, p + 1)
         else:
             if tk == 14:
                 # Unary not: (expr == 0)
                 st_set(st_buf, 0, p + 1)
-                sub_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 10, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                sub_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 10, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                if require_condition(st_buf, ops, dsts, a1s, tys, sub_v) != 0:
+                    return 0
                 zv := fresh_vreg(st_buf)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.ty_u64())
                 lhs_v = fresh_vreg(st_buf)
@@ -242,7 +759,7 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             else:
                 if tk == 20:
                     st_set(st_buf, 0, p + 1)
-                    lhs_v = parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    lhs_v = parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                     if tk_at(kinds, st_get(st_buf, 0)) == 21:
                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                     else:
@@ -250,40 +767,100 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                 else:
                     if tk == 10:
                         nh := consts.hash_span(src, sts.get(p).or(0), lens.get(p).or(0))
-                        if tk_at(kinds, p + 1) == 20:
-                            # Function call: callee(arg0, arg1, ...)
-                            fid := find_sym_vreg(fn_hashes, fn_ids, nh)
+                        mut call_open := p + 1
+                        if tk_at(kinds, call_open) == 27 and tk_at(kinds, p + 3) == 20:
+                            if imported_source(src, modules, sts.get(p).or(0), lens.get(p).or(0)) != 0:
+                                call_open = p + 3
+                        if tok_word_eq(src, sts, lens, p, "slice") == 1 and tk_at(kinds, p + 1) == 20:
+                            st_set(st_buf, 0, p + 2)
+                            source := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                            source_ty := register_type(st_buf, ops, dsts, tys, source)
+                            if source_ty != rules.ty_bytes() and source_ty != rules.ty_mut_bytes() and rules.word_view(source_ty) == 0:
+                                st_set(st_buf, 3, rules.err_type_mismatch())
+                                return 0
+                            if tk_at(kinds, st_get(st_buf, 0)) != 26:
+                                st_set(st_buf, 3, 81)
+                                return 0
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                            start := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                            if tk_at(kinds, st_get(st_buf, 0)) != 26:
+                                st_set(st_buf, 3, 81)
+                                return 0
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                            size := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                            if tk_at(kinds, st_get(st_buf, 0)) != 21:
+                                st_set(st_buf, 3, 81)
+                                return 0
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                            lhs_v = fresh_vreg(st_buf)
+                            mut tail_op := tac.op_tail_view()
+                            if rules.word_view(source_ty) == 1:
+                                tail_op = tac.op_word_tail()
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tail_op, lhs_v, source, start, source_ty)
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_limit_view(), lhs_v, lhs_v, size, source_ty)
+                        elif tk == 10 and tk_at(kinds, call_open) == 20:
+                            fid := resolve_function(src, kinds, sts, lens, fn_names, modules, p)
                             if fid == 999999:
                                 st_set(st_buf, 3, 82)
                                 return 0
-                            st_set(st_buf, 0, p + 2)
-                            mut arg_vs: List<u64> := []
-                            while tk_at(kinds, st_get(st_buf, 0)) != 21 and tk_at(kinds, st_get(st_buf, 0)) != 99:
-                                av := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-                                arg_vs.add(av)
-                                if tk_at(kinds, st_get(st_buf, 0)) == 26:
-                                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                            if tk_at(kinds, st_get(st_buf, 0)) == 21:
-                                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                            else:
-                                st_set(st_buf, 3, 81)
-                            mut ai := 0
-                            while ai < arg_vs.len():
-                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), ai, arg_vs.get(ai).or(0), 0, rules.ty_u64())
-                                ai = ai + 1
-                            argc := arg_vs.len()
-                            arg_vs.free()
-                            lhs_v = fresh_vreg(st_buf)
-                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), lhs_v, fid, argc, rules.ty_u64())
+                            st_set(st_buf, 0, call_open + 1)
+                            lhs_v = parse_call(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, fid, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                         else:
                             # sb.len() / fs.write(p, d) / fs.read(p) / str.len(s) / str.at(s, i) intrinsic OR variable/List lookup
-                            if tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "len") == 1 and tk_at(kinds, p + 3) == 20 and tk_at(kinds, p + 4) == 21:
+                            if (tok_word_eq(src, sts, lens, p, "linux") == 1 or (tok_word_eq(src, sts, lens, p, "slice") == 1 and tok_word_eq(src, sts, lens, p + 2, "len") == 1)) and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 3) == 20:
+                                st_set(st_buf, 0, p + 4)
+                                lhs_v = fresh_vreg(st_buf)
+                                if tok_word_eq(src, sts, lens, p + 2, "host_op") == 1:
+                                    status := parse_service(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, lhs_v, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if status != 0:
+                                        st_set(st_buf, 3, status)
+                                        return 0
+                                elif tok_word_eq(src, sts, lens, p + 2, "argc") == 1:
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_argc(), lhs_v, 0, 0, rules.ty_u64())
+                                elif tok_word_eq(src, sts, lens, p + 2, "len") == 1:
+                                    view := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if rules.word_view(register_type(st_buf, ops, dsts, tys, view)) == 0 and require_intrinsic(st_buf, ops, dsts, tys, view, rules.ty_bytes()) != 0:
+                                        return 0
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_len(), lhs_v, view, 0, rules.ty_u64())
+                                elif tok_word_eq(src, sts, lens, p + 2, "stdout") == 1:
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), lhs_v, 1, 0, rules.ty_write_handle())
+                                elif tok_word_eq(src, sts, lens, p + 2, "stderr") == 1:
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), lhs_v, 2, 0, rules.ty_write_handle())
+                                elif tok_word_eq(src, sts, lens, p + 2, "stdin") == 1:
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), lhs_v, 0, 0, rules.ty_u64())
+                                elif tok_word_eq(src, sts, lens, p + 2, "bytes") == 1:
+                                    handle := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_bytes(), lhs_v, handle, 0, rules.ty_mut_bytes())
+                                elif tok_word_eq(src, sts, lens, p + 2, "stdin_ready") == 1:
+                                    arg_idx := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if require_intrinsic(st_buf, ops, dsts, tys, arg_idx, rules.ty_u64()) != 0:
+                                        return 0
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_stdin_ready(), lhs_v, arg_idx, 0, rules.ty_u64())
+                                elif tok_word_eq(src, sts, lens, p + 2, "arg") == 1:
+                                    arg_idx := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if require_intrinsic(st_buf, ops, dsts, tys, arg_idx, rules.ty_u64()) != 0:
+                                        return 0
+                                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_arg(), lhs_v, arg_idx, 0, rules.ty_string())
+                                else:
+                                    st_set(st_buf, 3, 83)
+                                    return 0
+                                if tk_at(kinds, st_get(st_buf, 0)) != 21:
+                                    st_set(st_buf, 3, 81)
+                                    return 0
+                                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                            elif tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "len") == 1 and tk_at(kinds, p + 3) == 20 and tk_at(kinds, p + 4) == 21:
                                 lhs_v = fresh_vreg(st_buf)
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_len(), lhs_v, 0, 0, rules.ty_u64())
                                 st_set(st_buf, 0, p + 5)
-                            elif tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "write") == 1 and tk_at(kinds, p + 3) == 20:
+                            elif tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and tok_word_eq(src, sts, lens, p + 2, "as_str") == 1 and tk_at(kinds, p + 3) == 20 and tk_at(kinds, p + 4) == 21:
+                                lhs_v = fresh_vreg(st_buf)
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), lhs_v, 0, 0, rules.ty_string())
+                                st_set(st_buf, 0, p + 5)
+                            elif tok_word_eq(src, sts, lens, p, "sb") == 1 and tk_at(kinds, p + 1) == 27 and (tok_word_eq(src, sts, lens, p + 2, "write") == 1 or tok_word_eq(src, sts, lens, p + 2, "write_exec") == 1) and tk_at(kinds, p + 3) == 20:
                                 st_set(st_buf, 0, p + 4)
-                                pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                pv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                if require_intrinsic(st_buf, ops, dsts, tys, pv_e, rules.ty_string()) != 0:
+                                    return 0
                                 if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                 else:
@@ -292,18 +869,25 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                 wr_rc := fresh_vreg(st_buf)
                                 zr_v := fresh_vreg(st_buf)
                                 lhs_v = fresh_vreg(st_buf)
-                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), sv_tmp, 0, 0, rules.ty_u64())
-                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_write(), wr_rc, pv_e, sv_tmp, rules.ty_u64())
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), sv_tmp, 0, 0, rules.ty_string())
+                                mut write_op := tac.op_fs_write()
+                                if tok_word_eq(src, sts, lens, p + 2, "write_exec") == 1:
+                                    write_op = tac.op_write_exec()
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, write_op, wr_rc, pv_e, sv_tmp, rules.ty_u64())
                                 # Match l_sb_write contract: 1 on success (op_fs_write==0), 0 on error
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zr_v, 0, 0, rules.ty_u64())
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_eq(), lhs_v, wr_rc, zr_v, rules.ty_u64())
                             elif tok_word_eq(src, sts, lens, p, "fs") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
                                 if tok_word_eq(src, sts, lens, p + 2, "write") == 1:
                                     st_set(st_buf, 0, p + 4)
-                                    pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    pv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if require_intrinsic(st_buf, ops, dsts, tys, pv_e, rules.ty_string()) != 0:
+                                        return 0
                                     if tk_at(kinds, st_get(st_buf, 0)) == 26:
                                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                    cv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    cv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                    if require_intrinsic(st_buf, ops, dsts, tys, cv_e, rules.ty_string()) != 0:
+                                        return 0
                                     if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                     else:
@@ -313,13 +897,15 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                 else:
                                     if tok_word_eq(src, sts, lens, p + 2, "read") == 1:
                                         st_set(st_buf, 0, p + 4)
-                                        pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                        pv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                        if require_intrinsic(st_buf, ops, dsts, tys, pv_e, rules.ty_string()) != 0:
+                                            return 0
                                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                         else:
                                             st_set(st_buf, 3, 81)
                                         lhs_v = fresh_vreg(st_buf)
-                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_read(), lhs_v, pv_e, 0, rules.ty_u64())
+                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_read(), lhs_v, pv_e, 0, rules.ty_string())
                                     else:
                                         st_set(st_buf, 3, 83)
                                         return 0
@@ -327,7 +913,9 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                 if tok_word_eq(src, sts, lens, p, "str") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
                                     if tok_word_eq(src, sts, lens, p + 2, "len") == 1:
                                         st_set(st_buf, 0, p + 4)
-                                        sv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                        sv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                        if require_intrinsic(st_buf, ops, dsts, tys, sv_e, rules.ty_string()) != 0:
+                                            return 0
                                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                         else:
@@ -337,10 +925,14 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                     else:
                                         if tok_word_eq(src, sts, lens, p + 2, "at") == 1:
                                             st_set(st_buf, 0, p + 4)
-                                            sv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            sv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            if require_intrinsic(st_buf, ops, dsts, tys, sv_e, rules.ty_string()) != 0:
+                                                return 0
                                             if tk_at(kinds, st_get(st_buf, 0)) == 26:
                                                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                            iv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            iv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            if require_intrinsic(st_buf, ops, dsts, tys, iv_e, rules.ty_u64()) != 0:
+                                                return 0
                                             if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                             else:
@@ -349,13 +941,15 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_at(), lhs_v, sv_e, iv_e, rules.ty_u64())
                                         elif tok_word_eq(src, sts, lens, p + 2, "mod_path") == 1:
                                             st_set(st_buf, 0, p + 4)
-                                            sv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            sv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            if require_intrinsic(st_buf, ops, dsts, tys, sv_e, rules.ty_string()) != 0:
+                                                return 0
                                             if tk_at(kinds, st_get(st_buf, 0)) == 26:
                                                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                            st_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            st_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                                             if tk_at(kinds, st_get(st_buf, 0)) == 26:
                                                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                            ln_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                            ln_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                                             if tk_at(kinds, st_get(st_buf, 0)) == 21:
                                                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                                             else:
@@ -371,65 +965,45 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_shl(), sh_v, st_v, c32, rules.ty_u64())
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_bit_and(), ml_v, ln_v, cm_v, rules.ty_u64())
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_bit_or(), pk_v, sh_v, ml_v, rules.ty_u64())
-                                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_mod_path(), lhs_v, sv_e, pk_v, rules.ty_u64())
+                                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_mod_path(), lhs_v, sv_e, pk_v, rules.ty_string())
                                         else:
                                             st_set(st_buf, 3, 83)
                                             return 0
                                 else:
-                                    sv := find_sym_vreg(sym_h, sym_v, nh)
+                                    if (sym_v.get(binding_index(sym_h, nh)).or(0) & 2) != 0:
+                                        st_set(st_buf, 3, 53)
+                                        return 0
+                                    mut sv := find_sym_vreg(sym_h, sym_v, nh)
+                                    if sv == 999999:
+                                        constant := find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), p)
+                                        if constant != 0 and tk_at(kinds, constant - 1) == 64:
+                                            sv = fresh_vreg(st_buf)
+                                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), sv, vals.get(constant + 4).or(0), 0, rules.ty_u64())
                                     if sv == 999999:
                                         st_set(st_buf, 3, 83)
                                         return 0
-                                    if tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
-                                        if tok_word_eq(src, sts, lens, p + 2, "len") == 1 and tk_at(kinds, p + 4) == 21:
-                                            lhs_v = fresh_vreg(st_buf)
-                                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_len(), lhs_v, sv, 0, rules.ty_u64())
-                                            st_set(st_buf, 0, p + 5)
-                                        else:
-                                            if tok_word_eq(src, sts, lens, p + 2, "sum") == 1 and tk_at(kinds, p + 4) == 21:
-                                                lhs_v = fresh_vreg(st_buf)
-                                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_sum(), lhs_v, sv, 0, rules.ty_u64())
-                                                st_set(st_buf, 0, p + 5)
-                                            else:
-                                                if tok_word_eq(src, sts, lens, p + 2, "get") == 1:
-                                                    st_set(st_buf, 0, p + 4)
-                                                    idx_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-                                                    if tk_at(kinds, st_get(st_buf, 0)) == 21:
-                                                        st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                                    else:
-                                                        st_set(st_buf, 3, 81)
-                                                    gp := st_get(st_buf, 0)
-                                                    if tk_at(kinds, gp) == 27 and tk_at(kinds, gp + 1) == 13 and tk_at(kinds, gp + 2) == 20:
-                                                        # .get(idx).or(def): guarded bounds check
-                                                        st_set(st_buf, 0, gp + 3)
-                                                        def_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-                                                        if tk_at(kinds, st_get(st_buf, 0)) == 21:
-                                                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                                                        else:
-                                                            st_set(st_buf, 3, 81)
-                                                        len_v := fresh_vreg(st_buf)
-                                                        cmp_v := fresh_vreg(st_buf)
-                                                        out_v := fresh_vreg(st_buf)
-                                                        l_oob := fresh_lbl(st_buf)
-                                                        l_ok := fresh_lbl(st_buf)
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_len(), len_v, sv, 0, rules.ty_u64())
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cmp_v, idx_v, len_v, rules.ty_bool())
-                                                        tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_oob, cmp_v, rules.ty_bool())
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), out_v, sv, idx_v, rules.ty_u64())
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_ok, 0, 0, 0)
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_oob, 0, 0, 0)
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), out_v, def_v, 0, rules.ty_u64())
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_ok, 0, 0, 0)
-                                                        lhs_v = out_v
-                                                    else:
-                                                        lhs_v = fresh_vreg(st_buf)
-                                                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), lhs_v, sv, idx_v, rules.ty_u64())
-                                                else:
-                                                    st_set(st_buf, 3, 83)
-                                                    return 0
+                                    if sv >= 4294967296:
+                                        if tk_at(kinds, p + 1) != 27 or tk_at(kinds, p + 2) != 10:
+                                            st_set(st_buf, 3, 40)
+                                            return 0
+                                        slot := field_slot(src, kinds, sts, lens, sv - 4294967296, p + 2)
+                                        if slot == 0:
+                                            st_set(st_buf, 0, p + 2)
+                                            st_set(st_buf, 3, 42)
+                                            return 0
+                                        lhs_v = sym_v.get(binding_index(sym_h, nh) + slot).or(0) / 4
+                                        st_set(st_buf, 0, p + 3)
                                     else:
-                                        lhs_v = sv
-                                        st_set(st_buf, 0, p + 1)
+                                        if tk_at(kinds, p + 1) == 27:
+                                            receiver_ty := register_type(st_buf, ops, dsts, tys, sv)
+                                            if receiver_ty != rules.ty_list() and receiver_ty != rules.ty_mut_list():
+                                                st_set(st_buf, 3, rules.err_type_mismatch())
+                                                return 0
+                                        if tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
+                                            lhs_v = parse_list_method(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, sv, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                                        else:
+                                            lhs_v = sv
+                                            st_set(st_buf, 0, p + 1)
                     else:
                         st_set(st_buf, 3, 80)
                         return 0
@@ -437,10 +1011,48 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
     while st_get(st_buf, 3) == 0:
         cp := st_get(st_buf, 0)
         op_tk := tk_at(kinds, cp)
+        if op_tk == 46:
+            view_ty := register_type(st_buf, ops, dsts, tys, lhs_v)
+            if view_ty != rules.ty_bytes() and view_ty != rules.ty_mut_bytes() and rules.word_view(view_ty) == 0:
+                st_set(st_buf, 3, rules.err_type_mismatch())
+                return 0
+            st_set(st_buf, 0, cp + 1)
+            offset := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if tk_at(kinds, st_get(st_buf, 0)) != 47:
+                st_set(st_buf, 3, 81)
+                return 0
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            byte_reg := fresh_vreg(st_buf)
+            if check_value(st_buf, ops, dsts, a1s, tys, offset, rules.ty_u64()) != 0:
+                st_set(st_buf, 3, 40)
+                return 0
+            if rules.word_view(view_ty) == 1:
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_get(), byte_reg, lhs_v, offset, rules.ty_u64())
+            else:
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_byte_get(), byte_reg, lhs_v, offset, rules.ty_u8())
+            lhs_v = byte_reg
+            continue
+        if op_tk == 65:
+            cast_ty := resolve_ty_annotation(src, kinds, sts, lens, cp + 1)
+            prior_ty := register_type(st_buf, ops, dsts, tys, lhs_v)
+            if (cast_ty != rules.ty_u8() and cast_ty != rules.ty_u64()) or (prior_ty != rules.ty_u8() and prior_ty != rules.ty_u64()):
+                st_set(st_buf, 3, rules.err_type_mismatch())
+                return 0
+            cast_reg := fresh_vreg(st_buf)
+            mut cast_op := tac.op_copy()
+            if cast_ty == rules.ty_u8():
+                cast_op = tac.op_narrow_u8()
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, cast_op, cast_reg, lhs_v, 0, cast_ty)
+            lhs_v = cast_reg
+            st_set(st_buf, 0, cp + 2)
+            continue
         pr := prec_of(op_tk)
         if pr < min_prec:
             break
         st_set(st_buf, 0, cp + 1)
+        if op_tk == 12 or op_tk == 13:
+            if require_condition(st_buf, ops, dsts, a1s, tys, lhs_v) != 0:
+                return 0
         if op_tk == 12:
             # Short-circuit `and`: res=0; if !lhs goto done; rhs; res=(rhs!=0); done:
             dst_v := fresh_vreg(st_buf)
@@ -449,7 +1061,9 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             zv := fresh_vreg(st_buf)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.ty_u64())
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_false, lhs_v, rules.ty_bool())
-            rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if require_condition(st_buf, ops, dsts, a1s, tys, rhs_v) != 0:
+                return 0
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_ne(), dst_v, rhs_v, zv, rules.ty_bool())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_done, 0, 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_false, 0, 0, 0)
@@ -468,14 +1082,25 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), dst_v, 1, 0, rules.ty_bool())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_done, 0, 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_rhs, 0, 0, 0)
-            rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if require_condition(st_buf, ops, dsts, a1s, tys, rhs_v) != 0:
+                return 0
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_ne(), dst_v, rhs_v, zv, rules.ty_bool())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_done, 0, 0, 0)
             lhs_v = dst_v
             continue
-        rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        rhs_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, pr + 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
         dst_v := fresh_vreg(st_buf)
         top := tk_to_tac_op(op_tk)
+        left_ty := register_type(st_buf, ops, dsts, tys, lhs_v)
+        right_ty := register_type(st_buf, ops, dsts, tys, rhs_v)
+        if left_ty >= rules.ty_bytes() or right_ty >= rules.ty_bytes():
+            st_set(st_buf, 3, rules.err_type_mismatch())
+            return 0
+        if left_ty == rules.ty_bool() or right_ty == rules.ty_bool():
+            if left_ty != right_ty or (op_tk != 40 and op_tk != 41):
+                st_set(st_buf, 3, rules.err_type_mismatch())
+                return 0
         if op_tk >= 40 and op_tk <= 45:
             tac.emit_inst(ops, dsts, a1s, a2s, tys, top, dst_v, lhs_v, rhs_v, rules.ty_bool())
         else:
@@ -486,20 +1111,20 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
         lhs_v = dst_v
     return lhs_v
 
-pub fn list_pop(mut xs: List<u64>) -> u64:
-    if xs.len() == 0:
-        return 0
-    mut tmp: List<u64> := []
-    mut i := 0
-    while i + 1 < xs.len():
-        tmp.add(xs.get(i).or(0))
-        i = i + 1
-    xs.free()
-    mut j := 0
-    while j < tmp.len():
-        xs.add(tmp.get(j).or(0))
-        j = j + 1
-    tmp.free()
+# Nested scopes own their local binding tables. A fallthrough path propagates
+# ownership changes to existing symbols without extending the parent scope.
+fn inherit_bindings(parent: List<u64>, mut child: List<u64>) -> u64:
+    mut pos := 0
+    while pos < parent.len():
+        child.add(parent.get(pos).or(0))
+        pos = pos + 1
+    return 0
+
+fn merge_bindings(mut parent: List<u64>, child: List<u64>) -> u64:
+    mut pos := 0
+    while pos < parent.len():
+        parent.set(pos, child.get(pos).or(0))
+        pos = pos + 1
     return 0
 
 pub fn intern_str_lit(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
@@ -533,7 +1158,390 @@ pub fn intern_str_lit(src: string, st: u64, ln: u64, mut str_bytes: List<u64>, m
     str_bytes.add(0)
     return sid
 
-pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_hashes: List<u64>, fn_ids: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+fn parse_result_match(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    p := st_get(st_buf, 0)
+    if tk_at(kinds, p + 2) != 27:
+        return 87
+    mut effect := tac.op_fs_read()
+    if tok_word_eq(src, sts, lens, p + 1, "linux") == 1:
+        if tok_word_eq(src, sts, lens, p + 3, "alloc") == 1:
+            effect = tac.op_alloc()
+        elif tok_word_eq(src, sts, lens, p + 3, "free") == 1:
+            effect = tac.op_release()
+        elif tok_word_eq(src, sts, lens, p + 3, "read") == 1:
+            effect = tac.op_read()
+        elif tok_word_eq(src, sts, lens, p + 3, "write_all") == 1:
+            effect = tac.op_write_all()
+        elif tok_word_eq(src, sts, lens, p + 3, "rename_at") == 1:
+            effect = tac.op_rename_at()
+        elif tok_word_eq(src, sts, lens, p + 3, "rename_noreplace") == 1:
+            effect = tac.op_rename_noreplace()
+        elif tok_word_eq(src, sts, lens, p + 3, "open_path") == 1:
+            effect = tac.op_open_path()
+        elif tok_word_eq(src, sts, lens, p + 3, "create_file") == 1 or tok_word_eq(src, sts, lens, p + 3, "open_append") == 1:
+            effect = tac.op_create_file()
+        elif tok_word_eq(src, sts, lens, p + 3, "close") == 1:
+            effect = tac.op_close()
+        elif tok_word_eq(src, sts, lens, p + 3, "unlink_at") == 1:
+            effect = tac.op_unlink_at()
+        elif tok_word_eq(src, sts, lens, p + 3, "make_executable") == 1:
+            effect = tac.op_make_executable()
+        elif tok_word_eq(src, sts, lens, p + 3, "make_dir") == 1:
+            effect = tac.op_make_dir()
+        elif tok_word_eq(src, sts, lens, p + 3, "stat_path") == 1:
+            effect = tac.op_stat_path()
+        elif tok_word_eq(src, sts, lens, p + 3, "arg") == 1:
+            effect = tac.op_arg()
+        else:
+            return 87
+    elif tok_word_eq(src, sts, lens, p + 1, "fs") == 0 or (tok_word_eq(src, sts, lens, p + 3, "read_text") == 0 and tok_word_eq(src, sts, lens, p + 3, "read") == 0):
+        return 87
+    if tk_at(kinds, p + 4) != 20:
+        return 81
+    st_set(st_buf, 0, p + 5)
+    path := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+    if st_get(st_buf, 3) != 0:
+        return st_get(st_buf, 3)
+    path_ty := register_type(st_buf, ops, dsts, tys, path)
+    if effect == tac.op_fs_read():
+        if path_ty != rules.ty_string():
+            return rules.err_type_mismatch()
+    elif effect == tac.op_stat_path() or effect == tac.op_make_dir() or effect == tac.op_open_path() or effect == tac.op_create_file() or effect == tac.op_unlink_at() or effect == tac.op_rename_at() or effect == tac.op_rename_noreplace():
+        if path_ty != rules.ty_string() and path_ty != rules.ty_bytes() and path_ty != rules.ty_mut_bytes():
+            return rules.err_type_mismatch()
+    elif path_ty != rules.ty_u64() and (effect != tac.op_write_all() or path_ty != rules.ty_write_handle()):
+        return rules.err_type_mismatch()
+    mut second := 1
+    if effect == tac.op_create_file() and tok_word_eq(src, sts, lens, p + 3, "open_append") == 1:
+        second = 2
+    if effect == tac.op_stat_path():
+        flag := st_get(st_buf, 0)
+        if tk_at(kinds, flag) != 26 or tk_at(kinds, flag + 1) != 11 or vals.get(flag + 1).or(0) != 1:
+            return 81
+        st_set(st_buf, 0, flag + 2)
+    if effect == tac.op_stat_path() or (effect >= tac.op_read() and effect <= tac.op_rename_noreplace()):
+        if tk_at(kinds, st_get(st_buf, 0)) != 26:
+            return 81
+        st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+        second = parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        second_ty := register_type(st_buf, ops, dsts, tys, second)
+        if second_ty != rules.ty_bytes() and second_ty != rules.ty_mut_bytes():
+            return rules.err_type_mismatch()
+        if (effect == tac.op_stat_path() or effect == tac.op_read()) and second_ty != rules.ty_mut_bytes():
+            return rules.err_type_mismatch()
+    end := st_get(st_buf, 0)
+    if tk_at(kinds, end) != 21 or tk_at(kinds, end + 1) != 22 or tk_at(kinds, end + 2) != 90 or tk_at(kinds, end + 3) != 91:
+        return 84
+    value := fresh_vreg(st_buf)
+    zero := fresh_vreg(st_buf)
+    valid := fresh_vreg(st_buf)
+    failure := fresh_lbl(st_buf)
+    done := fresh_lbl(st_buf)
+    mut payload_ty := rules.ty_u64()
+    if effect == tac.op_fs_read():
+        payload_ty = rules.ty_string()
+    if effect == tac.op_arg():
+        payload_ty = rules.ty_bytes()
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, effect, value, path, second, payload_ty)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zero, 0, 0, rules.ty_u64())
+    if effect >= tac.op_read() and effect <= tac.op_stat_path():
+        # Linux reports errors in the last 4095 unsigned values.
+        threshold := fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), threshold, 18446744073709547521, 0, rules.ty_u64())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), valid, value, threshold, rules.ty_bool())
+    else:
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_ne(), valid, value, zero, rules.ty_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, failure, valid, rules.ty_bool())
+    mut cursor := end + 4
+    mut arm := 0
+    while arm < 2:
+        if tk_at(kinds, cursor) != 51 + arm or tk_at(kinds, cursor + 1) != 20 or tk_at(kinds, cursor + 2) != 10 or tk_at(kinds, cursor + 3) != 21:
+            return 84
+        if tk_at(kinds, cursor + 4) != 22 or tk_at(kinds, cursor + 5) != 90 or tk_at(kinds, cursor + 6) != 91:
+            return 84
+        mut arm_names: List<u64> := []
+        mut arm_values: List<u64> := []
+        inherit_bindings(sym_h, arm_names)
+        inherit_bindings(sym_v, arm_values)
+        arm_names.add(consts.hash_span(src, sts.get(cursor + 2).or(0), lens.get(cursor + 2).or(0)))
+        if arm == 0:
+            if effect == tac.op_release():
+                bind_register(arm_values, zero, 0)
+            else:
+                bind_register(arm_values, value, 0)
+        else:
+            error_value := fresh_vreg(st_buf)
+            if effect >= tac.op_read() and effect <= tac.op_stat_path():
+                # Convert a negative kernel result to a positive errno without underflow.
+                mask := fresh_vreg(st_buf)
+                one := fresh_vreg(st_buf)
+                inverted := fresh_vreg(st_buf)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), mask, 18446744073709551615, 0, rules.ty_u64())
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), one, 1, 0, rules.ty_u64())
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_bit_xor(), inverted, mask, value, rules.ty_u64())
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_add(), error_value, inverted, one, rules.ty_u64())
+            else:
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), error_value, 1, 0, rules.ty_u64())
+            bind_register(arm_values, error_value, 0)
+        st_set(st_buf, 0, cursor + 7)
+        parse_block(src, kinds, vals, sts, lens, fn_names, modules, arm_names, arm_values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        merge_bindings(sym_v, arm_values)
+        arm_names.free()
+        arm_values.free()
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        cursor = st_get(st_buf, 0)
+        if tk_at(kinds, cursor) != 92:
+            return 84
+        cursor = cursor + 1
+        if arm == 0:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), done, 0, 0, 0)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), failure, 0, 0, 0)
+        arm = arm + 1
+    if tk_at(kinds, cursor) != 92:
+        return 84
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), done, 0, 0, 0)
+    st_set(st_buf, 0, cursor + 1)
+    return 0
+
+pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    begin := ops.len()
+    mut names: List<u64> := []
+    mut values: List<u64> := []
+    inherit_bindings(sym_h, names)
+    inherit_bindings(sym_v, values)
+    status := parse_statements(src, kinds, vals, sts, lens, fn_names, modules, names, values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+    # A returning arm cannot invalidate a binding on the sibling path.
+    # Keep conservative state when a jump may escape via break or continue.
+    mut reaches_join := 1
+    if ops.len() > begin and ops.get(ops.len() - 1).or(0) == tac.op_ret():
+        mut cursor := begin
+        while cursor < ops.len() and ops.get(cursor).or(0) != tac.op_jmp():
+            cursor = cursor + 1
+        if cursor == ops.len():
+            reaches_join = 0
+    if reaches_join == 1:
+        merge_bindings(sym_v, values)
+    names.free()
+    values.free()
+    return status
+
+# Lower the right side into fresh registers before publishing any bindings.
+fn same_name(src: string, sts: List<u64>, lens: List<u64>, a: u64, b: u64) -> u64:
+    length := lens.get(a).or(0)
+    if length == 0 or length != lens.get(b).or(0):
+        return 0
+    return consts.span_eq(src, sts.get(a).or(0), sts.get(b).or(0), length)
+
+fn field_slot(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, decl: u64, name: u64) -> u64:
+    mut field := decl + 5
+    while tk_at(kinds, field) == 10:
+        if same_name(src, sts, lens, field, name) == 1:
+            return 1 + (field - decl - 5) / 4
+        field = field + 4
+    return 0
+
+# Reserve the upper half of the register namespace for local record descriptors.
+# A descriptor never reaches TAC. Its fields are ordinary typed scalar registers.
+fn construct_record(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, decl: u64, start: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    mut field := decl + 5
+    mut cursor := start + 4
+    mut descriptors: List<u64> := []
+    mut status := 0
+    while tk_at(kinds, field) == 10:
+        descriptors.add(0)
+        field = field + 4
+    mut count := 0
+    while count < descriptors.len() and status == 0:
+        st_set(st_buf, 0, cursor)
+        if tk_at(kinds, cursor) == 28:
+            # A final ..base supplies only omitted fields from the same declaration.
+            if tk_at(kinds, cursor + 1) != 10 or tk_at(kinds, cursor + 2) != 21:
+                status = 81
+                break
+            base_name := consts.hash_span(src, sts.get(cursor + 1).or(0), lens.get(cursor + 1).or(0))
+            base := binding_index(sym_h, base_name)
+            if base == 999999:
+                status = 83
+                break
+            if sym_v.get(base).or(0) / 4 != 4294967296 + decl:
+                status = 40
+                break
+            mut field_index := 0
+            while field_index < descriptors.len():
+                if descriptors.get(field_index).or(0) == 0:
+                    inherited := sym_v.get(base + field_index + 1).or(0) / 4
+                    st_set(descriptors, field_index, inherited + 1)
+                field_index = field_index + 1
+            cursor = cursor + 2
+            break
+        following := tk_at(kinds, cursor + 1)
+        if tk_at(kinds, cursor) != 10 or (following != 22 and following != 26 and following != 21):
+            status = 81
+            break
+        slot := field_slot(src, kinds, sts, lens, decl, cursor)
+        if slot == 0:
+            status = 42
+            break
+        if descriptors.get(slot - 1).or(0) != 0:
+            status = 49
+            break
+        expected := resolve_ty_annotation(src, kinds, sts, lens, decl + 7 + (slot - 1) * 4)
+        # A bare field name uses the ordinary local expression lookup.
+        if following == 22:
+            st_set(st_buf, 0, cursor + 2)
+        value := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        status = st_get(st_buf, 3)
+        if status != 0:
+            break
+        status = check_value(st_buf, ops, dsts, a1s, tys, value, expected)
+        if status != 0:
+            break
+        frozen := fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), frozen, value, 0, expected)
+        st_set(descriptors, slot - 1, frozen + 1)
+        count = count + 1
+        cursor = st_get(st_buf, 0)
+        if count < descriptors.len():
+            if tk_at(kinds, cursor) != 26:
+                status = 81
+                break
+            cursor = cursor + 1
+    if status == 0 and tk_at(kinds, cursor) != 21:
+        status = 81
+    if status == 0:
+        sym_h.add(consts.hash_span(src, sts.get(start).or(0), lens.get(start).or(0)))
+        bind_register(sym_v, 4294967296 + decl, 0)
+        mut index := 0
+        while index < descriptors.len():
+            sym_h.add(18446744073709551615)
+            bind_register(sym_v, descriptors.get(index).or(0) - 1, 0)
+            index = index + 1
+        st_set(st_buf, 0, cursor + 1)
+    descriptors.free()
+    return status
+
+fn parse_parallel(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut pending: List<u64>, start: u64, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    mut cursor := start
+    mut writable := 0
+    if tk_at(kinds, cursor) == 5:
+        writable = 1
+        cursor = cursor + 1
+    while cursor < kinds.len():
+        if tk_at(kinds, cursor) != 10:
+            return 81
+        key := consts.hash_span(src, sts.get(cursor).or(0), lens.get(cursor).or(0))
+        mut prior := 0
+        while prior < pending.len():
+            if pending.get(prior).or(0) == key:
+                return 49
+            prior = prior + 4
+        cursor = cursor + 1
+        mut annotation := 0
+        if tk_at(kinds, cursor) == 22:
+            annotation = resolve_ty_annotation(src, kinds, sts, lens, cursor + 1)
+            if annotation >= rules.ty_bytes() and annotation != rules.ty_string():
+                return 40
+            cursor = cursor + 2
+        pending.add(key)
+        pending.add(annotation)
+        pending.add(0)
+        pending.add(0)
+        if tk_at(kinds, cursor) != 26:
+            break
+        cursor = cursor + 1
+    mode := tk_at(kinds, cursor)
+    if mode != 24 and mode != 25:
+        return 81
+    if mode == 25 and writable == 1:
+        return 49
+    mut slot := 0
+    while slot < pending.len():
+        key := pending.get(slot).or(0)
+        mut expected := pending.get(slot + 1).or(0)
+        if mode == 25:
+            if expected != 0:
+                return 40
+            location := binding_index(sym_h, key)
+            if location == 999999:
+                return 83
+            flags := sym_v.get(location).or(0)
+            if (flags & 3) != 1:
+                return 49
+            pending.set(slot + 2, flags / 4)
+            expected = register_type(st_buf, ops, dsts, tys, flags / 4)
+        if slot > 0 and tk_at(kinds, cursor) != 26:
+            return 81
+        st_set(st_buf, 0, cursor + 1)
+        value := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        if st_get(st_buf, 3) != 0:
+            return st_get(st_buf, 3)
+        cursor = st_get(st_buf, 0)
+        if expected == 0:
+            expected = register_type(st_buf, ops, dsts, tys, value)
+        if expected >= rules.ty_bytes() and expected != rules.ty_string():
+            return 40
+        err := check_value(st_buf, ops, dsts, a1s, tys, value, expected)
+        if err != 0:
+            return err
+        frozen := fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), frozen, value, 0, expected)
+        pending.set(slot + 1, expected)
+        pending.set(slot + 3, frozen)
+        slot = slot + 4
+    if tk_at(kinds, cursor) != 90:
+        return 81
+    slot = 0
+    while slot < pending.len():
+        frozen := pending.get(slot + 3).or(0)
+        if mode == 24:
+            sym_h.add(pending.get(slot).or(0))
+            bind_register(sym_v, frozen, writable)
+        else:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), pending.get(slot + 2).or(0), frozen, 0, pending.get(slot + 1).or(0))
+        slot = slot + 4
+    return 0
+
+# Resolve the innermost loop before emitting any control transfer.
+fn loop_target(token: u64, exits: List<u64>, headers: List<u64>, mut state: List<u64>) -> u64:
+    if token == 15:
+        if exits.len() == 0:
+            st_set(state, 3, 88)
+            return 0
+        return exits.get(exits.len() - 1).or(0)
+    if headers.len() == 0:
+        st_set(state, 3, 89)
+        return 0
+    return headers.get(headers.len() - 1).or(0)
+
+# Validate the complete fixed array initializer before reserving a frame slot.
+fn fixed_array_end(kinds: List<u64>, vals: List<u64>, start: u64) -> u64:
+    element := tk_at(kinds, start + 1)
+    if (element != 55 and element != 4) or tk_at(kinds, start + 2) != 48 or tk_at(kinds, start + 3) != 11:
+        return 0
+    if tk_at(kinds, start + 4) != 47 or tk_at(kinds, start + 5) != 24 or tk_at(kinds, start + 6) != 46:
+        return 0
+    size := vals.get(start + 3).or(0)
+    if size == 0 or size > 65536 or (element == 4 and size > 8192):
+        return 0
+    mut index := 0
+    mut cursor := start + 7
+    while index < size:
+        if index != 0:
+            if tk_at(kinds, cursor) != 26:
+                return 0
+            cursor = cursor + 1
+        if tk_at(kinds, cursor) != 11 or (element == 55 and vals.get(cursor).or(256) > 255):
+            return 0
+        index = index + 1
+        cursor = cursor + 1
+    if tk_at(kinds, cursor) != 47:
+        return 0
+    return cursor + 1
+
+fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
     while st_get(st_buf, 3) == 0:
         mut p := st_get(st_buf, 0)
         while tk_at(kinds, p) == 90:
@@ -542,21 +1550,22 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
         tk := tk_at(kinds, p)
         if tk == 92 or tk == 99:
             break
-        if tk == 15:
-            # break
-            if brk_stk.len() == 0:
-                st_set(st_buf, 3, 88)
+        if tk == 50:
+            read_status := parse_result_match(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if read_status != 0:
+                st_set(st_buf, 3, read_status)
                 return 0
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), brk_stk.get(brk_stk.len() - 1).or(0), 0, 0, 0)
-            st_set(st_buf, 0, p + 1)
             continue
-        if tk == 16:
-            # continue
-            if cnt_stk.len() == 0:
-                st_set(st_buf, 3, 89)
+        if tk == 15 or tk == 16:
+            target := loop_target(tk, brk_stk, cnt_stk, st_buf)
+            if st_get(st_buf, 3) != 0:
                 return 0
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), cnt_stk.get(cnt_stk.len() - 1).or(0), 0, 0, 0)
             st_set(st_buf, 0, p + 1)
+            following := tk_at(kinds, p + 1)
+            if following != 90 and following != 92 and following != 99:
+                st_set(st_buf, 3, 81)
+                return 0
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), target, 0, 0, 0)
             continue
         if tk == 9:
             # println("...") OR println(<u64 expr>)
@@ -567,28 +1576,12 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 continue
             if tk_at(kinds, p + 1) == 20:
                 st_set(st_buf, 0, p + 2)
-                ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if tk_at(kinds, st_get(st_buf, 0)) == 21:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 else:
                     st_set(st_buf, 3, 81)
-                mut is_sv := 0
-                mut cur_v := ev
-                mut oi := ops.len()
-                while oi > 0:
-                    oi = oi - 1
-                    oop := ops.get(oi).or(0)
-                    if oop == tac.op_fn_begin():
-                        break
-                    if dsts.get(oi).or(0) == cur_v:
-                        if oop == tac.op_str_lit() or oop == tac.op_fs_read():
-                            is_sv = 1
-                            break
-                        if oop == tac.op_copy():
-                            cur_v = a1s.get(oi).or(0)
-                            continue
-                        break
-                if is_sv == 1:
+                if register_type(st_buf, ops, dsts, tys, ev) == rules.ty_string():
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_print_str_val(), 0, ev, 0, rules.ty_u64())
                 else:
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_print_u64(), 0, ev, 0, rules.ty_u64())
@@ -598,17 +1591,29 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
         if tk == 3:
             # return <expr>
             st_set(st_buf, 0, p + 1)
-            rv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, rv, 0, rules.ty_u64())
+            rv := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                return 0
+            result_ty := st_get(st_buf, st_get(st_buf, 5) + 1)
+            result_err := check_value(st_buf, ops, dsts, a1s, tys, rv, result_ty)
+            if result_err != 0:
+                st_set(st_buf, 0, p + 1)
+                st_set(st_buf, 3, result_err)
+                return 0
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, rv, 0, result_ty)
             continue
         if tk == 6:
             # if <cond>: INDENT body DEDENT (elif <cond>: ...)* [else: ...]
             st_set(st_buf, 0, p + 1)
-            cv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            cv := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if require_condition(st_buf, ops, dsts, a1s, tys, cv) != 0:
+                return 0
             if st_get(st_buf, 3) != 0:
                 return 0
-            if tk_at(kinds, st_get(st_buf, 0)) == 22:
-                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            if tk_at(kinds, st_get(st_buf, 0)) != 22:
+                st_set(st_buf, 3, 86)
+                return 0
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             if tk_at(kinds, st_get(st_buf, 0)) != 91:
@@ -618,7 +1623,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             mut l_next := fresh_lbl(st_buf)
             l_end := fresh_lbl(st_buf)
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_next, cv, rules.ty_bool())
-            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            parse_block(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
             if tk_at(kinds, st_get(st_buf, 0)) == 92:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
@@ -628,9 +1633,13 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_next, 0, 0, 0)
                 l_next = fresh_lbl(st_buf)
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                ecv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-                if tk_at(kinds, st_get(st_buf, 0)) == 22:
-                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                ecv := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                if require_condition(st_buf, ops, dsts, a1s, tys, ecv) != 0:
+                    return 0
+                if tk_at(kinds, st_get(st_buf, 0)) != 22:
+                    st_set(st_buf, 3, 86)
+                    return 0
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 while tk_at(kinds, st_get(st_buf, 0)) == 90:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 if tk_at(kinds, st_get(st_buf, 0)) != 91:
@@ -638,7 +1647,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                     return 0
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_next, ecv, rules.ty_bool())
-                parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                parse_block(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if tk_at(kinds, st_get(st_buf, 0)) == 92:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 while tk_at(kinds, st_get(st_buf, 0)) == 90:
@@ -647,15 +1656,17 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_end, 0, 0, 0)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_next, 0, 0, 0)
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                if tk_at(kinds, st_get(st_buf, 0)) == 22:
-                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                if tk_at(kinds, st_get(st_buf, 0)) != 22:
+                    st_set(st_buf, 3, 86)
+                    return 0
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 while tk_at(kinds, st_get(st_buf, 0)) == 90:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 if tk_at(kinds, st_get(st_buf, 0)) != 91:
                     st_set(st_buf, 3, 85)
                     return 0
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                parse_block(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if tk_at(kinds, st_get(st_buf, 0)) == 92:
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_end, 0, 0, 0)
@@ -670,40 +1681,63 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 return 0
             vh := consts.hash_span(src, sts.get(p + 1).or(0), lens.get(p + 1).or(0))
             st_set(st_buf, 0, p + 3)
-            lo_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            lo_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                return 0
+            lo_v_error := check_value(st_buf, ops, dsts, a1s, tys, lo_v, rules.ty_u64())
+            if lo_v_error != 0:
+                st_set(st_buf, 3, lo_v_error)
+                return 0
+            iv := fresh_vreg(st_buf)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), iv, lo_v, 0, rules.ty_u64())
             if tk_at(kinds, st_get(st_buf, 0)) != 28:
                 st_set(st_buf, 3, 97)
                 return 0
             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-            hi_v := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-            if tk_at(kinds, st_get(st_buf, 0)) == 22:
-                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            hi_v := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                return 0
+            hi_v_error := check_value(st_buf, ops, dsts, a1s, tys, hi_v, rules.ty_u64())
+            if hi_v_error != 0:
+                st_set(st_buf, 3, hi_v_error)
+                return 0
+            limit := fresh_vreg(st_buf)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), limit, hi_v, 0, rules.ty_u64())
+            if tk_at(kinds, st_get(st_buf, 0)) != 22:
+                st_set(st_buf, 3, 86)
+                return 0
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             if tk_at(kinds, st_get(st_buf, 0)) != 91:
                 st_set(st_buf, 3, 98)
                 return 0
             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-            iv := fresh_vreg(st_buf)
             ov := fresh_vreg(st_buf)
             cv := fresh_vreg(st_buf)
             l_top := fresh_lbl(st_buf)
             l_cnt := fresh_lbl(st_buf)
             l_done := fresh_lbl(st_buf)
-            tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, iv, lo_v, rules.ty_u64(), rules.ty_u64(), 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ov, 1, 0, rules.ty_u64())
-            sym_h.add(vh)
-            sym_v.add(iv)
+            mut loop_names: List<u64> := []
+            mut loop_values: List<u64> := []
+            inherit_bindings(sym_h, loop_names)
+            inherit_bindings(sym_v, loop_values)
+            loop_names.add(vh)
+            bind_register(loop_values, iv, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_top, 0, 0, 0)
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cv, iv, hi_v, rules.ty_bool())
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_lt(), cv, iv, limit, rules.ty_bool())
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_done, cv, rules.ty_bool())
-            brk_stk.add(l_done)
-            cnt_stk.add(l_cnt)
-            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-            list_pop(brk_stk)
-            list_pop(cnt_stk)
-            list_pop(sym_h)
-            list_pop(sym_v)
+            mut range_break: List<u64> := []
+            mut range_continue: List<u64> := []
+            range_break.add(l_done)
+            range_continue.add(l_cnt)
+            parse_block(src, kinds, vals, sts, lens, fn_names, modules, loop_names, loop_values, range_break, range_continue, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            range_break.free()
+            range_continue.free()
+            merge_bindings(sym_v, loop_values)
+            loop_names.free()
+            loop_values.free()
             if tk_at(kinds, st_get(st_buf, 0)) == 92:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_cnt, 0, 0, 0)
@@ -717,11 +1751,15 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             l_done := fresh_lbl(st_buf)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_top, 0, 0, 0)
             st_set(st_buf, 0, p + 1)
-            cv := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            cv := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if require_condition(st_buf, ops, dsts, a1s, tys, cv) != 0:
+                return 0
             if st_get(st_buf, 3) != 0:
                 return 0
-            if tk_at(kinds, st_get(st_buf, 0)) == 22:
-                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            if tk_at(kinds, st_get(st_buf, 0)) != 22:
+                st_set(st_buf, 3, 86)
+                return 0
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             while tk_at(kinds, st_get(st_buf, 0)) == 90:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             if tk_at(kinds, st_get(st_buf, 0)) != 91:
@@ -729,11 +1767,13 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 return 0
             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, l_done, cv, rules.ty_bool())
-            brk_stk.add(l_done)
-            cnt_stk.add(l_top)
-            parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-            list_pop(brk_stk)
-            list_pop(cnt_stk)
+            mut while_break: List<u64> := []
+            mut while_continue: List<u64> := []
+            while_break.add(l_done)
+            while_continue.add(l_top)
+            parse_block(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, while_break, while_continue, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            while_break.free()
+            while_continue.free()
             if tk_at(kinds, st_get(st_buf, 0)) == 92:
                 st_set(st_buf, 0, st_get(st_buf, 0) + 1)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_top, 0, 0, 0)
@@ -745,39 +1785,41 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
             if tk == 5:
                 np = p + 1
             nh := consts.hash_span(src, sts.get(np).or(0), lens.get(np).or(0))
-            if tk == 10 and tk_at(kinds, np + 1) == 20:
-                # Bare function call statement: callee(arg0, ...)
-                fid := find_sym_vreg(fn_hashes, fn_ids, nh)
+            if tk_at(kinds, np + 1) == 26 or (tk_at(kinds, np + 1) == 22 and tk_at(kinds, np + 3) == 26):
+                mut pending: List<u64> := []
+                status := parse_parallel(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, pending, p, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                pending.free()
+                st_set(st_buf, 3, status)
+                continue
+            if tk_at(kinds, np + 1) == 24 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 20:
+                shape := find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), np + 2)
+                if shape != 0 and tk_at(kinds, shape - 1) == 58:
+                    record_status := construct_record(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, shape - 1, np, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    st_set(st_buf, 3, record_status)
+                    continue
+            mut call_open := np + 1
+            if tk_at(kinds, call_open) == 27 and tk_at(kinds, np + 3) == 20:
+                if imported_source(src, modules, sts.get(np).or(0), lens.get(np).or(0)) != 0:
+                    call_open = np + 3
+            if tk == 10 and tk_at(kinds, call_open) == 20:
+                fid := resolve_function(src, kinds, sts, lens, fn_names, modules, np)
                 if fid == 999999:
                     st_set(st_buf, 3, 82)
                     return 0
-                st_set(st_buf, 0, np + 2)
-                mut arg_vs: List<u64> := []
-                while tk_at(kinds, st_get(st_buf, 0)) != 21 and tk_at(kinds, st_get(st_buf, 0)) != 99:
-                    av := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
-                    arg_vs.add(av)
-                    if tk_at(kinds, st_get(st_buf, 0)) == 26:
-                        st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                if tk_at(kinds, st_get(st_buf, 0)) == 21:
-                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                else:
-                    st_set(st_buf, 3, 81)
-                mut ai := 0
-                while ai < arg_vs.len():
-                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_param(), ai, arg_vs.get(ai).or(0), 0, rules.ty_u64())
-                    ai = ai + 1
-                argc := arg_vs.len()
-                arg_vs.free()
-                tmp_call := fresh_vreg(st_buf)
-                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_call(), tmp_call, fid, argc, rules.ty_u64())
+                st_set(st_buf, 0, call_open + 1)
+                tmp_call := parse_call(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, fid, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 continue
             if tk == 10 and tk_at(kinds, np + 1) == 27 and (tk_at(kinds, np + 2) == 10 or tk_at(kinds, np + 2) == 4) and tk_at(kinds, np + 3) == 20:
                 if tok_word_eq(src, sts, lens, np, "fs") == 1 and tok_word_eq(src, sts, lens, np + 2, "write") == 1:
                     st_set(st_buf, 0, np + 4)
-                    pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    pv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if require_intrinsic(st_buf, ops, dsts, tys, pv_e, rules.ty_string()) != 0:
+                        return 0
                     if tk_at(kinds, st_get(st_buf, 0)) == 26:
                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                    cv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    cv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if require_intrinsic(st_buf, ops, dsts, tys, cv_e, rules.ty_string()) != 0:
+                        return 0
                     if tk_at(kinds, st_get(st_buf, 0)) == 21:
                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                     else:
@@ -788,7 +1830,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 if tok_word_eq(src, sts, lens, np, "sb") == 1:
                     if tok_word_eq(src, sts, lens, np + 2, "byte") == 1:
                         st_set(st_buf, 0, np + 4)
-                        ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                         else:
@@ -797,7 +1839,9 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                         continue
                     if tok_word_eq(src, sts, lens, np + 2, "str") == 1:
                         st_set(st_buf, 0, np + 4)
-                        sv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        sv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if require_intrinsic(st_buf, ops, dsts, tys, sv_e, rules.ty_string()) != 0:
+                            return 0
                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                         else:
@@ -824,7 +1868,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                         continue
                     if tok_word_eq(src, sts, lens, np + 2, "u64") == 1:
                         st_set(st_buf, 0, np + 4)
-                        nv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        nv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                         else:
@@ -869,14 +1913,16 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                         continue
                     if tok_word_eq(src, sts, lens, np + 2, "write") == 1:
                         st_set(st_buf, 0, np + 4)
-                        pv_e := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        pv_e := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if require_intrinsic(st_buf, ops, dsts, tys, pv_e, rules.ty_string()) != 0:
+                            return 0
                         if tk_at(kinds, st_get(st_buf, 0)) == 21:
                             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                         else:
                             st_set(st_buf, 3, 81)
                         sv_tmp := fresh_vreg(st_buf)
                         rc_tmp := fresh_vreg(st_buf)
-                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), sv_tmp, 0, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_sb_as_str(), sv_tmp, 0, 0, rules.ty_string())
                         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_write(), rc_tmp, pv_e, sv_tmp, rules.ty_u64())
                         continue
                     if tok_word_eq(src, sts, lens, np + 2, "reset") == 1 and tk_at(kinds, np + 4) == 21:
@@ -887,9 +1933,41 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 if sv == 999999:
                     st_set(st_buf, 3, 83)
                     return 0
+                binding := binding_index(sym_h, nh)
+                flags := sym_v.get(binding).or(0)
+                if register_type(st_buf, ops, dsts, tys, sv) != rules.ty_mut_list():
+                    st_set(st_buf, 3, rules.err_type_mismatch())
+                    return 0
+                if (flags & 2) != 0:
+                    if tok_word_eq(src, sts, lens, np + 2, "free") == 1:
+                        st_set(st_buf, 3, 52)
+                        return 0
+                    else:
+                        st_set(st_buf, 3, 53)
+                        return 0
+                if tok_word_eq(src, sts, lens, np + 2, "set") == 1:
+                    st_set(st_buf, 0, np + 4)
+                    index := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if require_intrinsic(st_buf, ops, dsts, tys, index, rules.ty_u64()) != 0:
+                        return 0
+                    if tk_at(kinds, st_get(st_buf, 0)) != 26:
+                        st_set(st_buf, 3, 81)
+                        return 0
+                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                    value := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if require_intrinsic(st_buf, ops, dsts, tys, value, rules.ty_u64()) != 0:
+                        return 0
+                    if tk_at(kinds, st_get(st_buf, 0)) != 21:
+                        st_set(st_buf, 3, 81)
+                        return 0
+                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_set(), sv, index, value, rules.ty_u64())
+                    continue
                 if tok_word_eq(src, sts, lens, np + 2, "add") == 1:
                     st_set(st_buf, 0, np + 4)
-                    ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if require_intrinsic(st_buf, ops, dsts, tys, ev, rules.ty_u64()) != 0:
+                        return 0
                     if tk_at(kinds, st_get(st_buf, 0)) == 21:
                         st_set(st_buf, 0, st_get(st_buf, 0) + 1)
                     else:
@@ -897,9 +1975,67 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_add(), sv, ev, 0, rules.ty_u64())
                     continue
                 if tok_word_eq(src, sts, lens, np + 2, "free") == 1 and tk_at(kinds, np + 4) == 21:
+                    sym_v.set(binding, flags | 2)
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, sv, 0, 0)
                     st_set(st_buf, 0, np + 5)
                     continue
+            if tk == 10 and tk_at(kinds, np + 1) == 46:
+                view := find_sym_vreg(sym_h, sym_v, nh)
+                mut store_op := tac.op_byte_set()
+                mut store_ty := rules.ty_u8()
+                if view != 999999 and register_type(st_buf, ops, dsts, tys, view) == rules.ty_mut_words():
+                    store_op = tac.op_word_set()
+                    store_ty = rules.ty_u64()
+                elif view == 999999 or register_type(st_buf, ops, dsts, tys, view) != rules.ty_mut_bytes():
+                    st_set(st_buf, 3, rules.err_type_mismatch())
+                    return 0
+                st_set(st_buf, 0, np + 2)
+                offset := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                if check_value(st_buf, ops, dsts, a1s, tys, offset, rules.ty_u64()) != 0:
+                    st_set(st_buf, 3, 40)
+                    return 0
+                bracket := st_get(st_buf, 0)
+                if tk_at(kinds, bracket) != 47 or tk_at(kinds, bracket + 1) != 25:
+                    st_set(st_buf, 3, 81)
+                    return 0
+                st_set(st_buf, 0, bracket + 2)
+                byte_reg := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                byte_err := check_value(st_buf, ops, dsts, a1s, tys, byte_reg, store_ty)
+                if byte_err != 0:
+                    st_set(st_buf, 0, bracket + 2)
+                    st_set(st_buf, 3, byte_err)
+                    return 0
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, store_op, view, offset, byte_reg, store_ty)
+                continue
+            if tk == 5 and tk_at(kinds, np + 1) == 22 and tk_at(kinds, np + 2) == 46:
+                after := fixed_array_end(kinds, vals, np + 2)
+                if after == 0:
+                    st_set(st_buf, 3, 40)
+                    return 0
+                capacity := vals.get(np + 5).or(0)
+                array := fresh_vreg(st_buf)
+                mut write_op := tac.op_byte_set()
+                mut element_ty := rules.ty_u8()
+                if tk_at(kinds, np + 3) == 4:
+                    write_op = tac.op_word_set()
+                    element_ty = rules.ty_u64()
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_stack_words(), array, capacity, 0, rules.ty_mut_words())
+                else:
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_stack_bytes(), array, capacity, 0, rules.ty_mut_bytes())
+                mut index := 0
+                while index < capacity:
+                    initial := vals.get(np + 9 + index * 2).or(0)
+                    if initial != 0:
+                        slot := fresh_vreg(st_buf)
+                        item := fresh_vreg(st_buf)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), slot, index, 0, rules.ty_u64())
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), item, initial, 0, element_ty)
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, write_op, array, slot, item, element_ty)
+                    index = index + 1
+                sym_h.add(nh)
+                bind_register(sym_v, array, 0)
+                st_set(st_buf, 0, after)
+                continue
             mut ap := np + 1
             mut has_ann := 0
             mut ann_ty := rules.ty_u64()
@@ -911,33 +2047,54 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 if ann_ty == 999:
                     st_set(st_buf, 3, rules.err_type_mismatch())
                     return 0
-                if tk_at(kinds, ap) == 54 and tk_at(kinds, ap + 1) == 42:
+                if tk_at(kinds, ap) == 54:
+                    if tk_at(kinds, ap + 1) != 42 or tk_at(kinds, ap + 2) != 4 or tk_at(kinds, ap + 3) != 44:
+                        st_set(st_buf, 3, 40)
+                        return 0
                     ap = ap + 4
                 else:
                     ap = ap + 1
             op_tk := tk_at(kinds, ap)
             if op_tk == 24:
-                # binding := []  OR  := List<u64>()  OR  := expr
+                mut writable := 0
+                if tk == 5:
+                    writable = 1
+                # All empty constructors create one owned list of u64 elements.
+                mut after_list := 0
                 if tk_at(kinds, ap + 1) == 46 and tk_at(kinds, ap + 2) == 47:
+                    after_list = ap + 3
+                elif tk_at(kinds, ap + 1) == 54:
+                    if ann_ty == rules.ty_list() and tk_at(kinds, ap + 2) == 20 and tk_at(kinds, ap + 3) == 21:
+                        after_list = ap + 4
+                    elif tk_at(kinds, ap + 2) == 42 and tk_at(kinds, ap + 3) == 4 and tk_at(kinds, ap + 4) == 44 and tk_at(kinds, ap + 5) == 20 and tk_at(kinds, ap + 6) == 21:
+                        after_list = ap + 7
+                    else:
+                        st_set(st_buf, 3, 40)
+                        return 0
+                if after_list != 0:
+                    if has_ann == 1 and ann_ty != rules.ty_list():
+                        st_set(st_buf, 3, 40)
+                        return 0
                     dv := fresh_vreg(st_buf)
-                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), dv, 0, 0, rules.ty_u64())
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), dv, 0, 0, rules.ty_mut_list())
                     sym_h.add(nh)
-                    sym_v.add(dv)
-                    st_set(st_buf, 0, ap + 3)
-                    continue
-                if tk_at(kinds, ap + 1) == 54 and tk_at(kinds, ap + 2) == 42 and tk_at(kinds, ap + 5) == 20 and tk_at(kinds, ap + 6) == 21:
-                    dv := fresh_vreg(st_buf)
-                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), dv, 0, 0, rules.ty_u64())
-                    sym_h.add(nh)
-                    sym_v.add(dv)
-                    st_set(st_buf, 0, ap + 7)
+                    bind_register(sym_v, dv, writable)
+                    st_set(st_buf, 0, after_list)
                     continue
                 st_set(st_buf, 0, ap + 1)
-                ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                first_op := ops.len()
+                ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if st_get(st_buf, 3) != 0:
                     return 0
                 d_idx := last_def_idx(ops, dsts, ev)
-                mut src_ty := rules.ty_u64()
+                if d_idx >= first_op and d_idx < ops.len() and ops.get(d_idx).or(0) == tac.op_list_new():
+                    if has_ann == 1 and ann_ty != rules.ty_list():
+                        st_set(st_buf, 3, 40)
+                        return 0
+                    sym_h.add(nh)
+                    bind_register(sym_v, ev, writable)
+                    continue
+                mut src_ty := register_type(st_buf, ops, dsts, tys, ev)
                 mut is_c := 0
                 mut c_val := 0
                 if d_idx != 999999:
@@ -950,24 +2107,29 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                 dv := fresh_vreg(st_buf)
                 crc := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, dv, ev, ann_ty, src_ty, is_c, c_val)
                 if crc != 0:
+                    st_set(st_buf, 0, ap + 1)
                     st_set(st_buf, 3, crc)
                     return 0
                 sym_h.add(nh)
-                sym_v.add(dv)
+                bind_register(sym_v, dv, writable)
                 continue
             if op_tk == 25:
                 # assignment =
                 st_set(st_buf, 0, ap + 1)
-                ev := parse_expr(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
                 if st_get(st_buf, 3) != 0:
                     return 0
                 sv := find_sym_vreg(sym_h, sym_v, nh)
                 if sv == 999999:
                     st_set(st_buf, 3, 83)
                     return 0
-                dst_ty := last_def_ty(ops, dsts, tys, sv)
+                binding := sym_v.get(binding_index(sym_h, nh)).or(0)
+                if (binding & 1) == 0:
+                    st_set(st_buf, 3, 49)
+                    return 0
+                dst_ty := register_type(st_buf, ops, dsts, tys, sv)
                 d_idx2 := last_def_idx(ops, dsts, ev)
-                mut src_ty2 := rules.ty_u64()
+                mut src_ty2 := register_type(st_buf, ops, dsts, tys, ev)
                 mut is_c2 := 0
                 mut c_val2 := 0
                 if d_idx2 != 999999:
@@ -977,6 +2139,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
                         c_val2 = a1s.get(d_idx2).or(0)
                 crc2 := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, sv, ev, dst_ty, src_ty2, is_c2, c_val2)
                 if crc2 != 0:
+                    st_set(st_buf, 0, ap + 1)
                     st_set(st_buf, 3, crc2)
                     return 0
                 continue
@@ -995,22 +2158,50 @@ pub fn compile_src_to_tac(src: string, mut out_entry: List<u64>, mut ops: List<u
     return rc
 
 pub fn compile_src_to_tac_str(src: string, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    mut empty: List<u64> := []
+    status := compile_modules(src, empty, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+    empty.free()
+    return status
+
+pub fn compile_modules(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    return lower_unit(src, modules, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, 1)
+
+pub fn lower_unit(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, require_main: u64) -> u64:
     mut kinds: List<u64> := []
     mut vals: List<u64> := []
     mut sts: List<u64> := []
     mut lens: List<u64> := []
-    if lexer.tokenize(src, kinds, vals, sts, lens) != 0:
-        return 90
     mut st_buf: List<u64> := []
+    mut fn_names: List<u64> := []
+    err := lower_tokens(src, modules, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, require_main, kinds, vals, sts, lens, st_buf, fn_names)
+    st_buf.free()
+    fn_names.free()
+    kinds.free()
+    vals.free()
+    sts.free()
+    lens.free()
+    return err
+
+
+fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, require_main: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut st_buf: List<u64>, mut fn_names: List<u64>) -> u64:
+    mut indentation: List<u64> := []
+    lexical_status := lexer.tokenize_lines(src, kinds, vals, sts, lens, indentation, 0)
+    if lexical_status != 0:
+        out_entry.add(indentation.get(indentation.len() - 1).or(0))
+    indentation.free()
+    if lexical_status != 0:
+        return 90
     st_buf.add(0)
     st_buf.add(0)
     st_buf.add(1)
     st_buf.add(0)
     st_buf.add(0)
-    mut fn_hashes: List<u64> := []
-    mut fn_ids: List<u64> := []
-    prescan_fns(src, kinds, sts, lens, fn_hashes, fn_ids, st_buf)
-    if st_get(st_buf, 4) == 0:
+    st_buf.add(0)
+    if prescan_fns(src, kinds, vals, sts, lens, fn_names, modules, st_buf) != 0:
+        out_entry.add(sts.get(st_get(st_buf, 0)).or(str.len(src)))
+        return 93
+    st_set(st_buf, 0, 0)
+    if require_main == 1 and st_get(st_buf, 4) == 0:
         return 91
 
     while st_get(st_buf, 3) == 0:
@@ -1020,62 +2211,94 @@ pub fn compile_src_to_tac_str(src: string, mut out_entry: List<u64>, mut ops: Li
         st_set(st_buf, 0, p)
         if tk_at(kinds, p) == 99:
             break
-        if tk_at(kinds, p) != 2:
+        if tk_at(kinds, p) == 58:
+            if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tk_at(kinds, p + 3) != 90 or tk_at(kinds, p + 4) != 91:
+                return 92
+            if find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), p + 1) != 0:
+                return 92
+            mut field := p + 5
+            while tk_at(kinds, field) == 10:
+                if tk_at(kinds, field + 1) != 22 or tk_at(kinds, field + 3) != 90:
+                    return 92
+                ft := resolve_ty_annotation(src, kinds, sts, lens, field + 2)
+                if ft >= rules.ty_bytes() and ft != rules.ty_string():
+                    return 40
+                if field_slot(src, kinds, sts, lens, p, field) != 1 + (field - p - 5) / 4:
+                    return 49
+                field = field + 4
+            if field == p + 5 or tk_at(kinds, field) != 92:
+                return 92
+            st_buf.add(p + 1)
+            st_set(st_buf, 0, field + 1)
+            continue
+        if tk_at(kinds, p) == 64:
+            if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tok_word_eq(src, sts, lens, p + 3, "u64") == 0:
+                return 92
+            if tk_at(kinds, p + 4) != 25 or tk_at(kinds, p + 5) != 11 or tk_at(kinds, p + 6) != 90:
+                return 92
+            if find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), p + 1) != 0:
+                return 92
+            st_buf.add(p + 1)
+            st_set(st_buf, 0, p + 7)
+            continue
+        if tk_at(kinds, p) == 67 or tk_at(kinds, p) == 17:
+            if modules.len() == 0:
+                return 9
+            after := after_import(kinds, p)
+            if after == 0:
+                return 92
+            st_set(st_buf, 0, after)
+            continue
+        if tk_at(kinds, p) != 2 or tk_at(kinds, p + 1) != 10:
             return 92
-        nh := consts.hash_span(src, sts.get(p + 1).or(0), lens.get(p + 1).or(0))
-        fid := find_sym_vreg(fn_hashes, fn_ids, nh)
-        mut pp := p + 3
-        mut sym_h: List<u64> := []
-        mut sym_v: List<u64> := []
-        mut nparams := 0
-        # Reset per-function vreg counter to 0 (params occupy 0..nparams-1)
-        st_set(st_buf, 1, 0)
-        while tk_at(kinds, pp) != 21 and tk_at(kinds, pp) != 99:
-            if tk_at(kinds, pp) == 5:
-                pp = pp + 1
-            ph := consts.hash_span(src, sts.get(pp).or(0), lens.get(pp).or(0))
-            sym_h.add(ph)
-            sym_v.add(nparams)
-            nparams = nparams + 1
-            pp = pp + 1
-            if tk_at(kinds, pp) == 22:
-                pp = pp + 1
-                if tk_at(kinds, pp) == 54 and tk_at(kinds, pp + 1) == 42:
-                    pp = pp + 4
-                else:
-                    pp = pp + 1
-            if tk_at(kinds, pp) == 26:
-                pp = pp + 1
-        st_set(st_buf, 1, nparams)
-        # Skip ') -> u64:'
-        while tk_at(kinds, pp) != 22 and tk_at(kinds, pp) != 99:
-            pp = pp + 1
-        pp = pp + 1
+        fid := resolve_function(src, kinds, sts, lens, fn_names, modules, p + 1)
+        if fid == 999999:
+            return 92
+        active := signature_offset(fid)
+        st_set(st_buf, 5, active)
+        mut pp := st_get(st_buf, active)
         while tk_at(kinds, pp) == 90:
             pp = pp + 1
         if tk_at(kinds, pp) != 91:
             return 93
+        mut sym_h: List<u64> := []
+        mut sym_v: List<u64> := []
+        nparams := st_get(st_buf, active + 2)
+        mut param := 0
+        while param < nparams:
+            sym_h.add(st_get(st_buf, active + 3 + param * 2))
+            bind_register(sym_v, param, 0)
+            param = param + 1
+        st_set(st_buf, 1, nparams)
         st_set(st_buf, 0, pp + 1)
         mut brk_stk: List<u64> := []
         mut cnt_stk: List<u64> := []
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), fid, nparams, 0, 0)
-        parse_block(src, kinds, vals, sts, lens, fn_hashes, fn_ids, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        parse_statements(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
         brk_stk.free()
         cnt_stk.free()
-        if tk_at(kinds, st_get(st_buf, 0)) == 92:
+        if st_get(st_buf, 3) == 0 and tk_at(kinds, st_get(st_buf, 0)) == 92:
             st_set(st_buf, 0, st_get(st_buf, 0) + 1)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), fid, 0, 0, 0)
         sym_h.free()
         sym_v.free()
 
     err := st_get(st_buf, 3)
-    out_entry.add(st_get(st_buf, 4))
-    st_buf.free()
-    fn_hashes.free()
-    fn_ids.free()
-    kinds.free()
-    vals.free()
-    sts.free()
-    lens.free()
+    if err == 0:
+        # Resolve verifier failures while function names and offsets are live.
+        mut issue: List<u64> := []
+        verified := tac.verify_with_location(ops, dsts, a1s, a2s, tys, issue)
+        failed := issue.get(0).or(0)
+        issue.free()
+        if verified != 0:
+            if failed > 0 and failed <= fn_names.len():
+                name_token := fn_names.get(failed - 1).or(0)
+                out_entry.add(sts.get(name_token).or(0))
+            return 95
+        out_entry.add(st_get(st_buf, 4))
+    else:
+        mut cursor := st_get(st_buf, 0)
+        while cursor > 0 and (tk_at(kinds, cursor) == 90 or tk_at(kinds, cursor) == 91 or tk_at(kinds, cursor) == 92 or tk_at(kinds, cursor) == 99):
+            cursor = cursor - 1
+        out_entry.add(sts.get(cursor).or(str.len(src)))
     return err
-

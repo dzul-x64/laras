@@ -1,4 +1,4 @@
-# Laras Structured Concurrency Contract Module (Stage 12)
+# Laras Structured Concurrency Contract Module
 # Pure Laras: zero OS imports, zero heap allocation, zero binary float.
 # Provides a cooperative cancellation token, a structured task-group counter,
 # and a bounded single-byte FIFO channel ring buffer over caller-owned memory.
@@ -29,45 +29,54 @@ fn conc_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
     m[off + 7] = ((v >> 56) & 255) as u8
     return 0
 
-# Cooperative cancellation token stored at m[off].
+## Clear a cancellation flag at the given byte offset before sharing it.
 pub fn cancel_init(m: slice<mut u8>, off: u64) -> u64:
     m[off] = 0
     return CONC_OK
 
+## Set the cancellation flag. Repeating the request has no additional effect.
 pub fn cancel_trigger(m: slice<mut u8>, off: u64) -> u64:
     m[off] = 1
     return CONC_OK
 
+## Read the current cooperative cancellation flag.
 pub fn cancel_is_set(m: slice<u8>, off: u64) -> u64:
     if m[off] != 0:
         return 1
     return 0
 
-# Structured task group active-count stored as 8-byte LE u64 at m[off].
+## Reset an idle task group to zero outstanding tasks.
 pub fn group_init(m: slice<mut u8>, off: u64) -> u64:
     return conc_u64_set(m, off, 0)
 
+## Register one task before starting it. The caller serializes updates.
 pub fn group_spawn(m: slice<mut u8>, off: u64) -> u64:
-    return conc_u64_set(m, off, conc_u64_get(m, off) + 1)
+    active := conc_u64_get(m, off)
+    if active == 18446744073709551615:
+        return CONC_ERR_INVALID_STATE
+    return conc_u64_set(m, off, active + 1)
 
+## Mark one task complete. An unmatched completion returns an invalid-state error.
 pub fn group_done(m: slice<mut u8>, off: u64) -> u64:
     cur := conc_u64_get(m, off)
     if cur == 0:
         return CONC_ERR_INVALID_STATE
     return conc_u64_set(m, off, cur - 1)
 
+## Return 1 when no tasks remain, otherwise 0.
 pub fn group_is_joined(m: slice<u8>, off: u64) -> u64:
     if conc_u64_get(m, off) == 0:
         return 1
     return 0
 
-# Bounded FIFO ring-buffer channel.
+## Reset a FIFO at ch_off. Reserve 24 header bytes plus the fixed payload capacity.
 pub fn chan_init(m: slice<mut u8>, ch_off: u64) -> u64:
     conc_u64_set(m, ch_off, 0)
     conc_u64_set(m, ch_off + 8, 0)
     conc_u64_set(m, ch_off + 16, 0)
     return CONC_OK
 
+## Append one byte or report full. Use the same capacity for every operation.
 pub fn chan_send_u8(m: slice<mut u8>, ch_off: u64, cap: u64, val: u8) -> u64:
     count := conc_u64_get(m, ch_off + 16)
     if count >= cap:
@@ -81,6 +90,7 @@ pub fn chan_send_u8(m: slice<mut u8>, ch_off: u64, cap: u64, val: u8) -> u64:
     conc_u64_set(m, ch_off + 16, count + 1)
     return CONC_OK
 
+## Copy the oldest byte to a separate output offset or report empty.
 pub fn chan_recv_u8(m: slice<mut u8>, ch_off: u64, cap: u64, out_off: u64) -> u64:
     count := conc_u64_get(m, ch_off + 16)
     if count == 0:

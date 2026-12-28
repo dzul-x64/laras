@@ -1,0 +1,526 @@
+#! Inventory CLI. Run in a private directory. All writers share one exclusive
+#! staging file. A snapshot precedes the append-only sales journal.
+use:
+    linux
+    pace
+    business
+    collections
+    data
+    http
+    net
+
+const RECORD: u64 = 104
+const TAG: u64 = 1280463665
+const PATH: u64 = 128
+const STAGE: u64 = 144
+const ARG: u64 = 184
+const KEY: u64 = 208
+const QTY: u64 = 216
+const LINE: u64 = 256
+const USAGE: u64 = 64
+const CORRUPT: u64 = 65
+const IO_ERROR: u64 = 74
+const BUSY: u64 = 75
+const EVENT: u64 = 384
+const EVENT_BYTES: u64 = 32
+const CHAIN: u64 = 416
+const PRIOR: u64 = 424
+
+fn init_names(m: slice<mut u8>) -> u64:
+    m[PATH] = 115
+    m[PATH + 1] = 116
+    m[PATH + 2] = 111
+    m[PATH + 3] = 99
+    m[PATH + 4] = 107
+    mut i: u64 := 0
+    while i < 5:
+        m[STAGE + i] = m[PATH + i]
+        i = i + 1
+    m[STAGE + 5] = 46
+    m[STAGE + 6] = 116
+    m[STAGE + 7] = 109
+    m[STAGE + 8] = 112
+    return 0
+
+fn parse_number(m: slice<mut u8>, index: u64, dst: u64) -> u64:
+    match linux.arg(index):
+        ok(arg):
+            n := linux.len(arg)
+            if n == 0 or n > 20:
+                return USAGE
+            mut i: u64 := 0
+            while i < n:
+                m[ARG + i] = arg[i]
+                i = i + 1
+            if data.json_parse_u64(m, ARG, n, dst) != 0:
+                return USAGE
+            return 0
+        err(e):
+            return USAGE
+    return USAGE
+
+# The first 104 bytes keep the original snapshot layout. Each new payment
+# appends four words: sale number, request key, quantity and a replay check.
+# A short tail is a hard error. Never guess whether a payment completed.
+fn read_chunk(file: u64, m: slice<mut u8>, start: u64, size: u64) -> u64:
+    mut used := 0
+    while used < size:
+        match linux.read(file, slice(m, start + used, size - used)):
+            ok(n):
+                if n == 0:
+                    return CORRUPT
+                used = used + n
+            err(e):
+                return IO_ERROR
+    return 0
+
+# Detect accidental changes to either the event or its resulting state.
+# This checksum is not authentication.
+fn replay_check(m: slice<u8>) -> u64:
+    mut value := data.data_u64_get(m, CHAIN)
+    mut i := 0
+    while i < 12:
+        value = ((value << 7) | (value >> 57)) ^ business.biz_get(m, i)
+        i = i + 1
+    return value
+
+fn replay(file: u64, m: slice<mut u8>, index: slice<mut u8>, events: u64) -> u64:
+    capacity := (events + 1) * 2
+    if collections.map_init(index, capacity) != 0:
+        return IO_ERROR
+    status := read_chunk(file, m, 0, RECORD)
+    if status != 0:
+        return status
+    if business.biz_get(m, 12) != TAG:
+        return CORRUPT
+    if business.biz_get(m, 3) != business.biz_get(m, 4) or business.biz_get(m, 3) != business.biz_get(m, 5):
+        return CORRUPT
+    if business.biz_get(m, 2) == 0:
+        mut field := 3
+        while field < 12:
+            if business.biz_get(m, field) != 0:
+                return CORRUPT
+            field = field + 1
+    else:
+        # A legacy snapshot knows its latest key only.
+        if business.biz_get(m, 9) != 1 or business.biz_get(m, 11) == 0:
+            return CORRUPT
+        if collections.map_put(index, business.biz_get(m, 10), business.biz_get(m, 11)) != 0:
+            return IO_ERROR
+    data.data_u64_set(m, CHAIN, TAG)
+    # The map occupies 16 + 24 * capacity bytes. Its lease also owns
+    # one bounded read buffer, so replay needs no per-sale allocation.
+    buffer := 16 + capacity * 24
+    mut done := 0
+    while done < events:
+        if done % 128 == 0:
+            mut count := events - done
+            if count > 128:
+                count = 128
+            result := read_chunk(file, index, buffer, count * EVENT_BYTES)
+            if result != 0:
+                return result
+        offset := buffer + (done % 128) * EVENT_BYTES
+        key := data.data_u64_get(index, offset + 8)
+        qty := data.data_u64_get(index, offset + 16)
+        if collections.map_find_slot(index, key) != capacity:
+            return CORRUPT
+        if business.biz_place_and_pay(m, key, qty, 0) != 0:
+            return CORRUPT
+        if data.data_u64_get(index, offset) != business.biz_get(m, 2) or data.data_u64_get(index, offset + 24) != replay_check(m):
+            return CORRUPT
+        data.data_u64_set(m, CHAIN, data.data_u64_get(index, offset + 24))
+        if collections.map_put(index, key, qty) != 0:
+            return IO_ERROR
+        done = done + 1
+    requested := data.data_u64_get(m, KEY)
+    slot := collections.map_find_slot(index, requested)
+    if slot < capacity:
+        data.data_u64_set(m, PRIOR, collections.map_val_at(index, slot))
+    return 0
+
+fn load_index(m: slice<mut u8>, events: u64, index: slice<mut u8>) -> u64:
+    match linux.open_path(slice(m, PATH, 5)):
+        ok(file):
+            result := replay(file, m, index, events)
+            match linux.close(file):
+                ok(closed):
+                    return result
+                err(e):
+                    return IO_ERROR
+        err(e):
+            return IO_ERROR
+    return IO_ERROR
+
+fn load_stock(m: slice<mut u8>) -> u64:
+    match linux.stat_path(slice(m, PATH, 5), 1, slice(m, LINE, 64)):
+        ok(metadata):
+            size := data.data_u64_get(m, LINE + 48)
+            if (data.data_u64_get(m, LINE + 24) & 61440) != 32768:
+                return IO_ERROR
+            if size < RECORD or (size - RECORD) % EVENT_BYTES != 0:
+                return CORRUPT
+            events := (size - RECORD) / EVENT_BYTES
+            mut buffered := events
+            if buffered > 128:
+                buffered = 128
+            overhead := 64 + buffered * EVENT_BYTES
+            if events > (18446744073709551615 - overhead) / 48:
+                return IO_ERROR
+            bytes := overhead + events * 48
+            owner := pace.pace_open(bytes)
+            if owner == 0:
+                return IO_ERROR
+            lease := pace.pace_acquire(owner, bytes, 8)
+            handle := pace.pace_borrow(owner, lease)
+            mut status := IO_ERROR
+            if handle != 0:
+                status = load_index(m, events, linux.bytes(handle))
+                if pace.pace_drop(owner, lease) != 0:
+                    status = IO_ERROR
+            if pace.pace_close(owner) != 0:
+                return IO_ERROR
+            return status
+        err(e):
+            return IO_ERROR
+    return IO_ERROR
+
+fn append_sale(m: slice<mut u8>) -> u64:
+    data.data_u64_set(m, PRIOR, 0)
+    status := load_stock(m)
+    if status != 0:
+        return status
+    key := data.data_u64_get(m, KEY)
+    qty := data.data_u64_get(m, QTY)
+    prior := data.data_u64_get(m, PRIOR)
+    if qty == 0:
+        return 1
+    if prior != 0:
+        if prior == qty:
+            return 0
+        return 4
+    result := business.biz_place_and_pay(m, key, qty, 0)
+    if result != 0:
+        return result
+    data.data_u64_set(m, EVENT, business.biz_get(m, 2))
+    data.data_u64_set(m, EVENT + 8, key)
+    data.data_u64_set(m, EVENT + 16, qty)
+    data.data_u64_set(m, EVENT + 24, replay_check(m))
+    match linux.open_append(slice(m, PATH, 5)):
+        ok(journal):
+            mut written := 0
+            match linux.write_all(journal, slice(m, EVENT, EVENT_BYTES)):
+                ok(n):
+                    written = n
+                err(write_error):
+                    written = 0
+            match linux.close(journal):
+                ok(done):
+                    if written == EVENT_BYTES:
+                        return 0
+                err(close_error):
+                    return IO_ERROR
+        err(e):
+            return IO_ERROR
+    return IO_ERROR
+
+fn update_stock(m: slice<mut u8>, create: u64) -> u64:
+    match linux.create_file(slice(m, STAGE, 9)):
+        ok(file):
+            mut status := IO_ERROR
+            if create == 1:
+                business.biz_init(m, data.data_u64_get(m, KEY), data.data_u64_get(m, QTY))
+                business.biz_set(m, 12, TAG)
+                match linux.write_all(file, slice(m, 0, RECORD)):
+                    ok(n):
+                        if n == RECORD:
+                            status = 0
+                    err(e):
+                        status = IO_ERROR
+            match linux.close(file):
+                ok(closed):
+                    if create == 0:
+                        status = append_sale(m)
+                    elif status == 0:
+                        match linux.rename_noreplace(slice(m, STAGE, 9), slice(m, PATH, 5)):
+                            ok(published):
+                                return 0
+                            err(e):
+                                status = IO_ERROR
+                err(close_error):
+                    status = IO_ERROR
+            match linux.unlink_at(slice(m, STAGE, 9)):
+                ok(removed):
+                    return status
+                err(cleanup_error):
+                    return IO_ERROR
+        err(e):
+            if e == 17:
+                return BUSY
+            return IO_ERROR
+    return IO_ERROR
+
+fn append_number(m: slice<mut u8>, pos: u64, value: u64) -> u64:
+    mut scale: u64 := 1
+    while value / scale >= 10:
+        scale = scale * 10
+    mut end := pos
+    while scale > 0:
+        m[end] = (48 + ((value / scale) % 10)) as u8
+        end = end + 1
+        scale = scale / 10
+    return end
+
+fn append_text(m: slice<mut u8>, pos: u64, text: string) -> u64:
+    mut i := 0
+    while i < str.len(text):
+        m[pos + i] = str.at(text, i) as u8
+        i = i + 1
+    return pos + i
+
+# One validated snapshot supplies all output formats. Even at full u64 width
+# the longest row needs less than 128 bytes including field names.
+fn render_row(m: slice<mut u8>, format: u64) -> u64:
+    mut p := LINE
+    if format == 1:
+        p = append_text(m, p, "{\"stock\":")
+    elif format == 2:
+        p = append_text(m, p, "stock,sales,revenue_idr\n")
+    p = append_number(m, p, business.biz_get(m, 0))
+    if format == 1:
+        p = append_text(m, p, ",\"sales\":")
+    else:
+        p = append_text(m, p, ",")
+    p = append_number(m, p, business.biz_get(m, 2))
+    if format == 1:
+        p = append_text(m, p, ",\"revenue_idr\":")
+    else:
+        p = append_text(m, p, ",")
+    p = append_number(m, p, business.biz_get(m, 3))
+    if format == 1:
+        p = append_text(m, p, "}")
+    m[p] = 10
+    return p + 1
+
+fn report(m: slice<mut u8>, format: u64) -> u64:
+    p := render_row(m, format) - 1
+    match linux.write_all(linux.stdout(), slice(m, LINE, p + 1 - LINE)):
+        ok(n):
+            if n == p + 1 - LINE:
+                return 0
+        err(e):
+            return IO_ERROR
+    return IO_ERROR
+
+fn command_is(name: string) -> u64:
+    match linux.arg(1):
+        ok(cmd):
+            if linux.len(cmd) != str.len(name):
+                return 0
+            mut i := 0
+            while i < linux.len(cmd):
+                if (cmd[i] as u64) != str.at(name, i):
+                    return 0
+                i = i + 1
+            return 1
+        err(e):
+            return 0
+    return 0
+
+# Request bytes and response headers are separate from the ledger and row.
+const REQUEST: u64 = 512
+const HEADER: u64 = 2560
+const HTTP_CAP: u64 = 2816
+
+fn read_request(m: slice<mut u8>, fd: u64) -> u64:
+    started := net.monotonic_ns()
+    mut end := REQUEST
+    mut cursor := REQUEST
+    while end < HEADER:
+        now := net.monotonic_ns()
+        if started == 0 or now < started or now - started >= 3000000000:
+            return 0
+        count := net.receive_bytes(fd, slice(m, end, HEADER - end))
+        if count == 0 or count > HEADER - end:
+            return 0
+        end = end + count
+        while cursor + 4 <= end:
+            if http.http_matches(m, cursor, end, "\r\n\r\n", 0) == 1:
+                if cursor + 4 == end:
+                    return end
+                return 0
+            cursor = cursor + 1
+    return 0
+
+# Accept only bodyless requests to the selected loopback authority.
+fn permitted_headers(m: slice<mut u8>, start: u64, end: u64, port: u64, write: u64) -> u64:
+    mut host := 0
+    mut confirmed := 0
+    mut length_seen := 0
+    mut pos := start
+    while pos < end:
+        stop := http.http_line_end(m, pos, end)
+        if stop == end:
+            return 0
+        if stop == pos:
+            if stop + 2 == end and host == 1 and (write == 0 or confirmed == 1):
+                return 1
+            return 0
+        mut colon := pos
+        while colon < stop and m[colon] != 58:
+            ch := m[colon]
+            if ch != 45 and (ch < 48 or ch > 57) and (ch < 65 or ch > 90) and (ch < 97 or ch > 122):
+                return 0
+            colon = colon + 1
+        if colon == pos or colon == stop:
+            return 0
+        mut value := colon + 1
+        while value < stop and m[value] == 32:
+            value = value + 1
+        if http.http_matches(m, pos, colon, "host", 1) == 1 and colon - pos == 4:
+            if host == 1 or http.http_matches(m, value, stop, "127.0.0.1:", 0) == 0:
+                return 0
+            if data.json_parse_u64(m, value + 10, stop - value - 10, ARG) != 0 or data.data_u64_get(m, ARG) != port:
+                return 0
+            host = 1
+        elif colon - pos == 17 and http.http_matches(m, pos, colon, "transfer-encoding", 1) == 1:
+            return 0
+        elif colon - pos == 14 and http.http_matches(m, pos, colon, "content-length", 1) == 1:
+            if length_seen == 1 or stop != value + 1 or m[value] != 48:
+                return 0
+            length_seen = 1
+        elif colon - pos == 7 and http.http_matches(m, pos, colon, "x-laras", 1) == 1:
+            if confirmed == 1 or stop != value + 1 or m[value] != 49:
+                return 0
+            confirmed = 1
+        pos = stop + 2
+    return 0
+
+fn handle_request(m: slice<mut u8>, end: u64, port: u64) -> u64:
+    if end <= REQUEST:
+        return 400
+    line := http.http_line_end(m, REQUEST, end)
+    if line == end or line < REQUEST + 14 or http.http_matches(m, line - 9, line, " HTTP/1.1", 0) == 0:
+        return 400
+    stop := line - 9
+    mut status := 0
+    if http.http_matches(m, REQUEST, stop, "GET /stock", 0) == 1 and stop == REQUEST + 10:
+        if permitted_headers(m, line + 2, end, port, 0) == 0:
+            return 400
+        status = load_stock(m)
+    elif http.http_matches(m, REQUEST, stop, "POST /buy/", 0) == 1:
+        if permitted_headers(m, line + 2, end, port, 1) == 0:
+            return 400
+        start := REQUEST + 10
+        mut split := start
+        while split < stop and m[split] != 47:
+            split = split + 1
+        if split == stop or data.json_parse_u64(m, start, split - start, KEY) != 0:
+            return 400
+        if data.json_parse_u64(m, split + 1, stop - split - 1, QTY) != 0:
+            return 400
+        status = update_stock(m, 0)
+    else:
+        return 404
+    if status == 0:
+        return 200
+    if status == 1:
+        return 400
+    if status == 2 or status == 4:
+        return 409
+    if status == BUSY:
+        return 503
+    return 500
+
+fn send_response(m: slice<mut u8>, fd: u64, status: u64) -> u64:
+    mut body := LINE
+    if status == 200:
+        body = render_row(m, 1)
+    else:
+        body = append_text(m, LINE, "{\"error\":")
+        body = append_number(m, body, status)
+        body = append_text(m, body, "}\n")
+    mut cursor := append_text(m, HEADER, "HTTP/1.1 ")
+    cursor = append_number(m, cursor, status)
+    if status == 200:
+        cursor = append_text(m, cursor, " OK")
+    else:
+        cursor = append_text(m, cursor, " Error")
+    cursor = append_text(m, cursor, "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
+    cursor = append_number(m, cursor, body - LINE)
+    cursor = append_text(m, cursor, "\r\n\r\n")
+    if net.send_bytes(fd, slice(m, HEADER, cursor - HEADER)) != 0:
+        return IO_ERROR
+    return net.send_bytes(fd, slice(m, LINE, body - LINE))
+
+fn serve(m: slice<mut u8>, port: u64, limit: u64) -> u64:
+    if port == 0 or port > 65535 or limit == 0:
+        return USAGE
+    listener := net.listen_localhost(port)
+    if net.net_error(listener) != 0:
+        return IO_ERROR
+    mut count := 0
+    mut status := 0
+    while count < limit:
+        fd := net.accept_stream(listener)
+        if net.net_error(fd) != 0:
+            status = IO_ERROR
+            break
+        end := read_request(m, fd)
+        response := handle_request(m, end, port)
+        # A disconnected client cannot roll back an already journaled sale.
+        if send_response(m, fd, response) != 0:
+            status = IO_ERROR
+        if net.close_stream(fd) != 0:
+            status = IO_ERROR
+        count = count + 1
+    if net.close_stream(listener) != 0:
+        return IO_ERROR
+    return status
+
+fn run_inventory(m: slice<mut u8>) -> u64:
+    init_names(m)
+    mut status := USAGE
+    mut format := 0
+    if linux.argc() == 1:
+        status = load_stock(m)
+    elif linux.argc() == 2:
+        if command_is("json") == 1:
+            format = 1
+        elif command_is("csv") == 1:
+            format = 2
+        else:
+            return USAGE
+        status = load_stock(m)
+    elif linux.argc() == 4:
+        if parse_number(m, 2, KEY) != 0 or parse_number(m, 3, QTY) != 0:
+            return USAGE
+        if command_is("serve") == 1:
+            return serve(m, data.data_u64_get(m, KEY), data.data_u64_get(m, QTY))
+        if command_is("init") == 1:
+            status = update_stock(m, 1)
+        elif command_is("buy") == 1:
+            status = update_stock(m, 0)
+    if status != 0:
+        return status
+    return report(m, format)
+
+## Print stock, sale count and total revenue as a row, named CSV or JSON.
+pub fn main() -> u64:
+    mut bytes := 432
+    if linux.argc() == 4 and command_is("serve") == 1:
+        bytes = HTTP_CAP
+    owner := pace.pace_open(bytes)
+    if owner == 0:
+        return IO_ERROR
+    ticket := pace.pace_acquire(owner, bytes, 8)
+    payload := pace.pace_borrow(owner, ticket)
+    mut status := IO_ERROR
+    if payload != 0:
+        m := linux.bytes(payload)
+        status = run_inventory(m)
+        if pace.pace_drop(owner, ticket) != 0:
+            status = IO_ERROR
+    if pace.pace_close(owner) != 0:
+        return IO_ERROR
+    return status

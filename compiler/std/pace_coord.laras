@@ -1,4 +1,4 @@
-#! Native Laras PACE optional coordination layer (H16 / M12 P01).
+#! Native Laras PACE optional coordination layer.
 #! Design reference: civitas-project/pace (Apache-2.0). Zero Rust, zero OS imports.
 #! Caller-owned slot table for generation-checked handles, shared/exclusive leases,
 #! and atomic multi-resource reservation with rollback.
@@ -40,8 +40,17 @@ fn pc_set(b: slice<mut u8>, slot: u64, field: u64, v: u64) -> u64:
     b[off + 7] = ((v >> 56) & 255) as u8
     return 0
 
-## Initializes a slot with `owner_id` at generation 1 (free state).
+## Activates a fresh zeroed 40-byte slot once with a nonzero owner.
+## Serialize access to the table. Reuse live slots via pc_free_and_bump.
+## Reinitialization must never resurrect stale handles or clear leases.
 pub fn pc_init_slot(b: slice<mut u8>, slot: u64, owner_id: u64) -> u64:
+    if owner_id == 0:
+        return PC_ERR_WRONG_OWNER
+    state := pc_get(b, slot, 2)
+    if state == PC_SLOT_RETIRED:
+        return PC_ERR_RETIRED
+    if state != PC_SLOT_FREE or pc_get(b, slot, 1) != 0:
+        return PC_ERR_BAD_SLOT
     pc_set(b, slot, 0, owner_id)
     pc_set(b, slot, 1, 1)
     pc_set(b, slot, 2, PC_SLOT_LIVE)
@@ -49,6 +58,7 @@ pub fn pc_init_slot(b: slice<mut u8>, slot: u64, owner_id: u64) -> u64:
     pc_set(b, slot, 4, 0)
     return PC_OK
 
+## Reads the current generation from an in-range slot. Zero marks an inactive generation.
 pub fn pc_slot_gen(b: slice<u8>, slot: u64) -> u64:
     return pc_get(b, slot, 1)
 
@@ -70,9 +80,13 @@ pub fn pc_acquire_shared(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -
         return vc
     if pc_get(b, slot, 4) != 0:
         return PC_ERR_LEASE_CONFLICT
-    pc_set(b, slot, 3, pc_get(b, slot, 3) + 1)
+    readers := pc_get(b, slot, 3)
+    if readers == PC_GEN_MAX:
+        return PC_ERR_LEASE_CONFLICT
+    pc_set(b, slot, 3, readers + 1)
     return PC_OK
 
+## Releases one reader lease on a validated handle. Rejects an unmatched release.
 pub fn pc_release_shared(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
     vc := pc_validate(b, slot, owner_id, gen)
     if vc != PC_OK:
@@ -93,6 +107,7 @@ pub fn pc_acquire_excl(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> 
     pc_set(b, slot, 4, 1)
     return PC_OK
 
+## Releases the writer lease on a validated handle. Rejects an unmatched release.
 pub fn pc_release_excl(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
     vc := pc_validate(b, slot, owner_id, gen)
     if vc != PC_OK:
@@ -118,7 +133,7 @@ pub fn pc_free_and_bump(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) ->
     pc_set(b, slot, 2, PC_SLOT_LIVE)
     return PC_OK
 
-## Atomic grouped exclusive acquire for two slots: acquires both or rolls back first.
+## With serialized access, acquire both slots or roll back the first.
 pub fn pc_acquire_pair_excl(b: slice<mut u8>, s0: u64, o0: u64, g0: u64, s1: u64, o1: u64, g1: u64) -> u64:
     if s0 == s1:
         return PC_ERR_LEASE_CONFLICT

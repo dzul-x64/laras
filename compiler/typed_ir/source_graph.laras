@@ -1,0 +1,82 @@
+#! Each module edge records its name span, absolute source offset and parent.
+#! The loader appends one newline per unit before scanning its direct imports.
+use:
+    alloc.list
+    std.fs
+    lexer
+    consts
+
+## Collect absolute spans, retaining the order of first use in each module.
+pub fn collect_edges(mut modules: List<u64>, owner: u64) -> u64:
+    mut names: List<u64> := []
+    mut sizes: List<u64> := []
+    lexer.scan_imports_from(sb.as_str(), modules.get(owner + 2).or(0), names, sizes)
+    mut status := 0
+    mut i := 0
+    while i < names.len():
+        if sizes.get(i).or(0) > 240:
+            status = 97
+            break
+        modules.add(names.get(i).or(0))
+        modules.add(sizes.get(i).or(0))
+        modules.add(0)
+        modules.add(owner)
+        i = i + 1
+    names.free()
+    sizes.free()
+    return status
+
+## Reuse an earlier source without losing the current edge or its parent.
+pub fn reuse(mut modules: List<u64>, i: u64) -> u64:
+    start := modules.get(i).or(0)
+    size := modules.get(i + 1).or(0)
+    mut j := 4
+    while j < i:
+        if modules.get(j + 1).or(0) == size and consts.span_eq(sb.as_str(), modules.get(j).or(0), start, size) == 1:
+            modules.set(i + 2, modules.get(j + 2).or(0))
+            return 1
+        j = j + 4
+    return 0
+
+# Retain source offsets when loading sibling modules. Each descriptor holds
+# a name span, source start, and the index of its importing module.
+fn append_source(src: string, mut modules: List<u64>, parent: u64) -> u64:
+    base := sb.len()
+    if base > 524286 or str.len(src) > 524286 - base:
+        return 97
+    modules.set(parent + 2, base)
+    sb.str(src)
+    sb.byte(10)
+    return collect_edges(modules, parent)
+
+fn load_sibling(text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
+    match fs.read_text(str.mod_path(text, start, size)):
+        ok(unit):
+            return append_source(unit, modules, index)
+        err(e):
+            return 9
+    return 9
+
+## Read the root and each imported source once into the shared source buffer.
+pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
+    sb.reset()
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    match fs.read_text(path):
+        ok(root):
+            if append_source(root, modules, 0) != 0:
+                return 97
+        err(e):
+            return 2
+    mut i := 4
+    while i < modules.len():
+        start := modules.get(i).or(0)
+        size := modules.get(i + 1).or(0)
+        if reuse(modules, i) == 0:
+            load_status := load_sibling(sb.as_str(), start, size, modules, i)
+            if load_status != 0:
+                return load_status
+        i = i + 4
+    return 0

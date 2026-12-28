@@ -1,6 +1,6 @@
-#! Native Laras PACE local budget ledger (H16 / M7 K02).
+#! Local PACE accounting and single-owner payload allocation.
 #! Design reference: civitas-project/pace (Apache-2.0). Zero Rust dependency.
-#! Pure integer accounting over caller-owned slice<mut u8> (zero heap allocation).
+#! Ledger transitions use caller storage. Owners allocate metadata and payload separately.
 #! Maintains exact conservation law: U + C + R + A = L (all nonnegative).
 #!
 #! Layout in caller-owned buffer (5 x u64 little-endian = 40 bytes):
@@ -9,6 +9,9 @@
 #!   slot 2: R (accepted reservation bytes)
 #!   slot 3: A (active charged bytes)
 #!   slot 4: L (configured limit bytes)
+
+use:
+    linux
 
 const PACE_OK: u64 = 0
 const PACE_ERR_OVERFLOW: u64 = 1
@@ -33,9 +36,11 @@ fn set_slot(b: slice<mut u8>, slot: u64, v: u64) -> u64:
     b[off + 7] = ((v >> 56) & 255) as u8
     return 0
 
-## Initializes a local PACE budget ledger with limit `limit`.
+## Initialize a zeroed 40-byte ledger or reset a fully returned budget.
 ## Sets U = L = limit, C = R = A = 0.
 pub fn pace_init(b: slice<mut u8>, limit: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK or pace_u(b) != pace_l(b):
+        return PACE_ERR_INVARIANT
     set_slot(b, 0, limit)
     set_slot(b, 1, 0)
     set_slot(b, 2, 0)
@@ -43,18 +48,23 @@ pub fn pace_init(b: slice<mut u8>, limit: u64) -> u64:
     set_slot(b, 4, limit)
     return PACE_OK
 
+## Return bytes still available outside local credit.
 pub fn pace_u(b: slice<u8>) -> u64:
     return get_slot(b, 0)
 
+## Return available local credit in bytes.
 pub fn pace_c(b: slice<u8>) -> u64:
     return get_slot(b, 1)
 
+## Return bytes reserved for pending allocations.
 pub fn pace_r(b: slice<u8>) -> u64:
     return get_slot(b, 2)
 
+## Return bytes charged to active allocations.
 pub fn pace_a(b: slice<u8>) -> u64:
     return get_slot(b, 3)
 
+## Return the configured budget in bytes.
 pub fn pace_l(b: slice<u8>) -> u64:
     return get_slot(b, 4)
 
@@ -78,23 +88,28 @@ pub fn pace_check_invariant(b: slice<u8>) -> u64:
 ## Checked layout calculation: computes aligned byte size for `count * elem_size`.
 ## Rejects non-power-of-two/zero alignment, multiply overflow, and rounding overflow.
 pub fn pace_checked_layout(count: u64, elem_size: u64, align: u64, out: slice<mut u8>) -> u64:
+    return checked_slot(count, elem_size, align, out, 0)
+
+fn checked_slot(count: u64, elem_size: u64, align: u64, out: slice<mut u8>, slot: u64) -> u64:
     if align == 0 or (align & (align - 1)) != 0:
         return PACE_ERR_BAD_ALIGN
     if count != 0 and elem_size > U64_MAX / count:
         return PACE_ERR_OVERFLOW
     raw := count * elem_size
     if raw == 0:
-        set_slot(out, 0, 0)
+        set_slot(out, slot, 0)
         return PACE_OK
     mask := align - 1
     if raw > U64_MAX - mask:
         return PACE_ERR_OVERFLOW
     aligned := (raw + mask) & (U64_MAX - mask)
-    set_slot(out, 0, aligned)
+    set_slot(out, slot, aligned)
     return PACE_OK
 
 ## Reserves `bytes` from available (U -> R). Leaves state unchanged on rejection.
 pub fn pace_reserve(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     u := get_slot(b, 0)
     if bytes > u:
         return PACE_ERR_INSUFFICIENT
@@ -107,6 +122,8 @@ pub fn pace_reserve(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Commits reserved `bytes` into active charge (R -> A).
 pub fn pace_commit(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     r := get_slot(b, 2)
     if bytes > r:
         return PACE_ERR_INSUFFICIENT
@@ -119,6 +136,8 @@ pub fn pace_commit(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Cancels reserved `bytes` back to available (R -> U).
 pub fn pace_cancel(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     r := get_slot(b, 2)
     if bytes > r:
         return PACE_ERR_INSUFFICIENT
@@ -131,6 +150,8 @@ pub fn pace_cancel(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Releases active charged `bytes` back to available (A -> U).
 pub fn pace_release(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     a := get_slot(b, 3)
     if bytes > a:
         return PACE_ERR_INSUFFICIENT
@@ -143,6 +164,8 @@ pub fn pace_release(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Credit model: refills `bytes` from available into credits (U -> C).
 pub fn pace_refill(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     u := get_slot(b, 0)
     if bytes > u:
         return PACE_ERR_INSUFFICIENT
@@ -155,6 +178,8 @@ pub fn pace_refill(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Credit model: reserves `bytes` from credits (C -> R).
 pub fn pace_from_credit(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     c := get_slot(b, 1)
     if bytes > c:
         return PACE_ERR_INSUFFICIENT
@@ -167,6 +192,8 @@ pub fn pace_from_credit(b: slice<mut u8>, bytes: u64) -> u64:
 
 ## Credit model: drains unused `bytes` from credits back to available (C -> U).
 pub fn pace_drain(b: slice<mut u8>, bytes: u64) -> u64:
+    if pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
     c := get_slot(b, 1)
     if bytes > c:
         return PACE_ERR_INSUFFICIENT
@@ -176,3 +203,191 @@ pub fn pace_drain(b: slice<mut u8>, bytes: u64) -> u64:
     set_slot(b, 1, c - bytes)
     set_slot(b, 0, u + bytes)
     return PACE_OK
+
+## Create a single-owner allocation domain. Returns zero on metadata failure.
+## The limit counts live payload bytes, excluding the 72-byte control block.
+pub fn pace_open(limit: u64) -> u64:
+    match linux.alloc(72):
+        ok(owner):
+            b := linux.bytes(owner)
+            pace_init(b, limit)
+            set_slot(b, 5, 0)
+            set_slot(b, 6, 0)
+            set_slot(b, 7, 0)
+            set_slot(b, 8, 0)
+            return owner
+        err(e):
+            return 0
+    return 0
+
+# One exact-size cached allocation per domain. Slot 8 holds its handle.
+# The credit balance is its size, never an additional allocation allowance.
+fn evict_credit(b: slice<mut u8>) -> u64:
+    cached := get_slot(b, 8)
+    amount := pace_c(b)
+    if cached == 0:
+        if amount != 0:
+            return PACE_ERR_INVARIANT
+        return PACE_OK
+    if amount == 0 or amount > 4096 or pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
+    match linux.free(cached):
+        ok(done):
+            set_slot(b, 8, 0)
+            return pace_drain(b, amount)
+        err(e):
+            return PACE_ERR_INVARIANT
+    return PACE_ERR_INVARIANT
+
+fn reacquire_credit(b: slice<mut u8>, charge: u64) -> u64:
+    cached := get_slot(b, 8)
+    if cached == 0 or charge > 4096 or pace_from_credit(b, charge) != PACE_OK:
+        return 0
+    if pace_commit(b, charge) != PACE_OK:
+        pace_cancel(b, charge)
+        pace_refill(b, charge)
+        return 0
+    data := linux.bytes(cached)
+    mut i := 0
+    while i < charge:
+        data[i] = 0
+        i = i + 1
+    ticket := get_slot(b, 6) + 1
+    set_slot(b, 8, 0)
+    set_slot(b, 5, cached)
+    set_slot(b, 6, ticket)
+    return ticket
+
+## Acquire one zeroed allocation. A zero ticket means rejection or exhaustion.
+## Tickets are local to a live owner. Alignment must be a power of two up to 8.
+pub fn pace_acquire(owner: u64, size: u64, align: u64) -> u64:
+    if owner == 0 or size == 0 or align > 8:
+        return 0
+    b := linux.bytes(owner)
+    if get_slot(b, 5) != 0 or get_slot(b, 6) == U64_MAX:
+        return 0
+    if checked_slot(size, 1, align, b, 7) != 0:
+        return 0
+    charge := get_slot(b, 7)
+    if charge > pace_l(b) or pace_check_invariant(b) != PACE_OK or pace_r(b) != 0 or pace_a(b) != 0:
+        return 0
+    if pace_c(b) == charge:
+        return reacquire_credit(b, charge)
+    if evict_credit(b) != PACE_OK:
+        return 0
+    if pace_reserve(b, charge) != 0:
+        return 0
+    match linux.alloc(charge):
+        ok(payload):
+            if pace_commit(b, charge) != 0:
+                match linux.free(payload):
+                    ok(discarded):
+                        pace_cancel(b, charge)
+                    err(failed):
+                        return 0
+                return 0
+            ticket := get_slot(b, 6) + 1
+            set_slot(b, 5, payload)
+            set_slot(b, 6, ticket)
+            return ticket
+        err(e):
+            pace_cancel(b, charge)
+            return 0
+    return 0
+
+## Borrow the allocation handle until release. Never free it independently.
+pub fn pace_borrow(owner: u64, ticket: u64) -> u64:
+    if owner == 0 or ticket == 0:
+        return 0
+    b := linux.bytes(owner)
+    if ticket != get_slot(b, 6):
+        return 0
+    return get_slot(b, 5)
+
+## Release the live ticket once. Reject stale tickets before touching memory.
+pub fn pace_drop(owner: u64, ticket: u64) -> u64:
+    payload := pace_borrow(owner, ticket)
+    if payload == 0:
+        return PACE_ERR_INVARIANT
+    b := linux.bytes(owner)
+    charge := get_slot(b, 7)
+    if pace_a(b) != charge or pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
+    if get_slot(b, 8) != 0 or pace_c(b) != 0 or pace_r(b) != 0:
+        return PACE_ERR_INVARIANT
+    if charge <= 4096:
+        if pace_release(b, charge) != PACE_OK or pace_refill(b, charge) != PACE_OK:
+            return PACE_ERR_INVARIANT
+        set_slot(b, 8, payload)
+        set_slot(b, 5, 0)
+        return PACE_OK
+    match linux.free(payload):
+        ok(done):
+            set_slot(b, 5, 0)
+            return pace_release(b, charge)
+        err(e):
+            return PACE_ERR_INVARIANT
+    return PACE_ERR_INVARIANT
+
+## Consume a live owner after all leases have ended. An outstanding lease blocks close.
+pub fn pace_close(owner: u64) -> u64:
+    if owner == 0:
+        return PACE_ERR_INVARIANT
+    b := linux.bytes(owner)
+    if get_slot(b, 5) != 0 or pace_a(b) != 0 or pace_r(b) != 0 or pace_check_invariant(b) != PACE_OK:
+        return PACE_ERR_INVARIANT
+    if evict_credit(b) != PACE_OK or pace_u(b) != pace_l(b):
+        return PACE_ERR_INVARIANT
+    match linux.free(owner):
+        ok(done):
+            return PACE_OK
+        err(e):
+            return PACE_ERR_INVARIANT
+    return PACE_ERR_INVARIANT
+
+# Cancel a pending replacement only after the OS has released it.
+fn discard_growth(b: slice<mut u8>, replacement: u64, size: u64) -> u64:
+    match linux.free(replacement):
+        ok(done):
+            return pace_cancel(b, size)
+        err(e):
+            return PACE_ERR_INVARIANT
+    return PACE_ERR_INVARIANT
+
+## Grow an exclusive allocation to an eight-byte multiple. Both allocations
+## count toward the limit during copying. A zero result preserves the old
+## ticket. On success discard every old view and use the returned ticket.
+pub fn pace_grow(owner: u64, ticket: u64, size: u64) -> u64:
+    old := pace_borrow(owner, ticket)
+    if old == 0 or ticket == U64_MAX or size % 8 != 0:
+        return 0
+    ledger := linux.bytes(owner)
+    previous := get_slot(ledger, 7)
+    if size <= previous or pace_a(ledger) != previous or pace_r(ledger) != 0:
+        return 0
+    if pace_reserve(ledger, size) != PACE_OK:
+        return 0
+    match linux.alloc(size):
+        ok(replacement):
+            src := linux.bytes(old)
+            dst := linux.bytes(replacement)
+            mut i := 0
+            while i < previous:
+                dst[i] = src[i]
+                i = i + 1
+            match linux.free(old):
+                ok(done):
+                    # The exclusive reservation guarantees both transitions.
+                    pace_release(ledger, previous)
+                    pace_commit(ledger, size)
+                    set_slot(ledger, 5, replacement)
+                    set_slot(ledger, 6, ticket + 1)
+                    set_slot(ledger, 7, size)
+                    return ticket + 1
+                err(release_error):
+                    discard_growth(ledger, replacement, size)
+                    return 0
+        err(alloc_error):
+            pace_cancel(ledger, size)
+            return 0
+    return 0

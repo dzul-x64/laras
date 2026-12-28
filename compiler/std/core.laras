@@ -1,4 +1,4 @@
-# Laras Core Module (Stage 02)
+#! Checked arithmetic and borrowed byte operations.
 # Pure Laras: zero OS imports, zero machine imports, zero heap allocations.
 # Uses explicit 8-byte little-endian encoding (u64_get/u64_set) over slice<mut u8>
 # so full 64-bit values are preserved safely on E1 (which lowers slice<u64> as u8).
@@ -12,10 +12,29 @@ const CORE_NONE: u64 = 18446744073709551615
 
 const U64_MAX: u64 = 18446744073709551615
 
+## Adds two bytes and clamps the result to 255.
+pub fn sat_add_u8(a: u8, b: u8) -> u64:
+    total := (a as u64) + (b as u64)
+    if total > 255:
+        return 255
+    return total
+
+## Adds two bytes modulo 256.
+pub fn wrap_add_u8(a: u8, b: u8) -> u64:
+    return ((a as u64) + (b as u64)) & 255
+
+## Returns 1 when the mathematical sum exceeds 255 and 0 otherwise.
+pub fn ovf_add_u8_flag(a: u8, b: u8) -> u64:
+    return ((a as u64) + (b as u64)) >> 8
+
+## Reads eight bytes at a valid byte offset in little-endian order.
 pub fn core_u64_get(m: slice<u8>, off: u64) -> u64:
     return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
 
+## Writes eight little-endian bytes. Returns 4 without writing if the span is too short.
 pub fn core_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    if off > slice.len(m) or slice.len(m) - off < 8:
+        return CORE_ERR_BOUNDS
     m[off] = (v & 255) as u8
     m[off + 1] = ((v >> 8) & 255) as u8
     m[off + 2] = ((v >> 16) & 255) as u8
@@ -27,19 +46,28 @@ pub fn core_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
     return 0
 
 # Checked u64 addition: writes full 64-bit result into out[0..8] on CORE_OK.
+## Writes the sum to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_add_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if slice.len(out) < 8:
+        return CORE_ERR_BOUNDS
     if a > U64_MAX - b:
         return CORE_ERR_OVERFLOW
     core_u64_set(out, 0, a + b)
     return CORE_OK
 
+## Writes the difference to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_sub_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if slice.len(out) < 8:
+        return CORE_ERR_BOUNDS
     if a < b:
         return CORE_ERR_OVERFLOW
     core_u64_set(out, 0, a - b)
     return CORE_OK
 
+## Writes the product to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_mul_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if slice.len(out) < 8:
+        return CORE_ERR_BOUNDS
     if a == 0 or b == 0:
         core_u64_set(out, 0, 0)
         return CORE_OK
@@ -48,14 +76,20 @@ pub fn checked_mul_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
     core_u64_set(out, 0, a * b)
     return CORE_OK
 
+## Writes the integer quotient to eight little-endian bytes. Returns 2 on zero divisor without writing.
 pub fn checked_div_u64(a: u64, b: u64, out: slice<mut u8>) -> u64:
+    if slice.len(out) < 8:
+        return CORE_ERR_BOUNDS
     if b == 0:
         return CORE_ERR_DIV_ZERO
     core_u64_set(out, 0, a / b)
     return CORE_OK
 
 # Linear search over borrowed slice[0..n]: returns index on match, CORE_NONE when absent.
+## Searches the valid prefix of length n. Returns the first index or U64_MAX.
 pub fn find_u8(buf: slice<u8>, n: u64, target: u8) -> u64:
+    if n > slice.len(buf):
+        return CORE_NONE
     mut i: u64 := 0
     while i < n:
         if buf[i] == target:
@@ -63,6 +97,7 @@ pub fn find_u8(buf: slice<u8>, n: u64, target: u8) -> u64:
         i = i + 1
     return CORE_NONE
 
+## Returns 1 for a UTF-8 continuation byte and 0 otherwise.
 pub fn utf8_is_cont(b: u8) -> u64:
     if (b & 192) == 128:
         return 1
@@ -71,7 +106,10 @@ pub fn utf8_is_cont(b: u8) -> u64:
 # Validates borrowed UTF-8 bytes in buf[0..n].
 # Writes full 64-bit codepoint count into out[0..8] and returns CORE_OK,
 # or CORE_ERR_UTF8 on truncated, overlong, or surrogate sequences.
+## Counts Unicode scalars in the valid prefix of length n into eight output bytes. Returns 3 on malformed UTF-8.
 pub fn utf8_count_codepoints(buf: slice<u8>, n: u64, out: slice<mut u8>) -> u64:
+    if n > slice.len(buf) or slice.len(out) < 8:
+        return CORE_ERR_BOUNDS
     mut i: u64 := 0
     mut count: u64 := 0
     while i < n:
@@ -110,7 +148,10 @@ pub fn utf8_count_codepoints(buf: slice<u8>, n: u64, out: slice<mut u8>) -> u64:
     core_u64_set(out, 0, count)
     return CORE_OK
 
+## Returns 1 for equal byte prefixes of the specified valid lengths and 0 otherwise.
 pub fn slice_eq(a: slice<u8>, na: u64, b: slice<u8>, nb: u64) -> u64:
+    if na > slice.len(a) or nb > slice.len(b):
+        return 0
     if na != nb:
         return 0
     mut i: u64 := 0

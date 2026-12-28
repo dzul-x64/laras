@@ -1,0 +1,49 @@
+#! Growable word lists backed by an exclusive PACE domain.
+#! Retain the returned ticket after each successful push. Borrowed views
+#! expire on growth. Release the last ticket before closing the domain.
+use:
+    linux
+    pace
+    collections
+
+## Reserve a list in an empty domain. Zero indicates failure.
+pub fn list_begin(owner: u64, capacity: u64) -> u64:
+    if capacity > 2305843009213693949:
+        return 0
+    ticket := pace.pace_acquire(owner, 16 + capacity * 8, 8)
+    if ticket == 0:
+        return 0
+    buf := linux.bytes(pace.pace_borrow(owner, ticket))
+    if collections.list_init(buf, capacity) != 0:
+        pace.pace_drop(owner, ticket)
+        return 0
+    return ticket
+
+## Append one value, doubling capacity on demand. A zero result leaves the
+## original ticket live. The caller's budget must cover the copy peak.
+pub fn list_append(owner: u64, ticket: u64, value: u64) -> u64:
+    handle := pace.pace_borrow(owner, ticket)
+    if handle == 0:
+        return 0
+    buf := linux.bytes(handle)
+    if slice.len(buf) < 16:
+        return 0
+    capacity := collections.col_get(buf, 1)
+    if capacity != (slice.len(buf) - 16) / 8:
+        return 0
+    status := collections.list_push(buf, value)
+    if status == 0:
+        return ticket
+    if status != 1 or capacity > 1152921504606846974:
+        return 0
+    mut next := capacity * 2
+    if next == 0:
+        next = 1
+    grown := pace.pace_grow(owner, ticket, 16 + next * 8)
+    if grown == 0:
+        return 0
+    dest := linux.bytes(pace.pace_borrow(owner, grown))
+    collections.col_set(dest, 1, next)
+    collections.col_set(dest, 2 + capacity, value)
+    collections.col_set(dest, 0, capacity + 1)
+    return grown

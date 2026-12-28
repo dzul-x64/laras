@@ -1,4 +1,4 @@
-# Laras Application Data Module (Stage 08)
+# Laras Application Data Module
 # Pure Laras: zero OS imports, zero binary float, explicit errors.
 # Uses a single slice<mut u8> arena (consistent with collections.laras and E1 09).
 # Provides exact Decimal(scale=2) parsing, strict CSV field parsing (UTF-8,
@@ -12,12 +12,15 @@ const DATA_ERR_OVERFLOW: u64 = 2
 const DATA_ERR_CSV_UNCLOSED: u64 = 3
 const DATA_ERR_DATE: u64 = 4
 const DATA_ERR_JSON_TYPE: u64 = 5
+const DATA_ERR_BOUNDS: u64 = 6
 
 const DATA_U64_MAX: u64 = 18446744073709551615
 
+## Decode eight bytes in little-endian order at a valid offset.
 pub fn data_u64_get(m: slice<u8>, off: u64) -> u64:
     return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
 
+## Store a little-endian integer in eight writable bytes at the offset.
 pub fn data_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
     m[off] = (v & 255) as u8
     m[off + 1] = ((v >> 8) & 255) as u8
@@ -29,10 +32,13 @@ pub fn data_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
     m[off + 7] = ((v >> 56) & 255) as u8
     return 0
 
-# Parse exact unsigned decimal with up to 2 fractional digits into scale=2 integer.
-# Input bytes: m[off..off+n]. Output u64 written to m[out_off..out_off+8].
-# Example: "0.10" -> 10, "0.2" -> 20, "15" -> 1500, "12.345" -> DATA_ERR_FORMAT.
+## For example, 0.10 yields 10 and 15 yields 1500. Write eight little-endian bytes at out_off.
+## Parse unsigned decimal digits with up to two fractional places into scaled hundredths. Reject excess precision or overflow.
 pub fn dec2_parse(m: slice<mut u8>, off: u64, n: u64, out_off: u64) -> u64:
+    if out_off > slice.len(m) or slice.len(m) - out_off < 8:
+        return DATA_ERR_BOUNDS
+    if off > slice.len(m) or n > slice.len(m) - off:
+        return DATA_ERR_BOUNDS
     if n == 0:
         return DATA_ERR_FORMAT
     mut i: u64 := 0
@@ -69,88 +75,69 @@ pub fn dec2_parse(m: slice<mut u8>, off: u64, n: u64, out_off: u64) -> u64:
     data_u64_set(m, out_off, val)
     return DATA_OK
 
-# Strict CSV single-field reader starting at m[pos..end_pos].
-# Handles quoted fields with embedded commas and "" escaped quotes, LF and CRLF.
-# Writes at m[out_off..]:
-#   out_off+0..8   = decoded field length
-#   out_off+8..16  = next read position (past delimiter/newline)
-#   out_off+16..24 = delimiter kind: 0=EOF, 1=comma, 2=newline
-#   out_off+32..   = decoded field bytes
+## Decode a CSV field with doubled quotes, commas and LF or CRLF boundaries.
+## Reserve 32 header bytes plus payload outside the input. Status 6 means invalid bounds or overlap.
+## The first three little-endian words
+## store the payload length, next cursor and delimiter (0 end, 1 comma, 2 newline).
+## Read decoded bytes at out_off + 32 only after success.
 pub fn csv_read_field(m: slice<mut u8>, pos: u64, end_pos: u64, out_off: u64) -> u64:
-    if pos >= end_pos:
-        data_u64_set(m, out_off, 0)
-        data_u64_set(m, out_off + 8, end_pos)
-        data_u64_set(m, out_off + 16, 0)
-        return DATA_OK
+    if pos > end_pos or end_pos > slice.len(m) or out_off > slice.len(m) or slice.len(m) - out_off < 32:
+        return DATA_ERR_BOUNDS
+    # Measure before writing so malformed fields cannot change the destination.
     mut i := pos
-    mut w: u64 := 0
-    if m[i] == 34:
+    mut quoted := 0
+    if i < end_pos and m[i] == 34:
+        quoted = 1
         i = i + 1
-        mut closed: u64 := 0
-        while i < end_pos and closed == 0:
-            c := m[i]
-            if c == 34:
-                if i + 1 < end_pos and m[i + 1] == 34:
-                    m[out_off + 32 + w] = 34
-                    w = w + 1
-                    i = i + 2
-                else:
-                    closed = 1
-                    i = i + 1
-            else:
-                m[out_off + 32 + w] = c
-                w = w + 1
-                i = i + 1
-        if closed == 0:
-            return DATA_ERR_CSV_UNCLOSED
-        if i >= end_pos:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, end_pos)
-            data_u64_set(m, out_off + 16, 0)
-            return DATA_OK
-        if m[i] == 44:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 1)
-            data_u64_set(m, out_off + 16, 1)
-            return DATA_OK
-        if m[i] == 13 and i + 1 < end_pos and m[i + 1] == 10:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 2)
-            data_u64_set(m, out_off + 16, 2)
-            return DATA_OK
-        if m[i] == 10:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 1)
-            data_u64_set(m, out_off + 16, 2)
-            return DATA_OK
-        return DATA_ERR_FORMAT
+    start := i
+    mut width := 0
+    mut closed := 0
     while i < end_pos:
         c := m[i]
-        if c == 44:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 1)
-            data_u64_set(m, out_off + 16, 1)
-            return DATA_OK
-        if c == 13 and i + 1 < end_pos and m[i + 1] == 10:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 2)
-            data_u64_set(m, out_off + 16, 2)
-            return DATA_OK
-        if c == 10:
-            data_u64_set(m, out_off, w)
-            data_u64_set(m, out_off + 8, i + 1)
-            data_u64_set(m, out_off + 16, 2)
-            return DATA_OK
         if c == 34:
-            return DATA_ERR_FORMAT
-        m[out_off + 32 + w] = c
-        w = w + 1
+            if quoted == 0:
+                return DATA_ERR_FORMAT
+            i = i + 1
+            if i == end_pos or m[i] != 34:
+                closed = 1
+                break
+        elif quoted == 0 and (c == 44 or c == 10 or c == 13):
+            break
         i = i + 1
-    data_u64_set(m, out_off, w)
-    data_u64_set(m, out_off + 8, end_pos)
-    data_u64_set(m, out_off + 16, 0)
+        width = width + 1
+    if quoted == 1 and closed == 0:
+        return DATA_ERR_CSV_UNCLOSED
+    mut delimiter := 0
+    if i < end_pos:
+        if m[i] == 44:
+            delimiter = 1
+        elif m[i] == 10:
+            delimiter = 2
+        elif m[i] == 13 and i + 1 < end_pos and m[i + 1] == 10:
+            delimiter = 2
+            i = i + 1
+        else:
+            return DATA_ERR_FORMAT
+        i = i + 1
+    payload := out_off + 32
+    if width > slice.len(m) - payload:
+        return DATA_ERR_BOUNDS
+    if out_off < end_pos and payload + width > pos:
+        return DATA_ERR_BOUNDS
+    mut read_at := start
+    mut wrote := 0
+    while wrote < width:
+        m[payload + wrote] = m[read_at]
+        if m[read_at] == 34:
+            read_at = read_at + 1
+        read_at = read_at + 1
+        wrote = wrote + 1
+    data_u64_set(m, out_off, width)
+    data_u64_set(m, out_off + 8, i)
+    data_u64_set(m, out_off + 16, delimiter)
     return DATA_OK
 
+## Return 1 for Gregorian leap years, including centuries divisible by 400.
 pub fn is_leap_year(y: u64) -> u64:
     if (y % 400) == 0:
         return 1
@@ -160,6 +147,7 @@ pub fn is_leap_year(y: u64) -> u64:
         return 1
     return 0
 
+## Return the Gregorian month length or zero for an invalid month.
 pub fn days_in_month(y: u64, m: u64) -> u64:
     if m == 1 or m == 3 or m == 5 or m == 7 or m == 8 or m == 10 or m == 12:
         return 31
@@ -171,6 +159,7 @@ pub fn days_in_month(y: u64, m: u64) -> u64:
         return 28
     return 0
 
+## Check a calendar date from 1970 onward. January is month 1.
 pub fn date_is_valid(y: u64, m: u64, d: u64) -> u64:
     if y < 1970 or m < 1 or m > 12 or d < 1:
         return 0
@@ -178,12 +167,10 @@ pub fn date_is_valid(y: u64, m: u64, d: u64) -> u64:
         return 0
     return 1
 
-# Convert valid calendar date + time + signed offset into UTC epoch seconds.
-# ymd = y * 10000 + mo * 100 + d; hms = h * 10000 + mi * 100 + s.
-# Reads offset from m[out_off+8..out_off+16] (magnitude in seconds, <= 86399)
-# and sign from m[out_off+16] (0='+', 1='-').
-# Writes epoch seconds into m[out_off..out_off+8].
+## Convert YYYYMMDD and HHMMSS to unsigned Unix seconds. The next eight bytes after the output hold offset seconds, followed by a sign byte (0 east, 1 west).
 pub fn timestamp_to_utc_epoch(m: slice<mut u8>, out_off: u64, ymd: u64, hms: u64) -> u64:
+    if out_off > slice.len(m) or slice.len(m) - out_off < 17:
+        return DATA_ERR_BOUNDS
     y := ymd / 10000
     mo := (ymd / 100) % 100
     d := ymd % 100
@@ -196,31 +183,45 @@ pub fn timestamp_to_utc_epoch(m: slice<mut u8>, out_off: u64, ymd: u64, hms: u64
         return DATA_ERR_DATE
     if h > 23 or mi > 59 or s > 59 or off_sec > 86399 or off_sign > 1:
         return DATA_ERR_DATE
-    mut days: u64 := 0
-    mut cy: u64 := 1970
-    while cy < y:
-        if is_leap_year(cy) == 1:
-            days = days + 366
-        else:
-            days = days + 365
-        cy = cy + 1
+    # Gregorian leap days through 1969 total 477. Account for complete
+    # years in constant time even for an untrusted, very large year.
+    prior := y - 1
+    leaps := prior / 4 - prior / 100 + prior / 400
+    mut days := (y - 1970) * 365 + (leaps - 477)
     mut cm: u64 := 1
     while cm < mo:
         days = days + days_in_month(y, cm)
         cm = cm + 1
     days = days + (d - 1)
-    local_sec := days * 86400 + h * 3600 + mi * 60 + s
-    if off_sign == 0:
-        if local_sec < off_sec:
+    clock := h * 3600 + mi * 60 + s
+    if off_sign == 1:
+        if days > (DATA_U64_MAX - clock - off_sec) / 86400:
+            return DATA_ERR_OVERFLOW
+        data_u64_set(m, out_off, days * 86400 + clock + off_sec)
+        return DATA_OK
+    if clock < off_sec:
+        if days == 0:
             return DATA_ERR_DATE
-        data_u64_set(m, out_off, local_sec - off_sec)
-    else:
-        data_u64_set(m, out_off, local_sec + off_sec)
+        days = days - 1
+        clock2 := clock + 86400 - off_sec
+        if days > (DATA_U64_MAX - clock2) / 86400:
+            return DATA_ERR_OVERFLOW
+        data_u64_set(m, out_off, days * 86400 + clock2)
+        return DATA_OK
+    if days > (DATA_U64_MAX - (clock - off_sec)) / 86400:
+        return DATA_ERR_OVERFLOW
+    data_u64_set(m, out_off, days * 86400 + (clock - off_sec))
     return DATA_OK
 
-# Validate that m[off..off+n] is a well-formed JSON unsigned integer literal.
+## Parse an entire unsigned JSON integer token into eight little-endian bytes. Reject leading zeros except the single digit 0.
 pub fn json_parse_u64(m: slice<mut u8>, off: u64, n: u64, out_off: u64) -> u64:
+    if out_off > slice.len(m) or slice.len(m) - out_off < 8:
+        return DATA_ERR_BOUNDS
+    if off > slice.len(m) or n > slice.len(m) - off:
+        return DATA_ERR_BOUNDS
     if n == 0:
+        return DATA_ERR_JSON_TYPE
+    if n > 1 and m[off] == 48:
         return DATA_ERR_JSON_TYPE
     mut i: u64 := 0
     mut val: u64 := 0

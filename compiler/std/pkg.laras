@@ -95,14 +95,18 @@ pub fn graph_check_acyclic(adj: slice<u8>, n: u64, scratch: slice<mut u8>) -> u6
 ## Computes FNV-1a 64-bit digest over `buf[0..n]` for offline vendor tamper detection.
 pub fn vendor_fnv64(buf: slice<u8>, n: u64) -> u64:
     mut h: u64 := 14695981039346656037
-    prime := 1099511628211
+    # Multiply by 2^40 + 435 in two 32-bit limbs. Discard only the high carry.
     mut i: u64 := 0
     while i < n:
         h = h ^ (buf[i] as u64)
-        h = h * prime
+        low := h & 4294967295
+        product := low * 435
+        high := ((h >> 32) * 435 + (low << 8) + (product >> 32)) & 4294967295
+        h = (high << 32) | (product & 4294967295)
         i = i + 1
     return h
 
+## Compare the first n bytes with the expected FNV checksum. This does not authenticate a publisher.
 pub fn vendor_verify(buf: slice<u8>, n: u64, expected: u64) -> u64:
     if vendor_fnv64(buf, n) == expected:
         return PKG_OK

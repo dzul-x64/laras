@@ -135,6 +135,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (wn == 0 || wn >= 2048) return 0;
         return l_wide_to_utf8_buf(wbuf, (char *)(uintptr_t)a1, a2);
     }
+    if (n == 419) return GetTickCount64() * 1000000ULL;
     if (n == 409) { /* rss_bytes */
         PROCESS_MEMORY_COUNTERS pmc;
         if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
@@ -481,6 +482,17 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
 #include <sys/select.h>
 #include <time.h>
 
+/* Normalize the fractional second before converting to unsigned milliseconds. */
+static uint64_t elapsed_millis(struct timespec start, struct timespec now) {
+    time_t sec = now.tv_sec - start.tv_sec;
+    long ns = now.tv_nsec - start.tv_nsec;
+    if (ns < 0) {
+        --sec;
+        ns += 1000000000L;
+    }
+    return (uint64_t)sec * 1000ULL + (uint64_t)ns / 1000000ULL;
+}
+
 static void l_posix_sigint_handler(int sig) {
     (void)sig;
     l_sigint_seen = 1;
@@ -613,10 +625,21 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         close(fa); close(fb);
         return (uint64_t)eq;
     }
+    if (n == 419) {
+        struct timespec t;
+        if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+        return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+    }
+    if (n == 421) { /* An unchanged Linux executable must still be runnable. */
+        const char *path = (const char *)(uintptr_t)a1;
+        struct stat st;
+        return path && lstat(path, &st) == 0 && S_ISREG(st.st_mode)
+            && access(path, X_OK) == 0;
+    }
     if (n == 413) { /* atomic_replace_if_diff(tmp_path, dst_path) -> 0 replaced, 1 unchanged, 2 err */
         const char *pt = (const char *)(uintptr_t)a1;
         const char *pd = (const char *)(uintptr_t)a2;
-        if (l_host_op(412, a1, a2, 0) == 1) {
+        if ((!a3 || l_host_op(421, a2, 0, 0)) && l_host_op(412, a1, a2, 0) == 1) {
             unlink(pt);
             return 1;
         }
@@ -631,7 +654,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
             int fd = open(pt, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
             int safe = fd >= 0 && fstat(fd, &tmp) == 0 && S_ISREG(tmp.st_mode)
                 && tmp.st_nlink == 1 && tmp.st_uid == geteuid()
-                && fchmod(fd, dst.st_mode & 0777) == 0;
+                && fchmod(fd, (dst.st_mode & 0777) | (a3 ? 0700 : 0)) == 0;
             if (fd >= 0 && close(fd) != 0) safe = 0;
             if (!safe) {
                 unlink(pt);
@@ -681,8 +704,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
                 return 127;
             }
             clock_gettime(CLOCK_MONOTONIC, &now);
-            uint64_t elapsed_ms = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000ULL
-                + (uint64_t)(now.tv_nsec - t0.tv_nsec) / 1000000ULL;
+            uint64_t elapsed_ms = elapsed_millis(t0, now);
             if (elapsed_ms >= timeout_ms) {
                 kill(pid, SIGKILL);
                 waitpid(pid, &st, 0);
@@ -767,8 +789,7 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
                 break;
             }
             clock_gettime(CLOCK_MONOTONIC, &now);
-            uint64_t elapsed_ms = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000ULL
-                + (uint64_t)(now.tv_nsec - t0.tv_nsec) / 1000000ULL;
+            uint64_t elapsed_ms = elapsed_millis(t0, now);
             if (elapsed_ms >= 5000ULL) {
                 kill(pid, SIGKILL);
                 waitpid(pid, &st, 0);
