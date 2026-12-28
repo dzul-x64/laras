@@ -3272,6 +3272,242 @@ pub fn lower_unit(src: string, modules: List<u64>, mut out_entry: List<u64>, mut
     return err
 
 
+fn has_lambda(kinds: List<u64>) -> u64:
+    mut i := 0
+    while i < kinds.len():
+        if tk_at(kinds, i) == 10 and tk_at(kinds, i + 1) == 24 and tk_at(kinds, i + 2) == 38:
+            return 1
+        i = i + 1
+    return 0
+
+fn emit_lam_name(lam_id: u64) -> u64:
+    sb.str("__ll_")
+    sb.u64(lam_id)
+    return 0
+
+fn line_start_of(orig: List<u64>, byte_pos: u64) -> u64:
+    mut i := byte_pos
+    while i > 0 and (orig.get(i - 1).or(0) == 32 or orig.get(i - 1).or(0) == 9):
+        i = i - 1
+    return i
+
+fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut out_rc: List<u64>) -> u64:
+    # Copy src bytes before touching sb (native_cc passes sb.as_str() as src).
+    orig_len := str.len(src)
+    mut orig: List<u64> := []
+    mut ci := 0
+    while ci < orig_len:
+        orig.add(str.at(src, ci))
+        ci = ci + 1
+
+    # Recorded lambdas: (name_st, name_ln, params_st, params_en, ret_st, ret_en, body_st, body_en, body_tok_st, body_tok_en)
+    mut l_nst: List<u64> := []
+    mut l_nln: List<u64> := []
+    mut l_pst: List<u64> := []
+    mut l_pen: List<u64> := []
+    mut l_rst: List<u64> := []
+    mut l_ren: List<u64> := []
+    mut l_bst: List<u64> := []
+    mut l_ben: List<u64> := []
+    mut l_bt0: List<u64> := []
+    mut l_bt1: List<u64> := []
+    mut l_fend: List<u64> := []
+
+    # Removed lambda declaration lines: (b_st, b_en)
+    mut rm_st: List<u64> := []
+    mut rm_en: List<u64> := []
+    # Call-site rewrites: (b_st, b_en, lam_id)
+    mut cw_st: List<u64> := []
+    mut cw_en: List<u64> := []
+    mut cw_id: List<u64> := []
+
+    mut err := 0
+    mut p := 0
+    mut cur_fn_end := 0
+    mut cur_fn_lam0 := 0
+    while p < kinds.len() and err == 0:
+        tk := tk_at(kinds, p)
+        if tk == 99:
+            break
+        if p >= cur_fn_end:
+            cur_fn_end = 0
+            cur_fn_lam0 = l_nst.len()
+        if tk == 2 and tk_at(kinds, p + 1) == 10:
+            mut scan := p + 2
+            while scan < kinds.len() and tk_at(kinds, scan) != 90 and tk_at(kinds, scan) != 99:
+                scan = scan + 1
+            if tk_at(kinds, scan) == 90 and tk_at(kinds, scan + 1) == 91:
+                cur_fn_end = block_end_tok(kinds, scan + 1)
+                cur_fn_lam0 = l_nst.len()
+            p = scan + 1
+            continue
+        if tk == 5 and tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 24 and tk_at(kinds, p + 3) == 38:
+            err = 40
+            break
+        if tk == 10 and tk_at(kinds, p + 1) == 24 and tk_at(kinds, p + 2) == 38:
+            if cur_fn_end == 0:
+                err = 92
+                break
+            n_st := sts.get(p).or(0)
+            n_ln := lens.get(p).or(0)
+            # Duplicate lambda binding in same function -> 49
+            mut di := cur_fn_lam0
+            while di < l_nst.len():
+                if buf_span_eq(orig, l_nst.get(di).or(0), l_nln.get(di).or(0), n_st, n_ln) == 1:
+                    err = 49
+                    break
+                di = di + 1
+            if err != 0:
+                break
+            p_open := p + 2
+            mut p_close := 0
+            if tk_at(kinds, p_open + 1) == 38:
+                p_close = p_open + 1
+            else:
+                mut pt := p_open + 1
+                while pt < kinds.len() and tk_at(kinds, pt) != 90 and tk_at(kinds, pt) != 99:
+                    if tk_at(kinds, pt) == 38:
+                        p_close = pt
+                        break
+                    pt = pt + 1
+            if p_close == 0:
+                err = 81
+                break
+            if tk_at(kinds, p_close + 1) != 23 or is_ty_arg_tok(tk_at(kinds, p_close + 2)) == 0 or tk_at(kinds, p_close + 3) != 22:
+                err = 81
+                break
+            bt0 := p_close + 4
+            mut bt1 := bt0
+            while bt1 < kinds.len() and tk_at(kinds, bt1) != 90 and tk_at(kinds, bt1) != 99:
+                bt1 = bt1 + 1
+            if bt1 == bt0:
+                err = 81
+                break
+            l_nst.add(n_st)
+            l_nln.add(n_ln)
+            l_pst.add(sts.get(p_open).or(0) + 1)
+            l_pen.add(sts.get(p_close).or(0))
+            l_rst.add(sts.get(p_close + 2).or(0))
+            l_ren.add(sts.get(p_close + 2).or(0) + lens.get(p_close + 2).or(0))
+            l_bst.add(sts.get(bt0).or(0))
+            l_ben.add(sts.get(bt1 - 1).or(0) + lens.get(bt1 - 1).or(0))
+            l_bt0.add(bt0)
+            l_bt1.add(bt1)
+            l_fend.add(cur_fn_end)
+            lst := line_start_of(orig, n_st)
+            mut len_end := next_real_byte_start(kinds, sts, bt1 + 1, orig_len)
+            if len_end < orig_len:
+                len_end = line_start_of(orig, len_end)
+            rm_st.add(lst)
+            rm_en.add(len_end)
+            p = bt1 + 1
+            continue
+        if tk == 10 and cur_fn_end > 0 and l_nst.len() > cur_fn_lam0:
+            if p == 0 or tk_at(kinds, p - 1) != 27:
+                qbs := sts.get(p).or(0)
+                qln := lens.get(p).or(0)
+                mut matched := 999999
+                mut li := cur_fn_lam0
+                while li < l_nst.len():
+                    if buf_span_eq(orig, l_nst.get(li).or(0), l_nln.get(li).or(0), qbs, qln) == 1:
+                        matched = li
+                        break
+                    li = li + 1
+                if matched != 999999:
+                    if tk_at(kinds, p + 1) != 20:
+                        # Non-call use of lambda binding (cannot pass as untyped value).
+                        err = 40
+                        break
+                    cw_st.add(qbs)
+                    cw_en.add(qbs + qln)
+                    cw_id.add(matched)
+        p = p + 1
+
+    if err == 0:
+        sb.reset()
+        mut pos := 0
+        mut ri := 0
+        mut wi := 0
+        while pos < orig_len:
+            while ri < rm_st.len() and rm_en.get(ri).or(0) <= pos:
+                ri = ri + 1
+            while wi < cw_st.len() and cw_en.get(wi).or(0) <= pos:
+                wi = wi + 1
+            mut next_ev := orig_len
+            mut ev_kind := 0
+            if ri < rm_st.len() and rm_st.get(ri).or(0) < next_ev:
+                next_ev = rm_st.get(ri).or(0)
+                ev_kind = 1
+            if wi < cw_st.len() and cw_st.get(wi).or(0) < next_ev:
+                next_ev = cw_st.get(wi).or(0)
+                ev_kind = 2
+            emit_buf_slice(orig, pos, next_ev)
+            if ev_kind == 0:
+                break
+            if ev_kind == 1:
+                pos = rm_en.get(ri).or(0)
+                ri = ri + 1
+                continue
+            emit_lam_name(cw_id.get(wi).or(0))
+            pos = cw_en.get(wi).or(0)
+            wi = wi + 1
+        # Append lifted top-level functions (always terminated with newline).
+        sb.byte(10)
+        mut li := 0
+        while li < l_nst.len():
+            sb.str("fn ")
+            emit_lam_name(li)
+            sb.byte(40)
+            emit_buf_slice(orig, l_pst.get(li).or(0), l_pen.get(li).or(0))
+            sb.str(") -> ")
+            emit_buf_slice(orig, l_rst.get(li).or(0), l_ren.get(li).or(0))
+            sb.str(":\n    return ")
+            # Rewrite calls to earlier lambdas in the same enclosing function inside body.
+            mut cur_b := l_bst.get(li).or(0)
+            b_end := l_ben.get(li).or(0)
+            f_end := l_fend.get(li).or(0)
+            mut bt := l_bt0.get(li).or(0)
+            bt_end := l_bt1.get(li).or(0)
+            while bt < bt_end:
+                if tk_at(kinds, bt) == 10 and tk_at(kinds, bt + 1) == 20 and (bt == 0 or tk_at(kinds, bt - 1) != 27):
+                    ks := sts.get(bt).or(0)
+                    kl := lens.get(bt).or(0)
+                    mut prev := 999999
+                    mut pli := 0
+                    while pli < li:
+                        if l_fend.get(pli).or(0) == f_end and buf_span_eq(orig, l_nst.get(pli).or(0), l_nln.get(pli).or(0), ks, kl) == 1:
+                            prev = pli
+                            break
+                        pli = pli + 1
+                    if prev != 999999 and ks >= cur_b:
+                        emit_buf_slice(orig, cur_b, ks)
+                        emit_lam_name(prev)
+                        cur_b = ks + kl
+                bt = bt + 1
+            emit_buf_slice(orig, cur_b, b_end)
+            sb.byte(10)
+            li = li + 1
+
+    orig.free()
+    l_nst.free()
+    l_nln.free()
+    l_pst.free()
+    l_pen.free()
+    l_rst.free()
+    l_ren.free()
+    l_bst.free()
+    l_ben.free()
+    l_bt0.free()
+    l_bt1.free()
+    l_fend.free()
+    rm_st.free()
+    rm_en.free()
+    cw_st.free()
+    cw_en.free()
+    cw_id.free()
+    out_rc.add(err)
+    return 0
+
 fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, require_main: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut st_buf: List<u64>, mut fn_names: List<u64>) -> u64:
     mut indentation: List<u64> := []
     lexical_status := lexer.tokenize_lines(src, kinds, vals, sts, lens, indentation, 0)
@@ -3280,6 +3516,14 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
     indentation.free()
     if lexical_status != 0:
         return 90
+    if modules.len() <= 4 and has_lambda(kinds) == 1:
+        mut lam_rc: List<u64> := []
+        expand_lambdas(src, kinds, sts, lens, lam_rc)
+        lrc := lam_rc.get(0).or(0)
+        lam_rc.free()
+        if lrc != 0:
+            return lrc
+        return lower_unit(sb.as_str(), modules, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, require_main)
     if modules.len() <= 4 and has_generic_or_trait(kinds) == 1:
         mut exp_rc: List<u64> := []
         expand_generic_and_traits(src, kinds, sts, lens, exp_rc)
