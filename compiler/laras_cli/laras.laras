@@ -1149,10 +1149,23 @@ fn lint_source(m: slice<mut u8>, repair: u64) -> u64:
 fn cmd_lint(m: slice<mut u8>, length: u64, repair: u64) -> u64:
     if length == 0 or resolve_target_input(m, B_ARG1, length) != 0:
         return 1
-    if gg(m, G_NATIVE_LEN) == 0:
-        emit_err(m, 18)
-        return 98
-    status := invoke_native(m, 0, 0, 0)
+    mut status: u64 := 0
+    if gg(m, G_NATIVE_LEN) != 0:
+        status = invoke_native(m, 0, 0, 0)
+    else:
+        if gg(m, G_E2_LEN) == 0:
+            emit_err(m, 18)
+            return 98
+        mut p2: u64 := 0
+        p2 = cmd_append(m, p2, B_E2, gg(m, G_E2_LEN), 1)
+        m[B_NAME] = 99
+        m[B_NAME + 1] = 104
+        m[B_NAME + 2] = 101
+        m[B_NAME + 3] = 99
+        m[B_NAME + 4] = 107
+        p2 = cmd_append(m, p2, B_NAME, 5, 0)
+        p2 = cmd_append(m, p2, B_SRC, gg(m, G_SRC_LEN), 1)
+        status = run_cmd_buf(m, p2)
     if status != 0:
         return status
     return lint_source(m, repair)
@@ -2544,6 +2557,8 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
     gs(m, G_REPL_HAD_VAL, 0)
     mut s: u64 := UNIT_BUF
     mut e: u64 := UNIT_BUF + ulen
+    if e - s >= 3 and m[s] == 239 and m[s + 1] == 187 and m[s + 2] == 191:
+        s = s + 3
     while s < e and (m[s] == 32 or m[s] == 9 or m[s] == 10 or m[s] == 13):
         s = s + 1
     while e > s and (m[e - 1] == 32 or m[e - 1] == 9 or m[e - 1] == 10 or m[e - 1] == 13):
@@ -3267,6 +3282,44 @@ fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len
     cp = cmd_append(m, cp, B_NAME, 2, 0)
     cp = cmd_append(m, cp, B_TMP, tl, 1)
     cp = cmd_append(m, cp, B_TMP2, cl, 1)
+    if tgt != 1:
+        if gg(m, G_IS_WIN) == 1:
+            edl := path_dirname(m, B_EXE, gg(m, G_EXE_LEN), B_EXEDIR)
+            # "laras_host.c"
+            m[B_NAME] = 108
+            m[B_NAME + 1] = 97
+            m[B_NAME + 2] = 114
+            m[B_NAME + 3] = 97
+            m[B_NAME + 4] = 115
+            m[B_NAME + 5] = 95
+            m[B_NAME + 6] = 104
+            m[B_NAME + 7] = 111
+            m[B_NAME + 8] = 115
+            m[B_NAME + 9] = 116
+            m[B_NAME + 10] = 46
+            m[B_NAME + 11] = 99
+            hl := path_join(m, B_VAL, (B_EXEDIR << 16) | edl, (B_NAME << 16) | 12)
+            if path_exists(m, B_VAL, hl) == 1:
+                cp = cmd_append(m, cp, B_VAL, hl, 1)
+                # -lpsapi
+                m[B_NAME] = 45
+                m[B_NAME + 1] = 108
+                m[B_NAME + 2] = 112
+                m[B_NAME + 3] = 115
+                m[B_NAME + 4] = 97
+                m[B_NAME + 5] = 112
+                m[B_NAME + 6] = 105
+                cp = cmd_append(m, cp, B_NAME, 7, 0)
+                # -lws2_32
+                m[B_NAME] = 45
+                m[B_NAME + 1] = 108
+                m[B_NAME + 2] = 119
+                m[B_NAME + 3] = 115
+                m[B_NAME + 4] = 50
+                m[B_NAME + 5] = 95
+                m[B_NAME + 6] = 51
+                m[B_NAME + 7] = 50
+                cp = cmd_append(m, cp, B_NAME, 8, 0)
     rc2 := run_cmd_buf(m, cp)
     # Clean up private staging .c and .c.meta.json in TEMP
     match linux.unlink_at(slice(m, B_TMP2, cl)):

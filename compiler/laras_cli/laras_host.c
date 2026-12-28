@@ -33,10 +33,42 @@ static uint64_t l_fmt_hex64(uint64_t v, char *out) {
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <stdio.h>
 #include <io.h>
+#include <fcntl.h>
 #include <psapi.h>
+
+static int l_wsa_ready = 0;
+static int l_wsa_init(void) {
+    if (!l_wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
+        l_wsa_ready = 1;
+    }
+    return 0;
+}
+static uint64_t l_wsa_errno(void) {
+    int e = WSAGetLastError();
+    if (e == WSAEINVAL) return (uint64_t)0 - 22;
+    if (e == WSAEACCES) return (uint64_t)0 - 13;
+    if (e == WSAEADDRINUSE) return (uint64_t)0 - 98;
+    if (e == WSAECONNREFUSED) return (uint64_t)0 - 111;
+    if (e == WSAETIMEDOUT) return (uint64_t)0 - 110;
+    if (e == WSAEBADF || e == WSAENOTSOCK) return (uint64_t)0 - 9;
+    return (uint64_t)0 - 5;
+}
+static int l_sock_wait(SOCKET s, int write_mode, int timeout_ms) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    return select(0, write_mode ? NULL : &fds, write_mode ? &fds : NULL, NULL, &tv);
+}
 
 static WCHAR *l_utf8_to_wide(const char *s) {
     if (!s) return NULL;
@@ -467,6 +499,86 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
 #else
         return (uint64_t)0 - 38;
 #endif
+    }
+    if (n == 423) { /* listen_localhost(port) -> fd or -errno */
+        if (a1 == 0 || a1 > 65535) return (uint64_t)0 - 22;
+        if (l_wsa_init() != 0) return (uint64_t)0 - 5;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return l_wsa_errno();
+        BOOL opt = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((u_short)a1);
+        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR || listen(s, 16) == SOCKET_ERROR) {
+            uint64_t err = l_wsa_errno();
+            closesocket(s);
+            return err;
+        }
+        int fd = _open_osfhandle((intptr_t)s, _O_BINARY);
+        if (fd < 0) { closesocket(s); return (uint64_t)0 - 24; }
+        return (uint64_t)fd;
+    }
+    if (n == 424) { /* accept_stream(listener_fd) -> fd or -errno */
+        intptr_t h = _get_osfhandle((int)a1);
+        if (h == -1) return (uint64_t)0 - 9;
+        SOCKET s = (SOCKET)h;
+        SOCKET c = accept(s, NULL, NULL);
+        if (c == INVALID_SOCKET) return l_wsa_errno();
+        int fd = _open_osfhandle((intptr_t)c, _O_BINARY);
+        if (fd < 0) { closesocket(c); return (uint64_t)0 - 24; }
+        return (uint64_t)fd;
+    }
+    if (n == 425) { /* receive_bytes(buf, fd, len) -> nbytes or -errno */
+        char *buf = (char *)(uintptr_t)a1;
+        intptr_t h = _get_osfhandle((int)a2);
+        uint64_t len = a3;
+        if (len == 0) return 0;
+        if (!buf || h == -1) return (uint64_t)0 - 9;
+        SOCKET s = (SOCKET)h;
+        int wr = l_sock_wait(s, 0, 2000);
+        if (wr == 0) return (uint64_t)0 - 110;
+        if (wr < 0) return l_wsa_errno();
+        int want = len > 65536 ? 65536 : (int)len;
+        int got = recv(s, buf, want, 0);
+        if (got == SOCKET_ERROR) return l_wsa_errno();
+        return (uint64_t)got;
+    }
+    if (n == 426) { /* send_bytes(buf, fd, len) -> nbytes or -errno */
+        const char *buf = (const char *)(uintptr_t)a1;
+        intptr_t h = _get_osfhandle((int)a2);
+        uint64_t len = a3;
+        if (len == 0) return 0;
+        if (!buf || h == -1) return (uint64_t)0 - 9;
+        SOCKET s = (SOCKET)h;
+        int wr = l_sock_wait(s, 1, 2000);
+        if (wr == 0) return (uint64_t)0 - 110;
+        if (wr < 0) return l_wsa_errno();
+        int want = len > 65536 ? 65536 : (int)len;
+        int sent = send(s, buf, want, 0);
+        if (sent == SOCKET_ERROR) return l_wsa_errno();
+        return (uint64_t)sent;
+    }
+    if (n == 427) { /* connect_localhost(port) -> fd or -errno */
+        if (a1 == 0 || a1 > 65535) return (uint64_t)0 - 22;
+        if (l_wsa_init() != 0) return (uint64_t)0 - 5;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return l_wsa_errno();
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((u_short)a1);
+        if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+            uint64_t err = l_wsa_errno();
+            closesocket(s);
+            return err;
+        }
+        int fd = _open_osfhandle((intptr_t)s, _O_BINARY);
+        if (fd < 0) { closesocket(s); return (uint64_t)0 - 24; }
+        return (uint64_t)fd;
     }
     return (uint64_t)0 - 38;
 }
