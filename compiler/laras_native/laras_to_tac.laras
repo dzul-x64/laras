@@ -2670,6 +2670,28 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     return 0
                 binding := binding_index(sym_h, nh)
                 flags := sym_v.get(binding).or(0)
+                # Struct field assignment: p.field = value
+                if sv >= 4294967296 and tk_at(kinds, np + 1) == 46 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 25:
+                    mut struct_decl := sv - 4294967296
+                    slot := field_slot(src, kinds, sts, lens, struct_decl, np + 2)
+                    if slot == 0:
+                        st_set(st_buf, 3, 42)
+                        return 0
+                    field_reg := sym_v.get(binding + slot).or(0) / 4
+                    mut field_ty := resolve_ty_annotation(src, kinds, sts, lens, struct_decl + 7 + (slot - 1) * 4)
+                    if field_ty == 999:
+                        st_set(st_buf, 3, rules.err_type_mismatch())
+                        return 0
+                    st_set(st_buf, 0, np + 4)
+                    ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if st_get(st_buf, 3) != 0:
+                        return 0
+                    src_ty := register_type(st_buf, ops, dsts, tys, ev)
+                    crc := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, field_reg, ev, field_ty, src_ty, 0, 0)
+                    if crc != 0:
+                        st_set(st_buf, 3, crc)
+                        return 0
+                    continue
                 if register_type(st_buf, ops, dsts, tys, sv) != rules.ty_mut_list():
                     st_set(st_buf, 3, rules.err_type_mismatch())
                     return 0
