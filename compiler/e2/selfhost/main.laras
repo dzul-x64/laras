@@ -1,0 +1,60 @@
+#! E2 uses the native source graph and typed lowering for diagnostics.
+#! C translation remains a separate operation for disaster recovery.
+use:
+    std.fs
+    alloc.list
+    tokens
+    rules
+    diag
+    consts
+    lexer
+    preamble
+    emit_c
+    emit_col
+    emit_decl
+    translator
+    source_graph
+    tac
+    laras_to_tac
+
+fn check_source(src: string, modules: List<u64>) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut left: List<u64> := []
+    mut right: List<u64> := []
+    mut types: List<u64> := []
+    mut bytes: List<u64> := []
+    mut offsets: List<u64> := []
+    mut lengths: List<u64> := []
+    code := laras_to_tac.compile_modules(src, modules, entry, ops, dsts, left, right, types, bytes, offsets, lengths)
+    if code != 0:
+        offset := entry.get(0).or(0)
+        base := laras_to_tac.source_start(modules, offset)
+        diag.emit_relative_span(src, base, offset, code)
+    entry.free()
+    ops.free()
+    dsts.free()
+    left.free()
+    right.free()
+    types.free()
+    bytes.free()
+    offsets.free()
+    lengths.free()
+    return code
+
+pub fn main() -> u64:
+    # Only the no-argument bootstrap reproduces the translator itself.
+    request := sb.request()
+    if request == 0:
+        return translator.translate()
+    mut modules: List<u64> := []
+    mut code := source_graph.read_modules("input.laras", modules)
+    if code == 0:
+        code = check_source(sb.as_str(), modules)
+    else:
+        diag.emit_span("", 0, code)
+    modules.free()
+    if code == 0 and request == 2:
+        return translator.translate()
+    return code

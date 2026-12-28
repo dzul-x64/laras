@@ -1,0 +1,41 @@
+#!/bin/bash
+# Offline disaster recovery only. Keep the C translator private and install
+# the same native frontend as the seed-based path.
+set -euo pipefail
+[[ $# == 1 ]] || { echo "usage: $0 NEW_DIRECTORY" >&2; exit 2; }
+[[ $(uname -sm) == 'Linux x86_64' && ! -e $1 && ! -L $1 ]] || exit 2
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+src=$base/../../compiler
+work=$(mktemp -d)
+work=$(realpath -- "$work")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+unset LARAS_E2 LARAS_SYSROOT
+export CC=gcc
+bash "$base/../C/bootstrap.sh" "$work/seed"
+mkdir "$work/self" "$work/frontend"
+"$work/seed/native2" "$src/sysroot/linux" build "$src/e2/main.laras" "$work/g0"
+cp "$src"/e2/selfhost/*.laras "$src/typed_ir/rules.laras" "$work/self/"
+cp "$src"/typed_ir/{tac,source_graph}.laras "$src"/laras_native/laras_to_tac.laras "$work/self/"
+gcc -O1 -c "$src/laras_cli/laras_host.c" -o "$work/host.o"
+(
+    cd "$work/self"
+    cp main.laras input.laras
+    ../g0 emit-c seed.laras g1.c
+    gcc -std=c11 -O0 g1.c -o g1
+    for i in 1 2; do
+        "./g$i"
+        next=$((i+1))
+        mv output.c "g$next.c"
+        gcc -std=c11 -O0 -x c - -x none "$work/host.o" <"g$next.c" -o "g$next"
+    done
+    cmp g2.c g3.c
+    cmp g2 g3
+)
+sh "$base/stage-compiler.sh" "$src" "$work/frontend"
+(
+    cd "$work/frontend"
+    ../self/g3 emit-c native_cc.laras frontend.c
+    gcc -std=c11 -O0 frontend.c "$work/host.o" -o ../seed-native
+)
+"$base/install-linux.sh" "$work/seed-native" "$1"

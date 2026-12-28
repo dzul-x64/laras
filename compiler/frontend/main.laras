@@ -1,0 +1,316 @@
+# S03 Frontend: comment-preserving UTF-8 lexer, escape validator, and precedence AST.
+# Reuses shared tokens/consts from compiler/e2/selfhost via --mod-dir (no duplication).
+import alloc.list
+import tokens
+import rules
+import consts
+
+# Token kinds (extends tokens.laras with TK_COMMENT = 95, TK_ERR = 98, TK_EOF = 99)
+fn tk_comment() -> u64:
+    return 95
+
+fn tk_eof() -> u64:
+    return 99
+
+# AST node kinds
+fn nk_int() -> u64:
+    return 1
+
+fn nk_ident() -> u64:
+    return 2
+
+fn nk_binop() -> u64:
+    return 3
+
+fn nk_import() -> u64:
+    return 4
+
+fn nk_err() -> u64:
+    return 9
+
+fn validate_string_escapes(src: string, st: u64, n: u64) -> u64:
+    # Returns closing offset (> st) on valid string, or 0 on invalid escape / unterminated.
+    mut i := st + 1
+    while i < n:
+        c := str.at(src, i)
+        if c == 34:
+            return i + 1
+        if c == 92:
+            if i + 1 >= n:
+                return 0
+            ec := str.at(src, i + 1)
+            # Allowed escapes: \n \r \t \\ \" \' \0
+            if ec != 110 and ec != 114 and ec != 116 and ec != 92 and ec != 34 and ec != 39 and ec != 48:
+                return 0
+            i = i + 2
+            continue
+        if c == 10:
+            return 0
+        i = i + 1
+    return 0
+
+fn lex_s03(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>) -> u64:
+    # Preserves comments (kind 95) with stable UTF-8 byte spans; returns 0 ok, 1 bad escape/unterm.
+    n := str.len(src)
+    mut i := 0
+    while i < n:
+        c := str.at(src, i)
+        if c == 32 or c == 9 or c == 13 or c == 10:
+            i = i + 1
+            continue
+        if c == 35:
+            st := i
+            while i < n and str.at(src, i) != 10:
+                i = i + 1
+            kinds.add(tk_comment())
+            vals.add(0)
+            sts.add(st)
+            lens.add(i - st)
+            continue
+        if c == 34:
+            st := i
+            se := validate_string_escapes(src, st, n)
+            if se == 0:
+                return 1
+            kinds.add(60)
+            vals.add(0)
+            sts.add(st)
+            lens.add(se - st)
+            i = se
+            continue
+        if tokens.is_digit(c) == 1:
+            st := i
+            while i < n and tokens.is_digit(str.at(src, i)) == 1:
+                i = i + 1
+            ln := i - st
+            kinds.add(11)
+            vals.add(consts.parse_uint(src, st, ln))
+            sts.add(st)
+            lens.add(ln)
+            continue
+        if tokens.is_alpha(c) == 1 or c >= 128:
+            st := i
+            while i < n and (tokens.is_ident_char(str.at(src, i)) == 1 or str.at(src, i) >= 128):
+                i = i + 1
+            ln := i - st
+            kw := tokens.kw_code(src, st, ln)
+            if kw != 0:
+                kinds.add(kw)
+            else:
+                kinds.add(10)
+            vals.add(0)
+            sts.add(st)
+            lens.add(ln)
+            continue
+        op := tokens.op1_code(c)
+        if op == 0:
+            return 2
+        kinds.add(op)
+        vals.add(0)
+        sts.add(i)
+        lens.add(1)
+        i = i + 1
+    kinds.add(tk_eof())
+    vals.add(0)
+    sts.add(n)
+    lens.add(0)
+    return 0
+
+fn binop_prec(tk: u64) -> u64:
+    if tk == 30 or tk == 31:
+        return 10
+    if tk == 32 or tk == 33:
+        return 20
+    return 0
+
+fn new_node(mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, k: u64, v: u64, st: u64, ln: u64, l: u64, r: u64) -> u64:
+    id := nk.len()
+    nk.add(k)
+    nval.add(v)
+    nst.add(st)
+    nln.add(ln)
+    nl.add(l)
+    nr.add(r)
+    return id
+
+fn parse_primary(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut cur: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
+    mut p := cur.get(cur.len() - 1).or(0)
+    while p < kinds.len() and kinds.get(p).or(99) == tk_comment():
+        p = p + 1
+    tk := kinds.get(p).or(99)
+    if tk == 11:
+        cur.add(p + 1)
+        return new_node(nk, nval, nst, nln, nl, nr, nk_int(), vals.get(p).or(0), sts.get(p).or(0), lens.get(p).or(0), 0, 0)
+    if tk == 10:
+        cur.add(p + 1)
+        return new_node(nk, nval, nst, nln, nl, nr, nk_ident(), 0, sts.get(p).or(0), lens.get(p).or(0), 0, 0)
+    if tk == 20:
+        st := sts.get(p).or(0)
+        cur.add(p + 1)
+        inner := parse_expr(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr, 0)
+        mut p2 := cur.get(cur.len() - 1).or(0)
+        while p2 < kinds.len() and kinds.get(p2).or(99) == tk_comment():
+            p2 = p2 + 1
+        if kinds.get(p2).or(99) != 21:
+            # Malformed nesting recovery: advance boundedly past unexpected token
+            if p2 < kinds.len() and kinds.get(p2).or(99) != tk_eof():
+                cur.add(p2 + 1)
+            else:
+                cur.add(p2)
+            return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 1, st, 1, inner, 0)
+        cur.add(p2 + 1)
+        return inner
+    if p < kinds.len() and tk != tk_eof():
+        cur.add(p + 1)
+    return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 2, sts.get(p).or(0), lens.get(p).or(0), 0, 0)
+
+fn parse_expr(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut cur: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, min_prec: u64) -> u64:
+    mut lhs := parse_primary(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr)
+    mut iters := 0
+    while iters < 64:
+        iters = iters + 1
+        mut p := cur.get(cur.len() - 1).or(0)
+        while p < kinds.len() and kinds.get(p).or(99) == tk_comment():
+            p = p + 1
+        op := kinds.get(p).or(99)
+        prec := binop_prec(op)
+        if prec == 0 or prec < min_prec:
+            break
+        cur.add(p + 1)
+        rhs := parse_expr(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr, prec + 1)
+        lhs = new_node(nk, nval, nst, nln, nl, nr, nk_binop(), op, sts.get(p).or(0), lens.get(p).or(0), lhs, rhs)
+    return lhs
+
+fn parse_import_stmt(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
+    if kinds.get(0).or(99) != 17 or kinds.get(1).or(99) != 10:
+        return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 3, 0, 0, 0, 0)
+    st := sts.get(0).or(0)
+    mut last := 1
+    if kinds.get(2).or(99) == 27 and kinds.get(3).or(99) == 10:
+        last = 3
+    end_off := sts.get(last).or(0) + lens.get(last).or(0)
+    return new_node(nk, nval, nst, nln, nl, nr, nk_import(), 0, st, end_off - st, 0, 0)
+
+pub fn main() -> u64:
+    # 1. Comment preservation + UTF-8 stable byte spans
+    mut k1 := List<u64>()
+    mut v1 := List<u64>()
+    mut s1 := List<u64>()
+    mut l1 := List<u64>()
+    if lex_s03("# halo\n\"ok\\n\"", k1, v1, s1, l1) != 0:
+        return 1
+    if k1.get(0).or(0) != tk_comment() or s1.get(0).or(0) != 0 or l1.get(0).or(0) != 6:
+        return 2
+    if k1.get(1).or(0) != 60 or s1.get(1).or(0) != 7 or l1.get(1).or(0) != 6:
+        return 3
+
+    # 2. Invalid escape diagnostic
+    mut k2 := List<u64>()
+    mut v2 := List<u64>()
+    mut s2 := List<u64>()
+    mut l2 := List<u64>()
+    if lex_s03("\"bad\\q\"", k2, v2, s2, l2) != 1:
+        return 4
+
+    # 3. Operator precedence: 1 + 2 * 3 -> Add(1, Mul(2, 3))
+    mut k3 := List<u64>()
+    mut v3 := List<u64>()
+    mut s3 := List<u64>()
+    mut l3 := List<u64>()
+    if lex_s03("1 + 2 * 3", k3, v3, s3, l3) != 0:
+        return 5
+    mut cur3 := List<u64>()
+    cur3.add(0)
+    mut nk3 := List<u64>()
+    mut nv3 := List<u64>()
+    mut ns3 := List<u64>()
+    mut nl3 := List<u64>()
+    mut nlt3 := List<u64>()
+    mut nrt3 := List<u64>()
+    r3 := parse_expr(k3, v3, s3, l3, cur3, nk3, nv3, ns3, nl3, nlt3, nrt3, 0)
+    if nk3.get(r3).or(0) != nk_binop() or nv3.get(r3).or(0) != 30:
+        return 6
+    rhs3 := nrt3.get(r3).or(0)
+    if nk3.get(rhs3).or(0) != nk_binop() or nv3.get(rhs3).or(0) != 32:
+        return 7
+
+    # 4. Grouping override: (1 + 2) * 3 -> Mul(Add(1, 2), 3)
+    mut k4 := List<u64>()
+    mut v4 := List<u64>()
+    mut s4 := List<u64>()
+    mut l4 := List<u64>()
+    if lex_s03("(1 + 2) * 3", k4, v4, s4, l4) != 0:
+        return 8
+    mut cur4 := List<u64>()
+    cur4.add(0)
+    mut nk4 := List<u64>()
+    mut nv4 := List<u64>()
+    mut ns4 := List<u64>()
+    mut nl4 := List<u64>()
+    mut nlt4 := List<u64>()
+    mut nrt4 := List<u64>()
+    r4 := parse_expr(k4, v4, s4, l4, cur4, nk4, nv4, ns4, nl4, nlt4, nrt4, 0)
+    if nk4.get(r4).or(0) != nk_binop() or nv4.get(r4).or(0) != 32:
+        return 9
+    lhs4 := nlt4.get(r4).or(0)
+    if nk4.get(lhs4).or(0) != nk_binop() or nv4.get(lhs4).or(0) != 30:
+        return 10
+
+    # 5. Malformed nesting recovery + bounded termination
+    mut k5 := List<u64>()
+    mut v5 := List<u64>()
+    mut s5 := List<u64>()
+    mut l5 := List<u64>()
+    if lex_s03("(1 + 2]", k5, v5, s5, l5) != 0:
+        return 11
+    mut cur5 := List<u64>()
+    cur5.add(0)
+    mut nk5 := List<u64>()
+    mut nv5 := List<u64>()
+    mut ns5 := List<u64>()
+    mut nl5 := List<u64>()
+    mut nlt5 := List<u64>()
+    mut nrt5 := List<u64>()
+    r5 := parse_expr(k5, v5, s5, l5, cur5, nk5, nv5, ns5, nl5, nlt5, nrt5, 0)
+    if nk5.get(r5).or(0) != nk_err():
+        return 12
+
+    # 6. Extra trailing token detection
+    mut k6 := List<u64>()
+    mut v6 := List<u64>()
+    mut s6 := List<u64>()
+    mut l6 := List<u64>()
+    if lex_s03("1 + 2 3", k6, v6, s6, l6) != 0:
+        return 13
+    mut cur6 := List<u64>()
+    cur6.add(0)
+    mut nk6 := List<u64>()
+    mut nv6 := List<u64>()
+    mut ns6 := List<u64>()
+    mut nl6 := List<u64>()
+    mut nlt6 := List<u64>()
+    mut nrt6 := List<u64>()
+    _r6 := parse_expr(k6, v6, s6, l6, cur6, nk6, nv6, ns6, nl6, nlt6, nrt6, 0)
+    endp6 := cur6.get(cur6.len() - 1).or(0)
+    if k6.get(endp6).or(99) == tk_eof():
+        return 14
+
+    # 7. Module-aware import statement span
+    mut k7 := List<u64>()
+    mut v7 := List<u64>()
+    mut s7 := List<u64>()
+    mut l7 := List<u64>()
+    if lex_s03("import foo.bar", k7, v7, s7, l7) != 0:
+        return 15
+    mut nk7 := List<u64>()
+    mut nv7 := List<u64>()
+    mut ns7 := List<u64>()
+    mut nl7 := List<u64>()
+    mut nlt7 := List<u64>()
+    mut nrt7 := List<u64>()
+    r7 := parse_import_stmt("import foo.bar", k7, s7, l7, nk7, nv7, ns7, nl7, nlt7, nrt7)
+    if nk7.get(r7).or(0) != nk_import() or ns7.get(r7).or(0) != 0 or nl7.get(r7).or(0) != 14:
+        return 16
+
+    println("FRONTEND_S03_VERIFY: PASS (7/7)")
+    return 0

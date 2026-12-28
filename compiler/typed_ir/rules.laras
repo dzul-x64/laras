@@ -1,0 +1,200 @@
+#! Shared Typed IR & Obligation Rules (Single Semantic Authority, S05-S08/S11).
+#! Imported by compiler/typed_ir/main.laras and compiler/proof_checker/main.laras.
+
+# Type tags
+pub fn ty_u64() -> u64:
+    return 1
+
+pub fn ty_i64() -> u64:
+    return 2
+
+pub fn ty_u8() -> u64:
+    return 3
+
+pub fn ty_bool() -> u64:
+    return 4
+
+pub fn ty_i8() -> u64:
+    return 5
+
+pub fn ty_bytes() -> u64:
+    return 6
+
+pub fn ty_mut_bytes() -> u64:
+    return 7
+
+pub fn ty_list() -> u64:
+    return 8
+
+pub fn ty_mut_list() -> u64:
+    return 9
+
+pub fn ty_string() -> u64:
+    return 10
+
+pub fn ty_write_handle() -> u64:
+    return 11
+
+pub fn ty_words() -> u64:
+    return 12
+
+pub fn ty_mut_words() -> u64:
+    return 13
+
+pub fn word_view(ty: u64) -> u64:
+    if ty == ty_words() or ty == ty_mut_words():
+        return 1
+    return 0
+
+# Trap / diagnostic codes
+pub fn code_ok() -> u64:
+    return 0
+
+pub fn err_type_mismatch() -> u64:
+    return 40
+
+pub fn err_non_bool_cond() -> u64:
+    return 41
+
+pub fn err_div_zero() -> u64:
+    return 42
+
+pub fn err_narrow_overflow() -> u64:
+    return 43
+
+pub fn err_use_after_move() -> u64:
+    return 50
+
+pub fn err_double_drop() -> u64:
+    return 51
+
+pub fn err_resource_leak() -> u64:
+    return 52
+
+# Proof statuses
+pub fn proof_verified() -> u64:
+    return 0
+
+pub fn proof_counterexample() -> u64:
+    return 1
+
+pub fn proof_unknown() -> u64:
+    return 2
+
+# Obligation kinds
+pub fn obl_lit_eq() -> u64:
+    return 1
+
+pub fn obl_requires_lt() -> u64:
+    return 2
+
+pub fn obl_ensures_add() -> u64:
+    return 3
+
+pub fn obl_unsupported() -> u64:
+    return 99
+
+pub fn ir_check_assign(dst_ty: u64, src_ty: u64, is_const: u64, const_val: u64) -> u64:
+    # Byte registers are zero-extended. Every u8 is representable in u64.
+    if dst_ty == ty_u64() and src_ty == ty_u8():
+        return code_ok()
+    if dst_ty == ty_list() and src_ty == ty_mut_list():
+        return code_ok()
+    if (dst_ty == ty_bytes() and src_ty == ty_mut_bytes()) or (dst_ty == ty_words() and src_ty == ty_mut_words()):
+        return code_ok()
+    if dst_ty == ty_u8() and src_ty == ty_u64():
+        if is_const == 1 and const_val <= 255:
+            return code_ok()
+        return err_narrow_overflow()
+    if dst_ty == ty_i8() and src_ty == ty_u64():
+        if is_const == 1 and const_val <= 127:
+            return code_ok()
+        return err_narrow_overflow()
+    if dst_ty == ty_i8() and src_ty == ty_i64():
+        if is_const == 1 and (const_val <= 127 or const_val >= 18446744073709551488):
+            return code_ok()
+        return err_narrow_overflow()
+    if dst_ty == ty_bool() and src_ty != ty_bool():
+        return err_non_bool_cond()
+    if dst_ty != src_ty:
+        return err_type_mismatch()
+    return code_ok()
+
+pub fn ir_check_branch_cond(cond_ty: u64) -> u64:
+    if cond_ty != ty_bool():
+        return err_non_bool_cond()
+    return code_ok()
+
+## Check a constant unsigned operation without overflowing the checker.
+## The caller supplies the maximum representable value and a valid shift count.
+pub fn check_unsigned(op: u64, left: u64, right: u64, limit: u64) -> u64:
+    if left > limit or right > limit:
+        return err_narrow_overflow()
+    if op == 1 and left > limit - right:
+        return err_narrow_overflow()
+    if op == 2 and left < right:
+        return err_narrow_overflow()
+    if op == 3 and right != 0:
+        if left > limit / right:
+            return err_narrow_overflow()
+    if op == 6 and left > (limit >> right):
+        return err_narrow_overflow()
+    return code_ok()
+
+pub fn ir_check_binop(op: u64, lhs_ty: u64, rhs_ty: u64, rhs_is_const: u64, rhs_val: u64, lhs_val: u64, lhs_is_const: u64) -> u64:
+    # op: 1=add, 2=sub, 3=mul, 4=div, 5=mod, 6=shl, 7=shr
+    if lhs_ty != rhs_ty:
+        return err_type_mismatch()
+    if lhs_ty == ty_bool():
+        return err_type_mismatch()
+    if (op == 4 or op == 5) and rhs_is_const == 1 and rhs_val == 0:
+        return err_div_zero()
+    if (op == 6 or op == 7) and rhs_is_const == 1:
+        if (lhs_ty == ty_u8() or lhs_ty == ty_i8()) and rhs_val >= 8:
+            return err_narrow_overflow()
+        if (lhs_ty == ty_u64() or lhs_ty == ty_i64()) and rhs_val >= 64:
+            return err_narrow_overflow()
+    if lhs_is_const == 1 and rhs_is_const == 1:
+        if lhs_ty == ty_u8():
+            return check_unsigned(op, lhs_val, rhs_val, 255)
+        if lhs_ty == ty_u64():
+            return check_unsigned(op, lhs_val, rhs_val, 18446744073709551615)
+    return code_ok()
+
+# Ownership / drop state machine (0=uninit, 1=live, 2=moved, 3=dropped)
+pub fn ir_move(state: u64) -> u64:
+    if state != 1:
+        return err_use_after_move()
+    return 2
+
+pub fn ir_drop(state: u64) -> u64:
+    if state == 3:
+        return err_double_drop()
+    if state == 2:
+        return 3
+    if state == 1:
+        return 3
+    return err_use_after_move()
+
+pub fn ir_scope_exit_check(state: u64) -> u64:
+    if state == 1:
+        return err_resource_leak()
+    return code_ok()
+
+# Obligation checker bound to typed IR values (never returns false VERIFIED)
+pub fn ir_verify_obligation(kind: u64, a: u64, b: u64, is_exact_operand: u64) -> u64:
+    if kind == obl_lit_eq():
+        if a == b:
+            return proof_verified()
+        return proof_counterexample()
+    if kind == obl_requires_lt():
+        if a < b:
+            return proof_verified()
+        return proof_counterexample()
+    if kind == obl_ensures_add():
+        if is_exact_operand == 0:
+            return proof_unknown()
+        if a == b:
+            return proof_verified()
+        return proof_counterexample()
+    return proof_unknown()

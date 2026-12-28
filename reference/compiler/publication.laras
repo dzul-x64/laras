@@ -1,0 +1,43 @@
+#! Safe artifact publication with alias rejection, staging, and compare-if-changed.
+#!
+#! Status: Proposed target Laras syntax.
+#! Protects source files and last valid artifacts from hardlink, symlink, or
+#! spelling-alias overwrites.
+
+import types
+
+## Result of attempting to publish compiled bytes to a destination path.
+pub enum PublishOutcome:
+    Written(bytes: usize)
+    Unchanged
+
+## Publishes `bytes` to `dst` without overwriting `protected_inputs` or any
+## hardlink/symlink alias pointing at them.
+##
+## # Counterexamples
+## Passing a destination path that is a hardlink, symlink, or normalized alias
+## of any input file fails with `DiagCode::AliasOutput` and leaves both the
+## source and the previous destination untouched.
+pub fn publish_artifact(
+    dst: &Path,
+    protected_inputs: slice<Path>,
+    bytes: slice<u8>,
+) -> Result<PublishOutcome, Diagnostic>:
+    span := Span(file_id: FileId(0), start: 0, end: 0)
+    dst_id := std.fs.file_identity(dst)
+    for input in protected_inputs:
+        if std.fs.same_file_or_alias(dst, input, dst_id):
+            return Err(diag_error(
+                DiagCode::AliasOutput,
+                span,
+                String::from("output path aliases a protected input file"),
+            ))
+    if std.fs.exists(dst):
+        existing := std.fs.read_all(dst).map_err(|_| diag_error(DiagCode::WriteFailed, span, String::from("cannot inspect existing artifact")))?
+        if existing.as_slice() == bytes:
+            return Ok(PublishOutcome::Unchanged)
+    stage := dst.with_temp_sibling(".laras-stage")
+    defer std.fs.remove_if_exists(&stage)
+    std.fs.write_all(&stage, bytes).map_err(|_| diag_error(DiagCode::WriteFailed, span, String::from("failed to write staging artifact")))?
+    std.fs.atomic_rename(&stage, dst).map_err(|_| diag_error(DiagCode::WriteFailed, span, String::from("failed to publish artifact")))?
+    return Ok(PublishOutcome::Written(bytes: bytes.len()))

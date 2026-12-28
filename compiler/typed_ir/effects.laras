@@ -1,0 +1,166 @@
+#! Type and effect contract engine for Laras (W10 / H10).
+#! Implements distinct types, refinement range checks, call-graph effect
+#! propagation to a fixed point, shortest-chain witness search, and linear
+#! `forbid` constraint verification.
+
+pub fn eff_none() -> u64:
+    return 0
+
+pub fn eff_trap() -> u64:
+    return 1
+
+pub fn eff_alloc() -> u64:
+    return 2
+
+pub fn eff_block() -> u64:
+    return 4
+
+pub fn eff_io() -> u64:
+    return 8
+
+pub fn eff_unknown() -> u64:
+    return 16
+
+# Diagnostic codes for type & effect contracts
+pub fn diag_ok() -> u64:
+    return 0
+
+pub fn diag_distinct_mismatch() -> u64:
+    return 71
+
+pub fn diag_refinement_fail() -> u64:
+    return 72
+
+pub fn diag_forbid_violation() -> u64:
+    return 73
+
+pub fn diag_unknown_clause() -> u64:
+    return 74
+
+# Distinct type tags: aliases resolve to ty_u64; distinct types keep unique IDs.
+pub fn ty_u64() -> u64:
+    return 1
+
+pub fn ty_user_id() -> u64:
+    return 101
+
+pub fn ty_order_id() -> u64:
+    return 102
+
+pub fn ty_percentage() -> u64:
+    return 201
+
+## Returns 1 if `src_ty` is assignable to `dst_ty`.
+## Aliases collapse to the same tag; distinct types reject identical layouts.
+pub fn types_compatible(dst_ty: u64, src_ty: u64) -> u64:
+    if dst_ty == src_ty:
+        return 1
+    return 0
+
+## Static refinement check for `Percentage` (0..=100).
+## Returns diag_ok() on 0..=100, diag_refinement_fail() otherwise.
+pub fn check_percentage(val: u64) -> u64:
+    if val <= 100:
+        return diag_ok()
+    return diag_refinement_fail()
+
+## Checks assignment between two types, returning diag_distinct_mismatch() on conflict.
+pub fn check_assign(dst_ty: u64, src_ty: u64) -> u64:
+    if types_compatible(dst_ty, src_ty) == 1:
+        return diag_ok()
+    return diag_distinct_mismatch()
+
+## Parses a `forbid` clause ID to its forbidden effect bitmask.
+## 1=trap, 2=allocation, 3=blocking, 4=io; unknown returns 0.
+pub fn forbid_clause_mask(clause_id: u64) -> u64:
+    if clause_id == 1:
+        return eff_trap()
+    if clause_id == 2:
+        return eff_alloc()
+    if clause_id == 3:
+        return eff_block()
+    if clause_id == 4:
+        return eff_io()
+    return 0
+
+## Propagates local effect bitmasks across the call graph until a stable fixed point.
+## Call edges are encoded as parallel lists `edge_src[k] -> edge_dst[k]`.
+## Unknown targets propagate eff_unknown() conservatively.
+pub fn propagate_effects(n_fns: u64, mut fn_eff: List<u64>, edge_src: List<u64>, edge_dst: List<u64>) -> u64:
+    mut changed: u64 := 1
+    mut iters: u64 := 0
+    while changed == 1 and iters < n_fns + 2:
+        changed = 0
+        mut e: u64 := 0
+        while e < edge_src.len():
+            s := edge_src.get(e).or(0)
+            d := edge_dst.get(e).or(n_fns)
+            if s < n_fns and s < fn_eff.len():
+                old_eff := fn_eff.get(s).or(0)
+                mut cal_eff := eff_unknown()
+                if d < n_fns:
+                    cal_eff = fn_eff.get(d).or(eff_unknown())
+                merged := old_eff | cal_eff
+                if merged != old_eff:
+                    fn_eff.set(s, merged)
+                    changed = 1
+            e = e + 1
+        iters = iters + 1
+    return iters
+
+## Checks whether function `fn_id`'s propagated effects satisfy a `forbid` clause.
+## Unknown indirect effects (eff_unknown()) fail closed under any forbid constraint.
+pub fn check_forbid(fn_eff_mask: u64, clause_id: u64) -> u64:
+    fmask := forbid_clause_mask(clause_id)
+    if fmask == 0:
+        return diag_unknown_clause()
+    if (fn_eff_mask & fmask) != 0:
+        return diag_forbid_violation()
+    if (fn_eff_mask & eff_unknown()) != 0:
+        return diag_forbid_violation()
+    return diag_ok()
+
+fn set_distance(mut dist: List<u64>, index: u64, hops: u64) -> u64:
+    dist.set(index, hops)
+    return 0
+
+## Computes shortest BFS path length (in hops) from `root` to any node carrying `bad_mask`
+## (including eff_unknown()). Returns 999999 if no violating node is reachable.
+pub fn shortest_violation_hops(n_fns: u64, root: u64, local_eff: List<u64>, edge_src: List<u64>, edge_dst: List<u64>, bad_mask: u64) -> u64:
+    if root >= n_fns:
+        return 0
+    mut dist: List<u64> := List()
+    mut i: u64 := 0
+    while i < n_fns:
+        if i == root:
+            dist.add(0)
+        else:
+            dist.add(999999)
+        i = i + 1
+    mut queue: List<u64> := List()
+    queue.add(root)
+    mut qh: u64 := 0
+    mut best: u64 := 999999
+    while qh < queue.len():
+        u := queue.get(qh).or(0)
+        qh = qh + 1
+        du := dist.get(u).or(999999)
+        ue := local_eff.get(u).or(eff_unknown())
+        if ((ue & bad_mask) != 0) or ((ue & eff_unknown()) != 0):
+            if du < best:
+                best = du
+        else:
+            mut e: u64 := 0
+            while e < edge_src.len():
+                if edge_src.get(e).or(0) == u:
+                    v := edge_dst.get(e).or(n_fns)
+                    if v >= n_fns:
+                        if du + 1 < best:
+                            best = du + 1
+                    elif dist.get(v).or(999999) > du + 1:
+                        set_distance(dist, v, du + 1)
+                        queue.add(v)
+                e = e + 1
+    dist.free()
+    queue.free()
+    return best

@@ -1,0 +1,62 @@
+#! Blocking IPv4 loopback streams on Linux x64. Each transfer polls for up
+#! to two seconds. A negative kernel result is represented as unsigned errno.
+use:
+    linux
+
+const LOCAL_LISTEN: u64 = 423
+const LOCAL_ACCEPT: u64 = 424
+const LOCAL_RECEIVE: u64 = 425
+const LOCAL_SEND: u64 = 426
+const LOCAL_CONNECT: u64 = 427
+const MONOTONIC: u64 = 419
+
+## Return the positive errno for a failed operation or zero for success.
+pub fn net_error(result: u64) -> u64:
+    if result >= 18446744073709547521:
+        return (18446744073709551615 ^ result) + 1
+    return 0
+
+## Bind a listening socket to 127.0.0.1. The caller owns the descriptor.
+pub fn listen_localhost(port: u64) -> u64:
+    return linux.host_op(LOCAL_LISTEN, port, 0, 0)
+
+## Accept one connection. The caller owns the returned descriptor.
+pub fn accept_stream(listener: u64) -> u64:
+    return linux.host_op(LOCAL_ACCEPT, listener, 0, 0)
+
+## Open a local stream to a listener on the specified port.
+pub fn connect_localhost(port: u64) -> u64:
+    return linux.host_op(LOCAL_CONNECT, port, 0, 0)
+
+## Read up to the buffer length. Zero denotes peer shutdown for nonempty buffers.
+pub fn receive_bytes(fd: u64, buffer: slice<mut u8>) -> u64:
+    if slice.len(buffer) == 0:
+        return 0
+    return linux.host_op(LOCAL_RECEIVE, linux.buf_addr(buffer), fd, slice.len(buffer))
+
+## Send the entire buffer, advancing on partial writes. Returns a positive
+## errno on failure. Some bytes may have already reached the peer.
+pub fn send_bytes(fd: u64, buffer: slice<mut u8>) -> u64:
+    size := slice.len(buffer)
+    mut pos := 0
+    while pos < size:
+        sent := linux.host_op(LOCAL_SEND, linux.buf_addr(slice(buffer, pos, size - pos)), fd, size - pos)
+        if net_error(sent) != 0:
+            return net_error(sent)
+        if sent == 0 or sent > size - pos:
+            return 5
+        pos = pos + sent
+    return 0
+
+## Close a descriptor once. Never retry a failed close.
+pub fn close_stream(fd: u64) -> u64:
+    match linux.close(fd):
+        ok(done):
+            return 0
+        err(e):
+            return e
+    return 5
+
+## Read the monotonic clock in nanoseconds. Zero signals a clock failure.
+pub fn monotonic_ns() -> u64:
+    return linux.host_op(MONOTONIC, 0, 0, 0)

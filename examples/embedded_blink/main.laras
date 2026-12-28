@@ -1,0 +1,56 @@
+# Laras Embedded Controller Demo (Stage 15)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Models a deterministic GPIO toggle register, button debounce counter,
+# and watchdog heartbeat over a fixed [u64; 4] register bank:
+#   reg[0] = GPIO_OUT bitmask
+#   reg[1] = debounce_count
+#   reg[2] = watchdog_ticks
+#   reg[3] = toggle_count
+
+const PIN_LED: u64 = 1
+const DEBOUNCE_THRESHOLD: u64 = 3
+
+fn gpio_toggle(reg: slice<mut u64>, mask: u64) -> u64:
+    reg[0] = reg[0] ^ mask
+    reg[3] = reg[3] + 1
+    return reg[0]
+
+fn button_sample(reg: slice<mut u64>, high: u64) -> u64:
+    if high == 1:
+        reg[1] = reg[1] + 1
+        if reg[1] == DEBOUNCE_THRESHOLD:
+            gpio_toggle(reg, PIN_LED)
+    else:
+        reg[1] = 0
+    reg[2] = reg[2] + 1
+    return reg[0]
+
+pub fn main() -> u64:
+    mut regs: [u64; 4] := [0, 0, 0, 0]
+    # Glitch (2 high samples < threshold) must NOT toggle LED
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 0)
+    if regs[0] != 0 or regs[3] != 0:
+        return 1
+    # Clean press (3 consecutive high samples) toggles LED ON
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 1)
+    if regs[0] != PIN_LED or regs[3] != 1:
+        return 2
+    # Held high (4th sample) does not double-toggle
+    button_sample(slice(regs, 0, 4), 1)
+    if regs[0] != PIN_LED or regs[3] != 1:
+        return 3
+    # Release + second press toggles LED OFF
+    button_sample(slice(regs, 0, 4), 0)
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 1)
+    button_sample(slice(regs, 0, 4), 1)
+    if regs[0] != 0 or regs[3] != 2:
+        return 4
+    # Watchdog recorded all 11 ticks
+    if regs[2] != 11:
+        return 5
+    return 0

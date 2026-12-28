@@ -1,0 +1,49 @@
+#! Verification suite for `compiler/std/sync.laras` (semaphore and Once).
+#! Pure Laras: caller-owned buffer, deterministic `linux.free` cleanup.
+
+use:
+    linux
+    sync
+
+fn run_sync(m: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    # Semaphore at 0 (16B), limit 2
+    if sync.sem_init(m, 0, 0) == 3:
+        p = p + 1
+    if sync.sem_init(m, 0, 2) == 0 and sync.sem_available(m, 0) == 2:
+        p = p + 1
+    if sync.sem_release(m, 0) == 2 and sync.sem_available(m, 0) == 2:
+        p = p + 1
+    if sync.sem_try_acquire(m, 0) == 0 and sync.sem_try_acquire(m, 0) == 0:
+        p = p + 1
+    if sync.sem_try_acquire(m, 0) == 1 and sync.sem_available(m, 0) == 0:
+        p = p + 1
+    if sync.sem_release(m, 0) == 0 and sync.sem_available(m, 0) == 1:
+        p = p + 1
+    # Once at 32
+    sync.once_init(m, 32)
+    if sync.once_finish(m, 32) == 3 and sync.once_is_done(m, 32) == 0:
+        p = p + 1
+    if sync.once_begin(m, 32) == 0 and sync.once_begin(m, 32) == 1:
+        p = p + 1
+    if sync.once_is_done(m, 32) == 0 and sync.once_finish(m, 32) == 0 and sync.once_is_done(m, 32) == 1:
+        p = p + 1
+    if sync.once_begin(m, 32) == 1 and sync.once_finish(m, 32) == 3:
+        p = p + 1
+    return p
+
+fn main() -> u64:
+    match linux.alloc(64):
+        ok(hb):
+            m := linux.bytes(hb)
+            passed := run_sync(m)
+            match linux.free(hb):
+                ok(z0):
+                    println(passed)
+                    if passed == 10:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

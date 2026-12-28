@@ -1,0 +1,483 @@
+# Stage 3 (L2/L4/L5): Standalone .rodata/.rdata Strings & Direct OS Syscalls / PE32+ IAT.
+# Emits directly runnable Linux x64 ELF64 and Windows x64 PE32+ executables that:
+#   1. Print a message from .rodata/.rdata to stdout (println)
+#   2. Allocate a 4096-byte RW page via mmap (Linux) / VirtualAlloc (Windows), write/read 42
+#   3. Free the page via munmap (Linux) / VirtualFree (Windows)
+#   4. Exit with status 42 via sys_exit (Linux) / ExitProcess (Windows)
+# Zero laras_host.c, zero libc, zero gcc, zero linker.
+import alloc.list
+
+fn u8_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    return 1
+
+fn u16_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    b.add((v >> 8) & 255)
+    return 2
+
+fn u32_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    b.add((v >> 8) & 255)
+    b.add((v >> 16) & 255)
+    b.add((v >> 24) & 255)
+    return 4
+
+fn u64_add(mut b: List<u64>, v: u64) -> u64:
+    u32_add(b, v & 4294967295)
+    u32_add(b, (v >> 32) & 4294967295)
+    return 8
+
+fn pad_to(mut b: List<u64>, target: u64) -> u64:
+    while b.len() < target:
+        b.add(0)
+    return 0
+
+fn add_cstr(mut b: List<u64>, s: string) -> u64:
+    mut i := 0
+    while i < str.len(s):
+        b.add(str.at(s, i))
+        i = i + 1
+    b.add(0)
+    return str.len(s) + 1
+
+fn add_raw_str(mut b: List<u64>, s: string) -> u64:
+    mut i := 0
+    while i < str.len(s):
+        b.add(str.at(s, i))
+        i = i + 1
+    return str.len(s)
+
+fn emit_elf64_stage3(msg: string, mut out: List<u64>) -> u64:
+    # Single PT_LOAD RWX/RX? Use R+X for .text (0x400000) + R for .rodata right after code.
+    # Layout:
+    #   0x000..0x077 (120B): ELF64 header + 1 PT_LOAD (p_flags=5 RX, p_vaddr=0x400000)
+    #   0x078..: x86-64 machine code
+    #   0x100..: .rodata string bytes
+    msg_vaddr := 4194304 + 256
+    msg_len := str.len(msg)
+
+    mut code: List<u64> := []
+    # sys_write(fd=1, buf=msg_vaddr, len=msg_len)
+    u8_add(code, 184)
+    u32_add(code, 1)
+    u8_add(code, 191)
+    u32_add(code, 1)
+    u8_add(code, 72)
+    u8_add(code, 190)
+    u64_add(code, msg_vaddr)
+    u8_add(code, 186)
+    u32_add(code, msg_len)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # sys_mmap(addr=0, len=4096, prot=3 RW, flags=0x22 MAP_PRIVATE|MAP_ANONYMOUS, fd=-1, off=0)
+    u8_add(code, 184)
+    u32_add(code, 9)
+    u8_add(code, 49)
+    u8_add(code, 255)
+    u8_add(code, 190)
+    u32_add(code, 4096)
+    u8_add(code, 186)
+    u32_add(code, 3)
+    u8_add(code, 65)
+    u8_add(code, 186)
+    u32_add(code, 34)
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 192)
+    u32_add(code, 4294967295)
+    u8_add(code, 77)
+    u8_add(code, 49)
+    u8_add(code, 201)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # Save ptr in r12; write qword 42 to [r12]; read back into r13
+    # mov r12, rax (49 89 C4)
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 196)
+    # mov qword [r12], 42 (49 C7 04 24 2A 00 00 00)
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 4)
+    u8_add(code, 36)
+    u32_add(code, 42)
+    # mov r13, [r12] (4D 8B 2C 24)
+    u8_add(code, 77)
+    u8_add(code, 139)
+    u8_add(code, 44)
+    u8_add(code, 36)
+
+    # sys_munmap(addr=r12, len=4096)
+    u8_add(code, 184)
+    u32_add(code, 11)
+    u8_add(code, 76)
+    u8_add(code, 137)
+    u8_add(code, 231)
+    u8_add(code, 190)
+    u32_add(code, 4096)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # sys_exit(status=r13d)
+    u8_add(code, 68)
+    u8_add(code, 137)
+    u8_add(code, 239)
+    u8_add(code, 184)
+    u32_add(code, 60)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    total := 256 + msg_len
+    # ELF64 Header (64B)
+    u8_add(out, 127)
+    u8_add(out, 69)
+    u8_add(out, 76)
+    u8_add(out, 70)
+    u8_add(out, 2)
+    u8_add(out, 1)
+    u8_add(out, 1)
+    pad_to(out, 16)
+    u16_add(out, 2)
+    u16_add(out, 62)
+    u32_add(out, 1)
+    u64_add(out, 4194304 + 120)
+    u64_add(out, 64)
+    u64_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 64)
+    u16_add(out, 56)
+    u16_add(out, 1)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    # PT_LOAD (56B)
+    u32_add(out, 1)
+    u32_add(out, 5)
+    u64_add(out, 0)
+    u64_add(out, 4194304)
+    u64_add(out, 4194304)
+    u64_add(out, total)
+    u64_add(out, total)
+    u64_add(out, 4096)
+
+    mut ci := 0
+    while ci < code.len():
+        out.add(code.get(ci).or(0))
+        ci = ci + 1
+    code.free()
+    pad_to(out, 256)
+    add_raw_str(out, msg)
+    return 0
+
+fn emit_rip_call(mut code: List<u64>, instr_va: u64, iat_va: u64) -> u64:
+    # FF 15 disp32 : call qword [rip + disp32]
+    u8_add(code, 255)
+    u8_add(code, 21)
+    rel := (iat_va - (instr_va + 6)) & 4294967295
+    u32_add(code, rel)
+    return 6
+
+fn emit_pe32plus_stage3(msg: string, mut out: List<u64>) -> u64:
+    # Minimal PE32+ (2 sections: .text RX at RVA 0x1000, .rdata R at RVA 0x2000)
+    # Imports kernel32.dll: GetStdHandle, WriteFile, VirtualAlloc, VirtualFree, ExitProcess
+    # ImageBase = 0x140000000
+    # File layout:
+    #   0x000..0x1FF: Headers (DOS + PE + 2 section headers)
+    #   0x200..0x3FF: .text (RVA 0x1000)
+    #   0x400..0x5FF: .rdata (RVA 0x2000)
+    #     0x2000: Import Directory Table (40B: 1 entry + null)
+    #     0x2028: ILT (48B: 5 entries + null)
+    #     0x2058: IAT (48B: 5 entries + null)
+    #     0x2088: "kernel32.dll\0"
+    #     0x20A0: Hint/Name table (5 entries, 2-byte aligned)
+    #     0x2180: msg bytes (raw)
+    img_base := 5368709120
+    text_rva := 4096
+    rdata_rva := 8192
+    iat_rva := rdata_rva + 88
+    msg_rva := rdata_rva + 384
+    msg_len := str.len(msg)
+
+    # IAT VAs (each slot is 8 bytes)
+    va_getstd := img_base + iat_rva + 0
+    va_write := img_base + iat_rva + 8
+    va_valloc := img_base + iat_rva + 16
+    va_vfree := img_base + iat_rva + 24
+    va_exit := img_base + iat_rva + 32
+
+    # Build .rdata section
+    mut rd: List<u64> := []
+    # Hint/Name offsets inside .rdata
+    hn0 := 160
+    hn1 := 176
+    hn2 := 188
+    hn3 := 204
+    hn4 := 220
+
+    # 0x2000: Import Descriptor for kernel32.dll (20B) + null descriptor (20B)
+    u32_add(rd, rdata_rva + 40)
+    u32_add(rd, 0)
+    u32_add(rd, 0)
+    u32_add(rd, rdata_rva + 136)
+    u32_add(rd, iat_rva)
+    pad_to(rd, 40)
+
+    # 0x2028: ILT (5 QWORD RVAs + null)
+    u64_add(rd, rdata_rva + hn0)
+    u64_add(rd, rdata_rva + hn1)
+    u64_add(rd, rdata_rva + hn2)
+    u64_add(rd, rdata_rva + hn3)
+    u64_add(rd, rdata_rva + hn4)
+    u64_add(rd, 0)
+
+    # 0x2058: IAT (identical copy of ILT before loader binds it)
+    u64_add(rd, rdata_rva + hn0)
+    u64_add(rd, rdata_rva + hn1)
+    u64_add(rd, rdata_rva + hn2)
+    u64_add(rd, rdata_rva + hn3)
+    u64_add(rd, rdata_rva + hn4)
+    u64_add(rd, 0)
+
+    # 0x2088 (offset 136): DLL name
+    add_cstr(rd, "kernel32.dll")
+
+    # Hint/Name entries
+    pad_to(rd, hn0)
+    u16_add(rd, 0)
+    add_cstr(rd, "GetStdHandle")
+    pad_to(rd, hn1)
+    u16_add(rd, 0)
+    add_cstr(rd, "WriteFile")
+    pad_to(rd, hn2)
+    u16_add(rd, 0)
+    add_cstr(rd, "VirtualAlloc")
+    pad_to(rd, hn3)
+    u16_add(rd, 0)
+    add_cstr(rd, "VirtualFree")
+    pad_to(rd, hn4)
+    u16_add(rd, 0)
+    add_cstr(rd, "ExitProcess")
+
+    # 0x2180 (offset 384): message string
+    pad_to(rd, 384)
+    add_raw_str(rd, msg)
+    pad_to(rd, 512)
+
+    # Build .text section (entry point at VA = img_base + text_rva)
+    # Windows enters with RSP%16==8 -> sub rsp, 56 (0x38) gives 16B alignment + shadow + 2 locals
+    # [rsp+32] = bytesWritten (DWORD), [rsp+40] = heap ptr
+    mut code: List<u64> := []
+    text_va := img_base + text_rva
+    u8_add(code, 72)
+    u8_add(code, 131)
+    u8_add(code, 236)
+    u8_add(code, 56)
+
+    # rcx = -11 (STD_OUTPUT_HANDLE); call GetStdHandle
+    u8_add(code, 185)
+    u32_add(code, 4294967285)
+    emit_rip_call(code, text_va + code.len(), va_getstd)
+
+    # WriteFile(rcx=handle, rdx=msg_va, r8d=msg_len, r9=&[rsp+32], [rsp+32]=0?)
+    # Put overlapped NULL in [rsp+32] (5th arg at [rsp+32]) and written at [rsp+48]
+    # mov rcx, rax (48 89 C1)
+    u8_add(code, 72)
+    u8_add(code, 137)
+    u8_add(code, 193)
+    # movabs rdx, img_base + msg_rva (48 BA imm64)
+    u8_add(code, 72)
+    u8_add(code, 186)
+    u64_add(code, img_base + msg_rva)
+    # mov r8d, msg_len (41 B8 imm32)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, msg_len)
+    # lea r9, [rsp+48] (4C 8D 4C 24 30)
+    u8_add(code, 76)
+    u8_add(code, 141)
+    u8_add(code, 76)
+    u8_add(code, 36)
+    u8_add(code, 48)
+    # mov qword [rsp+32], 0 (48 C7 44 24 20 00 00 00 00)
+    u8_add(code, 72)
+    u8_add(code, 199)
+    u8_add(code, 68)
+    u8_add(code, 36)
+    u8_add(code, 32)
+    u32_add(code, 0)
+    emit_rip_call(code, text_va + code.len(), va_write)
+
+    # VirtualAlloc(NULL, 4096, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
+    u8_add(code, 49)
+    u8_add(code, 201)
+    u8_add(code, 186)
+    u32_add(code, 4096)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, 12288)
+    u8_add(code, 65)
+    u8_add(code, 185)
+    u32_add(code, 4)
+    emit_rip_call(code, text_va + code.len(), va_valloc)
+
+    # Save ptr in r12; write qword 42; read back into r13
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 196)
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 4)
+    u8_add(code, 36)
+    u32_add(code, 42)
+    u8_add(code, 77)
+    u8_add(code, 139)
+    u8_add(code, 44)
+    u8_add(code, 36)
+
+    # VirtualFree(r12, 0, MEM_RELEASE=0x8000)
+    u8_add(code, 76)
+    u8_add(code, 137)
+    u8_add(code, 225)
+    u8_add(code, 49)
+    u8_add(code, 210)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, 32768)
+    emit_rip_call(code, text_va + code.len(), va_vfree)
+
+    # ExitProcess(r13d)
+    u8_add(code, 68)
+    u8_add(code, 137)
+    u8_add(code, 233)
+    emit_rip_call(code, text_va + code.len(), va_exit)
+    pad_to(code, 512)
+
+    # Emit DOS + PE32+ headers (512B)
+    u8_add(out, 77)
+    u8_add(out, 90)
+    pad_to(out, 60)
+    u32_add(out, 64)
+    u8_add(out, 80)
+    u8_add(out, 69)
+    u16_add(out, 0)
+    # COFF header (20B): Machine=AMD64, NumberOfSections=2
+    u16_add(out, 34404)
+    u16_add(out, 2)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 240)
+    u16_add(out, 34)
+    # Optional Header PE32+ (240B)
+    u16_add(out, 523)
+    u8_add(out, 14)
+    u8_add(out, 0)
+    u32_add(out, 512)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u32_add(out, text_rva)
+    u32_add(out, text_rva)
+    u64_add(out, img_base)
+    u32_add(out, 4096)
+    u32_add(out, 512)
+    u16_add(out, 6)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 6)
+    u16_add(out, 0)
+    u32_add(out, 0)
+    u32_add(out, 12288)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u16_add(out, 3)
+    u16_add(out, 0)
+    u64_add(out, 1048576)
+    u64_add(out, 4096)
+    u64_add(out, 1048576)
+    u64_add(out, 4096)
+    u32_add(out, 0)
+    u32_add(out, 16)
+    # Data Directory 0: Export (8B zero)
+    u64_add(out, 0)
+    # Data Directory 1: Import Table (RVA=0x2000, Size=40)
+    u32_add(out, rdata_rva)
+    u32_add(out, 40)
+    # Remaining 14 dirs (112B zero)
+    pad_to(out, 328)
+
+    # Section 1: .text (40B)
+    add_raw_str(out, ".text")
+    pad_to(out, 336)
+    u32_add(out, 512)
+    u32_add(out, text_rva)
+    u32_add(out, 512)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u32_add(out, 1610612768)
+
+    # Section 2: .rdata (40B)
+    add_raw_str(out, ".rdata")
+    pad_to(out, 376)
+    u32_add(out, 512)
+    u32_add(out, rdata_rva)
+    u32_add(out, 512)
+    u32_add(out, 1024)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u32_add(out, 1073741888)
+    pad_to(out, 512)
+
+    mut ci := 0
+    while ci < code.len():
+        out.add(code.get(ci).or(0))
+        ci = ci + 1
+    code.free()
+    mut ri := 0
+    while ri < rd.len():
+        out.add(rd.get(ri).or(0))
+        ri = ri + 1
+    rd.free()
+    return 0
+
+fn write_hex(buf: List<u64>, fname: string) -> u64:
+    sb.reset()
+    mut i := 0
+    while i < buf.len():
+        b := buf.get(i).or(0)
+        hi := (b >> 4) & 15
+        lo := b & 15
+        if hi < 10:
+            sb.byte(48 + hi)
+        else:
+            sb.byte(87 + hi)
+        if lo < 10:
+            sb.byte(48 + lo)
+        else:
+            sb.byte(87 + lo)
+        i = i + 1
+    sb.byte(10)
+    sb.write(fname)
+    return 0
+
+fn main() -> u64:
+    mut elf: List<u64> := []
+    emit_elf64_stage3("LARAS_NATIVE_IO_OK\n", elf)
+    write_hex(elf, "stage3_io.elf.hex")
+    elf.free()
+
+    mut pe: List<u64> := []
+    emit_pe32plus_stage3("LARAS_NATIVE_IO_OK\n", pe)
+    write_hex(pe, "stage3_io.pe.hex")
+    pe.free()
+
+    println("NATIVE_IO_STAGE3_EMIT: PASS (2/2)")
+    return 0

@@ -1,0 +1,77 @@
+#! Type checking, exact constant narrowing, and shared assignment rules.
+#!
+#! Status: Proposed target Laras syntax.
+#! Every binding, assignment, argument, field write, container insert, and
+#! return value passes through [assign] so no context can bypass narrowing checks.
+
+import types
+
+## Semantic type representation.
+pub enum Type:
+    U8
+    U64
+    I64
+    Bool
+    Str
+    Unit
+    Never
+
+## Known compile-time constant fact for an expression, if any.
+pub enum ValueFact:
+    ConstInt(value: i128)
+    Unknown
+
+## Result of type-checking an expression.
+pub struct TypedExpr:
+    pub ty: Type
+    pub fact: ValueFact
+    pub span: Span
+
+## Conversion mode requested by a caller.
+pub enum ConvMode:
+    Implicit
+    Checked
+
+## Shared assignment compatibility check used by bindings, assignments,
+## arguments, record fields, container elements, closures, and returns.
+##
+## # Counterexamples
+## - `255` into `u8` succeeds (`ConstInt(255)` fits in `0..=255`).
+## - `256` into `u8` fails with `DiagCode::NarrowingOverflow` even when bound
+##   through an intermediate named variable (`count := 256; limit: u8 := count`).
+## - An unknown runtime `u64` cannot implicitly narrow to `u8`.
+pub fn assign(target: Type, value: TypedExpr, mode: ConvMode) -> Result<TypedExpr, Diagnostic>:
+    if value.ty == target:
+        return Ok(value)
+    return apply_conversion(value, target, mode)
+
+fn apply_conversion(value: TypedExpr, target: Type, mode: ConvMode) -> Result<TypedExpr, Diagnostic>:
+    match (value.ty, target, value.fact, mode):
+        # Compile-time known integer literal or folded constant fits target range.
+        (Type::U64, Type::U8, ValueFact::ConstInt(n), ConvMode::Implicit):
+            if n >= 0 and n <= 255:
+                return Ok(TypedExpr(ty: Type::U8, fact: value.fact, span: value.span))
+            return Err(diag_error(
+                DiagCode::NarrowingOverflow,
+                value.span,
+                String::from("constant value out of range for u8 (0..=255)"),
+            ))
+        # Runtime value with unknown range may never narrow implicitly.
+        (Type::U64, Type::U8, ValueFact::Unknown, ConvMode::Implicit):
+            return Err(diag_error(
+                DiagCode::UnknownDynamicRange,
+                value.span,
+                String::from("cannot implicitly narrow runtime u64 to u8; use checked conversion"),
+            ))
+        # Explicit checked conversion lowers to a runtime bounds guard.
+        (Type::U64, Type::U8, _, ConvMode::Checked):
+            return Ok(TypedExpr(ty: Type::U8, fact: value.fact, span: value.span))
+        # Lossless widening is always permitted.
+        (Type::U8, Type::U64, _, _):
+            return Ok(TypedExpr(ty: Type::U64, fact: value.fact, span: value.span))
+        _:
+            return Err(diag_error(
+                DiagCode::TypeMismatch,
+                value.span,
+                String::from("incompatible types in assignment"),
+            ))

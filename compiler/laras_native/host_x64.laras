@@ -1,0 +1,1263 @@
+#! Linux x86-64 host services. The emitter writes fixed instruction sequences.
+#! The first two operands arrive in RAX and RCX. RDX carries the third.
+#! A buffer operand points to a checked {data, length} descriptor.
+#! R15 addresses the saved environment pointer and optional capture descriptor.
+use:
+    alloc.list
+
+fn nibble(b: u64) -> u64:
+    if b >= 97:
+        return b - 87
+    return b - 48
+
+fn emit(mut code: List<u64>, encoding: string) -> u64:
+    mut pos := 0
+    while pos < str.len(encoding):
+        hi := nibble(str.at(encoding, pos))
+        lo := nibble(str.at(encoding, pos + 1))
+        code.add(hi * 16 + lo)
+        pos = pos + 2
+    return 0
+
+pub fn save_environment(mut code: List<u64>) -> u64:
+    emit(code, "488b0424")  # mov    rax,QWORD PTR [rsp]
+    emit(code, "4c8d7cc410")  # lea    r15,[rsp+rax*8+0x10]
+    return 0
+
+pub fn setup(mut code: List<u64>) -> u64:
+    emit(code, "6aff")  # push   0xffffffffffffffff
+    emit(code, "4157")  # push   r15
+    emit(code, "4989e7")  # mov    r15,rsp
+    return 0
+
+fn platform_is_windows(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "31c0")  # xor    eax,eax
+    return 0
+
+fn terminal_status(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4883ec40")  # sub    rsp,0x40
+    emit(code, "b810000000")  # mov    eax,0x10
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "be01540000")  # mov    esi,0x5401
+    emit(code, "4889e2")  # mov    rdx,rsp
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c440")  # add    rsp,0x40
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f94c0")  # sete   al
+    emit(code, "0fb6c0")  # movzx  eax,al
+    return 0
+
+fn executable_path(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d39d1")  # cmp    r9,r10
+    emit(code, "7702")  # ja     14 <invalid>
+    emit(code, "eb0c")  # jmp    20 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4883ec10")  # sub    rsp,0x10
+    emit(code, "48b82f70726f632f7365")  # movabs rax,0x65732f636f72702f
+    emit(code, "48890424")  # mov    QWORD PTR [rsp],rax
+    emit(code, "48b86c662f6578650000")  # movabs rax,0x6578652f666c
+    emit(code, "4889442408")  # mov    QWORD PTR [rsp+0x8],rax
+    emit(code, "4889e7")  # mov    rdi,rsp
+    emit(code, "4c89c6")  # mov    rsi,r8
+    emit(code, "4c89ca")  # mov    rdx,r9
+    emit(code, "b859000000")  # mov    eax,0x59
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c410")  # add    rsp,0x10
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7e0c")  # jle    66 <fail>
+    emit(code, "4c39c8")  # cmp    rax,r9
+    emit(code, "7307")  # jae    66 <fail>
+    emit(code, "41c6040000")  # mov    BYTE PTR [r8+rax*1],0x0
+    emit(code, "eb02")  # jmp    68 <done>
+    emit(code, "31c0")  # xor    eax,eax
+    return 0
+
+fn current_directory(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d39d1")  # cmp    r9,r10
+    emit(code, "7702")  # ja     14 <invalid>
+    emit(code, "eb0c")  # jmp    20 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "4c89ce")  # mov    rsi,r9
+    emit(code, "b84f000000")  # mov    eax,0x4f
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7e05")  # jle    37 <fail>
+    emit(code, "48ffc8")  # dec    rax
+    emit(code, "eb02")  # jmp    39 <done>
+    emit(code, "31c0")  # xor    eax,eax
+    return 0
+
+fn environment_value(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "493b5108")  # cmp    rdx,QWORD PTR [r9+0x8]
+    emit(code, "7705")  # ja     18 <invalid>
+    emit(code, "4d8b09")  # mov    r9,QWORD PTR [r9]
+    emit(code, "eb0c")  # jmp    24 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "498b37")  # mov    rsi,QWORD PTR [r15]
+    emit(code, "48ad")  # lods   rax,QWORD PTR ds:[rsi]
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7440")  # je     6e <absent>
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "4c39d7")  # cmp    rdi,r10
+    emit(code, "7339")  # jae    6e <absent>
+    emit(code, "418a0c38")  # mov    cl,BYTE PTR [r8+rdi*1]
+    emit(code, "84c9")  # test   cl,cl
+    emit(code, "740a")  # je     47 <match_end>
+    emit(code, "3a0c38")  # cmp    cl,BYTE PTR [rax+rdi*1]
+    emit(code, "75e5")  # jne    27 <next_env>
+    emit(code, "48ffc7")  # inc    rdi
+    emit(code, "ebe9")  # jmp    30 <key>
+    emit(code, "803c383d")  # cmp    BYTE PTR [rax+rdi*1],0x3d
+    emit(code, "75da")  # jne    27 <next_env>
+    emit(code, "488d743801")  # lea    rsi,[rax+rdi*1+0x1]
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "4839d0")  # cmp    rax,rdx
+    emit(code, "7315")  # jae    6e <absent>
+    emit(code, "8a0c06")  # mov    cl,BYTE PTR [rsi+rax*1]
+    emit(code, "41880c01")  # mov    BYTE PTR [r9+rax*1],cl
+    emit(code, "84c9")  # test   cl,cl
+    emit(code, "7405")  # je     69 <found>
+    emit(code, "48ffc0")  # inc    rax
+    emit(code, "ebeb")  # jmp    54 <copy>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7502")  # jne    70 <done>
+    emit(code, "31c0")  # xor    eax,eax
+    return 0
+
+fn temporary_directory(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d39d1")  # cmp    r9,r10
+    emit(code, "7702")  # ja     14 <invalid>
+    emit(code, "eb0c")  # jmp    20 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4883ec08")  # sub    rsp,0x8
+    emit(code, "48b8544d504449520000")  # movabs rax,0x524944504d54
+    emit(code, "48890424")  # mov    QWORD PTR [rsp],rax
+    emit(code, "4c89ca")  # mov    rdx,r9
+    emit(code, "4d89c1")  # mov    r9,r8
+    emit(code, "4989e0")  # mov    r8,rsp
+    emit(code, "41ba07000000")  # mov    r10d,0x7
+    emit(code, "498b37")  # mov    rsi,QWORD PTR [r15]
+    emit(code, "48ad")  # lods   rax,QWORD PTR ds:[rsi]
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7440")  # je     8b <absent>
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "4c39d7")  # cmp    rdi,r10
+    emit(code, "7339")  # jae    8b <absent>
+    emit(code, "418a0c38")  # mov    cl,BYTE PTR [r8+rdi*1]
+    emit(code, "84c9")  # test   cl,cl
+    emit(code, "740a")  # je     64 <match_end>
+    emit(code, "3a0c38")  # cmp    cl,BYTE PTR [rax+rdi*1]
+    emit(code, "75e5")  # jne    44 <next_env>
+    emit(code, "48ffc7")  # inc    rdi
+    emit(code, "ebe9")  # jmp    4d <key>
+    emit(code, "803c383d")  # cmp    BYTE PTR [rax+rdi*1],0x3d
+    emit(code, "75da")  # jne    44 <next_env>
+    emit(code, "488d743801")  # lea    rsi,[rax+rdi*1+0x1]
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "4839d0")  # cmp    rax,rdx
+    emit(code, "7315")  # jae    8b <absent>
+    emit(code, "8a0c06")  # mov    cl,BYTE PTR [rsi+rax*1]
+    emit(code, "41880c01")  # mov    BYTE PTR [r9+rax*1],cl
+    emit(code, "84c9")  # test   cl,cl
+    emit(code, "7405")  # je     86 <found>
+    emit(code, "48ffc0")  # inc    rax
+    emit(code, "ebeb")  # jmp    71 <copy>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7519")  # jne    a4 <done>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "4883fa05")  # cmp    rdx,0x5
+    emit(code, "7211")  # jb     a4 <done>
+    emit(code, "41c7012f746d70")  # mov    DWORD PTR [r9],0x706d742f
+    emit(code, "41c6410400")  # mov    BYTE PTR [r9+0x4],0x0
+    emit(code, "b804000000")  # mov    eax,0x4
+    emit(code, "4883c408")  # add    rsp,0x8
+    return 0
+
+fn remove_directory(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     1c <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    1c <invalid>
+    emit(code, "eb0c")  # jmp    28 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "b854000000")  # mov    eax,0x54
+    emit(code, "0f05")  # syscall
+    return 0
+
+fn is_executable(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     1c <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    1c <invalid>
+    emit(code, "eb0c")  # jmp    28 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "b815000000")  # mov    eax,0x15
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f94c0")  # sete   al
+    emit(code, "0fb6c0")  # movzx  eax,al
+    return 0
+
+fn unique_name(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d39d1")  # cmp    r9,r10
+    emit(code, "7702")  # ja     14 <invalid>
+    emit(code, "eb0c")  # jmp    20 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "4983f920")  # cmp    r9,0x20
+    emit(code, "7259")  # jb     81 <end>
+    emit(code, "4883ec10")  # sub    rsp,0x10
+    emit(code, "4889e7")  # mov    rdi,rsp
+    emit(code, "be10000000")  # mov    esi,0x10
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b83e010000")  # mov    eax,0x13e
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f810")  # cmp    rax,0x10
+    emit(code, "7538")  # jne    7b <failed>
+    emit(code, "31c9")  # xor    ecx,ecx
+    emit(code, "0fb6040c")  # movzx  eax,BYTE PTR [rsp+rcx*1]
+    emit(code, "89c2")  # mov    edx,eax
+    emit(code, "c1e804")  # shr    eax,0x4
+    emit(code, "83e20f")  # and    edx,0xf
+    emit(code, "3c0a")  # cmp    al,0xa
+    emit(code, "7202")  # jb     57 <digit1>
+    emit(code, "0427")  # add    al,0x27
+    emit(code, "0430")  # add    al,0x30
+    emit(code, "80fa0a")  # cmp    dl,0xa
+    emit(code, "7203")  # jb     61 <digit2>
+    emit(code, "80c227")  # add    dl,0x27
+    emit(code, "80c230")  # add    dl,0x30
+    emit(code, "41880448")  # mov    BYTE PTR [r8+rcx*2],al
+    emit(code, "4188544801")  # mov    BYTE PTR [r8+rcx*2+0x1],dl
+    emit(code, "ffc1")  # inc    ecx
+    emit(code, "83f910")  # cmp    ecx,0x10
+    emit(code, "72d1")  # jb     45 <again>
+    emit(code, "b820000000")  # mov    eax,0x20
+    emit(code, "eb02")  # jmp    7d <clean>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "4883c410")  # add    rsp,0x10
+    return 0
+
+fn check_alias(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "741e")  # je     30 <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7516")  # jne    30 <invalid>
+    emit(code, "4d8b5108")  # mov    r10,QWORD PTR [r9+0x8]
+    emit(code, "4d8b09")  # mov    r9,QWORD PTR [r9]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     30 <invalid>
+    emit(code, "43807c11ff00")  # cmp    BYTE PTR [r9+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    30 <invalid>
+    emit(code, "eb0c")  # jmp    3c <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4881ec20010000")  # sub    rsp,0x120
+    emit(code, "b804000000")  # mov    eax,0x4
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7558")  # jne    ad <failure>
+    emit(code, "b806000000")  # mov    eax,0x6
+    emit(code, "4c89cf")  # mov    rdi,r9
+    emit(code, "488db42490000000")  # lea    rsi,[rsp+0x90]
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fe")  # cmp    rax,0xfffffffffffffffe
+    emit(code, "7435")  # je     a2 <safe>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "753b")  # jne    ad <failure>
+    emit(code, "8b8424a8000000")  # mov    eax,DWORD PTR [rsp+0xa8]
+    emit(code, "2500f00000")  # and    eax,0xf000
+    emit(code, "3d00800000")  # cmp    eax,0x8000
+    emit(code, "7521")  # jne    a6 <conflict>
+    emit(code, "488b0424")  # mov    rax,QWORD PTR [rsp]
+    emit(code, "483b842490000000")  # cmp    rax,QWORD PTR [rsp+0x90]
+    emit(code, "750f")  # jne    a2 <safe>
+    emit(code, "488b442408")  # mov    rax,QWORD PTR [rsp+0x8]
+    emit(code, "483b842498000000")  # cmp    rax,QWORD PTR [rsp+0x98]
+    emit(code, "7404")  # je     a6 <conflict>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "eb0c")  # jmp    b2 <done>
+    emit(code, "b801000000")  # mov    eax,0x1
+    emit(code, "eb05")  # jmp    b2 <done>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "4881c420010000")  # add    rsp,0x120
+    return 0
+
+fn read_stdin_byte(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4883ec08")  # sub    rsp,0x8
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba01000000")  # mov    edx,0x1
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f801")  # cmp    rax,0x1
+    emit(code, "7412")  # je     30 <byte_read>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7413")  # je     36 <eof>
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "7414")  # je     3d <interrupted>
+    emit(code, "b802010000")  # mov    eax,0x102
+    emit(code, "eb12")  # jmp    42 <done>
+    emit(code, "0fb60424")  # movzx  eax,BYTE PTR [rsp]
+    emit(code, "eb0c")  # jmp    42 <done>
+    emit(code, "b800010000")  # mov    eax,0x100
+    emit(code, "eb05")  # jmp    42 <done>
+    emit(code, "b801010000")  # mov    eax,0x101
+    emit(code, "4883c408")  # add    rsp,0x8
+    return 0
+
+fn install_interrupt_handler(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4883ec20")  # sub    rsp,0x20
+    emit(code, "488d053f000000")  # lea    rax,[rip+0x3f]        # 50 <handler>
+    emit(code, "48890424")  # mov    QWORD PTR [rsp],rax
+    emit(code, "48c744240800000004")  # mov    QWORD PTR [rsp+0x8],0x4000000
+    emit(code, "488d052c000000")  # lea    rax,[rip+0x2c]        # 51 <restore>
+    emit(code, "4889442410")  # mov    QWORD PTR [rsp+0x10],rax
+    emit(code, "48c744241800000000")  # mov    QWORD PTR [rsp+0x18],0x0
+    emit(code, "b80d000000")  # mov    eax,0xd
+    emit(code, "bf02000000")  # mov    edi,0x2
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "41ba08000000")  # mov    r10d,0x8
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c420")  # add    rsp,0x20
+    emit(code, "eb08")  # jmp    58 <done>
+    emit(code, "c3")  # ret
+    emit(code, "b80f000000")  # mov    eax,0xf
+    emit(code, "0f05")  # syscall
+    return 0
+
+fn publish_file(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "741e")  # je     30 <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7516")  # jne    30 <invalid>
+    emit(code, "4d8b5108")  # mov    r10,QWORD PTR [r9+0x8]
+    emit(code, "4d8b09")  # mov    r9,QWORD PTR [r9]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     30 <invalid>
+    emit(code, "43807c11ff00")  # cmp    BYTE PTR [r9+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    30 <invalid>
+    emit(code, "eb0c")  # jmp    3c <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4881ec30010000")  # sub    rsp,0x130
+    emit(code, "4889942420010000")  # mov    QWORD PTR [rsp+0x120],rdx
+    emit(code, "b806000000")  # mov    eax,0x6
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f85bd000000")  # jne    11e <error>
+    emit(code, "8b442418")  # mov    eax,DWORD PTR [rsp+0x18]
+    emit(code, "2500f00000")  # and    eax,0xf000
+    emit(code, "3d00800000")  # cmp    eax,0x8000
+    emit(code, "0f85a9000000")  # jne    11e <error>
+    emit(code, "48837c241001")  # cmp    QWORD PTR [rsp+0x10],0x1
+    emit(code, "0f859d000000")  # jne    11e <error>
+    emit(code, "b86b000000")  # mov    eax,0x6b
+    emit(code, "0f05")  # syscall
+    emit(code, "3b44241c")  # cmp    eax,DWORD PTR [rsp+0x1c]
+    emit(code, "0f858c000000")  # jne    11e <error>
+    emit(code, "4c89cf")  # mov    rdi,r9
+    emit(code, "488db42490000000")  # lea    rsi,[rsp+0x90]
+    emit(code, "b806000000")  # mov    eax,0x6
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fe")  # cmp    rax,0xfffffffffffffffe
+    emit(code, "7462")  # je     10c <publish>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "756f")  # jne    11e <error>
+    emit(code, "8b8424a8000000")  # mov    eax,DWORD PTR [rsp+0xa8]
+    emit(code, "2500f00000")  # and    eax,0xf000
+    emit(code, "3d00800000")  # cmp    eax,0x8000
+    emit(code, "755c")  # jne    11e <error>
+    emit(code, "488b442408")  # mov    rax,QWORD PTR [rsp+0x8]
+    emit(code, "483b842498000000")  # cmp    rax,QWORD PTR [rsp+0x98]
+    emit(code, "750e")  # jne    df <distinct>
+    emit(code, "488b0424")  # mov    rax,QWORD PTR [rsp]
+    emit(code, "483b842490000000")  # cmp    rax,QWORD PTR [rsp+0x90]
+    emit(code, "743f")  # je     11e <error>
+    emit(code, "8bb424a8000000")  # mov    esi,DWORD PTR [rsp+0xa8]
+    emit(code, "81e6ff010000")  # and    esi,0x1ff
+    emit(code, "4883bc242001000000")  # cmp    QWORD PTR [rsp+0x120],0x0
+    emit(code, "7406")  # je     fd <mode>
+    emit(code, "81cec0010000")  # or     esi,0x1c0
+    emit(code, "b85a000000")  # mov    eax,0x5a
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7512")  # jne    11e <error>
+    emit(code, "b852000000")  # mov    eax,0x52
+    emit(code, "4c89c7")  # mov    rdi,r8
+    emit(code, "4c89ce")  # mov    rsi,r9
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7405")  # je     123 <end>
+    emit(code, "b802000000")  # mov    eax,0x2
+    emit(code, "4881c430010000")  # add    rsp,0x130
+    return 0
+
+fn read_capture(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d39d1")  # cmp    r9,r10
+    emit(code, "7702")  # ja     14 <invalid>
+    emit(code, "eb0c")  # jmp    20 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "498b7f08")  # mov    rdi,QWORD PTR [r15+0x8]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7824")  # js     4d <empty>
+    emit(code, "4c89c6")  # mov    rsi,r8
+    emit(code, "4c89ca")  # mov    rdx,r9
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "0f05")  # syscall
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "49c74708ffffffff")  # mov    QWORD PTR [r15+0x8],0xffffffffffffffff
+    emit(code, "4c89c0")  # mov    rax,r8
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7902")  # jns    4f <done>
+    emit(code, "31c0")  # xor    eax,eax
+    return 0
+
+fn capture_file(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "741e")  # je     30 <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7516")  # jne    30 <invalid>
+    emit(code, "4d8b5108")  # mov    r10,QWORD PTR [r9+0x8]
+    emit(code, "4d8b09")  # mov    r9,QWORD PTR [r9]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     30 <invalid>
+    emit(code, "43807c11ff00")  # cmp    BYTE PTR [r9+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    30 <invalid>
+    emit(code, "eb0c")  # jmp    3c <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4881eca0000000")  # sub    rsp,0xa0
+    emit(code, "4c89442440")  # mov    QWORD PTR [rsp+0x40],r8
+    emit(code, "48c7442448ffffffff")  # mov    QWORD PTR [rsp+0x48],0xffffffffffffffff
+    emit(code, "48c7442450ffffffff")  # mov    QWORD PTR [rsp+0x50],0xffffffffffffffff
+    emit(code, "4889542458")  # mov    QWORD PTR [rsp+0x58],rdx
+    emit(code, "48c744246000000000")  # mov    QWORD PTR [rsp+0x60],0x0
+    emit(code, "48c744246840420f00")  # mov    QWORD PTR [rsp+0x68],0xf4240
+    emit(code, "c744247088130000")  # mov    DWORD PTR [rsp+0x70],0x1388
+    emit(code, "48c74424787f000000")  # mov    QWORD PTR [rsp+0x78],0x7f
+    emit(code, "4c89cf")  # mov    rdi,r9
+    emit(code, "bec1000a00")  # mov    esi,0xa00c1
+    emit(code, "ba80010000")  # mov    edx,0x180
+    emit(code, "b802000000")  # mov    eax,0x2
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f8898010000")  # js     237 <cleanup>
+    emit(code, "4889442450")  # mov    QWORD PTR [rsp+0x50],rax
+    emit(code, "b839000000")  # mov    eax,0x39
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f8883010000")  # js     237 <cleanup>
+    emit(code, "0f85c0000000")  # jne    17a <parent>
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "b86d000000")  # mov    eax,0x6d
+    emit(code, "0f05")  # syscall
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "b821000000")  # mov    eax,0x21
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f888f000000")  # js     16e <failed_child>
+    emit(code, "be02000000")  # mov    esi,0x2
+    emit(code, "b821000000")  # mov    eax,0x21
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "787e")  # js     16e <failed_child>
+    emit(code, "488b742440")  # mov    rsi,QWORD PTR [rsp+0x40]
+    emit(code, "4881ec10020000")  # sub    rsp,0x210
+    emit(code, "4889f7")  # mov    rdi,rsi
+    emit(code, "4531c0")  # xor    r8d,r8d
+    emit(code, "803e20")  # cmp    BYTE PTR [rsi],0x20
+    emit(code, "7505")  # jne    10c <start_arg>
+    emit(code, "48ffc6")  # inc    rsi
+    emit(code, "ebf6")  # jmp    102 <skip_spaces>
+    emit(code, "803e00")  # cmp    BYTE PTR [rsi],0x0
+    emit(code, "743f")  # je     150 <execute>
+    emit(code, "4183f840")  # cmp    r8d,0x40
+    emit(code, "7357")  # jae    16e <failed_child>
+    emit(code, "4a893cc4")  # mov    QWORD PTR [rsp+r8*8],rdi
+    emit(code, "41ffc0")  # inc    r8d
+    emit(code, "4531c9")  # xor    r9d,r9d
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "7424")  # je     14a <last_arg>
+    emit(code, "3c22")  # cmp    al,0x22
+    emit(code, "741a")  # je     144 <toggle>
+    emit(code, "3c5c")  # cmp    al,0x5c
+    emit(code, "740e")  # je     13c <escaped>
+    emit(code, "3c20")  # cmp    al,0x20
+    emit(code, "750f")  # jne    141 <append_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "750a")  # jne    141 <append_char>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebc6")  # jmp    102 <skip_spaces>
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "742d")  # je     16e <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebdd")  # jmp    121 <next_char>
+    emit(code, "4183f101")  # xor    r9d,0x1
+    emit(code, "ebd7")  # jmp    121 <next_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "751f")  # jne    16e <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "4585c0")  # test   r8d,r8d
+    emit(code, "7419")  # je     16e <failed_child>
+    emit(code, "4ac704c400000000")  # mov    QWORD PTR [rsp+r8*8],0x0
+    emit(code, "488b3c24")  # mov    rdi,QWORD PTR [rsp]
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "498b17")  # mov    rdx,QWORD PTR [r15]
+    emit(code, "b83b000000")  # mov    eax,0x3b
+    emit(code, "0f05")  # syscall
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf7f000000")  # mov    edi,0x7f
+    emit(code, "0f05")  # syscall
+    emit(code, "4889842480000000")  # mov    QWORD PTR [rsp+0x80],rax
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "ba01000000")  # mov    edx,0x1
+    emit(code, "b83d000000")  # mov    eax,0x3d
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "74db")  # je     182 <wait_loop>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f8887000000")  # js     237 <cleanup>
+    emit(code, "7567")  # jne    219 <completed>
+    emit(code, "488d7c2460")  # lea    rdi,[rsp+0x60]
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "b823000000")  # mov    eax,0x23
+    emit(code, "0f05")  # syscall
+    emit(code, "ff4c2470")  # dec    DWORD PTR [rsp+0x70]
+    emit(code, "75bc")  # jne    182 <wait_loop>
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "48f7df")  # neg    rdi
+    emit(code, "be09000000")  # mov    esi,0x9
+    emit(code, "b83e000000")  # mov    eax,0x3e
+    emit(code, "0f05")  # syscall
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "b83e000000")  # mov    eax,0x3e
+    emit(code, "0f05")  # syscall
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "b83d000000")  # mov    eax,0x3d
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "74de")  # je     1ec <reap>
+    emit(code, "48c74424787c000000")  # mov    QWORD PTR [rsp+0x78],0x7c
+    emit(code, "eb1e")  # jmp    237 <cleanup>
+    emit(code, "0fb7842488000000")  # movzx  eax,WORD PTR [rsp+0x88]
+    emit(code, "a87f")  # test   al,0x7f
+    emit(code, "7505")  # jne    22a <signaled>
+    emit(code, "c1e808")  # shr    eax,0x8
+    emit(code, "eb08")  # jmp    232 <status>
+    emit(code, "83e07f")  # and    eax,0x7f
+    emit(code, "0580000000")  # add    eax,0x80
+    emit(code, "4889442478")  # mov    QWORD PTR [rsp+0x78],rax
+    emit(code, "488b7c2448")  # mov    rdi,QWORD PTR [rsp+0x48]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     248 <close_out>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     259 <finish>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b442478")  # mov    rax,QWORD PTR [rsp+0x78]
+    emit(code, "4881c4a0000000")  # add    rsp,0xa0
+    return 0
+
+fn capture_session(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "7413")  # je     25 <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "750b")  # jne    25 <invalid>
+    emit(code, "493b5108")  # cmp    rdx,QWORD PTR [r9+0x8]
+    emit(code, "7705")  # ja     25 <invalid>
+    emit(code, "4d8b09")  # mov    r9,QWORD PTR [r9]
+    emit(code, "eb0c")  # jmp    31 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4881eca0000000")  # sub    rsp,0xa0
+    emit(code, "4c89442440")  # mov    QWORD PTR [rsp+0x40],r8
+    emit(code, "48c7442448ffffffff")  # mov    QWORD PTR [rsp+0x48],0xffffffffffffffff
+    emit(code, "48c7442450ffffffff")  # mov    QWORD PTR [rsp+0x50],0xffffffffffffffff
+    emit(code, "4889542458")  # mov    QWORD PTR [rsp+0x58],rdx
+    emit(code, "48c744246000000000")  # mov    QWORD PTR [rsp+0x60],0x0
+    emit(code, "48c744246840420f00")  # mov    QWORD PTR [rsp+0x68],0xf4240
+    emit(code, "c744247088130000")  # mov    DWORD PTR [rsp+0x70],0x1388
+    emit(code, "48c74424787f000000")  # mov    QWORD PTR [rsp+0x78],0x7f
+    emit(code, "498b7f08")  # mov    rdi,QWORD PTR [r15+0x8]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "780f")  # js     8f <clean>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "49c74708ffffffff")  # mov    QWORD PTR [r15+0x8],0xffffffffffffffff
+    emit(code, "c704246c737000")  # mov    DWORD PTR [rsp],0x70736c
+    emit(code, "4889e7")  # mov    rdi,rsp
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "b83f010000")  # mov    eax,0x13f
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f8817020000")  # js     2c5 <cleanup>
+    emit(code, "4889442448")  # mov    QWORD PTR [rsp+0x48],rax
+    emit(code, "b83f010000")  # mov    eax,0x13f
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f8802020000")  # js     2c5 <cleanup>
+    emit(code, "4889442450")  # mov    QWORD PTR [rsp+0x50],rax
+    emit(code, "488b7c2448")  # mov    rdi,QWORD PTR [rsp+0x48]
+    emit(code, "4c89ce")  # mov    rsi,r9
+    emit(code, "488b542458")  # mov    rdx,QWORD PTR [rsp+0x58]
+    emit(code, "b801000000")  # mov    eax,0x1
+    emit(code, "0f05")  # syscall
+    emit(code, "4839d0")  # cmp    rax,rdx
+    emit(code, "0f85e0010000")  # jne    2c5 <cleanup>
+    emit(code, "b808000000")  # mov    eax,0x8
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f85cc010000")  # jne    2c5 <cleanup>
+    emit(code, "b839000000")  # mov    eax,0x39
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f88bc010000")  # js     2c5 <cleanup>
+    emit(code, "0f85d7000000")  # jne    1e6 <parent>
+    emit(code, "31ff")  # xor    edi,edi
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "b86d000000")  # mov    eax,0x6d
+    emit(code, "0f05")  # syscall
+    emit(code, "488b7c2448")  # mov    rdi,QWORD PTR [rsp+0x48]
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "b821000000")  # mov    eax,0x21
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f88a9000000")  # js     1da <failed_child>
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "b821000000")  # mov    eax,0x21
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f888f000000")  # js     1da <failed_child>
+    emit(code, "be02000000")  # mov    esi,0x2
+    emit(code, "b821000000")  # mov    eax,0x21
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "787e")  # js     1da <failed_child>
+    emit(code, "488b742440")  # mov    rsi,QWORD PTR [rsp+0x40]
+    emit(code, "4881ec10020000")  # sub    rsp,0x210
+    emit(code, "4889f7")  # mov    rdi,rsi
+    emit(code, "4531c0")  # xor    r8d,r8d
+    emit(code, "803e20")  # cmp    BYTE PTR [rsi],0x20
+    emit(code, "7505")  # jne    178 <start_arg>
+    emit(code, "48ffc6")  # inc    rsi
+    emit(code, "ebf6")  # jmp    16e <skip_spaces>
+    emit(code, "803e00")  # cmp    BYTE PTR [rsi],0x0
+    emit(code, "743f")  # je     1bc <execute>
+    emit(code, "4183f840")  # cmp    r8d,0x40
+    emit(code, "7357")  # jae    1da <failed_child>
+    emit(code, "4a893cc4")  # mov    QWORD PTR [rsp+r8*8],rdi
+    emit(code, "41ffc0")  # inc    r8d
+    emit(code, "4531c9")  # xor    r9d,r9d
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "7424")  # je     1b6 <last_arg>
+    emit(code, "3c22")  # cmp    al,0x22
+    emit(code, "741a")  # je     1b0 <toggle>
+    emit(code, "3c5c")  # cmp    al,0x5c
+    emit(code, "740e")  # je     1a8 <escaped>
+    emit(code, "3c20")  # cmp    al,0x20
+    emit(code, "750f")  # jne    1ad <append_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "750a")  # jne    1ad <append_char>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebc6")  # jmp    16e <skip_spaces>
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "742d")  # je     1da <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebdd")  # jmp    18d <next_char>
+    emit(code, "4183f101")  # xor    r9d,0x1
+    emit(code, "ebd7")  # jmp    18d <next_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "751f")  # jne    1da <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "4585c0")  # test   r8d,r8d
+    emit(code, "7419")  # je     1da <failed_child>
+    emit(code, "4ac704c400000000")  # mov    QWORD PTR [rsp+r8*8],0x0
+    emit(code, "488b3c24")  # mov    rdi,QWORD PTR [rsp]
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "498b17")  # mov    rdx,QWORD PTR [r15]
+    emit(code, "b83b000000")  # mov    eax,0x3b
+    emit(code, "0f05")  # syscall
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf7f000000")  # mov    edi,0x7f
+    emit(code, "0f05")  # syscall
+    emit(code, "4889842480000000")  # mov    QWORD PTR [rsp+0x80],rax
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "ba01000000")  # mov    edx,0x1
+    emit(code, "b83d000000")  # mov    eax,0x3d
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "74db")  # je     1ee <wait_loop>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f88a9000000")  # js     2c5 <cleanup>
+    emit(code, "7567")  # jne    285 <completed>
+    emit(code, "488d7c2460")  # lea    rdi,[rsp+0x60]
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "b823000000")  # mov    eax,0x23
+    emit(code, "0f05")  # syscall
+    emit(code, "ff4c2470")  # dec    DWORD PTR [rsp+0x70]
+    emit(code, "75bc")  # jne    1ee <wait_loop>
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "48f7df")  # neg    rdi
+    emit(code, "be09000000")  # mov    esi,0x9
+    emit(code, "b83e000000")  # mov    eax,0x3e
+    emit(code, "0f05")  # syscall
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "b83e000000")  # mov    eax,0x3e
+    emit(code, "0f05")  # syscall
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "b83d000000")  # mov    eax,0x3d
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "74de")  # je     258 <reap>
+    emit(code, "48c74424787c000000")  # mov    QWORD PTR [rsp+0x78],0x7c
+    emit(code, "eb40")  # jmp    2c5 <cleanup>
+    emit(code, "0fb7842488000000")  # movzx  eax,WORD PTR [rsp+0x88]
+    emit(code, "a87f")  # test   al,0x7f
+    emit(code, "7505")  # jne    296 <signaled>
+    emit(code, "c1e808")  # shr    eax,0x8
+    emit(code, "eb08")  # jmp    29e <status>
+    emit(code, "83e07f")  # and    eax,0x7f
+    emit(code, "0580000000")  # add    eax,0x80
+    emit(code, "4889442478")  # mov    QWORD PTR [rsp+0x78],rax
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b808000000")  # mov    eax,0x8
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "750d")  # jne    2c5 <cleanup>
+    emit(code, "49897f08")  # mov    QWORD PTR [r15+0x8],rdi
+    emit(code, "48c7442450ffffffff")  # mov    QWORD PTR [rsp+0x50],0xffffffffffffffff
+    emit(code, "488b7c2448")  # mov    rdi,QWORD PTR [rsp+0x48]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     2d6 <close_out>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     2e7 <finish>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b442478")  # mov    rax,QWORD PTR [rsp+0x78]
+    emit(code, "4881c4a0000000")  # add    rsp,0xa0
+    return 0
+
+fn run_command(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
+    emit(code, "4c8b00")  # mov    r8,QWORD PTR [rax]
+    emit(code, "4d85d2")  # test   r10,r10
+    emit(code, "740a")  # je     1c <invalid>
+    emit(code, "43807c10ff00")  # cmp    BYTE PTR [r8+r10*1-0x1],0x0
+    emit(code, "7502")  # jne    1c <invalid>
+    emit(code, "eb0c")  # jmp    28 <checked>
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf88000000")  # mov    edi,0x88
+    emit(code, "0f05")  # syscall
+    emit(code, "4881eca0000000")  # sub    rsp,0xa0
+    emit(code, "4c89442440")  # mov    QWORD PTR [rsp+0x40],r8
+    emit(code, "48c7442448ffffffff")  # mov    QWORD PTR [rsp+0x48],0xffffffffffffffff
+    emit(code, "48c7442450ffffffff")  # mov    QWORD PTR [rsp+0x50],0xffffffffffffffff
+    emit(code, "4889542458")  # mov    QWORD PTR [rsp+0x58],rdx
+    emit(code, "48c744246000000000")  # mov    QWORD PTR [rsp+0x60],0x0
+    emit(code, "48c744246840420f00")  # mov    QWORD PTR [rsp+0x68],0xf4240
+    emit(code, "c744247088130000")  # mov    DWORD PTR [rsp+0x70],0x1388
+    emit(code, "48c74424787f000000")  # mov    QWORD PTR [rsp+0x78],0x7f
+    emit(code, "b839000000")  # mov    eax,0x39
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "0f88df000000")  # js     15d <cleanup>
+    emit(code, "0f858a000000")  # jne    10e <parent>
+    emit(code, "488b742440")  # mov    rsi,QWORD PTR [rsp+0x40]
+    emit(code, "4881ec10020000")  # sub    rsp,0x210
+    emit(code, "4889f7")  # mov    rdi,rsi
+    emit(code, "4531c0")  # xor    r8d,r8d
+    emit(code, "803e20")  # cmp    BYTE PTR [rsi],0x20
+    emit(code, "7505")  # jne    a0 <start_arg>
+    emit(code, "48ffc6")  # inc    rsi
+    emit(code, "ebf6")  # jmp    96 <skip_spaces>
+    emit(code, "803e00")  # cmp    BYTE PTR [rsi],0x0
+    emit(code, "743f")  # je     e4 <execute>
+    emit(code, "4183f840")  # cmp    r8d,0x40
+    emit(code, "7357")  # jae    102 <failed_child>
+    emit(code, "4a893cc4")  # mov    QWORD PTR [rsp+r8*8],rdi
+    emit(code, "41ffc0")  # inc    r8d
+    emit(code, "4531c9")  # xor    r9d,r9d
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "7424")  # je     de <last_arg>
+    emit(code, "3c22")  # cmp    al,0x22
+    emit(code, "741a")  # je     d8 <toggle>
+    emit(code, "3c5c")  # cmp    al,0x5c
+    emit(code, "740e")  # je     d0 <escaped>
+    emit(code, "3c20")  # cmp    al,0x20
+    emit(code, "750f")  # jne    d5 <append_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "750a")  # jne    d5 <append_char>
+    emit(code, "31c0")  # xor    eax,eax
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebc6")  # jmp    96 <skip_spaces>
+    emit(code, "ac")  # lods   al,BYTE PTR ds:[rsi]
+    emit(code, "84c0")  # test   al,al
+    emit(code, "742d")  # je     102 <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "ebdd")  # jmp    b5 <next_char>
+    emit(code, "4183f101")  # xor    r9d,0x1
+    emit(code, "ebd7")  # jmp    b5 <next_char>
+    emit(code, "4585c9")  # test   r9d,r9d
+    emit(code, "751f")  # jne    102 <failed_child>
+    emit(code, "aa")  # stos   BYTE PTR es:[rdi],al
+    emit(code, "4585c0")  # test   r8d,r8d
+    emit(code, "7419")  # je     102 <failed_child>
+    emit(code, "4ac704c400000000")  # mov    QWORD PTR [rsp+r8*8],0x0
+    emit(code, "488b3c24")  # mov    rdi,QWORD PTR [rsp]
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "498b17")  # mov    rdx,QWORD PTR [r15]
+    emit(code, "b83b000000")  # mov    eax,0x3b
+    emit(code, "0f05")  # syscall
+    emit(code, "b83c000000")  # mov    eax,0x3c
+    emit(code, "bf7f000000")  # mov    edi,0x7f
+    emit(code, "0f05")  # syscall
+    emit(code, "4889842480000000")  # mov    QWORD PTR [rsp+0x80],rax
+    emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
+    emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b83d000000")  # mov    eax,0x3d
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
+    emit(code, "74de")  # je     116 <wait_loop>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7820")  # js     15d <cleanup>
+    emit(code, "7500")  # jne    13f <completed>
+    emit(code, "0fb7842488000000")  # movzx  eax,WORD PTR [rsp+0x88]
+    emit(code, "a87f")  # test   al,0x7f
+    emit(code, "7505")  # jne    150 <signaled>
+    emit(code, "c1e808")  # shr    eax,0x8
+    emit(code, "eb08")  # jmp    158 <status>
+    emit(code, "83e07f")  # and    eax,0x7f
+    emit(code, "0580000000")  # add    eax,0x80
+    emit(code, "4889442478")  # mov    QWORD PTR [rsp+0x78],rax
+    emit(code, "488b7c2448")  # mov    rdi,QWORD PTR [rsp+0x48]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     16e <close_out>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b7c2450")  # mov    rdi,QWORD PTR [rsp+0x50]
+    emit(code, "4885ff")  # test   rdi,rdi
+    emit(code, "7807")  # js     17f <finish>
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "488b442478")  # mov    rax,QWORD PTR [rsp+0x78]
+    emit(code, "4881c4a0000000")  # add    rsp,0xa0
+    return 0
+
+# IPv4 loopback only. Use close-on-exec sockets and preserve errno on cleanup.
+fn listen_local(mut code: List<u64>) -> u64:
+    emit(code, "488d78ff")  # lea    rdi,[rax-0x1]
+    emit(code, "4881fffeff0000")  # cmp    rdi,0xfffe
+    emit(code, "48c7c7eaffffff")  # mov    rdi,0xffffffffffffffea
+    emit(code, "0f878e000000")  # ja     a6 <invalid>
+    emit(code, "66c1c808")  # ror    ax,0x8
+    emit(code, "c1e010")  # shl    eax,0x10
+    emit(code, "83c802")  # or     eax,0x2
+    emit(code, "6a00")  # push   0x0
+    emit(code, "50")  # push   rax
+    emit(code, "c74424047f000001")  # mov    DWORD PTR [rsp+0x4],0x100007f
+    emit(code, "bf02000000")  # mov    edi,0x2
+    emit(code, "be01000800")  # mov    esi,0x80001
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b829000000")  # mov    eax,0x29
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "785b")  # js     a0 <done>
+    emit(code, "4889c7")  # mov    rdi,rax
+    emit(code, "6a01")  # push   0x1
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "ba02000000")  # mov    edx,0x2
+    emit(code, "4989e2")  # mov    r10,rsp
+    emit(code, "41b804000000")  # mov    r8d,0x4
+    emit(code, "b836000000")  # mov    eax,0x36
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c408")  # add    rsp,0x8
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "782a")  # js     97 <failed>
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba10000000")  # mov    edx,0x10
+    emit(code, "b831000000")  # mov    eax,0x31
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7816")  # js     97 <failed>
+    emit(code, "be10000000")  # mov    esi,0x10
+    emit(code, "b832000000")  # mov    eax,0x32
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7805")  # js     97 <failed>
+    emit(code, "4889f8")  # mov    rax,rdi
+    emit(code, "eb09")  # jmp    a0 <done>
+    emit(code, "50")  # push   rax
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "58")  # pop    rax
+    emit(code, "4883c410")  # add    rsp,0x10
+    emit(code, "eb03")  # jmp    a9 <end>
+    emit(code, "4889f8")  # mov    rax,rdi
+    return 0
+
+fn accept_local(mut code: List<u64>) -> u64:
+    emit(code, "4889c7")  # mov    rdi,rax
+    emit(code, "31f6")  # xor    esi,esi
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "41ba00000800")  # mov    r10d,0x80000
+    emit(code, "b820010000")  # mov    eax,0x120
+    emit(code, "0f05")  # syscall
+    return 0
+
+fn receive_local(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4883ec08")  # sub    rsp,0x8
+    emit(code, "890c24")  # mov    DWORD PTR [rsp],ecx
+    emit(code, "c744240401000000")  # mov    DWORD PTR [rsp+0x4],0x1
+    emit(code, "4889e7")  # mov    rdi,rsp
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "bad0070000")  # mov    edx,0x7d0
+    emit(code, "b807000000")  # mov    eax,0x7
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c408")  # add    rsp,0x8
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7828")  # js     5a <done>
+    emit(code, "741f")  # je     53 <expired>
+    emit(code, "4c89cf")  # mov    rdi,r9
+    emit(code, "498b30")  # mov    rsi,QWORD PTR [r8]
+    emit(code, "498b5008")  # mov    rdx,QWORD PTR [r8+0x8]
+    emit(code, "4531c0")  # xor    r8d,r8d
+    emit(code, "4531c9")  # xor    r9d,r9d
+    emit(code, "41ba40000000")  # mov    r10d,0x40
+    emit(code, "b82d000000")  # mov    eax,0x2d
+    emit(code, "0f05")  # syscall
+    emit(code, "eb07")  # jmp    5a <done>
+    emit(code, "48c7c092ffffff")  # mov    rax,0xffffffffffffff92
+    return 0
+
+fn send_local(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4989c9")  # mov    r9,rcx
+    emit(code, "4883ec08")  # sub    rsp,0x8
+    emit(code, "890c24")  # mov    DWORD PTR [rsp],ecx
+    emit(code, "c744240404000000")  # mov    DWORD PTR [rsp+0x4],0x4
+    emit(code, "4889e7")  # mov    rdi,rsp
+    emit(code, "be01000000")  # mov    esi,0x1
+    emit(code, "bad0070000")  # mov    edx,0x7d0
+    emit(code, "b807000000")  # mov    eax,0x7
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c408")  # add    rsp,0x8
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7828")  # js     5a <done>
+    emit(code, "741f")  # je     53 <expired>
+    emit(code, "4c89cf")  # mov    rdi,r9
+    emit(code, "498b30")  # mov    rsi,QWORD PTR [r8]
+    emit(code, "498b5008")  # mov    rdx,QWORD PTR [r8+0x8]
+    emit(code, "4531c0")  # xor    r8d,r8d
+    emit(code, "4531c9")  # xor    r9d,r9d
+    emit(code, "41ba40400000")  # mov    r10d,0x4040
+    emit(code, "b82c000000")  # mov    eax,0x2c
+    emit(code, "0f05")  # syscall
+    emit(code, "eb07")  # jmp    5a <done>
+    emit(code, "48c7c092ffffff")  # mov    rax,0xffffffffffffff92
+    return 0
+
+fn connect_local(mut code: List<u64>) -> u64:
+    emit(code, "488d78ff")  # lea    rdi,[rax-0x1]
+    emit(code, "4881fffeff0000")  # cmp    rdi,0xfffe
+    emit(code, "48c7c7eaffffff")  # mov    rdi,0xffffffffffffffea
+    emit(code, "7758")  # ja     6c <invalid>
+    emit(code, "66c1c808")  # ror    ax,0x8
+    emit(code, "c1e010")  # shl    eax,0x10
+    emit(code, "83c802")  # or     eax,0x2
+    emit(code, "6a00")  # push   0x0
+    emit(code, "50")  # push   rax
+    emit(code, "c74424047f000001")  # mov    DWORD PTR [rsp+0x4],0x100007f
+    emit(code, "bf02000000")  # mov    edi,0x2
+    emit(code, "be01000800")  # mov    esi,0x80001
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b829000000")  # mov    eax,0x29
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7825")  # js     66 <done>
+    emit(code, "4889c7")  # mov    rdi,rax
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba10000000")  # mov    edx,0x10
+    emit(code, "b82a000000")  # mov    eax,0x2a
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7805")  # js     5d <failed>
+    emit(code, "4889f8")  # mov    rax,rdi
+    emit(code, "eb09")  # jmp    66 <done>
+    emit(code, "50")  # push   rax
+    emit(code, "b803000000")  # mov    eax,0x3
+    emit(code, "0f05")  # syscall
+    emit(code, "58")  # pop    rax
+    emit(code, "4883c410")  # add    rsp,0x10
+    emit(code, "eb03")  # jmp    6f <end>
+    emit(code, "4889f8")  # mov    rax,rdi
+    return 0
+
+pub fn dispatch(mut code: List<u64>, service: u64) -> u64:
+    if service == 401:
+        return terminal_status(code)
+    if service == 402:
+        return executable_path(code)
+    if service == 403:
+        return current_directory(code)
+    if service == 404:
+        return environment_value(code)
+    if service == 405:
+        return remove_directory(code)
+    if service == 406:
+        return install_interrupt_handler(code)
+    if service == 407:
+        return platform_is_windows(code)
+    if service == 408:
+        return temporary_directory(code)
+    if service == 410:
+        return check_alias(code)
+    if service == 411:
+        return unique_name(code)
+    if service == 413:
+        return publish_file(code)
+    if service == 414:
+        return read_stdin_byte(code)
+    if service == 415:
+        return capture_file(code)
+    if service == 417:
+        return capture_session(code)
+    if service == 418:
+        return read_capture(code)
+    if service == 419:
+        # clock_gettime(CLOCK_MONOTONIC, &ts). Zero denotes a failed read.
+        emit(code, "4883ec10")  # sub rsp,16
+        emit(code, "4889e6")  # mov rsi,rsp
+        emit(code, "bf01000000")  # mov edi,1
+        emit(code, "b8e4000000")  # mov eax,228
+        emit(code, "0f05")  # syscall
+        emit(code, "4885c0")  # test rax,rax
+        emit(code, "7404")  # jz convert
+        emit(code, "31c0eb0d")  # xor eax,eax / jmp restore
+        emit(code, "4869042400ca9a3b")  # imul rax,[rsp],1000000000
+        emit(code, "4803442408")  # add rax,[rsp+8]
+        emit(code, "4883c410")  # add rsp,16
+        return 0
+    if service == 423:
+        return listen_local(code)
+    if service == 424:
+        return accept_local(code)
+    if service == 425:
+        return receive_local(code)
+    if service == 426:
+        return send_local(code)
+    if service == 427:
+        return connect_local(code)
+    if service == 421:
+        return is_executable(code)
+    if service == 422:
+        return run_command(code)
+    return 70
+
+## Dispatch host services that have native Windows PE32+ x64 codegen.
+## Returns 70 for services that are not yet lowered without a C shim.
+pub fn dispatch_win(mut code: List<u64>, service: u64) -> u64:
+    if service == 407:
+        emit(code, "4989c0")  # mov    r8,rax
+        emit(code, "4989c9")  # mov    r9,rcx
+        emit(code, "b801000000")  # mov    eax,1
+        return 0
+    return 70
+
+## Preserve sibling precedence, including unreadable files and dangling links.
+## Only ENOENT permits resolving a module in lib beside the Linux executable.
+## RDI points to the 512-byte path, R9 is the sibling prefix, RCX the name length.
+pub fn installed_module(mut code: List<u64>) -> u64:
+    emit(code, "57")  # push   rdi
+    emit(code, "51")  # push   rcx
+    emit(code, "4881ec00020000")  # sub    rsp,0x200
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "b806000000")  # mov    eax,0x6
+    emit(code, "0f05")  # syscall
+    emit(code, "4883f8fe")  # cmp    rax,0xfffffffffffffffe
+    emit(code, "0f859d000000")  # jne    ba <done>
+    emit(code, "488d3d87000000")  # lea    rdi,[rip+0x87]
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba00020000")  # mov    edx,0x200
+    emit(code, "b859000000")  # mov    eax,0x59
+    emit(code, "0f05")  # syscall
+    emit(code, "483d00020000")  # cmp    rax,0x200
+    emit(code, "737f")  # jae    ba <done>
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "747a")  # je     ba <done>
+    emit(code, "807c04ff2f")  # cmp    BYTE PTR [rsp+rax*1-0x1],0x2f
+    emit(code, "7405")  # je     4c <found>
+    emit(code, "48ffc8")  # dec    rax
+    emit(code, "ebef")  # jmp    3b <scan>
+    emit(code, "483dfc000000")  # cmp    rax,0xfc
+    emit(code, "7766")  # ja     ba <done>
+    emit(code, "c704046c69622f")  # mov    DWORD PTR [rsp+rax*1],0x2f62696c
+    emit(code, "4883c004")  # add    rax,0x4
+    emit(code, "488bbc2408020000")  # mov    rdi,QWORD PTR [rsp+0x208]
+    emit(code, "488b8c2400020000")  # mov    rcx,QWORD PTR [rsp+0x200]
+    emit(code, "4c29c9")  # sub    rcx,r9
+    emit(code, "48898c2400020000")  # mov    QWORD PTR [rsp+0x200],rcx
+    emit(code, "4a8d340f")  # lea    rsi,[rdi+r9*1]
+    emit(code, "488d3c04")  # lea    rdi,[rsp+rax*1]
+    emit(code, "4883c107")  # add    rcx,0x7
+    emit(code, "f3a4")  # rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+    emit(code, "488bbc2408020000")  # mov    rdi,QWORD PTR [rsp+0x208]
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "4801842400020000")  # add    QWORD PTR [rsp+0x200],rax
+    emit(code, "488b8c2400020000")  # mov    rcx,QWORD PTR [rsp+0x200]
+    emit(code, "4883c107")  # add    rcx,0x7
+    emit(code, "f3a4")  # rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+    emit(code, "eb0f")  # jmp    ba <done>
+    emit(code, "2f70726f632f73656c662f65786500")  # /proc/self/exe
+    emit(code, "4881c400020000595f")  # release scratch and restore name length and path
+    return 0
+
+## Initialize a frame descriptor and clear its payload on each declaration.
+## RAX holds the descriptor address. Preserve RDI on both x64 ABIs.
+pub fn init_array(mut code: List<u64>, size: u64, width: u64) -> u64:
+    emit(code, "57488d7810488938")  # push rdi, lea rdi,[rax+16], mov [rax],rdi
+    emit(code, "b9")  # mov ecx,size
+    code.add(size & 255)
+    code.add((size >> 8) & 255)
+    code.add((size >> 16) & 255)
+    code.add(0)
+    emit(code, "4889480831c0")  # mov [rax+8],rcx, xor eax,eax
+    if width == 8:
+        emit(code, "f348ab")  # rep stosq
+    else:
+        emit(code, "f3aa")  # rep stosb
+    emit(code, "5f")  # pop rdi
+    return 0
+
+pub fn load_word(mut code: List<u64>) -> u64:
+    return emit(code, "488b04ca")  # mov rax,[rdx+rcx*8]
+
+pub fn store_word(mut code: List<u64>) -> u64:
+    return emit(code, "488904ca")  # mov [rdx+rcx*8],rax
+
+pub fn scale_word_index(mut code: List<u64>) -> u64:
+    return emit(code, "48c1e103")  # shl rcx,3

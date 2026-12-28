@@ -1,0 +1,180 @@
+# Emit an ELF64 or PE32+ image to a new file. The input is bound to argv[1].
+use:
+    alloc.list
+    linux
+    pace
+    tokens
+    diag
+    rules
+    diagnostics
+    consts
+    lexer
+    source_graph
+    tac
+    host_x64
+    tac_x64
+    laras_to_tac
+    native_image
+
+fn copy_bin_to_buf(bin: List<u64>, m: slice<mut u8>, off: u64) -> u64:
+    mut i := 0
+    while i < bin.len():
+        m[off + i] = (bin.get(i).or(0) & 255) as u8
+        i = i + 1
+    return bin.len()
+
+fn eq_arg(s: string, pat: string) -> u64:
+    if str.len(s) != str.len(pat):
+        return 0
+    mut i := 0
+    while i < str.len(s):
+        if str.at(s, i) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+# Grant execution only to a completely written ELF image. Never reopen by name.
+fn write_raw_file(path: string, m: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023:
+        return 2
+    mut status := 3
+    match linux.create_file(path):
+        ok(wf):
+            match linux.write_all(wf, slice(m, 0, nbytes)):
+                ok(w):
+                    if w == nbytes:
+                        status = 0
+                        if is_linux == 1:
+                            match linux.make_executable(wf):
+                                ok(done):
+                                    status = 0
+                                err(perm_error):
+                                    status = 5
+                err(write_error):
+                    status = 3
+            match linux.close(wf):
+                ok(closed):
+                    if status == 0:
+                        return 0
+                err(close_error):
+                    status = 4
+            # Only remove a path after exclusive creation by this invocation.
+            match linux.unlink_at(path):
+                ok(removed):
+                    return status
+                err(cleanup_error):
+                    return 4
+        err(open_error):
+            return 2
+    return 2
+
+# Reuse the output allocation as comparison scratch. A prefix match is
+# insufficient: require EOF and a successful close before reporting unchanged.
+fn compare_bytes(file: u64, scratch: slice<mut u8>, image: List<u64>) -> u64:
+    mut pos := 0
+    while pos < image.len():
+        match linux.read(file, slice(scratch, 0, image.len() - pos)):
+            ok(n):
+                if n == 0:
+                    return 0
+                mut i := 0
+                while i < n:
+                    if (scratch[i] as u64) != image.get(pos + i).or(256):
+                        return 0
+                    i = i + 1
+                pos = pos + n
+            err(e):
+                return 0
+    match linux.read(file, slice(scratch, 0, 1)):
+        ok(last):
+            if last == 0:
+                return 1
+        err(e):
+            return 0
+    return 0
+
+fn same_image(path: string, scratch: slice<mut u8>, image: List<u64>) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023 or image.len() == 0:
+        return 0
+    match linux.open_path(path):
+        ok(file):
+            same := compare_bytes(file, scratch, image)
+            match linux.close(file):
+                ok(done):
+                    return same
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+    return 0
+
+fn compile_and_write(target: string, out_path: string, src: string, modules: List<u64>) -> u64:
+    mut is_linux := 2
+    if eq_arg(target, "linux-x64") == 1:
+        is_linux = 1
+    if eq_arg(target, "windows-x64") == 1:
+        is_linux = 0
+    if is_linux == 2:
+        println("NATIVE_CC_ERR: unknown target")
+        return 6
+
+    mut bin: List<u64> := []
+    mut structured := 0
+    if linux.argc() == 6:
+        structured = 1
+    built := native_image.build_image(is_linux, src, modules, bin, structured)
+    mut result := built
+    if built == 0 and (str.len(out_path) != 0 or (linux.argc() >= 5 and str.len(linux.arg(4)) != 0)):
+        result = publish(out_path, bin, is_linux, structured)
+    bin.free()
+    return result
+
+fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> u64:
+    nbytes := bin.len()
+    mut wrc := 88
+    owner := pace.pace_open(nbytes)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, nbytes, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            m := linux.bytes(payload)
+            mut unchanged := 0
+            if linux.argc() >= 5 and str.len(linux.arg(4)) != 0:
+                unchanged = same_image(linux.arg(4), m, bin)
+            if unchanged == 1:
+                wrc = 100
+            elif str.len(out_path) == 0:
+                wrc = 2
+            else:
+                copy_bin_to_buf(bin, m, 0)
+                wrc = write_raw_file(out_path, m, nbytes, is_linux)
+            if pace.pace_drop(owner, ticket) != 0:
+                wrc = 88
+        if pace.pace_close(owner) != 0:
+            wrc = 88
+    if wrc != 0 and wrc != 100:
+        return native_image.emit_diagnostic(wrc, 0, 0, 0, structured)
+    return wrc
+
+pub fn main() -> u64:
+    if linux.argc() < 3 or linux.argc() > 6:
+        println("usage: laras-native <input.laras> <linux-x64|windows-x64> [output_bin [compare_to]]")
+        return 1
+    mut structured := 0
+    if linux.argc() == 6:
+        if eq_arg(linux.arg(5), "--json") != 1:
+            return 1
+        structured = 1
+    mut modules: List<u64> := []
+    mut status := source_graph.read_modules(linux.arg(1), modules)
+    if status == 0:
+        if linux.argc() == 3 or (linux.argc() >= 5 and str.len(linux.arg(3)) == 0):
+            status = compile_and_write(linux.arg(2), "", sb.as_str(), modules)
+        elif str.len(linux.arg(3)) == 0:
+            status = 2
+        else:
+            status = compile_and_write(linux.arg(2), linux.arg(3), sb.as_str(), modules)
+    else:
+        native_image.emit_diagnostic(status, 0, 0, 0, structured)
+    modules.free()
+    return status

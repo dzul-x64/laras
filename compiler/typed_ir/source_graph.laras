@@ -1,0 +1,179 @@
+#! Each module edge records its name span, absolute source offset and parent.
+#! The loader appends one newline per unit before scanning its direct imports.
+use:
+    alloc.list
+    std.fs
+    linux
+    lexer
+    consts
+
+## Collect absolute spans, retaining the order of first use in each module.
+pub fn collect_edges(mut modules: List<u64>, owner: u64) -> u64:
+    mut names: List<u64> := []
+    mut sizes: List<u64> := []
+    lexer.scan_imports_from(sb.as_str(), modules.get(owner + 2).or(0), names, sizes)
+    mut status := 0
+    mut i := 0
+    while i < names.len():
+        if sizes.get(i).or(0) > 240:
+            status = 97
+            break
+        modules.add(names.get(i).or(0))
+        modules.add(sizes.get(i).or(0))
+        modules.add(0)
+        modules.add(owner)
+        i = i + 1
+    names.free()
+    sizes.free()
+    return status
+
+## Reuse an earlier source without losing the current edge or its parent.
+pub fn reuse(mut modules: List<u64>, i: u64) -> u64:
+    start := modules.get(i).or(0)
+    size := modules.get(i + 1).or(0)
+    mut j := 4
+    while j < i:
+        if modules.get(j + 1).or(0) == size and consts.span_eq(sb.as_str(), modules.get(j).or(0), start, size) == 1:
+            modules.set(i + 2, modules.get(j + 2).or(0))
+            return 1
+        j = j + 4
+    return 0
+
+# Retain source offsets when loading sibling modules. Each descriptor holds
+# a name span, source start, and the index of its importing module.
+fn append_source(src: string, mut modules: List<u64>, parent: u64) -> u64:
+    base := sb.len()
+    if base > 1048574 or str.len(src) > 1048574 - base:
+        return 97
+    modules.set(parent + 2, base)
+    sb.str(src)
+    sb.byte(10)
+    return collect_edges(modules, parent)
+
+fn dir_prefix_len(path: string) -> u64:
+    mut i := str.len(path)
+    while i > 0:
+        ch := str.at(path, i - 1)
+        if ch == 47 or ch == 92:
+            return i
+        i = i - 1
+    return 0
+
+fn try_read_in_dir(dir: string, dlen: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
+    # Returns 0 if loaded, 9 if not found, 97 if buffer overflow.
+    if dlen == 0 or dlen + size + 7 > 511:
+        return 9
+    match linux.alloc(4608):
+        ok(buf):
+            pm := linux.bytes(buf)
+            mut o := 0
+            while o < dlen:
+                pm[o] = str.at(dir, o) as u8
+                o = o + 1
+            mut j := 0
+            while j < size:
+                ch := str.at(text, start + j)
+                if ch == 46:
+                    pm[o] = 47
+                else:
+                    pm[o] = ch as u8
+                o = o + 1
+                j = j + 1
+            pm[o] = 46
+            pm[o + 1] = 108
+            pm[o + 2] = 97
+            pm[o + 3] = 114
+            pm[o + 4] = 97
+            pm[o + 5] = 115
+            o = o + 6
+            pm[o] = 0
+            mut status := 9
+            match linux.open_path(slice(pm, 0, o)):
+                ok(fd):
+                    base := sb.len()
+                    if base > 1048574:
+                        status = 97
+                    else:
+                        modules.set(index + 2, base)
+                        mut done := 0
+                        status = 0
+                        while done == 0 and status == 0:
+                            match linux.read(fd, slice(pm, 512, 4096)):
+                                ok(n):
+                                    if n == 0:
+                                        done = 1
+                                    elif sb.len() + n > 1048574:
+                                        status = 97
+                                    else:
+                                        mut k := 0
+                                        while k < n:
+                                            sb.byte(pm[512 + k] as u64)
+                                            k = k + 1
+                                err(re):
+                                    status = 9
+                        if status == 0:
+                            sb.byte(10)
+                            status = collect_edges(modules, index)
+                    match linux.close(fd):
+                        ok(cd):
+                            status = status
+                        err(ce):
+                            status = status
+                err(oe):
+                    status = 9
+            match linux.free(buf):
+                ok(z):
+                    return status
+                err(fe):
+                    return status
+        err(ae):
+            return 97
+    return 9
+
+fn load_sibling(root_path: string, root_dlen: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
+    match fs.read_text(str.mod_path(text, start, size)):
+        ok(unit):
+            return append_source(unit, modules, index)
+        err(e):
+            mut rc := try_read_in_dir(root_path, root_dlen, text, start, size, modules, index)
+            if rc != 9:
+                return rc
+            rc = try_read_in_dir("compiler/laras_native/", 22, text, start, size, modules, index)
+            if rc != 9:
+                return rc
+            rc = try_read_in_dir("compiler/typed_ir/", 18, text, start, size, modules, index)
+            if rc != 9:
+                return rc
+            rc = try_read_in_dir("compiler/e2/selfhost/", 21, text, start, size, modules, index)
+            if rc != 9:
+                return rc
+            rc = try_read_in_dir("compiler/std/", 13, text, start, size, modules, index)
+            if rc != 9:
+                return rc
+            return try_read_in_dir("compiler/sysroot/linux/", 23, text, start, size, modules, index)
+    return 9
+
+## Read the root and each imported source once into the shared source buffer.
+pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
+    sb.reset()
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    root_dlen := dir_prefix_len(path)
+    match fs.read_text(path):
+        ok(root):
+            if append_source(root, modules, 0) != 0:
+                return 97
+        err(e):
+            return 2
+    mut i := 4
+    while i < modules.len():
+        start := modules.get(i).or(0)
+        size := modules.get(i + 1).or(0)
+        if reuse(modules, i) == 0:
+            load_status := load_sibling(path, root_dlen, sb.as_str(), start, size, modules, i)
+            if load_status != 0:
+                return load_status
+        i = i + 4
+    return 0

@@ -1,0 +1,157 @@
+#! Core compiler identifiers, spans, diagnostics, and target layout.
+#!
+#! Status: Proposed target Laras syntax (not yet compiled as a whole by E2).
+#! Every type in this module is allocation-free except where `String` or `List`
+#! is explicitly named.
+
+## Byte span within a borrowed [SourceBuffer].
+##
+## Offsets are 0-based UTF-8 byte indices with `start <= end`.
+## Line and column are derived on demand for presentation so parser nodes
+## stay compact.
+pub struct Span:
+    pub file_id: FileId
+    pub start: usize
+    pub end: usize
+
+## Stable handle to a source file or unsaved editor buffer.
+pub struct FileId(pub u32)
+
+## Typed handle to an AST node stored in a scoped [SyntaxStore].
+pub struct NodeId(pub u32)
+
+## Typed handle to an interned [Type] entry.
+pub struct TypeId(pub u32)
+
+## Typed handle to a resolved [Symbol] entry.
+pub struct SymbolId(pub u32)
+
+## Stable handle to a lowered basic block.
+pub struct BlockId(pub u32)
+
+## Stable handle to a lowered SSA-like temporary register.
+pub struct ValueId(pub u32)
+
+## Borrowed UTF-8 view of a file or unsaved buffer.
+##
+## # Ownership
+## The caller owns the underlying byte storage; this view must not outlive it.
+pub struct SourceBuffer:
+    pub file_id: FileId
+    pub name: str
+    pub text: str
+    pub is_unsaved: bool
+
+## Severity of a compiler or tool diagnostic.
+pub enum Severity:
+    Error
+    Warning
+    Note
+
+## Structured diagnostic category shared across CLI, REPL, LSP, and doc tools.
+pub enum DiagCode:
+    MissingCompiler
+    MissingInput
+    WriteFailed
+    InputTooLarge
+    AliasOutput
+    InvalidEscape
+    UnterminatedString
+    UnexpectedToken
+    MissingDelimiter
+    UnresolvedSymbol
+    PrivateSymbol
+    CyclicImport
+    DuplicateModule
+    NarrowingOverflow
+    TypeMismatch
+    UnknownDynamicRange
+    ContractFailed
+    ContractUnknown
+    ContractUncheckable
+    CertificateMismatch
+    DivisionByZeroTrap
+    InternalCompilerLimit
+
+## One diagnostic anchored to a source [Span].
+pub struct Diagnostic:
+    pub code: DiagCode
+    pub severity: Severity
+    pub span: Span
+    pub message: String
+    pub note: Option<String>
+
+## Supported native compilation target.
+pub enum TargetKind:
+    WindowsX64
+    LinuxX64
+
+## Target-specific machine layout and ABI metadata.
+##
+## Semantic rules never inspect target names; only layout-sensitive lowering
+## and backend emission read these fields.
+pub struct TargetLayout:
+    pub kind: TargetKind
+    pub pointer_bytes: u8
+    pub pointer_align: u8
+    pub stack_align: u8
+    pub path_sep: char
+    pub exe_suffix: str
+    pub newline: str
+
+## Returns the frozen layout description for `kind`.
+pub fn target_layout(kind: TargetKind) -> TargetLayout:
+    match kind:
+        TargetKind::WindowsX64:
+            return TargetLayout(
+                kind: kind,
+                pointer_bytes: 8,
+                pointer_align: 8,
+                stack_align: 16,
+                path_sep: '\\',
+                exe_suffix: ".exe",
+                newline: "\r\n",
+            )
+        TargetKind::LinuxX64:
+            return TargetLayout(
+                kind: kind,
+                pointer_bytes: 8,
+                pointer_align: 8,
+                stack_align: 16,
+                path_sep: '/',
+                exe_suffix: "",
+                newline: "\n",
+            )
+
+## Converts a byte offset in `text` to a 1-based `(line, column)` pair.
+##
+## Column counts Unicode scalar values (`char`), not raw bytes or UTF-16 units.
+## Client adapters (such as LSP) convert to UTF-16 when negotiated.
+pub fn line_col(text: str, byte_offset: usize) -> (u32, u32):
+    mut line: u32 := 1
+    mut col: u32 := 1
+    mut i: usize := 0
+    limit := core.min(byte_offset, text.len())
+    while i < limit:
+        b := text.byte_at(i)
+        if b == b'\n':
+            line += 1
+            col = 1
+            i += 1
+        else if (b & 0xC0) != 0x80:
+            col += 1
+            i += 1
+        else:
+            # UTF-8 continuation byte; belongs to previous scalar.
+            i += 1
+    return (line, col)
+
+## Constructs a single-point error diagnostic.
+pub fn diag_error(code: DiagCode, span: Span, message: String) -> Diagnostic:
+    return Diagnostic(
+        code: code,
+        severity: Severity::Error,
+        span: span,
+        message: message,
+        note: None,
+    )

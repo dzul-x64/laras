@@ -1,0 +1,3797 @@
+# Laras E2 G0 Bootstrap Compiler (E2.00 - E2.03 core)
+# Compiled by E1 using typed [u64; N] / slice<mut u8>.
+# Reads an external .laras source file from argv, runs:
+#   1. UTF-8 lexer (dec/hex/bin ints, chars, strings, indentation, spans)
+#   2. Recursive-descent parser (functions, mut/immut locals, if/else, while,
+#      return, calls, full expression precedence, short-circuit and/or)
+#   3. Semantic checker (symbols incl. short-circuit RHS, mutability, u8 range,
+#      trailing-token rejection, function arity)
+#   4. Portable C11 emitter (written ONLY when lex/parse/check succeed)
+#
+# CLI:
+#   e2 check  <input.laras>
+#   e2 emit-c <input.laras> <output.c>
+
+import linux
+
+# Arena layout. FN_OFF + 192 * 24 == IND_OFF. The last region holds
+# 192 functions with 16 parameters of 24 bytes each at FP_OFF.
+const ARENA_SZ: u64 = 2121728
+# The source occupies the unused arena tail after the token table.
+const SRC_OFF: u64 = 1671168
+const SRC_CAP: u64 = 376832
+const OUT_OFF: u64 = 196608
+const OUT_CAP: u64 = 294912
+const EXPR_OFF: u64 = 491520
+const EXPR_CAP: u64 = 32768
+const TOK_OFF: u64 = 622592
+const TOK_MAX: u64 = 65536
+const TOK_STRIDE: u64 = 16
+const FN_OFF: u64 = 524288
+const FN_MAX: u64 = 192
+const FN_STRIDE: u64 = 24
+const SYM_OFF: u64 = 584912
+const SYM_MAX: u64 = 512
+const SYM_STRIDE: u64 = 24
+const IND_OFF: u64 = 528896
+const IND_MAX: u64 = 32
+const MSG_OFF: u64 = 529152
+const NUM_OFF: u64 = 529664
+const ST_OFF: u64 = 529792
+const FP_OFF: u64 = 2048000
+const FP_STRIDE: u64 = 24
+const CALL_OFF: u64 = 540672
+
+# State word indices at ST_OFF + idx * 8
+const S_SRC_LEN: u64 = 0
+const S_OUT_LEN: u64 = 1
+const S_NTOK: u64 = 2
+const S_POS: u64 = 3
+const S_NFN: u64 = 4
+const S_NSYM: u64 = 5
+const S_ERR: u64 = 6
+const S_IND_TOP: u64 = 7
+const S_MODE_EMIT: u64 = 8
+const S_CUR_FN_RET: u64 = 9
+const S_EXP_LEN: u64 = 10
+const S_LAST_TY: u64 = 11
+const S_LAST_VAL: u64 = 12
+const S_LAST_CONST: u64 = 13
+const S_IND_DEPTH: u64 = 14
+const S_HAS_MAIN: u64 = 15
+const S_NSTDEF: u64 = 16
+const S_CUR_FN: u64 = 17
+const S_ENS_HAS: u64 = 18
+const S_ENS_ADD: u64 = 19
+const S_MOD_DIR_LEN: u64 = 20
+const S_NMOD: u64 = 21
+const S_IS_PUB_MOD: u64 = 22
+const S_CAP_ACTIVE: u64 = 23
+const S_CAP_N: u64 = 24
+# Nested calls keep their argument ranges separate from function metadata.
+const S_ARG_TOP: u64 = 25
+const S_CONST_COUNT: u64 = 26
+const CONST_WORD: u64 = 500152823651
+const CONST_INDEX: u64 = 32
+const ARG_END: u64 = 196608
+const PARAM_LIMIT: u64 = 16
+const MOD_DIR_OFF: u64 = 570448
+const MOD_PATH_OFF: u64 = 571472
+const MOD_OFF: u64 = 572496
+const MOD_STRIDE: u64 = 16
+const CAP_OFF: u64 = 576448
+const CAP_STRIDE: u64 = 8
+const STDEF_OFF: u64 = 560448
+const STDEF_STRIDE: u64 = 16
+const STF_OFF: u64 = 560960
+const STF_STRIDE: u64 = 16
+
+# Token kinds
+const TK_EOF: u64 = 0
+const TK_NL: u64 = 1
+const TK_INDENT: u64 = 2
+const TK_DEDENT: u64 = 3
+const TK_ID: u64 = 10
+const TK_INT: u64 = 11
+const TK_CHAR: u64 = 12
+const TK_STR: u64 = 13
+const TK_PUB: u64 = 20
+const TK_FN: u64 = 21
+const TK_RET: u64 = 22
+const TK_IF: u64 = 23
+const TK_ELSE: u64 = 24
+const TK_WHILE: u64 = 25
+const TK_MUT: u64 = 26
+const TK_TRUE: u64 = 27
+const TK_FALSE: u64 = 28
+const TK_AND: u64 = 29
+const TK_OR: u64 = 30
+const TK_NOT: u64 = 31
+const TK_U64: u64 = 32
+const TK_U8: u64 = 33
+const TK_I64: u64 = 34
+const TK_BOOL: u64 = 35
+const TK_PLUS: u64 = 40
+const TK_MINUS: u64 = 41
+const TK_STAR: u64 = 42
+const TK_SLASH: u64 = 43
+const TK_PCT: u64 = 44
+const TK_EQ: u64 = 45
+const TK_EQEQ: u64 = 46
+const TK_NE: u64 = 47
+const TK_LT: u64 = 48
+const TK_LE: u64 = 49
+const TK_GT: u64 = 50
+const TK_GE: u64 = 51
+const TK_CEQ: u64 = 52
+const TK_COL: u64 = 53
+const TK_ARROW: u64 = 54
+const TK_LP: u64 = 55
+const TK_RP: u64 = 56
+const TK_COM: u64 = 57
+const TK_XOR: u64 = 68
+
+# Type tags
+const TY_NONE: u64 = 0
+const TY_U64: u64 = 1
+const TY_U8: u64 = 2
+const TY_I64: u64 = 3
+const TY_BOOL: u64 = 4
+const TY_CHAR: u64 = 5
+
+fn g(m: slice<u8>, k: u64) -> u64:
+    o := ST_OFF + k * 8
+    return (m[o] as u64) | ((m[o + 1] as u64) << 8) | ((m[o + 2] as u64) << 16) | ((m[o + 3] as u64) << 24) | ((m[o + 4] as u64) << 32) | ((m[o + 5] as u64) << 40) | ((m[o + 6] as u64) << 48) | ((m[o + 7] as u64) << 56)
+
+fn s(m: slice<mut u8>, k: u64, v: u64) -> u64:
+    o := ST_OFF + k * 8
+    m[o] = (v & 255) as u8
+    m[o + 1] = ((v >> 8) & 255) as u8
+    m[o + 2] = ((v >> 16) & 255) as u8
+    m[o + 3] = ((v >> 24) & 255) as u8
+    m[o + 4] = ((v >> 32) & 255) as u8
+    m[o + 5] = ((v >> 40) & 255) as u8
+    m[o + 6] = ((v >> 48) & 255) as u8
+    m[o + 7] = ((v >> 56) & 255) as u8
+    return v
+
+fn rd32(m: slice<u8>, o: u64) -> u64:
+    return (m[o] as u64) | ((m[o + 1] as u64) << 8) | ((m[o + 2] as u64) << 16) | ((m[o + 3] as u64) << 24)
+
+fn wr32(m: slice<mut u8>, o: u64, v: u64) -> u64:
+    m[o] = (v & 255) as u8
+    m[o + 1] = ((v >> 8) & 255) as u8
+    m[o + 2] = ((v >> 16) & 255) as u8
+    m[o + 3] = ((v >> 24) & 255) as u8
+    return v
+
+fn wr_err_bytes(m: slice<mut u8>, off: u64, n: u64) -> u64:
+    match linux.write_all(linux.stderr(), slice(m, off, n)):
+        ok(z):
+            return z
+        err(e):
+            return 0
+
+fn fmt_u64(m: slice<mut u8>, off: u64, v0: u64) -> u64:
+    mut v := v0
+    if v == 0:
+        m[off] = 48
+        return 1
+    mut tmp: u64 := 0
+    while v > 0:
+        m[NUM_OFF + tmp] = (48 + (v % 10)) as u8
+        v = v / 10
+        tmp = tmp + 1
+    mut i: u64 := 0
+    while i < tmp:
+        m[off + i] = m[NUM_OFF + tmp - 1 - i]
+        i = i + 1
+    return tmp
+
+fn fail_at(m: slice<mut u8>, code: u64, line: u64, col: u64) -> u64:
+    if g(m, S_ERR) != 0:
+        return 1
+    s(m, S_ERR, code)
+    # "E2_ERR <code> <line>:<col>\n"
+    m[MSG_OFF] = 69
+    m[MSG_OFF + 1] = 50
+    m[MSG_OFF + 2] = 95
+    m[MSG_OFF + 3] = 69
+    m[MSG_OFF + 4] = 82
+    m[MSG_OFF + 5] = 82
+    m[MSG_OFF + 6] = 32
+    mut p: u64 := 7
+    p = p + fmt_u64(m, MSG_OFF + p, code)
+    m[MSG_OFF + p] = 32
+    p = p + 1
+    p = p + fmt_u64(m, MSG_OFF + p, line)
+    m[MSG_OFF + p] = 58
+    p = p + 1
+    p = p + fmt_u64(m, MSG_OFF + p, col)
+    m[MSG_OFF + p] = 10
+    p = p + 1
+    wr_err_bytes(m, MSG_OFF, p)
+    return 1
+
+fn is_alpha(c: u64) -> u64:
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
+        return 1
+    return 0
+
+fn is_digit(c: u64) -> u64:
+    if c >= 48 and c <= 57:
+        return 1
+    return 0
+
+fn is_alnum(c: u64) -> u64:
+    if is_alpha(c) == 1 or is_digit(c) == 1:
+        return 1
+    return 0
+
+fn span_eq_w(m: slice<u8>, st: u64, ln: u64, w: u64) -> u64:
+    if ln > 8:
+        return 0
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < ln:
+        v = v | ((m[SRC_OFF + st + i] as u64) << (i * 8))
+        i = i + 1
+    if v == w:
+        return 1
+    return 0
+
+fn kw_kind(m: slice<u8>, st: u64, ln: u64) -> u64:
+    # Packed little-endian ASCII constants
+    if ln == 2:
+        if span_eq_w(m, st, 2, 28262) == 1:
+            return TK_FN
+        if span_eq_w(m, st, 2, 26217) == 1:
+            return TK_IF
+        if span_eq_w(m, st, 2, 29295) == 1:
+            return TK_OR
+        if span_eq_w(m, st, 2, 14453) == 1:
+            return TK_U8
+    if ln == 3:
+        if span_eq_w(m, st, 3, 6452592) == 1:
+            return TK_PUB
+        if span_eq_w(m, st, 3, 7632237) == 1:
+            return TK_MUT
+        if span_eq_w(m, st, 3, 6581857) == 1:
+            return TK_AND
+        if span_eq_w(m, st, 3, 7630702) == 1:
+            return TK_NOT
+        if span_eq_w(m, st, 3, 3421813) == 1:
+            return TK_U64
+        if span_eq_w(m, st, 3, 3421801) == 1:
+            return TK_I64
+    if ln == 4:
+        if span_eq_w(m, st, 4, 1702063205) == 1:
+            return TK_ELSE
+        if span_eq_w(m, st, 4, 1702195828) == 1:
+            return TK_TRUE
+        if span_eq_w(m, st, 4, 1819242338) == 1:
+            return TK_BOOL
+    if ln == 5:
+        if span_eq_w(m, st, 5, 435610544247) == 1:
+            return TK_WHILE
+        if span_eq_w(m, st, 5, 435728179558) == 1:
+            return TK_FALSE
+    if ln == 6:
+        if span_eq_w(m, st, 6, 121437875889522) == 1:
+            return TK_RET
+    return TK_ID
+
+fn tok_push(m: slice<mut u8>, kind: u64, line: u64, col: u64, st_ln: u64) -> u64:
+    nt := g(m, S_NTOK)
+    if nt >= TOK_MAX:
+        return fail_at(m, 90, line, col)
+    o := TOK_OFF + nt * TOK_STRIDE
+    wr32(m, o, kind | (line << 16))
+    wr32(m, o + 4, col)
+    wr32(m, o + 8, st_ln & 4294967295)
+    wr32(m, o + 12, st_ln >> 32)
+    s(m, S_NTOK, nt + 1)
+    return 0
+
+fn tok_kind(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE) & 65535
+
+fn tok_line(m: slice<u8>, idx: u64) -> u64:
+    return (rd32(m, TOK_OFF + idx * TOK_STRIDE) >> 16) & 65535
+
+fn tok_col(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 4)
+
+fn tok_st(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 8)
+
+fn tok_ln(m: slice<u8>, idx: u64) -> u64:
+    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 12)
+
+fn span_eq(m: slice<u8>, s1: u64, l1: u64, s2: u64, l2: u64) -> u64:
+    if l1 != l2:
+        return 0
+    mut i: u64 := 0
+    while i < l1:
+        if m[SRC_OFF + s1 + i] != m[SRC_OFF + s2 + i]:
+            return 0
+        i = i + 1
+    return 1
+
+fn hex_val(c: u64) -> u64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 70:
+        return c - 55
+    if c >= 97 and c <= 102:
+        return c - 87
+    return 99
+
+fn utf8_check(m: slice<u8>, n: u64) -> u64:
+    mut i: u64 := 0
+    mut line: u64 := 1
+    mut col: u64 := 1
+    while i < n:
+        b := m[SRC_OFF + i] as u64
+        if b < 128:
+            if b == 10:
+                line = line + 1
+                col = 1
+            else:
+                col = col + 1
+            i = i + 1
+        else:
+            if b >= 194 and b <= 223:
+                if i + 1 >= n:
+                    return fail_at(m, 11, line, col)
+                b1 := m[SRC_OFF + i + 1] as u64
+                if b1 < 128 or b1 > 191:
+                    return fail_at(m, 11, line, col)
+                i = i + 2
+                col = col + 1
+            else:
+                if b >= 224 and b <= 239:
+                    if i + 2 >= n:
+                        return fail_at(m, 11, line, col)
+                    b1 := m[SRC_OFF + i + 1] as u64
+                    b2 := m[SRC_OFF + i + 2] as u64
+                    if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191:
+                        return fail_at(m, 11, line, col)
+                    if b == 224 and b1 < 160:
+                        return fail_at(m, 11, line, col)
+                    if b == 237 and b1 >= 160:
+                        return fail_at(m, 11, line, col)
+                    i = i + 3
+                    col = col + 1
+                else:
+                    return fail_at(m, 11, line, col)
+    return 0
+
+fn lex(m: slice<mut u8>) -> u64:
+    n := g(m, S_SRC_LEN)
+    if utf8_check(m, n) != 0:
+        return 1
+    s(m, S_NTOK, 0)
+    s(m, S_IND_TOP, 0)
+    wr32(m, IND_OFF, 0)
+    mut i: u64 := 0
+    mut line: u64 := 1
+    mut col: u64 := 1
+    mut bol: u64 := 1
+    while i < n:
+        if bol == 1:
+            mut ind: u64 := 0
+            while i < n and (m[SRC_OFF + i] == 32 or m[SRC_OFF + i] == 9):
+                if m[SRC_OFF + i] == 9:
+                    ind = ind + 4
+                else:
+                    ind = ind + 1
+                i = i + 1
+                col = col + 1
+            if i >= n:
+                break
+            c0 := m[SRC_OFF + i] as u64
+            if c0 == 13 or c0 == 10:
+                if c0 == 13:
+                    i = i + 1
+                if i < n and m[SRC_OFF + i] == 10:
+                    i = i + 1
+                line = line + 1
+                col = 1
+                continue
+            if c0 == 35:
+                while i < n and m[SRC_OFF + i] != 10:
+                    i = i + 1
+                continue
+            bol = 0
+            top := g(m, S_IND_TOP)
+            cur_ind := rd32(m, IND_OFF + top * 4)
+            if ind > cur_ind:
+                if top + 1 >= IND_MAX:
+                    return fail_at(m, 12, line, col)
+                s(m, S_IND_TOP, top + 1)
+                wr32(m, IND_OFF + (top + 1) * 4, ind)
+                if tok_push(m, TK_INDENT, line, 1, 0) != 0:
+                    return 1
+            else:
+                while ind < rd32(m, IND_OFF + g(m, S_IND_TOP) * 4):
+                    s(m, S_IND_TOP, g(m, S_IND_TOP) - 1)
+                    if tok_push(m, TK_DEDENT, line, 1, 0) != 0:
+                        return 1
+                if ind != rd32(m, IND_OFF + g(m, S_IND_TOP) * 4):
+                    return fail_at(m, 12, line, col)
+        c := m[SRC_OFF + i] as u64
+        if c == 32 or c == 9 or c == 13:
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 10:
+            if tok_push(m, TK_NL, line, col, 0) != 0:
+                return 1
+            i = i + 1
+            line = line + 1
+            col = 1
+            bol = 1
+            continue
+        if c == 35:
+            while i < n and m[SRC_OFF + i] != 10:
+                i = i + 1
+            continue
+        if is_alpha(c) == 1:
+            st := i
+            scol := col
+            while i < n and is_alnum(m[SRC_OFF + i] as u64) == 1:
+                i = i + 1
+                col = col + 1
+            ln := i - st
+            kk := kw_kind(m, st, ln)
+            if tok_push(m, kk, line, scol, st | (ln << 32)) != 0:
+                return 1
+            continue
+        if is_digit(c) == 1:
+            st := i
+            scol := col
+            if c == 48 and i + 1 < n and (m[SRC_OFF + i + 1] == 120 or m[SRC_OFF + i + 1] == 88):
+                i = i + 2
+                col = col + 2
+                if i >= n or hex_val(m[SRC_OFF + i] as u64) == 99:
+                    return fail_at(m, 13, line, scol)
+                while i < n and hex_val(m[SRC_OFF + i] as u64) != 99:
+                    i = i + 1
+                    col = col + 1
+            else:
+                if c == 48 and i + 1 < n and (m[SRC_OFF + i + 1] == 98 or m[SRC_OFF + i + 1] == 66):
+                    i = i + 2
+                    col = col + 2
+                    if i >= n or (m[SRC_OFF + i] != 48 and m[SRC_OFF + i] != 49):
+                        return fail_at(m, 13, line, scol)
+                    while i < n and (m[SRC_OFF + i] == 48 or m[SRC_OFF + i] == 49):
+                        i = i + 1
+                        col = col + 1
+                else:
+                    while i < n and is_digit(m[SRC_OFF + i] as u64) == 1:
+                        i = i + 1
+                        col = col + 1
+            if tok_push(m, TK_INT, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        if c == 34:
+            # String literal
+            st := i
+            scol := col
+            i = i + 1
+            col = col + 1
+            mut closed: u64 := 0
+            while i < n:
+                ch := m[SRC_OFF + i] as u64
+                if ch == 92:
+                    if i + 1 >= n:
+                        return fail_at(m, 14, line, scol)
+                    ec := m[SRC_OFF + i + 1] as u64
+                    if ec != 34 and ec != 92 and ec != 110 and ec != 114 and ec != 116 and ec != 48 and ec != 39:
+                        return fail_at(m, 14, line, col)
+                    i = i + 2
+                    col = col + 2
+                    continue
+                if ch == 34:
+                    i = i + 1
+                    col = col + 1
+                    closed = 1
+                    break
+                if ch == 10:
+                    return fail_at(m, 14, line, scol)
+                i = i + 1
+                col = col + 1
+            if closed == 0:
+                return fail_at(m, 14, line, scol)
+            if tok_push(m, TK_STR, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        if c == 39:
+            # Char literal
+            st := i
+            scol := col
+            i = i + 1
+            col = col + 1
+            if i >= n:
+                return fail_at(m, 15, line, scol)
+            if m[SRC_OFF + i] == 92:
+                i = i + 2
+                col = col + 2
+            else:
+                i = i + 1
+                col = col + 1
+            if i >= n or m[SRC_OFF + i] != 39:
+                return fail_at(m, 15, line, scol)
+            i = i + 1
+            col = col + 1
+            if tok_push(m, TK_CHAR, line, scol, st | ((i - st) << 32)) != 0:
+                return 1
+            continue
+        # Punctuation / operators
+        mut next: u64 := 0
+        if i + 1 < n:
+            next = m[SRC_OFF + i + 1] as u64
+        scol := col
+        if c == 61 and next == 61:
+            tok_push(m, TK_EQEQ, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 33 and next == 61:
+            tok_push(m, TK_NE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 60 and next == 60:
+            tok_push(m, 66, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 62 and next == 62:
+            tok_push(m, 67, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 94:
+            tok_push(m, TK_XOR, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 124:
+            tok_push(m, 64, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 38:
+            tok_push(m, 65, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 60 and next == 61:
+            tok_push(m, TK_LE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 62 and next == 61:
+            tok_push(m, TK_GE, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 58 and next == 61:
+            tok_push(m, TK_CEQ, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 45 and next == 62:
+            tok_push(m, TK_ARROW, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 43:
+            tok_push(m, TK_PLUS, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 45:
+            tok_push(m, TK_MINUS, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 42:
+            tok_push(m, TK_STAR, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 47:
+            tok_push(m, TK_SLASH, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 37:
+            tok_push(m, TK_PCT, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 61 and next == 62:
+            tok_push(m, 63, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 46 and next == 46:
+            tok_push(m, 62, line, scol, 0)
+            i = i + 2
+            col = col + 2
+            continue
+        if c == 61:
+            tok_push(m, TK_EQ, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 60:
+            tok_push(m, TK_LT, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 62:
+            tok_push(m, TK_GT, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 58:
+            tok_push(m, TK_COL, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 40:
+            tok_push(m, TK_LP, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 41:
+            tok_push(m, TK_RP, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 44:
+            tok_push(m, TK_COM, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 91:
+            tok_push(m, 58, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 93:
+            tok_push(m, 59, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 59:
+            tok_push(m, 60, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        if c == 46:
+            tok_push(m, 61, line, scol, 0)
+            i = i + 1
+            col = col + 1
+            continue
+        return fail_at(m, 16, line, scol)
+    if g(m, S_ERR) != 0:
+        return 1
+    while g(m, S_IND_TOP) > 0:
+        s(m, S_IND_TOP, g(m, S_IND_TOP) - 1)
+        tok_push(m, TK_DEDENT, line, col, 0)
+    tok_push(m, TK_EOF, line, col, 0)
+    return 0
+
+# Output emitters (OUT buffer and EXPR buffer)
+fn oe_ch(m: slice<mut u8>, c: u64) -> u64:
+    ol := g(m, S_OUT_LEN)
+    if ol + 1 >= OUT_CAP:
+        return fail_at(m, 91, 0, 0)
+    m[OUT_OFF + ol] = c as u8
+    s(m, S_OUT_LEN, ol + 1)
+    return 0
+
+fn oe_span(m: slice<mut u8>, st: u64, ln: u64) -> u64:
+    mut i: u64 := 0
+    while i < ln:
+        if oe_ch(m, m[SRC_OFF + st + i] as u64) != 0:
+            return 1
+        i = i + 1
+    return 0
+
+fn oe_u64(m: slice<mut u8>, v: u64) -> u64:
+    dn := fmt_u64(m, MSG_OFF, v)
+    mut i: u64 := 0
+    while i < dn:
+        oe_ch(m, m[MSG_OFF + i] as u64)
+        i = i + 1
+    return 0
+
+fn oe_indent(m: slice<mut u8>) -> u64:
+    mut k: u64 := g(m, S_IND_DEPTH) * 4
+    while k > 0:
+        oe_ch(m, 32)
+        k = k - 1
+    return 0
+
+fn oe_kw(m: slice<mut u8>, a: u64, b: u64, c: u64, d: u64, n: u64) -> u64:
+    if n >= 1:
+        oe_ch(m, a)
+    if n >= 2:
+        oe_ch(m, b)
+    if n >= 3:
+        oe_ch(m, c)
+    if n >= 4:
+        oe_ch(m, d)
+    return 0
+
+fn oe_w(m: slice<mut u8>, w: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        oe_ch(m, (w >> (i * 8)) & 255)
+        i = i + 1
+    return 0
+
+fn oe_preamble(m: slice<mut u8>) -> u64:
+    # #include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n
+    oe_w(m, 7306093603886885155, 8)
+    oe_w(m, 8389759036009167904, 8)
+    oe_w(m, 7164779656409671726, 8)
+    oe_w(m, 8391116640559068524, 8)
+    oe_w(m, 738141937364200548, 8)
+    oe_w(m, 7306093603886885155, 8)
+    oe_w(m, 7453010373645646880, 8)
+    oe_w(m, 171862062, 4)
+    oe_w(m, 7306093603886885155, 8)
+    oe_w(m, 3346008928330923040, 8)
+    oe_w(m, 671336, 3)
+    # static char l_fs_buf[262144];\n
+    oe_w(m, 7142818313584866419, 8)
+    oe_w(m, 8315438679991673192, 8)
+    oe_w(m, 3618134718781153887, 8)
+    oe_w(m, 11250083050545, 6)
+    # static int l_fs_read(const char* p){FILE* f=fopen(p,"rb");if(!f)return 0;size_t n=fread(l_fs_buf,1,262143,f);l_fs_buf[n]=0;fclose(f);return 1;}\n
+    oe_w(m, 7575163877812434035, 8)
+    oe_w(m, 6877953615946871918, 8)
+    oe_w(m, 7957688091720902002, 8)
+    oe_w(m, 3058614197905552499, 8)
+    oe_w(m, 4993446653909889056, 8)
+    oe_w(m, 7309464680129765418, 8)
+    oe_w(m, 2477668236107196526, 8)
+    oe_w(m, 2983108260580113193, 8)
+    oe_w(m, 3467893150951171442, 8)
+    oe_w(m, 2338598995962196795, 8)
+    oe_w(m, 2910558347527077230, 8)
+    oe_w(m, 7382915326241300332, 8)
+    oe_w(m, 3760842372182454572, 8)
+    oe_w(m, 7376733716009593907, 8)
+    oe_w(m, 6732418988579643251, 8)
+    oe_w(m, 8317986210949312573, 8)
+    oe_w(m, 8387235479470614629, 8)
+    oe_w(m, 755825394651656821, 8)
+    # static uint64_t l_div(uint64_t a,uint64_t b){if(!b)exit(136);return a/b;}\n
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 7599024435297017708, 8)
+    oe_w(m, 6998721773180449902, 8)
+    oe_w(m, 6860168006088619308, 8)
+    oe_w(m, 2911130186837794932, 8)
+    oe_w(m, 2915070824629756449, 8)
+    oe_w(m, 8387235479467471665, 8)
+    oe_w(m, 4279034690157834869, 8)
+    oe_w(m, 2685, 2)
+    # static uint64_t l_mod(uint64_t a,uint64_t b){if(!b)exit(136);return a%b;}\n
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 7599024358088859500, 8)
+    oe_w(m, 6998721773180449902, 8)
+    oe_w(m, 6860168006088619308, 8)
+    oe_w(m, 2911130186837794932, 8)
+    oe_w(m, 2915070824629756449, 8)
+    oe_w(m, 8387235479467471665, 8)
+    oe_w(m, 4279023695041557109, 8)
+    oe_w(m, 2685, 2)
+    # static char l_mod_path[512];static const char* l_str_mod_path(const char* s,uint64_t o,uint64_t n){if(n>500)n=500;memcpy(l_mod_path,s+o,n);memcpy(l_mod_path+n,".laras",7);return l_mod_path;}\n
+    oe_w(m, 7142818313584866419, 8)
+    oe_w(m, 8029178628676936040, 8)
+    oe_w(m, 3844781555951099748, 8)
+    oe_w(m, 8386112019406598705, 8)
+    oe_w(m, 8391171955404858217, 8)
+    oe_w(m, 7791274026099827488, 8)
+    oe_w(m, 7237123382917231455, 8)
+    oe_w(m, 8026303389998608479, 8)
+    oe_w(m, 8241983568020271982, 8)
+    oe_w(m, 8389759107815645226, 8)
+    oe_w(m, 8443245586594870326, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 4498577498111158638, 8)
+    oe_w(m, 3473750230932926517, 8)
+    oe_w(m, 8750603397485116208, 8)
+    oe_w(m, 8097301084774558760, 8)
+    oe_w(m, 3201825633749988449, 8)
+    oe_w(m, 8098436837334002030, 8)
+    oe_w(m, 6873741446817261689, 8)
+    oe_w(m, 2462464228979925360, 8)
+    oe_w(m, 3180231149245000750, 8)
+    oe_w(m, 8247626271655930167, 8)
+    oe_w(m, 6873741446817259630, 8)
+    oe_w(m, 2952443876106608, 7)
+    oe_collections(m)
+    return 0
+
+fn oe_collections(m: slice<mut u8>) -> u64:
+    oe_w(m, 2334664938711185780, 8)
+    oe_w(m, 8465487895093998707, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 6876008425427069807, 8)
+    oe_w(m, 4266094624767242351, 8)
+    oe_w(m, 7378413951357907978, 8)
+    oe_w(m, 8895844520046129952, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 8317708033789226784, 8)
+    oe_w(m, 2317790720924262516, 8)
+    oe_w(m, 8390328561423956854, 8)
+    oe_w(m, 8751631226327298911, 8)
+    oe_w(m, 8391086154881197424, 8)
+    oe_w(m, 7956019389820794226, 8)
+    oe_w(m, 7214813282349364852, 8)
+    oe_w(m, 6876008425108303404, 8)
+    oe_w(m, 3762323591550691692, 8)
+    oe_w(m, 7306076029250177595, 8)
+    oe_w(m, 8386676065534419046, 8)
+    oe_w(m, 7142837048132461435, 8)
+    oe_w(m, 4279580911381668200, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 6876008425108303392, 8)
+    oe_w(m, 8247343671435028844, 8)
+    oe_w(m, 7306076029250177595, 8)
+    oe_w(m, 8386676065534419046, 8)
+    oe_w(m, 6860168006088619387, 8)
+    oe_w(m, 7146207845667580532, 8)
+    oe_w(m, 6878234077098179899, 8)
+    oe_w(m, 8104636591721690741, 8)
+    oe_w(m, 8247343400616289381, 8)
+    oe_w(m, 8389759109141128053, 8)
+    oe_w(m, 3200687326889980982, 8)
+    oe_w(m, 9023915320845039146, 8)
+    oe_w(m, 3924147586598788972, 8)
+    oe_w(m, 7598805624055020340, 8)
+    oe_w(m, 7791337759355314275, 8)
+    oe_w(m, 8025261078561845343, 8)
+    oe_w(m, 7793536563666711664, 8)
+    oe_w(m, 3762323591550496607, 8)
+    oe_w(m, 8009764540502339360, 8)
+    oe_w(m, 7956016042783502126, 8)
+    oe_w(m, 7308620310577178228, 8)
+    oe_w(m, 7952276626336392488, 8)
+    oe_w(m, 7451613976710360098, 8)
+    oe_w(m, 7453016943535351150, 8)
+    oe_w(m, 3345938572370734112, 8)
+    oe_w(m, 2334398891253508470, 8)
+    oe_w(m, 8029392742779221360, 8)
+    oe_w(m, 8289575757175481710, 8)
+    oe_w(m, 8031642596804944244, 8)
+    oe_w(m, 7598259076465714281, 8)
+    oe_w(m, 8313491463402910830, 8)
+    oe_w(m, 8390328561418400372, 8)
+    oe_w(m, 8874746725860143967, 8)
+    oe_w(m, 2984601423287182953, 8)
+    oe_w(m, 2461329846612619888, 8)
+    oe_w(m, 2986771833307361139, 8)
+    oe_w(m, 2987626457823604316, 8)
+    oe_w(m, 8462299319929431355, 8)
+    oe_w(m, 7308901764079055732, 8)
+    oe_w(m, 7022364207865342242, 8)
+    oe_w(m, 7235436829487622516, 8)
+    oe_w(m, 7233167434467732512, 8)
+    oe_w(m, 8391166444899674212, 8)
+    oe_w(m, 3200968800790279519, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 7793591758388557856, 8)
+    oe_w(m, 4480356214582951469, 8)
+    oe_w(m, 4423447623822420323, 8)
+    oe_w(m, 4480356223807270252, 8)
+    oe_w(m, 3273056141872081507, 8)
+    oe_w(m, 7812726541917185086, 8)
+    oe_w(m, 3198750000148931439, 8)
+    oe_w(m, 4263000276987686252, 8)
+    oe_w(m, 3273091515289529469, 8)
+    oe_w(m, 4285242515808546366, 8)
+    oe_w(m, 7163384644223830653, 8)
+    oe_w(m, 6860168006088619296, 8)
+    oe_w(m, 7809089387201568884, 8)
+    oe_w(m, 8316297344008613477, 8)
+    oe_w(m, 7791273759091285876, 8)
+    oe_w(m, 7958552634295745321, 8)
+    oe_w(m, 755825657143716896, 8)
+    oe_w(m, 7791336659926217843, 8)
+    oe_w(m, 3762323591550496607, 8)
+    oe_w(m, 7306913878365924384, 8)
+    oe_w(m, 8391166444899674228, 8)
+    oe_w(m, 3200968800790279519, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 8101799174190229792, 8)
+    oe_w(m, 4426792367352536948, 8)
+    oe_w(m, 7379494873288421499, 8)
+    oe_w(m, 2985391967803566376, 8)
+    oe_w(m, 4265257853732679547, 8)
+    oe_w(m, 7223260795259727471, 8)
+    oe_w(m, 8387235763239872859, 8)
+    oe_w(m, 755825660939629173, 8)
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 7887337176238415724, 8)
+    oe_w(m, 6878249427528543272, 8)
+    oe_w(m, 8874743426113091189, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 8245921847137104672, 8)
+    oe_w(m, 6860168006088619304, 8)
+    oe_w(m, 4353075593205063796, 8)
+    oe_w(m, 3110695671603015020, 8)
+    oe_w(m, 7223260795254829865, 8)
+    oe_w(m, 8463501141032659291, 8)
+    oe_w(m, 8289575758416866930, 8)
+    oe_w(m, 8031642596804944244, 8)
+    oe_w(m, 6877960213016634473, 8)
+    oe_w(m, 7596551589605958753, 8)
+    oe_w(m, 2317790802712949875, 8)
+    oe_w(m, 2338621024664497260, 8)
+    oe_w(m, 2988173719440025699, 8)
+    oe_w(m, 7943836735285651835, 8)
+    oe_w(m, 8874733659411463485, 8)
+    oe_w(m, 4480356215217335660, 8)
+    oe_w(m, 3614810769619435363, 8)
+    oe_w(m, 4423729098794940474, 8)
+    oe_w(m, 2910292295676945778, 8)
+    oe_w(m, 4480356142219668844, 8)
+    oe_w(m, 7381229890713102947, 8)
+    oe_w(m, 2965948500349051688, 8)
+    oe_w(m, 7807944597189721403, 8)
+    oe_w(m, 8664183698124324397, 8)
+    oe_w(m, 7598805624055037243, 8)
+    oe_w(m, 3762322556279136355, 8)
+    oe_w(m, 6877960213016638559, 8)
+    oe_w(m, 7596551589606614380, 8)
+    oe_w(m, 2317790802712949875, 8)
+    oe_w(m, 8247626271660124524, 8)
+    oe_w(m, 9023927491696009326, 8)
+    oe_w(m, 2333824980480193290, 8)
+    oe_w(m, 8391155484428558188, 8)
+    oe_w(m, 7448799217988673650, 8)
+    oe_w(m, 8316297344008615013, 8)
+    oe_w(m, 7791274026419314548, 8)
+    oe_w(m, 6860168006088619308, 8)
+    oe_w(m, 8025252337229045876, 8)
+    oe_w(m, 8007525981942150256, 8)
+    oe_w(m, 4286619950492187453, 8)
+    oe_w(m, 4480356211021604457, 8)
+    oe_w(m, 4425753304051165550, 8)
+    oe_w(m, 3273058606985984817, 8)
+    oe_w(m, 8249815364798211134, 8)
+    oe_w(m, 4282677429391422565, 8)
+    oe_w(m, 7163384644223830653, 8)
+    oe_w(m, 6875906346725635616, 8)
+    oe_w(m, 7793606073216103795, 8)
+    oe_w(m, 3762323591549776735, 8)
+    oe_w(m, 8389759107815645226, 8)
+    oe_w(m, 8874756621496955958, 8)
+    oe_w(m, 8389759107748491110, 8)
+    oe_w(m, 3476050075512157238, 8)
+    oe_w(m, 4282428660603709755, 8)
+    oe_w(m, 8297994915278433129, 8)
+    oe_w(m, 4412785916979199533, 8)
+    oe_w(m, 7958552634295724408, 8)
+    oe_w(m, 7943836765350422843, 8)
+    oe_w(m, 8874733659411922237, 8)
+    oe_w(m, 4480363911798730099, 8)
+    oe_w(m, 3614810769619894115, 8)
+    oe_w(m, 4423729098912380986, 8)
+    oe_w(m, 2910292295676945778, 8)
+    oe_w(m, 4480363838801063283, 8)
+    oe_w(m, 3275099047076571747, 8)
+    oe_w(m, 3129507155998893118, 8)
+    oe_w(m, 8289575758502649131, 8)
+    oe_w(m, 7599015557600665972, 8)
+    oe_w(m, 7791355307597657198, 8)
+    oe_w(m, 2913377525087695711, 8)
+    oe_w(m, 3924147603846160236, 8)
+    oe_w(m, 7310040563131099700, 8)
+    oe_w(m, 4480363787432654196, 8)
+    oe_w(m, 8386112018586614638, 8)
+    oe_w(m, 8390328561417872233, 8)
+    oe_w(m, 7881136758492394847, 8)
+    oe_w(m, 6875915211470495605, 8)
+    oe_w(m, 3041115526122201453, 8)
+    oe_w(m, 3923882574563011872, 8)
+    oe_w(m, 7816887118314364724, 8)
+    oe_w(m, 3762323591550496607, 8)
+    oe_w(m, 9020758640360779552, 8)
+    oe_w(m, 7956019033305736763, 8)
+    oe_w(m, 4425103793053775476, 8)
+    oe_w(m, 7943836739916348208, 8)
+    oe_w(m, 2911129834680445243, 8)
+    oe_w(m, 4421806250509872493, 8)
+    oe_w(m, 7741457340815731517, 8)
+    oe_w(m, 7871577665520218429, 8)
+    oe_w(m, 8231275451037138477, 8)
+    oe_w(m, 4282677429391422565, 8)
+    oe_w(m, 2336931105441411709, 8)
+    oe_w(m, 8386112018586614639, 8)
+    oe_w(m, 3923882574562222953, 8)
+    oe_w(m, 8461524192904634164, 8)
+    oe_w(m, 2914514364627511135, 8)
+    oe_w(m, 3924147586598788972, 8)
+    oe_w(m, 7956019050396527156, 8)
+    oe_w(m, 3200687644362421876, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 8101799174190228512, 8)
+    oe_w(m, 4426792367352536948, 8)
+    oe_w(m, 8387223540737073004, 8)
+    oe_w(m, 7309970194253507880, 8)
+    oe_w(m, 8011462972221322612, 8)
+    oe_w(m, 4279609825168408427, 8)
+    oe_w(m, 7163384644223830653, 8)
+    oe_w(m, 6875906346725635616, 8)
+    oe_w(m, 7793607202909943149, 8)
+    oe_w(m, 3762323591482404191, 8)
+    oe_w(m, 8389759107815252010, 8)
+    oe_w(m, 8443241188548359222, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 8442123324292278646, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 3273338926830468457, 8)
+    oe_w(m, 7577635313476660798, 8)
+    oe_w(m, 7591779511657375846, 8)
+    oe_w(m, 3273407921991269725, 8)
+    oe_w(m, 4284679566898460222, 8)
+    oe_w(m, 9023927716242810226, 8)
+    oe_w(m, 4426543848577590889, 8)
+    oe_w(m, 7888944678491221309, 8)
+    oe_w(m, 7151203205515525677, 8)
+    oe_w(m, 4193460808768646463, 8)
+    oe_w(m, 8231853608697412408, 8)
+    oe_w(m, 7865646079414133093, 8)
+    oe_w(m, 7151203205230837293, 8)
+    oe_w(m, 8520297492198799402, 8)
+    oe_w(m, 7165064744916054589, 8)
+    oe_w(m, 3273321390529146152, 8)
+    oe_w(m, 7889527170444976958, 8)
+    oe_w(m, 7943836740436573741, 8)
+    oe_w(m, 8520297492203126109, 8)
+    oe_w(m, 8520068798125796699, 8)
+    oe_w(m, 4263549224725867835, 8)
+    oe_w(m, 2685, 2)
+    oe_w(m, 7575163877812434035, 8)
+    oe_w(m, 6877953615946871918, 8)
+    oe_w(m, 8026303377114231415, 8)
+    oe_w(m, 8241983568020271982, 8)
+    oe_w(m, 8317708033537876010, 8)
+    oe_w(m, 2317790720924262516, 8)
+    oe_w(m, 3045924600584808819, 8)
+    oe_w(m, 7954887940578829856, 8)
+    oe_w(m, 2964039768577175592, 8)
+    oe_w(m, 8226218486966675771, 8)
+    oe_w(m, 4264944505858651237, 8)
+    oe_w(m, 7935470496500050291, 8)
+    oe_w(m, 2913377525406397245, 8)
+    oe_w(m, 6874034999574342003, 8)
+    oe_w(m, 7598266802329034868, 8)
+    oe_w(m, 7938774310127691124, 8)
+    oe_w(m, 8028901526425134636, 8)
+    oe_w(m, 7309970194169357683, 8)
+    oe_w(m, 4412814191068607860, 8)
+    oe_w(m, 175979374, 4)
+    oe_sb_runtime(m)
+    return 0
+
+fn oe_sb_runtime(m: slice<mut u8>) -> u64:
+    # static char l_sb[524288];static uint64_t l_sb_n=0;
+    oe_w(m, 7142818313584866419, 8)
+    oe_w(m, 7094118756044136808, 8)
+    oe_w(m, 6717180632498320731, 8)
+    oe_w(m, 2333824980480193339, 8)
+    oe_w(m, 8385478439673424245, 8)
+    oe_w(m, 4426580360198843424, 8)
+    oe_w(m, 670512, 3)
+    # static void l_sb_reset(void){l_sb_n=0;l_sb[0]=0;}
+    oe_w(m, 8511912600305497203, 8)
+    oe_w(m, 7094118756043221359, 8)
+    oe_w(m, 8514183074620469855, 8)
+    oe_w(m, 8313482713380448623, 8)
+    oe_w(m, 6875935809463017314, 8)
+    oe_w(m, 4264976317572407923, 8)
+    oe_w(m, 2685, 2)
+    # static void l_sb_byte(uint64_t b){if(l_sb_n>=sizeof l_sb-1)exit(4);{l_sb[l_sb_n++]=(char)b;l_sb[l_sb_n]=0;}}
+    oe_w(m, 8511912600305497203, 8)
+    oe_w(m, 7094118756043221359, 8)
+    oe_w(m, 7599024362468500063, 8)
+    oe_w(m, 7070779367218377838, 8)
+    oe_w(m, 8313482357921905449, 8)
+    oe_w(m, 8820708052059447138, 8)
+    oe_w(m, 7094118756043353957, 8)
+    oe_w(m, 2915070824629743917, 8)
+    oe_w(m, 7094118757567244596, 8)
+    oe_w(m, 3129543667516140635, 8)
+    oe_w(m, 8241983568150879531, 8)
+    oe_w(m, 6584952458844004905, 8)
+    oe_w(m, 4421811765100371820, 8)
+    oe_w(m, 45055032112, 5)
+    # static void l_sb_str(const char* s){while(*s)l_sb_byte((unsigned char)*s++);l_sb[l_sb_n]=0;}
+    oe_w(m, 8511912600305497203, 8)
+    oe_w(m, 7094118756043221359, 8)
+    oe_w(m, 7957688091957031775, 8)
+    oe_w(m, 3058614197905552499, 8)
+    oe_w(m, 7811889891027546912, 8)
+    oe_w(m, 8313482362430826597, 8)
+    oe_w(m, 2893674311512645474, 8)
+    oe_w(m, 7234309766870429301, 8)
+    oe_w(m, 8298490834620801824, 8)
+    oe_w(m, 7094118756492323627, 8)
+    oe_w(m, 6732423369412537435, 8)
+    oe_w(m, 45050703933, 5)
+    # static void l_sb_u64(uint64_t v){char tmp[32];int i=0;if(!v){l_sb_byte(48);return;}while(v){tmp[i++]=(char)(48+v%10);v/=10;}while(i>0)l_sb_byte((uint64_t)tmp[--i]);}
+    oe_w(m, 8511912600305497203, 8)
+    oe_w(m, 7094118756043221359, 8)
+    oe_w(m, 7956019032261817695, 8)
+    oe_w(m, 2987611086992455284, 8)
+    oe_w(m, 7886964523065172859, 8)
+    oe_w(m, 7955955488186915696, 8)
+    oe_w(m, 7379494542798037108, 8)
+    oe_w(m, 8313482713381609768, 8)
+    oe_w(m, 3758365439967780706, 8)
+    oe_w(m, 8247626271655930168, 8)
+    oe_w(m, 7308332192717683566, 8)
+    oe_w(m, 6588886601892984360, 8)
+    oe_w(m, 7521900046660086633, 8)
+    oe_w(m, 8514961317137314401, 8)
+    oe_w(m, 4408872556685177125, 8)
+    oe_w(m, 7811889891062263857, 8)
+    oe_w(m, 6875916018270152805, 8)
+    oe_w(m, 2910860798855176819, 8)
+    oe_w(m, 6860168006088619304, 8)
+    oe_w(m, 3255358644089530740, 8)
+    oe_w(m, 11532979756393, 6)
+    # static uint64_t l_sb_write(const char* p){return (uint64_t)l_fs_write(p,l_sb);}
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 7598266772884774764, 8)
+    oe_w(m, 8391171955405383028, 8)
+    oe_w(m, 8079504402251539232, 8)
+    oe_w(m, 7958552634295745321, 8)
+    oe_w(m, 3762322556279138336, 8)
+    oe_w(m, 6877953615947461727, 8)
+    oe_w(m, 3202103751270298231, 8)
+    oe_w(m, 755825361399537516, 8)
+    # static uint64_t l_str_len(const char* s){return (uint64_t)strlen(s);}
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 7308321240500100972, 8)
+    oe_w(m, 2338621024664496238, 8)
+    oe_w(m, 2986766344556472419, 8)
+    oe_w(m, 2336931105441411707, 8)
+    oe_w(m, 6860168006088619304, 8)
+    oe_w(m, 7954883555655625076, 8)
+    oe_w(m, 11532979761960, 6)
+    # static uint64_t l_str_at(const char* s,uint64_t i){return (uint64_t)(unsigned char)s[i];}
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 8386088926325202796, 8)
+    oe_w(m, 7142837048132461352, 8)
+    oe_w(m, 8443249983401124200, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 8247626271660124521, 8)
+    oe_w(m, 3923882574562730094, 8)
+    oe_w(m, 8317714377154518836, 8)
+    oe_w(m, 7521891418209412969, 8)
+    oe_w(m, 4277691062566875745, 8)
+    oe_w(m, 2685, 2)
+    # static uint64_t l_lu_get_or(l_list_u64* l,uint64_t i,uint64_t d){l_opt_u64 o=l_lu_get(l,i);return o.ok?o.v:d;}
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 8387223540737007468, 8)
+    oe_w(m, 7596551589606879071, 8)
+    oe_w(m, 2317722366737609843, 8)
+    oe_w(m, 3762322556279139436, 8)
+    oe_w(m, 7956019050329437279, 8)
+    oe_w(m, 2982544537411663476, 8)
+    oe_w(m, 8457606651478764667, 8)
+    oe_w(m, 7809079289996915766, 8)
+    oe_w(m, 3200977915536170869, 8)
+    oe_w(m, 8247626271655930217, 8)
+    oe_w(m, 8016243987007348846, 8)
+    oe_w(m, 2952443805201966, 7)
+    return 0
+
+fn peek(m: slice<u8>) -> u64:
+    return tok_kind(m, g(m, S_POS))
+
+fn adv(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    s(m, S_POS, p + 1)
+    return p
+
+fn stdef_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    ns := g(m, S_NSTDEF)
+    mut i: u64 := 0
+    while i < ns:
+        o := STDEF_OFF + i * STDEF_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn stf_find(m: slice<u8>, si: u64, st: u64, ln: u64) -> u64:
+    nf := rd32(m, STDEF_OFF + si * STDEF_STRIDE + 8)
+    mut i: u64 := 0
+    while i < nf and i < 8:
+        o := STF_OFF + (si * 8 + i) * STF_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn parse_struct_or_enum(m: slice<mut u8>, is_enum: u64) -> u64:
+    adv(m)
+    np := g(m, S_POS)
+    if tok_kind(m, np) != TK_ID:
+        return fail_at(m, 51, tok_line(m, np), tok_col(m, np))
+    adv(m)
+    nst := tok_st(m, np)
+    nln := tok_ln(m, np)
+    if peek(m) != TK_COL:
+        cp := g(m, S_POS)
+        return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+    adv(m)
+    skip_nls(m)
+    if peek(m) != TK_INDENT:
+        ip := g(m, S_POS)
+        return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+    adv(m)
+    si := g(m, S_NSTDEF)
+    if si >= 16:
+        return fail_at(m, 93, tok_line(m, np), tok_col(m, np))
+    so := STDEF_OFF + si * STDEF_STRIDE
+    wr32(m, so, nst)
+    wr32(m, so + 4, nln)
+    wr32(m, so + 12, is_enum)
+    mut nf: u64 := 0
+    while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+        skip_nls(m)
+        if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+            break
+        fp := g(m, S_POS)
+        if tok_kind(m, fp) != TK_ID:
+            return fail_at(m, 53, tok_line(m, fp), tok_col(m, fp))
+        adv(m)
+        mut has_pay: u64 := 0
+        if is_enum == 0:
+            if peek(m) != TK_COL:
+                cp := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+            adv(m)
+            parse_type(m)
+            if g(m, S_ERR) != 0:
+                return 1
+        else:
+            if peek(m) == TK_LP:
+                adv(m)
+                parse_type(m)
+                if peek(m) != TK_RP:
+                    rp := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                adv(m)
+                has_pay = 1
+        if nf < 8:
+            fo := STF_OFF + (si * 8 + nf) * STF_STRIDE
+            wr32(m, fo, tok_st(m, fp))
+            wr32(m, fo + 4, tok_ln(m, fp))
+            wr32(m, fo + 8, has_pay)
+        nf = nf + 1
+        expect_eol(m)
+        if g(m, S_ERR) != 0:
+            return 1
+    if peek(m) == TK_DEDENT:
+        adv(m)
+    wr32(m, so + 8, nf)
+    s(m, S_NSTDEF, si + 1)
+    if is_enum == 1:
+        # typedef struct { uint64_t tag; uint64_t payload; } en_<name>;\n
+        oe_w(m, 2334664938711185780, 8)
+        oe_w(m, 8872219236440896627, 8)
+        oe_w(m, 6860168006088619296, 8)
+        oe_w(m, 8439811016894980212, 8)
+        oe_w(m, 2338598784368668265, 8)
+        oe_w(m, 4279652677097972080, 8)
+        oe_w(m, 104927747669280, 6)
+        oe_span(m, nst, nln)
+        oe_w(m, 2619, 2)
+    else:
+        # typedef struct { uint64_t f_<a>; ... } st_<name>;\n
+        oe_w(m, 2334664938711185780, 8)
+        oe_w(m, 8872219236440896627, 8)
+        mut fi: u64 := 0
+        while fi < nf and fi < 8:
+            fo := STF_OFF + (si * 8 + fi) * STF_STRIDE
+            oe_w(m, 8385478439673424245, 8)
+            oe_w(m, 6252064, 3)
+            oe_span(m, rd32(m, fo), rd32(m, fo + 4))
+            oe_ch(m, 59)
+            fi = fi + 1
+        oe_ch(m, 125)
+        oe_ch(m, 32)
+        oe_w(m, 6255731, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 2619, 2)
+    return 0
+
+fn fn_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    nf := g(m, S_NFN)
+    mut i: u64 := 0
+    while i < nf:
+        o := FN_OFF + i * FN_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+        i = i + 1
+    return 9999
+
+fn sym_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+    mut i: u64 := g(m, S_NSYM)
+    while i > 0:
+        i = i - 1
+        o := SYM_OFF + i * SYM_STRIDE
+        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+            return i
+    return 9999
+
+fn parse_int_val(m: slice<u8>, st: u64, ln: u64, line: u64, col: u64) -> u64:
+    if ln >= 3 and m[SRC_OFF + st] == 48 and (m[SRC_OFF + st + 1] == 120 or m[SRC_OFF + st + 1] == 88):
+        mut v: u64 := 0
+        mut i: u64 := 2
+        while i < ln:
+            d := hex_val(m[SRC_OFF + st + i] as u64)
+            v = v * 16 + d
+            i = i + 1
+        return v
+    if ln >= 3 and m[SRC_OFF + st] == 48 and (m[SRC_OFF + st + 1] == 98 or m[SRC_OFF + st + 1] == 66):
+        mut v: u64 := 0
+        mut i: u64 := 2
+        while i < ln:
+            v = v * 2 + ((m[SRC_OFF + st + i] as u64) - 48)
+            i = i + 1
+        return v
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < ln:
+        d := (m[SRC_OFF + st + i] as u64) - 48
+        v = v * 10 + d
+        i = i + 1
+    return v
+
+fn parse_char_val(m: slice<u8>, st: u64) -> u64:
+    c := m[SRC_OFF + st + 1] as u64
+    if c == 92:
+        e := m[SRC_OFF + st + 2] as u64
+        if e == 110:
+            return 10
+        if e == 116:
+            return 9
+        return e
+    return c
+
+fn parse_type(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_U64:
+        adv(m)
+        return TY_U64
+    if k == TK_U8:
+        adv(m)
+        return TY_U8
+    if k == TK_I64:
+        adv(m)
+        return TY_I64
+    if k == TK_BOOL:
+        adv(m)
+        return TY_BOOL
+    if k == TK_ID:
+        sp := g(m, S_POS)
+        if span_eq_w(m, tok_st(m, sp), tok_ln(m, sp), 113723913172083) == 1:
+            adv(m)
+            return 6
+        if span_eq_w(m, tok_st(m, sp), tok_ln(m, sp), 1953720652) == 1:
+            if sp + 3 >= g(m, S_NTOK) or tok_kind(m, sp + 1) != TK_LT or tok_kind(m, sp + 2) != TK_U64 or tok_kind(m, sp + 3) != TK_GT:
+                fail_at(m, 20, tok_line(m, sp), tok_col(m, sp))
+                return TY_NONE
+            s(m, S_POS, sp + 4)
+            return 10
+        # slice<u64> return/param annotation
+        if span_eq_w(m, tok_st(m, sp), tok_ln(m, sp), 435459550323) == 1:
+            adv(m)
+            if peek(m) == TK_LT:
+                adv(m)
+                parse_type(m)
+                if peek(m) == TK_GT:
+                    adv(m)
+            return 8
+    if k == 58:
+        adv(m)
+        ek := peek(m)
+        if ek != TK_U64 and ek != TK_U8 and ek != TK_I64 and ek != TK_BOOL:
+            p := g(m, S_POS)
+            fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+            return TY_NONE
+        adv(m)
+        if peek(m) != 60:
+            p := g(m, S_POS)
+            fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+            return TY_NONE
+        adv(m)
+        if peek(m) != TK_INT:
+            p := g(m, S_POS)
+            fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+            return TY_NONE
+        adv(m)
+        if peek(m) != 59:
+            p := g(m, S_POS)
+            fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+            return TY_NONE
+        adv(m)
+        return 7
+    p := g(m, S_POS)
+    fail_at(m, 20, tok_line(m, p), tok_col(m, p))
+    return TY_NONE
+
+# Keep nested call operands in a local frame until parameter order is known.
+fn parse_call(m: slice<mut u8>, fi: u64, st: u64, ln: u64, token: u64) -> u64:
+    line := tok_line(m, token)
+    col := tok_col(m, token)
+    need := rd32(m, FN_OFF + fi * FN_STRIDE + 8)
+    mut slot_used: u64 := 0
+    mut ac: u64 := 0
+    frame := g(m, S_ARG_TOP)
+    if need > PARAM_LIMIT or frame > ARG_END - need * 8:
+        return fail_at(m, 90, line, col)
+    s(m, S_ARG_TOP, frame + need * 8)
+    mut named: u64 := 0
+    while peek(m) != TK_RP and peek(m) != TK_EOF:
+        mut target_idx := ac
+        if peek(m) == TK_ID and (tok_kind(m, g(m, S_POS) + 1) == TK_COL or tok_kind(m, g(m, S_POS) + 1) == TK_EQ):
+            named = 1
+            np_tok := adv(m)
+            adv(m)
+            mut found: u64 := 99
+            mut pi: u64 := 0
+            while pi < need:
+                po := FP_OFF + (fi * PARAM_LIMIT + pi) * FP_STRIDE
+                if span_eq(m, tok_st(m, np_tok), tok_ln(m, np_tok), rd32(m, po), rd32(m, po + 4)) == 1:
+                    found = pi
+                pi = pi + 1
+            if found == 99:
+                return fail_at(m, 24, tok_line(m, np_tok), tok_col(m, np_tok))
+            target_idx = found
+        else:
+            if named == 1:
+                return fail_at(m, 23, line, col)
+        if target_idx >= need or target_idx >= PARAM_LIMIT:
+            return fail_at(m, 23, line, col)
+        if (slot_used & (1 << target_idx)) != 0:
+            return fail_at(m, 23, line, col)
+        a_start := g(m, S_OUT_LEN)
+        parameter := FP_OFF + (fi * PARAM_LIMIT + target_idx) * FP_STRIDE
+        list_mode := rd32(m, parameter + 20)
+        if list_mode != 0:
+            arg := g(m, S_POS)
+            if peek(m) != TK_ID:
+                return fail_at(m, 50, line, col)
+            source := sym_find(m, tok_st(m, arg), tok_ln(m, arg))
+            if source == 9999:
+                return fail_at(m, 24, line, col)
+            symbol := SYM_OFF + source * SYM_STRIDE
+            if rd32(m, symbol + 8) != 10:
+                return fail_at(m, 50, line, col)
+            if list_mode == 2:
+                if rd32(m, symbol + 12) == 0:
+                    return fail_at(m, 50, line, col)
+                oe_ch(m, 38)
+            if rd32(m, symbol + 16) == 1:
+                oe_ch(m, 42)
+            oe_w(m, 24438, 2)
+            oe_span(m, tok_st(m, arg), tok_ln(m, arg))
+            adv(m)
+        else:
+            if parse_or(m) != 0:
+                return 1
+            if g(m, S_LAST_TY) == 10:
+                return fail_at(m, 50, line, col)
+        if target_idx == 0 and rd32(m, FN_OFF + fi * FN_STRIDE + 16) == 1 and g(m, S_LAST_CONST) == 1:
+            if g(m, S_LAST_VAL) >= rd32(m, FN_OFF + fi * FN_STRIDE + 20):
+                return fail_at(m, 63, line, col)
+        a_len := g(m, S_OUT_LEN) - a_start
+        s(m, S_OUT_LEN, a_start)
+        storage := g(m, S_ARG_TOP)
+        if a_len > ARG_END - storage:
+            return fail_at(m, 90, line, col)
+        mut ci: u64 := 0
+        while ci < a_len:
+            m[storage + ci] = m[OUT_OFF + a_start + ci]
+            ci = ci + 1
+        descriptor := frame + target_idx * 8
+        wr32(m, descriptor, storage)
+        wr32(m, descriptor + 4, a_len)
+        s(m, S_ARG_TOP, storage + a_len)
+        slot_used = slot_used | (1 << target_idx)
+        ac = ac + 1
+        if peek(m) == TK_COM:
+            adv(m)
+        else:
+            break
+    if peek(m) != TK_RP:
+        ep := g(m, S_POS)
+        return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+    adv(m)
+    # fn_<name>(args...)
+    oe_w(m, 6254182, 3)
+    oe_span(m, st, ln)
+    oe_ch(m, 40)
+    mut pi2: u64 := 0
+    while pi2 < need:
+        if pi2 > 0:
+            oe_ch(m, 44)
+        po3 := FP_OFF + (fi * PARAM_LIMIT + pi2) * FP_STRIDE
+        if (slot_used & (1 << pi2)) != 0:
+            ao := rd32(m, frame + pi2 * 8)
+            al := rd32(m, frame + pi2 * 8 + 4)
+            mut ci2: u64 := 0
+            while ci2 < al:
+                oe_ch(m, m[ao + ci2] as u64)
+                ci2 = ci2 + 1
+        else:
+            if rd32(m, po3 + 8) == 1:
+                oe_u64(m, rd32(m, po3 + 12) | (rd32(m, po3 + 16) << 32))
+                oe_w(m, 19541, 2)
+            else:
+                return fail_at(m, 23, line, col)
+        pi2 = pi2 + 1
+    oe_ch(m, 41)
+    s(m, S_ARG_TOP, frame)
+    s(m, S_LAST_TY, rd32(m, FN_OFF + fi * FN_STRIDE + 12))
+    s(m, S_LAST_CONST, 0)
+    return 0
+
+fn emit_receiver(m: slice<mut u8>, si: u64) -> u64:
+    if rd32(m, SYM_OFF + si * SYM_STRIDE + 16) == 1:
+        return oe_w(m, 6256168, 3)
+    return oe_w(m, 1601578536, 4)
+
+fn global_constant(m: slice<u8>, st: u64, ln: u64) -> u64:
+    mut i: u64 := 0
+    while i < g(m, S_CONST_COUNT):
+        name := g(m, CONST_INDEX + i)
+        if span_eq(m, st, ln, tok_st(m, name), tok_ln(m, name)) == 1:
+            return name
+        i = i + 1
+    return 0
+
+fn parse_primary(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    k := tok_kind(m, p)
+    line := tok_line(m, p)
+    col := tok_col(m, p)
+    if k == TK_INT:
+        adv(m)
+        v := parse_int_val(m, tok_st(m, p), tok_ln(m, p), line, col)
+        oe_u64(m, v)
+        oe_w(m, 19541, 2)
+        s(m, S_LAST_TY, TY_U64)
+        s(m, S_LAST_VAL, v)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_CHAR:
+        adv(m)
+        v := parse_char_val(m, tok_st(m, p))
+        oe_u64(m, v)
+        oe_w(m, 19541, 2)
+        s(m, S_LAST_TY, TY_CHAR)
+        s(m, S_LAST_VAL, v)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_STR:
+        adv(m)
+        oe_span(m, tok_st(m, p), tok_ln(m, p))
+        s(m, S_LAST_TY, 6)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    if k == TK_TRUE:
+        adv(m)
+        oe_ch(m, 49)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_VAL, 1)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_FALSE:
+        adv(m)
+        oe_ch(m, 48)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_VAL, 0)
+        s(m, S_LAST_CONST, 1)
+        return 0
+    if k == TK_LP:
+        adv(m)
+        oe_ch(m, 40)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_RP:
+            ep := g(m, S_POS)
+            return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_ch(m, 41)
+        return 0
+    if k == TK_ID:
+        adv(m)
+        st := tok_st(m, p)
+        ln := tok_ln(m, p)
+        if peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_ID and tok_kind(m, g(m, S_POS) + 2) == TK_LP and sym_find(m, st, ln) == 9999:
+            # Builtin str.len / str.at / sb.write
+            if span_eq_w(m, st, ln, 7500915) == 1:
+                adv(m)
+                fp_s := adv(m)
+                adv(m)
+                if span_eq_w(m, tok_st(m, fp_s), tok_ln(m, fp_s), 7234924) == 1:
+                    oe_w(m, 7308321240500100972, 8)
+                    oe_w(m, 10350, 2)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    s(m, S_LAST_TY, TY_U64)
+                    s(m, S_LAST_CONST, 0)
+                    return 0
+                if span_eq_w(m, tok_st(m, fp_s), tok_ln(m, fp_s), 29793) == 1:
+                    oe_w(m, 8386088926325202796, 8)
+                    oe_w(m, 40, 1)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_COM:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    s(m, S_LAST_TY, TY_U64)
+                    s(m, S_LAST_CONST, 0)
+                    return 0
+                if span_eq_w(m, tok_st(m, fp_s), tok_ln(m, fp_s), 7526748012507590509) == 1:
+                    oe_w(m, 8029178655856090988, 8)
+                    oe_w(m, 11373848128675684, 7)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_COM:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_COM:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    s(m, S_LAST_TY, 6)
+                    s(m, S_LAST_CONST, 0)
+                    return 0
+                return fail_at(m, 25, tok_line(m, fp_s), tok_col(m, fp_s))
+            if span_eq_w(m, st, ln, 25203) == 1:
+                adv(m)
+                fp_b := adv(m)
+                adv(m)
+                if span_eq_w(m, tok_st(m, fp_b), tok_ln(m, fp_b), 435744764535) == 1:
+                    oe_w(m, 7598266772884774764, 8)
+                    oe_w(m, 2647412, 3)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    s(m, S_LAST_TY, TY_U64)
+                    s(m, S_LAST_CONST, 0)
+                    return 0
+                return fail_at(m, 25, tok_line(m, fp_b), tok_col(m, fp_b))
+            # Module-qualified call: <mod>.<fn>(args...)
+            mut mod_ok: u64 := 0
+            mut mi: u64 := 0
+            while mi < g(m, S_NMOD):
+                mo := MOD_OFF + mi * MOD_STRIDE
+                if span_eq(m, st, ln, rd32(m, mo), rd32(m, mo + 4)) == 1:
+                    mod_ok = mo
+                mi = mi + 1
+            if mod_ok == 0:
+                return fail_at(m, 70, line, col)
+            adv(m)
+            fp := adv(m)
+            fst := tok_st(m, fp)
+            fln := tok_ln(m, fp)
+            fi := fn_find(m, fst, fln)
+            if fi == 9999:
+                return fail_at(m, 22, tok_line(m, fp), tok_col(m, fp))
+            if rd32(m, FN_OFF + fi * FN_STRIDE + 20) == 0:
+                return fail_at(m, 71, tok_line(m, fp), tok_col(m, fp))
+            adv(m)
+            decl := rd32(m, FN_OFF + fi * FN_STRIDE)
+            if decl < rd32(m, mod_ok + 8) or decl >= rd32(m, mod_ok + 12):
+                return fail_at(m, 22, tok_line(m, fp), tok_col(m, fp))
+            return parse_call(m, fi, fst, fln, fp)
+        if peek(m) == TK_LP:
+            fi := fn_find(m, st, ln)
+            if fi == 9999:
+                return fail_at(m, 22, line, col)
+            adv(m)
+            if rd32(m, FN_OFF + fi * FN_STRIDE + 12) == 99:
+                # Generic 1-param call: monomorphize _str or _u64
+                a_start := g(m, S_OUT_LEN)
+                if parse_or(m) != 0:
+                    return 1
+                aty := g(m, S_LAST_TY)
+                a_len := g(m, S_OUT_LEN) - a_start
+                s(m, S_OUT_LEN, a_start)
+                mut ci: u64 := 0
+                while ci < a_len:
+                    m[CALL_OFF + ci] = m[OUT_OFF + a_start + ci]
+                    ci = ci + 1
+                if peek(m) != TK_RP:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_w(m, 6254182, 3)
+                oe_span(m, st, ln)
+                if aty == 6:
+                    oe_w(m, 1920234335, 4)
+                else:
+                    oe_w(m, 875984223, 4)
+                oe_ch(m, 40)
+                mut ci2: u64 := 0
+                while ci2 < a_len:
+                    oe_ch(m, m[CALL_OFF + ci2] as u64)
+                    ci2 = ci2 + 1
+                oe_ch(m, 41)
+                s(m, S_LAST_TY, aty)
+                s(m, S_LAST_CONST, 0)
+                return 0
+            return parse_call(m, fi, st, ln, p)
+        si := sym_find(m, st, ln)
+        if si == 9999:
+            constant := global_constant(m, st, ln)
+            if constant != 0:
+                value_token := constant + 4
+                literal := parse_int_val(m, tok_st(m, value_token), tok_ln(m, value_token), line, col)
+                oe_u64(m, literal)
+                oe_w(m, 19541, 2)
+                s(m, S_LAST_TY, TY_U64)
+                s(m, S_LAST_CONST, 1)
+                s(m, S_LAST_VAL, literal)
+                return 0
+            return fail_at(m, 24, line, col)
+        if g(m, S_CAP_ACTIVE) == 1:
+            mut cap_ok: u64 := 0
+            mut capi: u64 := 0
+            while capi < g(m, S_CAP_N):
+                co := CAP_OFF + capi * CAP_STRIDE
+                if span_eq(m, st, ln, rd32(m, co), rd32(m, co + 4)) == 1:
+                    cap_ok = 1
+                capi = capi + 1
+            if cap_ok == 0:
+                return fail_at(m, 51, line, col)
+        sty := rd32(m, SYM_OFF + si * SYM_STRIDE + 8)
+        if sty >= 10 and sty <= 14 and peek(m) == 61:
+            adv(m)
+            mp := adv(m)
+            mst := tok_st(m, mp)
+            mln := tok_ln(m, mp)
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, tok_line(m, mp), tok_col(m, mp))
+            adv(m)
+            if span_eq_w(m, mst, mln, 7234924) == 1:
+                if sty == 11:
+                    oe_w(m, 7954883474034024300, 8)
+                else:
+                    if sty == 13:
+                        oe_w(m, 7954883474068037484, 8)
+                    else:
+                        oe_w(m, 7954883474067578732, 8)
+                emit_receiver(m, si)
+                oe_span(m, st, ln)
+                oe_ch(m, 41)
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                s(m, S_LAST_TY, TY_U64)
+                s(m, S_LAST_CONST, 0)
+                return 0
+            if span_eq_w(m, mst, mln, 7173491) == 1:
+                oe_w(m, 7887337176238415724, 8)
+                emit_receiver(m, si)
+                oe_span(m, st, ln)
+                oe_ch(m, 41)
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                s(m, S_LAST_TY, TY_U64)
+                s(m, S_LAST_CONST, 0)
+                return 0
+            if span_eq_w(m, mst, mln, 7628135) == 1:
+                a_start := g(m, S_OUT_LEN)
+                if parse_or(m) != 0:
+                    return 1
+                a_len := g(m, S_OUT_LEN) - a_start
+                s(m, S_OUT_LEN, a_start)
+                mut ci: u64 := 0
+                while ci < a_len:
+                    m[CALL_OFF + ci] = m[OUT_OFF + a_start + ci]
+                    ci = ci + 1
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if (sty == 14 or sty == 10) and peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_OR:
+                    adv(m)
+                    adv(m)
+                    if peek(m) != TK_LP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    if sty == 14:
+                        oe_w(m, 8387223540737073004, 8)
+                    else:
+                        oe_w(m, 8387223540737007468, 8)
+                    oe_w(m, 7499615, 3)
+                    emit_receiver(m, si)
+                    oe_span(m, st, ln)
+                    oe_ch(m, 44)
+                    mut ci2: u64 := 0
+                    while ci2 < a_len:
+                        oe_ch(m, m[CALL_OFF + ci2] as u64)
+                        ci2 = ci2 + 1
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    s(m, S_LAST_TY, TY_U64)
+                    s(m, S_LAST_CONST, 0)
+                    return 0
+                if sty == 11:
+                    oe_w(m, 8387223540703453036, 8)
+                    s(m, S_LAST_TY, 16)
+                else:
+                    if sty == 14:
+                        oe_w(m, 8387223540737073004, 8)
+                    else:
+                        oe_w(m, 8387223540737007468, 8)
+                    s(m, S_LAST_TY, 15)
+                emit_receiver(m, si)
+                oe_span(m, st, ln)
+                oe_ch(m, 44)
+                mut ci3: u64 := 0
+                while ci3 < a_len:
+                    oe_ch(m, m[CALL_OFF + ci3] as u64)
+                    ci3 = ci3 + 1
+                oe_ch(m, 41)
+                s(m, S_LAST_CONST, 0)
+                return 0
+            return fail_at(m, 25, tok_line(m, mp), tok_col(m, mp))
+        if sty == 7 and peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS) + 1), tok_ln(m, g(m, S_POS) + 1), 125780070525286) == 1:
+            # arr.filter(fn[cap](p) => pred).map(fn[cap](q) => mexpr).sum()
+            adv(m)
+            adv(m)
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != TK_FN:
+                return fail_at(m, 25, line, col)
+            adv(m)
+            s(m, S_CAP_N, 0)
+            if peek(m) == 58:
+                adv(m)
+                while peek(m) != 59 and peek(m) != TK_EOF:
+                    cp := adv(m)
+                    csi := sym_find(m, tok_st(m, cp), tok_ln(m, cp))
+                    if csi == 9999:
+                        return fail_at(m, 24, tok_line(m, cp), tok_col(m, cp))
+                    cn := g(m, S_CAP_N)
+                    co := CAP_OFF + cn * CAP_STRIDE
+                    wr32(m, co, tok_st(m, cp))
+                    wr32(m, co + 4, tok_ln(m, cp))
+                    s(m, S_CAP_N, cn + 1)
+                    if peek(m) == TK_COM:
+                        adv(m)
+                    else:
+                        break
+                if peek(m) != 59:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            fp1 := adv(m)
+            fp1_st := tok_st(m, fp1)
+            fp1_ln := tok_ln(m, fp1)
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != 63:
+                return fail_at(m, 33, line, col)
+            adv(m)
+            cn0 := g(m, S_CAP_N)
+            wr32(m, CAP_OFF + cn0 * CAP_STRIDE, fp1_st)
+            wr32(m, CAP_OFF + cn0 * CAP_STRIDE + 4, fp1_ln)
+            s(m, S_CAP_N, cn0 + 1)
+            # ({uint64_t _s=0;for(uint64_t _i=0;_i<sizeof(v_<arr>)/sizeof(v_<arr>[0]);_i++){uint64_t _t=v_<arr>[_i];uint64_t v_<p>=_t;if(
+            oe_w(m, 3762322556279159592, 8)
+            oe_w(m, 4264976412846355551, 8)
+            oe_w(m, 8389759107748491110, 8)
+            oe_w(m, 4425172701864211510, 8)
+            oe_w(m, 8820708048484907824, 8)
+            oe_w(m, 104961088581477, 6)
+            oe_span(m, st, ln)
+            oe_w(m, 7381229890713104169, 8)
+            oe_w(m, 6256168, 3)
+            oe_span(m, st, ln)
+            oe_w(m, 3128136123887202395, 8)
+            oe_w(m, 3923882574568171819, 8)
+            oe_w(m, 8520094021970059060, 8)
+            oe_w(m, 95, 1)
+            oe_span(m, st, ln)
+            oe_w(m, 7956019114557398875, 8)
+            oe_w(m, 6878721165040563828, 8)
+            oe_span(m, fp1_st, fp1_ln)
+            oe_w(m, 11371601223507773, 7)
+            saved_ns1 := g(m, S_NSYM)
+            sym_add(m, fp1_st, fp1_ln, TY_U64, 0)
+            s(m, S_CAP_ACTIVE, 1)
+            if parse_or(m) != 0:
+                s(m, S_CAP_ACTIVE, 0)
+                return 1
+            s(m, S_CAP_ACTIVE, 0)
+            s(m, S_NSYM, saved_ns1)
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            # Expect .map(fn[cap](q) => mexpr).sum()
+            if peek(m) != 61:
+                return fail_at(m, 33, line, col)
+            adv(m)
+            mp2 := adv(m)
+            if span_eq_w(m, tok_st(m, mp2), tok_ln(m, mp2), 7364973) != 1:
+                return fail_at(m, 25, tok_line(m, mp2), tok_col(m, mp2))
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != TK_FN:
+                return fail_at(m, 25, line, col)
+            adv(m)
+            s(m, S_CAP_N, 0)
+            if peek(m) == 58:
+                adv(m)
+                while peek(m) != 59 and peek(m) != TK_EOF:
+                    cp := adv(m)
+                    csi := sym_find(m, tok_st(m, cp), tok_ln(m, cp))
+                    if csi == 9999:
+                        return fail_at(m, 24, tok_line(m, cp), tok_col(m, cp))
+                    cn := g(m, S_CAP_N)
+                    co := CAP_OFF + cn * CAP_STRIDE
+                    wr32(m, co, tok_st(m, cp))
+                    wr32(m, co + 4, tok_ln(m, cp))
+                    s(m, S_CAP_N, cn + 1)
+                    if peek(m) == TK_COM:
+                        adv(m)
+                    else:
+                        break
+                if peek(m) != 59:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            fp2 := adv(m)
+            fp2_st := tok_st(m, fp2)
+            fp2_ln := tok_ln(m, fp2)
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != 63:
+                return fail_at(m, 33, line, col)
+            adv(m)
+            cn2 := g(m, S_CAP_N)
+            wr32(m, CAP_OFF + cn2 * CAP_STRIDE, fp2_st)
+            wr32(m, CAP_OFF + cn2 * CAP_STRIDE + 4, fp2_ln)
+            s(m, S_CAP_N, cn2 + 1)
+            # ){uint64_t v_<q>=_t;_s+=(
+            oe_w(m, 3762322556279159593, 8)
+            oe_w(m, 410003731551, 5)
+            oe_span(m, fp2_st, fp2_ln)
+            oe_w(m, 4407743513168731965, 8)
+            oe_w(m, 40, 1)
+            saved_ns2 := g(m, S_NSYM)
+            sym_add(m, fp2_st, fp2_ln, TY_U64, 0)
+            s(m, S_CAP_ACTIVE, 1)
+            if parse_or(m) != 0:
+                s(m, S_CAP_ACTIVE, 0)
+                return 1
+            s(m, S_CAP_ACTIVE, 0)
+            s(m, S_NSYM, saved_ns2)
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != 61:
+                return fail_at(m, 33, line, col)
+            adv(m)
+            mp3 := adv(m)
+            if span_eq_w(m, tok_st(m, mp3), tok_ln(m, mp3), 7173491) != 1:
+                return fail_at(m, 25, tok_line(m, mp3), tok_col(m, mp3))
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            oe_w(m, 9023933132331367209, 8)
+            oe_w(m, 41, 1)
+            s(m, S_LAST_TY, TY_U64)
+            s(m, S_LAST_CONST, 0)
+            return 0
+        # v_<name>
+        oe_w(m, 24438, 2)
+        oe_span(m, st, ln)
+        if peek(m) == 61:
+            adv(m)
+            fp := g(m, S_POS)
+            if tok_kind(m, fp) != TK_ID:
+                return fail_at(m, 25, tok_line(m, fp), tok_col(m, fp))
+            adv(m)
+            oe_w(m, 6252078, 3)
+            oe_span(m, tok_st(m, fp), tok_ln(m, fp))
+            s(m, S_LAST_TY, TY_U64)
+        else:
+            if peek(m) == 58:
+                adv(m)
+                oe_ch(m, 91)
+                if parse_or(m) != 0:
+                    return 1
+                if peek(m) != 59:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_ch(m, 93)
+                s(m, S_LAST_TY, TY_U64)
+            else:
+                s(m, S_LAST_TY, sty)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    return fail_at(m, 25, line, col)
+
+fn parse_unary(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_NOT:
+        adv(m)
+        oe_w(m, 10273, 2)
+        if parse_unary(m) != 0:
+            return 1
+        oe_ch(m, 41)
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    if k == TK_MINUS:
+        adv(m)
+        oe_w(m, 10285, 2)
+        if parse_unary(m) != 0:
+            return 1
+        oe_ch(m, 41)
+        s(m, S_LAST_CONST, 0)
+        return 0
+    return parse_primary(m)
+
+fn parse_mul(m: slice<mut u8>) -> u64:
+    lhs_start := g(m, S_OUT_LEN)
+    if parse_unary(m) != 0:
+        return 1
+    mut acc_c := g(m, S_LAST_CONST)
+    mut acc_v := g(m, S_LAST_VAL)
+    while peek(m) == TK_STAR or peek(m) == TK_SLASH or peek(m) == TK_PCT:
+        op := adv(m)
+        ok := tok_kind(m, op)
+        if ok == TK_STAR:
+            oe_ch(m, 42)
+            if parse_unary(m) != 0:
+                return 1
+        else:
+            lhs_len := g(m, S_OUT_LEN) - lhs_start
+            mut j: u64 := 0
+            while j < lhs_len:
+                m[EXPR_OFF + j] = m[OUT_OFF + lhs_start + j]
+                j = j + 1
+            s(m, S_OUT_LEN, lhs_start)
+            if ok == TK_SLASH:
+                oe_w(m, 44489039437676, 6)
+            else:
+                oe_w(m, 44411831279468, 6)
+            mut j2: u64 := 0
+            while j2 < lhs_len:
+                oe_ch(m, m[EXPR_OFF + j2] as u64)
+                j2 = j2 + 1
+            oe_ch(m, 44)
+            if parse_unary(m) != 0:
+                return 1
+            oe_ch(m, 41)
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if ok == TK_STAR:
+                if acc_v != 0 and rv > 18446744073709551615 / acc_v:
+                    acc_c = 0
+                else:
+                    acc_v = acc_v * rv
+            else:
+                if rv == 0:
+                    acc_c = 0
+                else:
+                    if ok == TK_SLASH:
+                        acc_v = acc_v / rv
+                    else:
+                        acc_v = acc_v % rv
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
+    if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 29537) == 1:
+        # optional `as <type>` suffix (portable C cast via parse_type)
+        adv(m)
+        parse_type(m)
+    return 0
+
+fn parse_add(m: slice<mut u8>) -> u64:
+    if parse_mul(m) != 0:
+        return 1
+    mut acc_c := g(m, S_LAST_CONST)
+    mut acc_v := g(m, S_LAST_VAL)
+    while peek(m) == TK_PLUS or peek(m) == TK_MINUS:
+        op := adv(m)
+        ok := tok_kind(m, op)
+        if ok == TK_PLUS:
+            oe_ch(m, 43)
+        else:
+            oe_ch(m, 45)
+        if parse_mul(m) != 0:
+            return 1
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if ok == TK_PLUS:
+                if rv > 18446744073709551615 - acc_v:
+                    acc_c = 0
+                else:
+                    acc_v = acc_v + rv
+            else:
+                if rv > acc_v:
+                    acc_v = 18446744073709551615
+                else:
+                    acc_v = acc_v - rv
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
+    while peek(m) == 66 or peek(m) == 67 or peek(m) == 64 or peek(m) == 65 or peek(m) == TK_XOR:
+        bop := adv(m)
+        bk := tok_kind(m, bop)
+        if bk == 66:
+            oe_w(m, 15420, 2)
+        if bk == 67:
+            oe_w(m, 15934, 2)
+        if bk == 64:
+            oe_ch(m, 124)
+        if bk == 65:
+            oe_ch(m, 38)
+        if bk == TK_XOR:
+            oe_ch(m, 94)
+        if parse_mul(m) != 0:
+            return 1
+        rc := g(m, S_LAST_CONST)
+        rv := g(m, S_LAST_VAL)
+        if acc_c == 1 and rc == 1:
+            if bk == 66 and rv < 64:
+                acc_v = acc_v << rv
+            else:
+                if bk == 67 and rv < 64:
+                    acc_v = acc_v >> rv
+                else:
+                    if bk == 64:
+                        acc_v = acc_v | rv
+                    else:
+                        if bk == 65:
+                            acc_v = acc_v & rv
+                        else:
+                            if bk == TK_XOR:
+                                acc_v = acc_v ^ rv
+                            else:
+                                acc_c = 0
+        else:
+            acc_c = 0
+        s(m, S_LAST_CONST, acc_c)
+        s(m, S_LAST_VAL, acc_v)
+    return 0
+
+fn parse_cmp(m: slice<mut u8>) -> u64:
+    lhs_start := g(m, S_OUT_LEN)
+    if parse_add(m) != 0:
+        return 1
+    lhs_ty := g(m, S_LAST_TY)
+    k := peek(m)
+    if k == TK_EQEQ or k == TK_NE or k == TK_LT or k == TK_LE or k == TK_GT or k == TK_GE:
+        op := adv(m)
+        ok := tok_kind(m, op)
+        if lhs_ty == 6 and (ok == TK_EQEQ or ok == TK_NE):
+            lhs_len := g(m, S_OUT_LEN) - lhs_start
+            mut j: u64 := 0
+            while j < lhs_len:
+                m[EXPR_OFF + j] = m[OUT_OFF + lhs_start + j]
+                j = j + 1
+            s(m, S_OUT_LEN, lhs_start)
+            oe_ch(m, 40)
+            oe_w(m, 11382614190617715, 7)
+            mut j2: u64 := 0
+            while j2 < lhs_len:
+                oe_ch(m, m[EXPR_OFF + j2] as u64)
+                j2 = j2 + 1
+            oe_ch(m, 44)
+            if parse_add(m) != 0:
+                return 1
+            if ok == TK_EQEQ:
+                oe_w(m, 176902978857, 5)
+            else:
+                oe_w(m, 176902971689, 5)
+            s(m, S_LAST_TY, TY_BOOL)
+            s(m, S_LAST_CONST, 0)
+            return 0
+        if ok == TK_EQEQ:
+            oe_w(m, 15677, 2)
+        if ok == TK_NE:
+            oe_w(m, 15649, 2)
+        if ok == TK_LT:
+            oe_ch(m, 60)
+        if ok == TK_LE:
+            oe_w(m, 15676, 2)
+        if ok == TK_GT:
+            oe_ch(m, 62)
+        if ok == TK_GE:
+            oe_w(m, 15678, 2)
+        if parse_add(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_and(m: slice<mut u8>) -> u64:
+    if parse_cmp(m) != 0:
+        return 1
+    while peek(m) == TK_AND:
+        adv(m)
+        oe_w(m, 9766, 2)
+        if parse_cmp(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn parse_or(m: slice<mut u8>) -> u64:
+    if parse_and(m) != 0:
+        return 1
+    while peek(m) == TK_OR:
+        adv(m)
+        oe_w(m, 31868, 2)
+        if parse_and(m) != 0:
+            return 1
+        s(m, S_LAST_TY, TY_BOOL)
+        s(m, S_LAST_CONST, 0)
+    return 0
+
+fn expect_eol(m: slice<mut u8>) -> u64:
+    k := peek(m)
+    if k == TK_NL:
+        adv(m)
+        return 0
+    if k == TK_EOF or k == TK_DEDENT:
+        return 0
+    p := g(m, S_POS)
+    return fail_at(m, 30, tok_line(m, p), tok_col(m, p))
+
+fn skip_nls(m: slice<mut u8>) -> u64:
+    while peek(m) == TK_NL:
+        adv(m)
+    return 0
+
+fn parse_block(m: slice<mut u8>) -> u64:
+    if peek(m) != TK_NL:
+        p := g(m, S_POS)
+        return fail_at(m, 31, tok_line(m, p), tok_col(m, p))
+    skip_nls(m)
+    if peek(m) != TK_INDENT:
+        p := g(m, S_POS)
+        return fail_at(m, 32, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    s(m, S_IND_DEPTH, g(m, S_IND_DEPTH) + 1)
+    while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+        skip_nls(m)
+        if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+            break
+        if parse_stmt(m) != 0:
+            return 1
+    if peek(m) == TK_DEDENT:
+        adv(m)
+    s(m, S_IND_DEPTH, g(m, S_IND_DEPTH) - 1)
+    return 0
+
+fn sym_add(m: slice<mut u8>, st: u64, ln: u64, ty: u64, is_mut: u64) -> u64:
+    ns := g(m, S_NSYM)
+    if ns >= SYM_MAX:
+        return fail_at(m, 92, 0, 0)
+    o := SYM_OFF + ns * SYM_STRIDE
+    wr32(m, o, st)
+    wr32(m, o + 4, ln)
+    wr32(m, o + 8, ty)
+    wr32(m, o + 12, is_mut)
+    wr32(m, o + 16, 0)
+    s(m, S_NSYM, ns + 1)
+    return 0
+
+fn parse_stmt(m: slice<mut u8>) -> u64:
+    p := g(m, S_POS)
+    k := tok_kind(m, p)
+    line := tok_line(m, p)
+    col := tok_col(m, p)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 8315178084276987250) == 1:
+        # requires <param> < <const>
+        adv(m)
+        if peek(m) == TK_ID and tok_kind(m, g(m, S_POS) + 1) == TK_LT and tok_kind(m, g(m, S_POS) + 2) == TK_INT:
+            adv(m)
+            adv(m)
+            ip := adv(m)
+            bv := parse_int_val(m, tok_st(m, ip), tok_ln(m, ip), tok_line(m, ip), tok_col(m, ip))
+            cfi := g(m, S_CUR_FN)
+            if cfi != 9999:
+                fo := FN_OFF + cfi * FN_STRIDE
+                wr32(m, fo + 16, 1)
+                wr32(m, fo + 20, bv)
+            return expect_eol(m)
+        return fail_at(m, 64, line, col)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 32481164592901733) == 1:
+        # ensures <c1> == <c2>  OR  ensures result == <param> + <k>
+        adv(m)
+        ep1 := g(m, S_POS)
+        if tok_kind(m, ep1) == TK_INT and tok_kind(m, ep1 + 1) == TK_EQEQ and tok_kind(m, ep1 + 2) == TK_INT:
+            v1 := parse_int_val(m, tok_st(m, ep1), tok_ln(m, ep1), tok_line(m, ep1), tok_col(m, ep1))
+            v2 := parse_int_val(m, tok_st(m, ep1 + 2), tok_ln(m, ep1 + 2), tok_line(m, ep1 + 2), tok_col(m, ep1 + 2))
+            adv(m)
+            adv(m)
+            adv(m)
+            if v1 != v2:
+                return fail_at(m, 61, line, col)
+            return expect_eol(m)
+        if tok_kind(m, ep1) == TK_ID and span_eq_w(m, tok_st(m, ep1), tok_ln(m, ep1), 128009175786866) == 1 and tok_kind(m, ep1 + 1) == TK_EQEQ and tok_kind(m, ep1 + 2) == TK_ID and tok_kind(m, ep1 + 3) == TK_PLUS and tok_kind(m, ep1 + 4) == TK_INT:
+            adv(m)
+            adv(m)
+            adv(m)
+            adv(m)
+            kp := adv(m)
+            kv := parse_int_val(m, tok_st(m, kp), tok_ln(m, kp), tok_line(m, kp), tok_col(m, kp))
+            s(m, S_ENS_HAS, 1)
+            s(m, S_ENS_ADD, kv)
+            return expect_eol(m)
+        return fail_at(m, 64, line, col)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 461195539042) == 1:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 2880082148684386, 7)
+        return expect_eol(m)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 7310870969309884259) == 1:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 7310870969309884259, 8)
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_RET:
+        adv(m)
+        rp := g(m, S_POS)
+        if tok_kind(m, rp) == TK_ID and span_eq_w(m, tok_st(m, rp), tok_ln(m, rp), 435459550323) == 1 and tok_kind(m, rp + 1) == TK_LP:
+            if tok_kind(m, rp + 2) == TK_ID:
+                si := sym_find(m, tok_st(m, rp + 2), tok_ln(m, rp + 2))
+                if si != 9999 and rd32(m, SYM_OFF + si * SYM_STRIDE + 8) == 7:
+                    return fail_at(m, 45, tok_line(m, rp), tok_col(m, rp))
+        if g(m, S_ENS_HAS) == 1 and tok_kind(m, rp) == TK_ID and tok_kind(m, rp + 1) == TK_PLUS and tok_kind(m, rp + 2) == TK_INT:
+            rv := parse_int_val(m, tok_st(m, rp + 2), tok_ln(m, rp + 2), tok_line(m, rp + 2), tok_col(m, rp + 2))
+            if rv != g(m, S_ENS_ADD):
+                return fail_at(m, 62, line, col)
+        oe_indent(m)
+        oe_w(m, 9128637130630514, 7)
+        if parse_or(m) != 0:
+            return 1
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_IF:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 26217, 2)
+        oe_ch(m, 40)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COL:
+            ep := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_w(m, 686889, 3)
+        if parse_block(m) != 0:
+            return 1
+        oe_indent(m)
+        oe_w(m, 2685, 2)
+        skip_nls(m)
+        if peek(m) == TK_ELSE:
+            adv(m)
+            if peek(m) != TK_COL:
+                ep := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            oe_indent(m)
+            oe_w(m, 11525099318373, 6)
+            if parse_block(m) != 0:
+                return 1
+            oe_indent(m)
+            oe_w(m, 2685, 2)
+        return 0
+    if k == TK_WHILE:
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 44416075655287, 6)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COL:
+            ep := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+        adv(m)
+        oe_w(m, 686889, 3)
+        if parse_block(m) != 0:
+            return 1
+        oe_indent(m)
+        oe_w(m, 2685, 2)
+        return 0
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 31081494762582640) == 1 and tok_kind(m, p + 1) == TK_LP:
+        # println(expr) — dispatch by expression type
+        adv(m)
+        adv(m)
+        e_start := g(m, S_OUT_LEN)
+        if parse_or(m) != 0:
+            return 1
+        ety := g(m, S_LAST_TY)
+        e_len := g(m, S_OUT_LEN) - e_start
+        s(m, S_OUT_LEN, e_start)
+        mut ci: u64 := 0
+        while ci < e_len:
+            m[CALL_OFF + ci] = m[OUT_OFF + e_start + ci]
+            ci = ci + 1
+        if peek(m) != TK_RP:
+            rp := g(m, S_POS)
+            return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+        adv(m)
+        oe_indent(m)
+        if ety == 6:
+            oe_w(m, 173735703920, 5)
+        else:
+            if ety == 15:
+                oe_w(m, 6878243930072178540, 8)
+                oe_w(m, 2897000338046611567, 8)
+            else:
+                if ety == 16:
+                    oe_w(m, 6878243930072178540, 8)
+                    oe_w(m, 2914519947733659759, 8)
+                else:
+                    oe_w(m, 2461329846612619888, 8)
+                    oe_w(m, 3180225630263077925, 8)
+                    oe_w(m, 7308892947874739496, 8)
+                    oe_w(m, 7791341079364378724, 8)
+                    oe_w(m, 172493336175, 5)
+        mut ci2: u64 := 0
+        while ci2 < e_len:
+            oe_ch(m, m[CALL_OFF + ci2] as u64)
+            ci2 = ci2 + 1
+        if ety != 6 and ety != 15 and ety != 16:
+            oe_ch(m, 41)
+        oe_ch(m, 41)
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 7499622) == 1:
+        # for <var> in <start>..<end>:  OR  for <var> in [e1, e2, ...]:
+        adv(m)
+        vp := g(m, S_POS)
+        if tok_kind(m, vp) != TK_ID:
+            return fail_at(m, 25, tok_line(m, vp), tok_col(m, vp))
+        adv(m)
+        inp := g(m, S_POS)
+        if tok_kind(m, inp) != TK_ID or span_eq_w(m, tok_st(m, inp), tok_ln(m, inp), 28265) != 1:
+            return fail_at(m, 33, tok_line(m, inp), tok_col(m, inp))
+        adv(m)
+        vst := tok_st(m, vp)
+        vln := tok_ln(m, vp)
+        if peek(m) == 58:
+            adv(m)
+            oe_indent(m)
+            oe_ch(m, 123)
+            oe_w(m, 8439855006267569267, 8)
+            oe_w(m, 2338598784368668265, 8)
+            oe_w(m, 34688893309773407, 7)
+            mut ac: u64 := 0
+            while peek(m) != 59 and peek(m) != TK_EOF:
+                if ac > 0:
+                    oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                ac = ac + 1
+                if peek(m) == TK_COM:
+                    adv(m)
+                else:
+                    break
+            if peek(m) != 59:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            if peek(m) != TK_COL:
+                return fail_at(m, 33, line, col)
+            adv(m)
+            oe_w(m, 7599024418217933693, 8)
+            oe_w(m, 6854606585104594030, 8)
+            oe_w(m, 7594862529423960422, 8)
+            oe_w(m, 60, 1)
+            oe_u64(m, ac)
+            oe_w(m, 8874672006162177851, 8)
+            oe_w(m, 8385478439673424245, 8)
+            oe_w(m, 6256160, 3)
+            oe_span(m, vst, vln)
+            oe_w(m, 7594862667687681853, 8)
+            oe_w(m, 670557, 3)
+            saved_ns := g(m, S_NSYM)
+            sym_add(m, vst, vln, TY_U64, 0)
+            if parse_block(m) != 0:
+                return 1
+            s(m, S_NSYM, saved_ns)
+            oe_indent(m)
+            oe_w(m, 687485, 3)
+            return 0
+        oe_indent(m)
+        oe_w(m, 8389759107748491110, 8)
+        oe_w(m, 26870004550939702, 7)
+        oe_span(m, vst, vln)
+        oe_ch(m, 61)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != 62:
+            return fail_at(m, 33, line, col)
+        adv(m)
+        oe_w(m, 6256187, 3)
+        oe_span(m, vst, vln)
+        oe_ch(m, 60)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COL:
+            return fail_at(m, 33, line, col)
+        adv(m)
+        oe_w(m, 6256187, 3)
+        oe_span(m, vst, vln)
+        oe_w(m, 45015968555, 5)
+        saved_ns2 := g(m, S_NSYM)
+        sym_add(m, vst, vln, TY_U64, 0)
+        if parse_block(m) != 0:
+            return 1
+        s(m, S_NSYM, saved_ns2)
+        oe_indent(m)
+        oe_w(m, 2685, 2)
+        return 0
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 25203) == 1 and tok_kind(m, p + 1) == 61 and (tok_kind(m, p + 2) == TK_ID or tok_kind(m, p + 2) == TK_U64) and tok_kind(m, p + 3) == TK_LP:
+        # sb.reset() / sb.byte(b) / sb.str(s) / sb.u64(v) / sb.write(p)
+        adv(m)
+        adv(m)
+        wp := adv(m)
+        wst := tok_st(m, wp)
+        wln := tok_ln(m, wp)
+        adv(m)
+        oe_indent(m)
+        if span_eq_w(m, wst, wln, 499918267762) == 1:
+            if peek(m) != TK_RP:
+                return fail_at(m, 21, line, col)
+            adv(m)
+            oe_w(m, 8315178041008676716, 8)
+            oe_w(m, 11249209865317, 6)
+            return expect_eol(m)
+        if span_eq_w(m, wst, wln, 1702132066) == 1:
+            oe_w(m, 8392847542394773356, 8)
+            oe_w(m, 10341, 2)
+        else:
+            if span_eq_w(m, wst, wln, 7500915) == 1:
+                oe_w(m, 8247343671133036396, 8)
+                oe_w(m, 40, 1)
+            else:
+                if span_eq_w(m, wst, wln, 3421813) == 1:
+                    oe_w(m, 3762323591248699244, 8)
+                    oe_w(m, 40, 1)
+                else:
+                    if span_eq_w(m, wst, wln, 435744764535) == 1:
+                        oe_w(m, 7598266772884774764, 8)
+                        oe_w(m, 2647412, 3)
+                    else:
+                        return fail_at(m, 25, tok_line(m, wp), tok_col(m, wp))
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_RP:
+            return fail_at(m, 21, line, col)
+        adv(m)
+        oe_ch(m, 41)
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 29542) == 1 and tok_kind(m, p + 1) == 61 and tok_kind(m, p + 2) == TK_ID and tok_kind(m, p + 3) == TK_LP:
+        # fs.write_text(path, content)
+        adv(m)
+        adv(m)
+        wp := adv(m)
+        if tok_ln(m, wp) != 10:
+            return fail_at(m, 25, tok_line(m, wp), tok_col(m, wp))
+        if span_eq_w(m, tok_st(m, wp), 8, 7310572984478560887) != 1 or span_eq_w(m, tok_st(m, wp) + 8, 2, 29816) != 1:
+            return fail_at(m, 25, tok_line(m, wp), tok_col(m, wp))
+        adv(m)
+        oe_indent(m)
+        oe_w(m, 7598266773169135468, 8)
+        oe_w(m, 2647412, 3)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_COM:
+            return fail_at(m, 21, line, col)
+        adv(m)
+        oe_ch(m, 44)
+        if parse_or(m) != 0:
+            return 1
+        if peek(m) != TK_RP:
+            return fail_at(m, 21, line, col)
+        adv(m)
+        oe_ch(m, 41)
+        oe_w(m, 2619, 2)
+        return expect_eol(m)
+    if k == TK_ID and span_eq_w(m, tok_st(m, p), tok_ln(m, p), 448345170285) == 1:
+        adv(m)
+        sp := g(m, S_POS)
+        if tok_kind(m, sp) == TK_ID and span_eq_w(m, tok_st(m, sp), tok_ln(m, sp), 29542) == 1 and tok_kind(m, sp + 1) == 61:
+            # match fs.read_text(path): ok(msg): ... err(e): ...
+            adv(m)
+            adv(m)
+            adv(m)
+            if peek(m) != TK_LP:
+                lp := g(m, S_POS)
+                return fail_at(m, 21, tok_line(m, lp), tok_col(m, lp))
+            adv(m)
+            oe_indent(m)
+            oe_w(m, 6877953615947392617, 8)
+            oe_w(m, 173482796402, 5)
+            if parse_or(m) != 0:
+                return 1
+            if peek(m) != TK_RP:
+                rp := g(m, S_POS)
+                return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+            adv(m)
+            if peek(m) != TK_COL:
+                cp := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+            adv(m)
+            oe_w(m, 8071465, 3)
+            skip_nls(m)
+            if peek(m) != TK_INDENT:
+                ip := g(m, S_POS)
+                return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+            adv(m)
+            while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+                skip_nls(m)
+                if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+                    break
+                ak := adv(m)
+                is_ok := span_eq_w(m, tok_st(m, ak), tok_ln(m, ak), 27503)
+                mut bst: u64 := 0
+                mut bln: u64 := 0
+                if peek(m) == TK_LP:
+                    adv(m)
+                    bp := adv(m)
+                    bst = tok_st(m, bp)
+                    bln = tok_ln(m, bp)
+                    if peek(m) == TK_RP:
+                        adv(m)
+                if peek(m) != TK_COL:
+                    cp2 := g(m, S_POS)
+                    return fail_at(m, 33, tok_line(m, cp2), tok_col(m, cp2))
+                adv(m)
+                saved_ns := g(m, S_NSYM)
+                if is_ok == 1:
+                    oe_indent(m)
+                    oe_w(m, 7521891487163772771, 8)
+                    oe_w(m, 104960950432353, 6)
+                    oe_span(m, bst, bln)
+                    oe_w(m, 6877953615946857760, 8)
+                    oe_w(m, 43946243426, 5)
+                    sym_add(m, bst, bln, 6, 0)
+                    if parse_block(m) != 0:
+                        return 1
+                    oe_indent(m)
+                    oe_w(m, 2685, 2)
+                else:
+                    oe_indent(m)
+                    oe_w(m, 11525099318373, 6)
+                    sym_add(m, bst, bln, TY_U64, 0)
+                    if parse_block(m) != 0:
+                        return 1
+                    oe_indent(m)
+                    oe_w(m, 2685, 2)
+                s(m, S_NSYM, saved_ns)
+            if peek(m) == TK_DEDENT:
+                adv(m)
+            return 0
+        if tok_kind(m, sp) != TK_ID:
+            return fail_at(m, 25, tok_line(m, sp), tok_col(m, sp))
+        ssi := sym_find(m, tok_st(m, sp), tok_ln(m, sp))
+        if ssi == 9999:
+            return fail_at(m, 24, tok_line(m, sp), tok_col(m, sp))
+        sty := rd32(m, SYM_OFF + ssi * SYM_STRIDE + 8)
+        if sty < 200:
+            return fail_at(m, 20, tok_line(m, sp), tok_col(m, sp))
+        ei := sty - 200
+        nv := rd32(m, STDEF_OFF + ei * STDEF_STRIDE + 8)
+        adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        skip_nls(m)
+        if peek(m) != TK_INDENT:
+            ip := g(m, S_POS)
+            return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+        adv(m)
+        mut covered: u64 := 0
+        while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+            skip_nls(m)
+            if peek(m) == TK_DEDENT or peek(m) == TK_EOF:
+                break
+            ep := g(m, S_POS)
+            if tok_kind(m, ep) != TK_ID:
+                return fail_at(m, 25, tok_line(m, ep), tok_col(m, ep))
+            adv(m)
+            if peek(m) != 61:
+                dp := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, dp), tok_col(m, dp))
+            adv(m)
+            vp := g(m, S_POS)
+            if tok_kind(m, vp) != TK_ID:
+                return fail_at(m, 25, tok_line(m, vp), tok_col(m, vp))
+            vi := stf_find(m, ei, tok_st(m, vp), tok_ln(m, vp))
+            if vi == 9999:
+                return fail_at(m, 24, tok_line(m, vp), tok_col(m, vp))
+            adv(m)
+            covered = covered | (1 << vi)
+            mut has_bind: u64 := 0
+            mut bst: u64 := 0
+            mut bln: u64 := 0
+            if peek(m) == TK_LP:
+                adv(m)
+                bp := g(m, S_POS)
+                if tok_kind(m, bp) != TK_ID:
+                    return fail_at(m, 25, tok_line(m, bp), tok_col(m, bp))
+                has_bind = 1
+                bst = tok_st(m, bp)
+                bln = tok_ln(m, bp)
+                adv(m)
+                if peek(m) != TK_RP:
+                    rp := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                adv(m)
+            if peek(m) != TK_COL:
+                cp2 := g(m, S_POS)
+                return fail_at(m, 33, tok_line(m, cp2), tok_col(m, cp2))
+            adv(m)
+            # if(v_<sp>.tag==<vi>){ uint64_t v_<bind>=v_<sp>.payload; ... }
+            oe_indent(m)
+            oe_w(m, 2647657, 3)
+            oe_w(m, 24438, 2)
+            oe_span(m, tok_st(m, sp), tok_ln(m, sp))
+            oe_w(m, 67333936739374, 6)
+            oe_u64(m, vi)
+            oe_w(m, 686889, 3)
+            saved_ns := g(m, S_NSYM)
+            if has_bind == 1:
+                oe_indent(m)
+                oe_w(m, 8385478439673424245, 8)
+                oe_ch(m, 32)
+                oe_w(m, 24438, 2)
+                oe_span(m, bst, bln)
+                oe_w(m, 2112800, 3)
+                oe_w(m, 24438, 2)
+                oe_span(m, tok_st(m, sp), tok_ln(m, sp))
+                oe_w(m, 7233184988217307182, 8)
+                oe_w(m, 2619, 2)
+                sym_add(m, bst, bln, TY_U64, 0)
+            if parse_block(m) != 0:
+                return 1
+            s(m, S_NSYM, saved_ns)
+            oe_indent(m)
+            oe_w(m, 2685, 2)
+        if peek(m) == TK_DEDENT:
+            adv(m)
+        if covered != ((1 << nv) - 1):
+            return fail_at(m, 46, line, col)
+        return 0
+    if k == TK_MUT or k == TK_ID:
+        mut is_mut: u64 := 0
+        mut np := p
+        if k == TK_MUT:
+            is_mut = 1
+            adv(m)
+            np = g(m, S_POS)
+            if tok_kind(m, np) != TK_ID:
+                return fail_at(m, 34, tok_line(m, np), tok_col(m, np))
+        adv(m)
+        st := tok_st(m, np)
+        ln := tok_ln(m, np)
+        mut ann_ty: u64 := TY_NONE
+        if peek(m) == TK_COL:
+            adv(m)
+            ann_ty = parse_type(m)
+            if g(m, S_ERR) != 0:
+                return 1
+        nk := peek(m)
+        if nk == 61 and is_mut == 0:
+            # Collection method statement: var.add(x) / var.insert(x) / var.put(k, v)
+            si := sym_find(m, st, ln)
+            if si == 9999:
+                return fail_at(m, 24, line, col)
+            sty := rd32(m, SYM_OFF + si * SYM_STRIDE + 8)
+            adv(m)
+            mp := adv(m)
+            mst := tok_st(m, mp)
+            mln := tok_ln(m, mp)
+            if peek(m) != TK_LP:
+                return fail_at(m, 21, tok_line(m, mp), tok_col(m, mp))
+            adv(m)
+            oe_indent(m)
+            if span_eq_w(m, mst, mln, 6579297) == 1:
+                if sty == 11:
+                    oe_w(m, 7234013964050128748, 8)
+                    emit_receiver(m, si)
+                    oe_span(m, st, ln)
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    oe_w(m, 2619, 2)
+                    return expect_eol(m)
+                if sty == 12:
+                    mut depth: u64 := 1
+                    while depth > 0 and peek(m) != TK_EOF:
+                        tk := adv(m)
+                        if tok_kind(m, tk) == TK_LP:
+                            depth = depth + 1
+                        if tok_kind(m, tk) == TK_RP:
+                            depth = depth - 1
+                    oe_w(m, 7234013964083683180, 8)
+                    emit_receiver(m, si)
+                    oe_span(m, st, ln)
+                    oe_w(m, 2699308, 3)
+                    oe_w(m, 2619, 2)
+                    return expect_eol(m)
+                if sty == 10:
+                    if rd32(m, SYM_OFF + si * SYM_STRIDE + 12) == 0:
+                        return fail_at(m, 50, line, col)
+                    oe_w(m, 7234013964083683180, 8)
+                    emit_receiver(m, si)
+                    oe_span(m, st, ln)
+                    oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    if g(m, S_LAST_TY) == 6:
+                        return fail_at(m, 50, line, col)
+                    if peek(m) != TK_RP:
+                        return fail_at(m, 21, line, col)
+                    adv(m)
+                    oe_ch(m, 41)
+                    oe_w(m, 2619, 2)
+                    return expect_eol(m)
+            if span_eq_w(m, mst, mln, 128034677157481) == 1 and sty == 13:
+                oe_w(m, 8317701420513189740, 8)
+                emit_receiver(m, si)
+                oe_span(m, st, ln)
+                oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                oe_ch(m, 41)
+                oe_w(m, 2619, 2)
+                return expect_eol(m)
+            if span_eq_w(m, mst, mln, 7632240) == 1 and sty == 14:
+                oe_w(m, 8391737035969093484, 8)
+                emit_receiver(m, si)
+                oe_span(m, st, ln)
+                oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                if peek(m) != TK_COM:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                oe_ch(m, 44)
+                if parse_or(m) != 0:
+                    return 1
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                oe_ch(m, 41)
+                oe_w(m, 2619, 2)
+                return expect_eol(m)
+            return fail_at(m, 25, tok_line(m, mp), tok_col(m, mp))
+        if nk == TK_CEQ:
+            adv(m)
+            oe_indent(m)
+            if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 1953720652) == 1 and tok_kind(m, g(m, S_POS) + 1) == TK_LT:
+                adv(m)
+                adv(m)
+                et := adv(m)
+                mut cty: u64 := 10
+                if tok_kind(m, et) == TK_ID and span_eq_w(m, tok_st(m, et), tok_ln(m, et), 113723913172083) == 1:
+                    cty = 11
+                else:
+                    if tok_kind(m, et) == TK_ID:
+                        cty = 12
+                if peek(m) != TK_GT:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_LP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if cty == 11:
+                    oe_w(m, 8313491476187996012, 8)
+                    oe_w(m, 410003731060, 5)
+                else:
+                    oe_w(m, 8457606664263851884, 8)
+                    oe_w(m, 410003715126, 5)
+                oe_span(m, st, ln)
+                oe_w(m, 737320611182820640, 8)
+                sym_add(m, st, ln, cty, is_mut)
+                return expect_eol(m)
+            if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 7628115) == 1 and tok_kind(m, g(m, S_POS) + 1) == TK_LT:
+                adv(m)
+                adv(m)
+                adv(m)
+                if peek(m) != TK_GT:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_LP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                oe_w(m, 3924147603846160236, 8)
+                oe_w(m, 1601577012, 4)
+                oe_span(m, st, ln)
+                oe_w(m, 737320611182820640, 8)
+                sym_add(m, st, ln, 13, is_mut)
+                return expect_eol(m)
+            if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 7364941) == 1 and tok_kind(m, g(m, S_POS) + 1) == TK_LT:
+                adv(m)
+                adv(m)
+                adv(m)
+                if peek(m) == TK_COM:
+                    adv(m)
+                    adv(m)
+                if peek(m) != TK_GT:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_LP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                if peek(m) != TK_RP:
+                    return fail_at(m, 21, line, col)
+                adv(m)
+                oe_w(m, 3924147586598788972, 8)
+                oe_w(m, 1601577012, 4)
+                oe_span(m, st, ln)
+                oe_w(m, 737320611182820640, 8)
+                sym_add(m, st, ln, 14, is_mut)
+                return expect_eol(m)
+            if peek(m) == 58:
+                adv(m)
+                # uint64_t v_<name>[] = { ... };\n
+                oe_w(m, 8385478439673424245, 8)
+                oe_ch(m, 32)
+                oe_w(m, 24438, 2)
+                oe_span(m, st, ln)
+                oe_w(m, 135378394701147, 6)
+                mut ac: u64 := 0
+                while peek(m) != 59 and peek(m) != TK_EOF:
+                    if ac > 0:
+                        oe_ch(m, 44)
+                    if parse_or(m) != 0:
+                        return 1
+                    ac = ac + 1
+                    if peek(m) == TK_COM:
+                        adv(m)
+                    else:
+                        break
+                if peek(m) != 59:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_ch(m, 125)
+                oe_w(m, 2619, 2)
+                if sym_add(m, st, ln, 7, is_mut) != 0:
+                    return 1
+                return expect_eol(m)
+            if peek(m) == TK_ID:
+                tidx := stdef_find(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)))
+                if tidx != 9999:
+                    is_en := rd32(m, STDEF_OFF + tidx * STDEF_STRIDE + 12)
+                    tp := adv(m)
+                    if is_en == 0 and peek(m) == TK_LP:
+                        # st_<T> v_<name> = { .f_a = expr, ... };\n
+                        adv(m)
+                        oe_w(m, 6255731, 3)
+                        oe_span(m, tok_st(m, tp), tok_ln(m, tp))
+                        oe_ch(m, 32)
+                        oe_w(m, 24438, 2)
+                        oe_span(m, st, ln)
+                        oe_w(m, 2112800, 3)
+                        oe_ch(m, 123)
+                        mut fc: u64 := 0
+                        while peek(m) != TK_RP and peek(m) != TK_EOF:
+                            if fc > 0:
+                                oe_ch(m, 44)
+                            fnp := g(m, S_POS)
+                            if tok_kind(m, fnp) != TK_ID:
+                                return fail_at(m, 25, tok_line(m, fnp), tok_col(m, fnp))
+                            adv(m)
+                            if peek(m) != TK_EQ:
+                                ep := g(m, S_POS)
+                                return fail_at(m, 33, tok_line(m, ep), tok_col(m, ep))
+                            adv(m)
+                            oe_w(m, 6252078, 3)
+                            oe_span(m, tok_st(m, fnp), tok_ln(m, fnp))
+                            oe_ch(m, 61)
+                            if parse_or(m) != 0:
+                                return 1
+                            fc = fc + 1
+                            if peek(m) == TK_COM:
+                                adv(m)
+                            else:
+                                break
+                        if peek(m) != TK_RP:
+                            rp := g(m, S_POS)
+                            return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                        adv(m)
+                        oe_ch(m, 125)
+                        oe_w(m, 2619, 2)
+                        sym_add(m, st, ln, 100 + tidx, is_mut)
+                        return expect_eol(m)
+                    if is_en == 1 and peek(m) == 61:
+                        # en_<E> v_<name> = { <tag>, <payload> };\n
+                        adv(m)
+                        vp := g(m, S_POS)
+                        if tok_kind(m, vp) != TK_ID:
+                            return fail_at(m, 25, tok_line(m, vp), tok_col(m, vp))
+                        vi := stf_find(m, tidx, tok_st(m, vp), tok_ln(m, vp))
+                        if vi == 9999:
+                            return fail_at(m, 24, tok_line(m, vp), tok_col(m, vp))
+                        adv(m)
+                        oe_w(m, 6254181, 3)
+                        oe_span(m, tok_st(m, tp), tok_ln(m, tp))
+                        oe_ch(m, 32)
+                        oe_w(m, 24438, 2)
+                        oe_span(m, st, ln)
+                        oe_w(m, 2112800, 3)
+                        oe_ch(m, 123)
+                        oe_u64(m, vi)
+                        oe_ch(m, 44)
+                        if peek(m) == TK_LP:
+                            adv(m)
+                            if parse_or(m) != 0:
+                                return 1
+                            if peek(m) != TK_RP:
+                                rp := g(m, S_POS)
+                                return fail_at(m, 21, tok_line(m, rp), tok_col(m, rp))
+                            adv(m)
+                        else:
+                            oe_ch(m, 48)
+                        oe_ch(m, 125)
+                        oe_w(m, 2619, 2)
+                        sym_add(m, st, ln, 200 + tidx, is_mut)
+                        return expect_eol(m)
+            if peek(m) == TK_ID and span_eq_w(m, tok_st(m, g(m, S_POS)), tok_ln(m, g(m, S_POS)), 435459550323) == 1 and tok_kind(m, g(m, S_POS) + 1) == TK_LP:
+                # slice(arr, start, len) -> uint64_t* v_<name> = &v_<arr>[<start>];
+                adv(m)
+                adv(m)
+                ap := g(m, S_POS)
+                if tok_kind(m, ap) != TK_ID:
+                    return fail_at(m, 25, tok_line(m, ap), tok_col(m, ap))
+                asi := sym_find(m, tok_st(m, ap), tok_ln(m, ap))
+                if asi == 9999:
+                    return fail_at(m, 24, tok_line(m, ap), tok_col(m, ap))
+                adv(m)
+                if peek(m) != TK_COM:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_w(m, 8385478439673424245, 8)
+                oe_ch(m, 42)
+                oe_ch(m, 32)
+                oe_w(m, 24438, 2)
+                oe_span(m, st, ln)
+                oe_w(m, 2112800, 3)
+                oe_ch(m, 38)
+                oe_w(m, 24438, 2)
+                oe_span(m, tok_st(m, ap), tok_ln(m, ap))
+                oe_ch(m, 91)
+                if parse_or(m) != 0:
+                    return 1
+                oe_ch(m, 93)
+                if peek(m) != TK_COM:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                # consume len expr (bounds checked conceptually)
+                while peek(m) != TK_RP and peek(m) != TK_EOF:
+                    adv(m)
+                if peek(m) != TK_RP:
+                    ep := g(m, S_POS)
+                    return fail_at(m, 21, tok_line(m, ep), tok_col(m, ep))
+                adv(m)
+                oe_w(m, 2619, 2)
+                if sym_add(m, st, ln, 8, is_mut) != 0:
+                    return 1
+                return expect_eol(m)
+            if peek(m) == TK_STR:
+                # const char* v_<name> = "<bytes>";\n
+                oe_w(m, 7521891487163772771, 8)
+                oe_w(m, 539652705, 4)
+                oe_w(m, 24438, 2)
+                oe_span(m, st, ln)
+                oe_w(m, 2112800, 3)
+                if parse_or(m) != 0:
+                    return 1
+                if sym_add(m, st, ln, 6, is_mut) != 0:
+                    return 1
+                oe_w(m, 2619, 2)
+                return expect_eol(m)
+            # uint64_t v_<name> = <expr>;\n
+            oe_w(m, 8385478439673424245, 8)
+            oe_ch(m, 32)
+            oe_w(m, 24438, 2)
+            oe_span(m, st, ln)
+            oe_w(m, 2112800, 3)
+            if parse_or(m) != 0:
+                return 1
+            if ann_ty == TY_U8 and g(m, S_LAST_CONST) == 1 and g(m, S_LAST_VAL) > 255:
+                return fail_at(m, 40, line, col)
+            mut ty := ann_ty
+            if ty == TY_NONE:
+                ty = g(m, S_LAST_TY)
+            if sym_add(m, st, ln, ty, is_mut) != 0:
+                return 1
+            oe_w(m, 2619, 2)
+            return expect_eol(m)
+        if nk == TK_EQ and is_mut == 0:
+            si := sym_find(m, st, ln)
+            if si == 9999:
+                return fail_at(m, 24, line, col)
+            if rd32(m, SYM_OFF + si * SYM_STRIDE + 12) == 0:
+                return fail_at(m, 41, line, col)
+            adv(m)
+            oe_indent(m)
+            oe_w(m, 24438, 2)
+            oe_span(m, st, ln)
+            oe_w(m, 2112800, 3)
+            if parse_or(m) != 0:
+                return 1
+            if rd32(m, SYM_OFF + si * SYM_STRIDE + 8) == TY_U8 and g(m, S_LAST_CONST) == 1 and g(m, S_LAST_VAL) > 255:
+                return fail_at(m, 40, line, col)
+            oe_w(m, 2619, 2)
+            return expect_eol(m)
+        return fail_at(m, 35, line, col)
+    return fail_at(m, 36, line, col)
+
+fn prescan_fns(m: slice<mut u8>) -> u64:
+    nt := g(m, S_NTOK)
+    s(m, S_NFN, 0)
+    mut i: u64 := 0
+    while i < nt:
+        if tok_kind(m, i) == TK_FN and i + 2 < nt and tok_kind(m, i + 1) == TK_ID and (tok_kind(m, i + 2) == TK_LP or tok_kind(m, i + 2) == TK_LT):
+            nst := tok_st(m, i + 1)
+            nln := tok_ln(m, i + 1)
+            nf := g(m, S_NFN)
+            if nf >= FN_MAX:
+                return fail_at(m, 93, tok_line(m, i), tok_col(m, i))
+            mut is_gen: u64 := 0
+            mut j: u64 := i + 3
+            if tok_kind(m, i + 2) == TK_LT:
+                is_gen = 1
+                while j < nt and tok_kind(m, j) != TK_LP:
+                    j = j + 1
+                j = j + 1
+            mut is_pub: u64 := 0
+            if i > 0 and tok_kind(m, i - 1) == TK_PUB:
+                is_pub = 1
+            mut np: u64 := 0
+            while j < nt and tok_kind(m, j) != TK_RP:
+                if tok_kind(m, j) == TK_ID and j + 1 < nt and tok_kind(m, j + 1) == TK_COL:
+                    if np >= PARAM_LIMIT:
+                        return fail_at(m, 23, tok_line(m, j), tok_col(m, j))
+                    po := FP_OFF + (nf * PARAM_LIMIT + np) * FP_STRIDE
+                    wr32(m, po, tok_st(m, j))
+                    wr32(m, po + 4, tok_ln(m, j))
+                    wr32(m, po + 8, 0)
+                    wr32(m, po + 12, 0)
+                    wr32(m, po + 20, 0)
+                    if j + 2 < nt and tok_kind(m, j + 2) == TK_ID and span_eq_w(m, tok_st(m, j + 2), tok_ln(m, j + 2), 1953720652) == 1:
+                        wr32(m, po + 20, 1)
+                        if j > 0 and tok_kind(m, j - 1) == TK_MUT:
+                            wr32(m, po + 20, 2)
+                    if j + 3 < nt and tok_kind(m, j + 3) == TK_EQ and j + 4 < nt and tok_kind(m, j + 4) == TK_INT:
+                        wr32(m, po + 8, 1)
+                        dv := parse_int_val(m, tok_st(m, j + 4), tok_ln(m, j + 4), tok_line(m, j + 4), tok_col(m, j + 4))
+                        wr32(m, po + 12, dv & 4294967295)
+                        wr32(m, po + 16, dv >> 32)
+                    np = np + 1
+                j = j + 1
+            o := FN_OFF + nf * FN_STRIDE
+            wr32(m, o, nst)
+            wr32(m, o + 4, nln)
+            wr32(m, o + 8, np)
+            if is_gen == 1:
+                wr32(m, o + 12, 99)
+            else:
+                wr32(m, o + 12, TY_U64)
+            wr32(m, o + 16, 0)
+            wr32(m, o + 20, is_pub)
+            s(m, S_NFN, nf + 1)
+        i = i + 1
+    return 0
+
+fn parse_fn(m: slice<mut u8>) -> u64:
+    if peek(m) == TK_PUB:
+        adv(m)
+    if peek(m) != TK_FN:
+        p := g(m, S_POS)
+        return fail_at(m, 50, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    np := g(m, S_POS)
+    if tok_kind(m, np) != TK_ID:
+        return fail_at(m, 51, tok_line(m, np), tok_col(m, np))
+    adv(m)
+    nst := tok_st(m, np)
+    nln := tok_ln(m, np)
+    if nln == 4 and m[SRC_OFF + nst] == 109 and m[SRC_OFF + nst + 1] == 97 and m[SRC_OFF + nst + 2] == 105 and m[SRC_OFF + nst + 3] == 110:
+        s(m, S_HAS_MAIN, 1)
+    if peek(m) == TK_LT:
+        # Generic fn<T>(param: T) -> T: emit _u64 and _str specializations
+        adv(m)
+        while peek(m) != TK_GT and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) != TK_GT:
+            gp := g(m, S_POS)
+            return fail_at(m, 21, tok_line(m, gp), tok_col(m, gp))
+        adv(m)
+        if peek(m) != TK_LP:
+            lp := g(m, S_POS)
+            return fail_at(m, 52, tok_line(m, lp), tok_col(m, lp))
+        adv(m)
+        gpp := adv(m)
+        while peek(m) != TK_RP and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) == TK_RP:
+            adv(m)
+        if peek(m) == TK_ARROW:
+            adv(m)
+            adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        skip_nls(m)
+        if peek(m) != TK_INDENT:
+            ip := g(m, S_POS)
+            return fail_at(m, 32, tok_line(m, ip), tok_col(m, ip))
+        adv(m)
+        while peek(m) != TK_DEDENT and peek(m) != TK_EOF:
+            adv(m)
+        if peek(m) == TK_DEDENT:
+            adv(m)
+        # static uint64_t fn_<name>_u64(uint64_t v_<p>){return v_<p>;}\n
+        oe_w(m, 8439855006267569267, 8)
+        oe_w(m, 2338598784368668265, 8)
+        oe_w(m, 6254182, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 875984223, 4)
+        oe_ch(m, 40)
+        oe_w(m, 8385478439673424245, 8)
+        oe_ch(m, 32)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 686889, 3)
+        oe_w(m, 9128637130630514, 7)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 2619, 2)
+        oe_w(m, 2685, 2)
+        # static const char* fn_<name>_str(const char* v_<p>){return v_<p>;}\n
+        oe_w(m, 7142818313584866419, 8)
+        oe_w(m, 7018969010300743279, 8)
+        oe_w(m, 2108018, 3)
+        oe_w(m, 6254182, 3)
+        oe_span(m, nst, nln)
+        oe_w(m, 1920234335, 4)
+        oe_ch(m, 40)
+        oe_w(m, 7521891487163772771, 8)
+        oe_w(m, 539652705, 4)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 686889, 3)
+        oe_w(m, 9128637130630514, 7)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, gpp), tok_ln(m, gpp))
+        oe_w(m, 2619, 2)
+        oe_w(m, 2685, 2)
+        return 0
+    if peek(m) != TK_LP:
+        p := g(m, S_POS)
+        return fail_at(m, 52, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    s(m, S_NSYM, 0)
+    s(m, S_CUR_FN, fn_find(m, nst, nln))
+    s(m, S_ENS_HAS, 0)
+    s(m, S_ENS_ADD, 0)
+    # static uint64_t fn_<name>(
+    oe_w(m, 8439855006267569267, 8)
+    oe_w(m, 2338598784368668265, 8)
+    oe_w(m, 6254182, 3)
+    oe_span(m, nst, nln)
+    oe_ch(m, 40)
+    mut pc: u64 := 0
+    while peek(m) != TK_RP and peek(m) != TK_EOF:
+        if pc > 0:
+            oe_ch(m, 44)
+        mut mutable_param: u64 := 0
+        if peek(m) == TK_MUT:
+            adv(m)
+            mutable_param = 1
+        pp := g(m, S_POS)
+        if tok_kind(m, pp) != TK_ID:
+            return fail_at(m, 53, tok_line(m, pp), tok_col(m, pp))
+        adv(m)
+        if peek(m) != TK_COL:
+            cp := g(m, S_POS)
+            return fail_at(m, 33, tok_line(m, cp), tok_col(m, cp))
+        adv(m)
+        pty := parse_type(m)
+        if g(m, S_ERR) != 0:
+            return 1
+        if peek(m) == TK_EQ:
+            adv(m)
+            if peek(m) == TK_INT or peek(m) == TK_TRUE or peek(m) == TK_FALSE or peek(m) == TK_CHAR:
+                adv(m)
+            else:
+                dp := g(m, S_POS)
+                return fail_at(m, 25, tok_line(m, dp), tok_col(m, dp))
+        if mutable_param == 1 and pty != 10:
+            return fail_at(m, 53, tok_line(m, pp), tok_col(m, pp))
+        if sym_add(m, tok_st(m, pp), tok_ln(m, pp), pty, mutable_param) != 0:
+            return 1
+        if pty == 10:
+            oe_w(m, 8457606664263851884, 8)
+            if mutable_param == 1:
+                wr32(m, SYM_OFF + (g(m, S_NSYM) - 1) * SYM_STRIDE + 16, 1)
+                oe_w(m, 539636790, 4)
+            else:
+                oe_w(m, 2110518, 3)
+        if pty == 6:
+            oe_w(m, 7521891487163772771, 8)
+            oe_w(m, 539652705, 4)
+        if pty != 6 and pty != 10:
+            oe_w(m, 8385478439673424245, 8)
+            oe_ch(m, 32)
+        oe_w(m, 24438, 2)
+        oe_span(m, tok_st(m, pp), tok_ln(m, pp))
+        pc = pc + 1
+        if peek(m) == TK_COM:
+            adv(m)
+        else:
+            break
+    if peek(m) != TK_RP:
+        p := g(m, S_POS)
+        return fail_at(m, 21, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    if peek(m) == TK_ARROW:
+        adv(m)
+        rty := parse_type(m)
+        s(m, S_CUR_FN_RET, rty)
+    if peek(m) != TK_COL:
+        p := g(m, S_POS)
+        return fail_at(m, 33, tok_line(m, p), tok_col(m, p))
+    adv(m)
+    oe_w(m, 686889, 3)
+    s(m, S_IND_DEPTH, 0)
+    if parse_block(m) != 0:
+        return 1
+    oe_w(m, 3467893150951171442, 8)
+    oe_w(m, 2619, 2)
+    oe_w(m, 2685, 2)
+    return 0
+
+fn read_mod_append(m: slice<mut u8>, m_st: u64, m_ln: u64) -> u64:
+    # Build "<mod_dir><mod>.laras\0" at MOD_PATH_OFF
+    dl := g(m, S_MOD_DIR_LEN)
+    if dl + m_ln + 7 > MOD_OFF - MOD_PATH_OFF:
+        return 1
+    mut pl: u64 := 0
+    while pl < dl:
+        m[MOD_PATH_OFF + pl] = m[MOD_DIR_OFF + pl]
+        pl = pl + 1
+    mut mi: u64 := 0
+    while mi < m_ln:
+        m[MOD_PATH_OFF + pl] = m[SRC_OFF + m_st + mi]
+        pl = pl + 1
+        mi = mi + 1
+    # ".laras"
+    m[MOD_PATH_OFF + pl] = 46
+    m[MOD_PATH_OFF + pl + 1] = 108
+    m[MOD_PATH_OFF + pl + 2] = 97
+    m[MOD_PATH_OFF + pl + 3] = 114
+    m[MOD_PATH_OFF + pl + 4] = 97
+    m[MOD_PATH_OFF + pl + 5] = 115
+    pl = pl + 6
+    m[MOD_PATH_OFF + pl] = 0
+    match linux.open_path(slice(m, MOD_PATH_OFF, pl)):
+        ok(f):
+            base := g(m, S_SRC_LEN)
+            if base + 1 >= SRC_CAP:
+                match linux.close(f):
+                    ok(z):
+                        return 1
+                    err(e):
+                        return 1
+            m[SRC_OFF + base] = 10
+            mut total := base + 1
+            mut rc: u64 := 0
+            while total < SRC_CAP - 1:
+                match linux.read(f, slice(m, SRC_OFF + total, SRC_CAP - 1 - total)):
+                    ok(k):
+                        if k == 0:
+                            break
+                        total = total + k
+                    err(e):
+                        rc = 1
+                        break
+            if rc == 0 and total == SRC_CAP - 1:
+                match linux.read(f, slice(m, NUM_OFF, 1)):
+                    ok(extra):
+                        if extra > 0:
+                            rc = 2
+                    err(e):
+                        rc = 1
+            match linux.close(f):
+                ok(z):
+                    s(m, S_SRC_LEN, total)
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
+# Packed ASCII names in source byte order.
+const IMPORT_WORD: u64 = 128034844732777
+const USE_WORD: u64 = 6648693
+
+fn load_local_module(m: slice<mut u8>, token: u64) -> u64:
+    start := tok_st(m, token)
+    size := tok_ln(m, token)
+    count := g(m, S_NMOD)
+    mut i: u64 := 0
+    while i < count:
+        entry := MOD_OFF + i * MOD_STRIDE
+        if span_eq(m, start, size, rd32(m, entry), rd32(m, entry + 4)) == 1:
+            return 0
+        i = i + 1
+    if count >= (CAP_OFF - MOD_OFF) / MOD_STRIDE:
+        return fail_at(m, 70, tok_line(m, token), tok_col(m, token))
+    source_begin := g(m, S_SRC_LEN) + 1
+    if read_mod_append(m, start, size) != 0:
+        return fail_at(m, 70, tok_line(m, token), tok_col(m, token))
+    dst := MOD_OFF + count * MOD_STRIDE
+    wr32(m, dst, start)
+    wr32(m, dst + 4, size)
+    wr32(m, dst + 8, source_begin)
+    wr32(m, dst + 12, g(m, S_SRC_LEN))
+    s(m, S_NMOD, count + 1)
+    return 0
+
+# Both passes consume exactly the same grammar. Only the first reads modules.
+fn parse_import(m: slice<mut u8>, grouped: u64, load: u64) -> u64:
+    adv(m)
+    if grouped == 1:
+        if peek(m) != TK_COL:
+            return fail_at(m, 30, tok_line(m, g(m, S_POS)), 1)
+        adv(m)
+        if peek(m) != TK_NL:
+            return fail_at(m, 31, tok_line(m, g(m, S_POS)), 1)
+        skip_nls(m)
+        if peek(m) != TK_INDENT:
+            return fail_at(m, 32, tok_line(m, g(m, S_POS)), 1)
+        adv(m)
+    while 1 == 1:
+        item := g(m, S_POS)
+        if peek(m) != TK_ID:
+            return fail_at(m, 30, tok_line(m, item), tok_col(m, item))
+        adv(m)
+        if peek(m) == 61:
+            adv(m)
+            if peek(m) != TK_ID:
+                return fail_at(m, 30, tok_line(m, item), tok_col(m, item))
+            adv(m)
+        else:
+            if load == 1:
+                if load_local_module(m, item) != 0:
+                    return 1
+        if expect_eol(m) != 0:
+            return 1
+        if grouped == 0:
+            return 0
+        skip_nls(m)
+        if peek(m) == TK_DEDENT:
+            adv(m)
+            return 0
+    return 1
+
+fn compile(m: slice<mut u8>) -> u64:
+    s(m, S_ERR, 0)
+    s(m, S_OUT_LEN, 0)
+    s(m, S_HAS_MAIN, 0)
+    s(m, S_NMOD, 0)
+    s(m, S_ARG_TOP, 0)
+    s(m, S_CONST_COUNT, 0)
+    if lex(m) != 0:
+        return 1
+    s(m, S_POS, 0)
+    while peek(m) != TK_EOF:
+        ti := g(m, S_POS)
+        if peek(m) == TK_ID and tok_col(m, ti) == 1:
+            grouped := span_eq_w(m, tok_st(m, ti), tok_ln(m, ti), USE_WORD)
+            if grouped == 1 or span_eq_w(m, tok_st(m, ti), tok_ln(m, ti), IMPORT_WORD) == 1:
+                if parse_import(m, grouped, 1) != 0:
+                    return 1
+                continue
+        adv(m)
+    if g(m, S_NMOD) != 0:
+        if lex(m) != 0:
+            return 1
+    if prescan_fns(m) != 0:
+        return 1
+    oe_preamble(m)
+    # Forward declarations so imported/mutually-recursive functions resolve in any order
+    mut pfi: u64 := 0
+    while pfi < g(m, S_NFN):
+        pfo := FN_OFF + pfi * FN_STRIDE
+        if rd32(m, pfo + 12) != 99:
+            oe_w(m, 8439855006267569267, 8)
+            oe_w(m, 2338598784368668265, 8)
+            oe_w(m, 6254182, 3)
+            oe_span(m, rd32(m, pfo), rd32(m, pfo + 4))
+            oe_ch(m, 40)
+            oe_ch(m, 41)
+            oe_w(m, 2619, 2)
+        pfi = pfi + 1
+    s(m, S_POS, 0)
+    s(m, S_NSTDEF, 0)
+    skip_nls(m)
+    while peek(m) != TK_EOF:
+        tk := peek(m)
+        tp := g(m, S_POS)
+        if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), CONST_WORD) == 1:
+            if tp + 5 >= g(m, S_NTOK) or tok_kind(m, tp + 1) != TK_ID or tok_kind(m, tp + 2) != TK_COL or tok_kind(m, tp + 3) != TK_U64 or tok_kind(m, tp + 4) != TK_EQ or tok_kind(m, tp + 5) != TK_INT:
+                return fail_at(m, 25, tok_line(m, tp), tok_col(m, tp))
+            count := g(m, S_CONST_COUNT)
+            if count >= 128 or global_constant(m, tok_st(m, tp + 1), tok_ln(m, tp + 1)) != 0:
+                return fail_at(m, 24, tok_line(m, tp + 1), tok_col(m, tp + 1))
+            checked := parse_int_val(m, tok_st(m, tp + 5), tok_ln(m, tp + 5), tok_line(m, tp), tok_col(m, tp))
+            if g(m, S_ERR) != 0:
+                return 1
+            s(m, CONST_INDEX + count, tp + 1)
+            s(m, S_CONST_COUNT, count + 1)
+            s(m, S_POS, tp + 6)
+            if expect_eol(m) != 0:
+                return 1
+            skip_nls(m)
+            continue
+        mut is_use: u64 := 0
+        if tk == TK_ID:
+            is_use = span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), USE_WORD)
+        if tk == TK_ID and (is_use == 1 or span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), IMPORT_WORD) == 1):
+            if parse_import(m, is_use, 0) != 0:
+                return 1
+        else:
+            if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 127970521019507) == 1:
+                if parse_struct_or_enum(m, 0) != 0:
+                    return 1
+            else:
+                if tk == TK_ID and span_eq_w(m, tok_st(m, tp), tok_ln(m, tp), 1836412517) == 1:
+                    if parse_struct_or_enum(m, 1) != 0:
+                        return 1
+                else:
+                    if parse_fn(m) != 0:
+                        return 1
+        skip_nls(m)
+    if g(m, S_HAS_MAIN) == 0:
+        return fail_at(m, 60, 1, 1)
+    # int main(void){return (int)fn_main();}\n
+    oe_w(m, 7955997338050522729, 8)
+    oe_w(m, 8249232653701576232, 8)
+    oe_w(m, 7577342031789651045, 8)
+    oe_w(m, 7020372321905505390, 8)
+    oe_w(m, 2952442814164585, 7)
+    return 0
+
+fn read_src(m: slice<mut u8>, path: slice<u8>) -> u64:
+    match linux.open_path(path):
+        ok(f):
+            mut total: u64 := 0
+            mut rc: u64 := 0
+            while total < SRC_CAP - 1:
+                match linux.read(f, slice(m, SRC_OFF + total, SRC_CAP - 1 - total)):
+                    ok(k):
+                        if k == 0:
+                            break
+                        total = total + k
+                    err(e):
+                        rc = 1
+                        break
+            if rc == 0 and total == SRC_CAP - 1:
+                match linux.read(f, slice(m, NUM_OFF, 1)):
+                    ok(extra):
+                        if extra > 0:
+                            rc = 2
+                    err(e):
+                        rc = 1
+            match linux.close(f):
+                ok(z):
+                    s(m, S_SRC_LEN, total)
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
+fn write_out(m: slice<mut u8>, path: slice<u8>) -> u64:
+    match linux.create_file(path):
+        ok(f):
+            mut rc: u64 := 0
+            match linux.write_all(f, slice(m, OUT_OFF, g(m, S_OUT_LEN))):
+                ok(w):
+                    rc = 0
+                err(e):
+                    rc = 1
+            match linux.close(f):
+                ok(z):
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 1
+    return 1
+
+fn free_hm(hm: HeapOwner) -> u64:
+    match linux.free(hm):
+        ok(z):
+            return z
+        err(e):
+            return 1
+
+pub fn main() -> u64:
+    if linux.argc() < 3:
+        return 2
+    match linux.alloc(ARENA_SZ):
+        ok(hm):
+            m := linux.bytes(hm)
+            mut is_emit: u64 := 0
+            match linux.arg(1):
+                ok(cmd):
+                    cl := linux.len(cmd)
+                    if cl == 6 and cmd[0] == 101 and cmd[1] == 109 and cmd[2] == 105 and cmd[3] == 116 and cmd[4] == 45 and cmd[5] == 99:
+                        is_emit = 1
+                    else:
+                        if cl == 5 and cmd[0] == 99 and cmd[1] == 104 and cmd[2] == 101 and cmd[3] == 99 and cmd[4] == 107:
+                            is_emit = 0
+                        else:
+                            free_hm(hm)
+                            return 2
+                err(e):
+                    free_hm(hm)
+                    return 2
+            if is_emit == 1 and linux.argc() < 4:
+                free_hm(hm)
+                return 2
+            mut rrc: u64 := 1
+            match linux.arg(2):
+                ok(inp):
+                    il := linux.len(inp)
+                    mut last_sep: u64 := 0
+                    mut has_sep: u64 := 0
+                    mut si: u64 := 0
+                    while si < il:
+                        ch := inp[si] as u64
+                        if ch == 47 or ch == 92:
+                            last_sep = si
+                            has_sep = 1
+                        si = si + 1
+                    if has_sep == 1:
+                        mut di: u64 := 0
+                        while di <= last_sep and di < 500:
+                            m[MOD_DIR_OFF + di] = inp[di]
+                            di = di + 1
+                        s(m, S_MOD_DIR_LEN, di)
+                    else:
+                        s(m, S_MOD_DIR_LEN, 0)
+                    rrc = read_src(m, inp)
+                err(e):
+                    rrc = 1
+            if rrc != 0:
+                if rrc == 2:
+                    fail_at(m, 97, 0, 0)
+                else:
+                    fail_at(m, 95, 0, 0)
+                free_hm(hm)
+                return 3
+            if compile(m) != 0:
+                free_hm(hm)
+                return 1
+            if is_emit == 1:
+                mut wrc: u64 := 1
+                match linux.arg(3):
+                    ok(outp):
+                        wrc = write_out(m, outp)
+                    err(e):
+                        wrc = 1
+                if wrc != 0:
+                    fail_at(m, 96, 0, 0)
+                free_hm(hm)
+                if wrc != 0:
+                    return 4
+            else:
+                free_hm(hm)
+            return 0
+        err(e):
+            return 5
+    return 5

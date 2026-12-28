@@ -1,0 +1,345 @@
+#! Linear-time Thompson NFA regular expression matcher.
+#! Pure Laras: zero OS imports, zero heap allocation, zero backtracking (ReDoS-proof).
+#!
+#! Compiled program layout in caller buffer `prog` (header 16 bytes + 8 bytes/atom):
+#!   [0..8)   n_atoms (u64 LE)
+#!   [8..16)  flags: bit 0 = anchored start (^), bit 1 = anchored end ($)
+#!   Per atom i at offset 16 + i * 8:
+#!     +0: kind (1=lit, 2=any '.', 3=digit \d, 4=word \w, 5=space \s,
+#!               6=class [...], 7=neg class [^...])
+#!     +1: quant (0=exact 1, 1=star *, 2=plus +, 3=opt ?)
+#!     +2: lit byte (for kind 1) OR class table offset (for kind 6/7)
+#!     +3: class byte length (for kind 6/7; stores pairs of [lo, hi])
+#! Class range bytes are stored from the end of `prog` downward or in a caller
+#! scratch `cls_buf` passed at compile/match time.
+
+const REGEX_OK: u64 = 0
+const REGEX_ERR_SYNTAX: u64 = 1
+const REGEX_ERR_CAPACITY: u64 = 2
+const REGEX_ERR_BOUNDS: u64 = 3
+const REGEX_NO_MATCH: u64 = 4
+
+const RK_LIT: u64 = 1
+const RK_ANY: u64 = 2
+const RK_DIGIT: u64 = 3
+const RK_WORD: u64 = 4
+const RK_SPACE: u64 = 5
+const RK_CLASS: u64 = 6
+const RK_NCLASS: u64 = 7
+
+const RQ_ONE: u64 = 0
+const RQ_STAR: u64 = 1
+const RQ_PLUS: u64 = 2
+const RQ_OPT: u64 = 3
+
+fn rx_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn rx_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+fn is_digit_byte(c: u8) -> u64:
+    if c >= 48 and c <= 57:
+        return 1
+    return 0
+
+fn is_word_byte(c: u8) -> u64:
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
+        return 1
+    return 0
+
+fn is_space_byte(c: u8) -> u64:
+    if c == 32 or c == 9 or c == 10 or c == 13:
+        return 1
+    return 0
+
+fn is_quant_byte(c: u8) -> u64:
+    if c == 42 or c == 43 or c == 63:
+        return 1
+    return 0
+
+## Compile a pattern slice `pat[0..plen]` into `prog` and `cls_buf`.
+## Returns 0 on success, 1 on syntax error, 2 on capacity exhaustion, 3 on bounds error.
+pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: slice<mut u8>) -> u64:
+    if plen > slice.len(pat) or slice.len(prog) < 16:
+        return REGEX_ERR_BOUNDS
+    max_atoms := (slice.len(prog) - 16) / 8
+    cls_cap := slice.len(cls_buf)
+    if max_atoms == 0:
+        return REGEX_ERR_CAPACITY
+    mut i: u64 := 0
+    mut flags: u64 := 0
+    mut na: u64 := 0
+    mut cp: u64 := 0
+    if i < plen and pat[i] == 94:
+        flags = flags | 1
+        i = i + 1
+    mut end_p: u64 := plen
+    # Check unescaped trailing '$'
+    if end_p > i and pat[end_p - 1] == 36:
+        mut bs: u64 := 0
+        mut k: u64 := end_p - 1
+        while k > i and pat[k - 1] == 92:
+            bs = bs + 1
+            k = k - 1
+        if (bs & 1) == 0:
+            flags = flags | 2
+            end_p = end_p - 1
+    while i < end_p:
+        if na >= max_atoms:
+            return REGEX_ERR_CAPACITY
+        c := pat[i]
+        mut kind: u64 := RK_LIT
+        mut arg: u64 := c as u64
+        mut clen: u64 := 0
+        if is_quant_byte(c) == 1:
+            return REGEX_ERR_SYNTAX
+        if c == 46:
+            kind = RK_ANY
+            arg = 0
+            i = i + 1
+        elif c == 92:
+            if i + 1 >= end_p:
+                return REGEX_ERR_SYNTAX
+            e := pat[i + 1]
+            if e == 100:
+                kind = RK_DIGIT
+                arg = 0
+            elif e == 119:
+                kind = RK_WORD
+                arg = 0
+            elif e == 115:
+                kind = RK_SPACE
+                arg = 0
+            elif e == 110:
+                kind = RK_LIT
+                arg = 10
+            elif e == 116:
+                kind = RK_LIT
+                arg = 9
+            elif e == 114:
+                kind = RK_LIT
+                arg = 13
+            else:
+                kind = RK_LIT
+                arg = e as u64
+            i = i + 2
+        elif c == 91:
+            i = i + 1
+            if i >= end_p:
+                return REGEX_ERR_SYNTAX
+            kind = RK_CLASS
+            if pat[i] == 94:
+                kind = RK_NCLASS
+                i = i + 1
+            if cp > 255:
+                return REGEX_ERR_CAPACITY
+            cstart := cp
+            mut closed: u64 := 0
+            while i < end_p and closed == 0:
+                if pat[i] == 93 and cp > cstart:
+                    closed = 1
+                    i = i + 1
+                else:
+                    mut lo: u8 := pat[i]
+                    if lo == 92:
+                        if i + 1 >= end_p:
+                            return REGEX_ERR_SYNTAX
+                        lo = pat[i + 1]
+                        i = i + 2
+                    else:
+                        i = i + 1
+                    mut hi: u8 := lo
+                    if i + 1 < end_p and pat[i] == 45 and pat[i + 1] != 93:
+                        i = i + 1
+                        hi = pat[i]
+                        if hi == 92:
+                            if i + 1 >= end_p:
+                                return REGEX_ERR_SYNTAX
+                            hi = pat[i + 1]
+                            i = i + 2
+                        else:
+                            i = i + 1
+                        if hi < lo:
+                            return REGEX_ERR_SYNTAX
+                    if cp + 2 > cls_cap or cp - cstart + 2 > 255:
+                        return REGEX_ERR_CAPACITY
+                    cls_buf[cp] = lo
+                    cls_buf[cp + 1] = hi
+                    cp = cp + 2
+            if closed == 0:
+                return REGEX_ERR_SYNTAX
+            arg = cstart
+            clen = cp - cstart
+        elif c == 93:
+            return REGEX_ERR_SYNTAX
+        else:
+            kind = RK_LIT
+            arg = c as u64
+            i = i + 1
+        mut quant: u64 := RQ_ONE
+        if i < end_p:
+            q := pat[i]
+            if q == 42:
+                quant = RQ_STAR
+                i = i + 1
+            elif q == 43:
+                quant = RQ_PLUS
+                i = i + 1
+            elif q == 63:
+                quant = RQ_OPT
+                i = i + 1
+        aoff := 16 + na * 8
+        prog[aoff] = kind as u8
+        prog[aoff + 1] = quant as u8
+        prog[aoff + 2] = arg as u8
+        prog[aoff + 3] = clen as u8
+        prog[aoff + 4] = 0
+        prog[aoff + 5] = 0
+        prog[aoff + 6] = 0
+        prog[aoff + 7] = 0
+        na = na + 1
+    rx_u64_set(prog, 0, na)
+    rx_u64_set(prog, 8, flags)
+    return REGEX_OK
+
+fn atom_matches(prog: slice<u8>, cls_buf: slice<u8>, idx: u64, ch: u8) -> u64:
+    aoff := 16 + idx * 8
+    kind := prog[aoff] as u64
+    arg := prog[aoff + 2] as u64
+    clen := prog[aoff + 3] as u64
+    if kind == RK_LIT:
+        if (ch as u64) == arg:
+            return 1
+        return 0
+    if kind == RK_ANY:
+        if ch != 10:
+            return 1
+        return 0
+    if kind == RK_DIGIT:
+        return is_digit_byte(ch)
+    if kind == RK_WORD:
+        return is_word_byte(ch)
+    if kind == RK_SPACE:
+        return is_space_byte(ch)
+    if kind == RK_CLASS or kind == RK_NCLASS:
+        mut hit: u64 := 0
+        mut k: u64 := 0
+        while k + 1 < clen:
+            lo := cls_buf[arg + k]
+            hi := cls_buf[arg + k + 1]
+            if ch >= lo and ch <= hi:
+                hit = 1
+            k = k + 2
+        if kind == RK_CLASS:
+            return hit
+        if hit == 0:
+            return 1
+        return 0
+    return 0
+
+fn add_eps_closure(prog: slice<u8>, na: u64, states: slice<mut u8>, idx: u64) -> u64:
+    mut cur: u64 := idx
+    while cur < na:
+        if states[cur] != 0:
+            return 0
+        states[cur] = 1
+        q := prog[16 + cur * 8 + 1] as u64
+        if q == RQ_STAR or q == RQ_OPT:
+            cur = cur + 1
+        else:
+            return 0
+    if cur == na:
+        states[na] = 1
+    return 0
+
+## Execute Thompson NFA starting at `start_pos` in `text[0..tlen]`.
+## Requires `work` with length >= 2 * (n_atoms + 1).
+## Returns 0 if matched (writing match end offset into `out_end[0..8]`), or 4 if no match.
+fn match_from(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, start_pos: u64, work: slice<mut u8>, out_end: slice<mut u8>) -> u64:
+    na := rx_u64_get(prog, 0)
+    flags := rx_u64_get(prog, 8)
+    nstates := na + 1
+    if slice.len(work) < nstates * 2 or slice.len(out_end) < 8:
+        return REGEX_ERR_BOUNDS
+    mut i: u64 := 0
+    while i < nstates * 2:
+        work[i] = 0
+        i = i + 1
+    add_eps_closure(prog, na, slice(work, 0, nstates), 0)
+    mut matched: u64 := 0
+    mut last_end: u64 := 0
+    if work[na] != 0:
+        if (flags & 2) == 0 or start_pos == tlen:
+            matched = 1
+            last_end = start_pos
+    mut pos: u64 := start_pos
+    mut cur_off: u64 := 0
+    mut nxt_off: u64 := nstates
+    while pos < tlen:
+        ch := text[pos]
+        i = 0
+        while i < nstates:
+            work[nxt_off + i] = 0
+            i = i + 1
+        mut any_live: u64 := 0
+        i = 0
+        while i < na:
+            if work[cur_off + i] != 0:
+                if atom_matches(prog, cls_buf, i, ch) == 1:
+                    q := prog[16 + i * 8 + 1] as u64
+                    if q == RQ_STAR or q == RQ_PLUS:
+                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i)
+                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                    else:
+                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                    any_live = 1
+            i = i + 1
+        tmp := cur_off
+        cur_off = nxt_off
+        nxt_off = tmp
+        pos = pos + 1
+        if work[cur_off + na] != 0:
+            if (flags & 2) == 0 or pos == tlen:
+                matched = 1
+                last_end = pos
+        if any_live == 0:
+            pos = tlen
+    if matched == 1:
+        rx_u64_set(out_end, 0, last_end)
+        return REGEX_OK
+    return REGEX_NO_MATCH
+
+## Search `text[0..tlen]` for the first leftmost match of compiled `prog`.
+## On REGEX_OK (0), writes `[start, end)` as two little-endian u64 values in `out_span[0..16]`.
+pub fn regex_find(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, work: slice<mut u8>, out_span: slice<mut u8>) -> u64:
+    if slice.len(prog) < 16 or tlen > slice.len(text) or slice.len(out_span) < 16:
+        return REGEX_ERR_BOUNDS
+    flags := rx_u64_get(prog, 8)
+    mut s: u64 := 0
+    mut limit: u64 := tlen
+    if (flags & 1) != 0:
+        limit = 0
+    while s <= limit:
+        rc := match_from(prog, cls_buf, text, tlen, s, work, slice(out_span, 8, 8))
+        if rc == REGEX_OK:
+            rx_u64_set(out_span, 0, s)
+            return REGEX_OK
+        if rc != REGEX_NO_MATCH:
+            return rc
+        s = s + 1
+    return REGEX_NO_MATCH
+
+## Return 1 if `text[0..tlen]` matches the compiled pattern, 0 otherwise.
+pub fn regex_is_match(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, work: slice<mut u8>, scratch: slice<mut u8>) -> u64:
+    if regex_find(prog, cls_buf, text, tlen, work, scratch) == REGEX_OK:
+        return 1
+    return 0

@@ -1,0 +1,189 @@
+#! Strict RFC 4648 Base64 and hexadecimal encoding/decoding helpers.
+#! Pure Laras: zero OS imports, zero heap allocation, caller-owned buffers.
+#! Base64 decoder rejects invalid alphabet bytes, missing/misplaced padding,
+#! whitespace, and non-canonical trailing pad bits.
+
+const ENC_OK: u64 = 0
+const ENC_ERR_FORMAT: u64 = 1
+const ENC_ERR_BOUNDS: u64 = 2
+const ENC_ERR_PADDING: u64 = 3
+
+fn enc_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+fn hex_nibble_char(v: u64) -> u8:
+    if v < 10:
+        return (48 + v) as u8
+    return (87 + v) as u8
+
+fn hex_val(c: u8) -> u64:
+    if c >= 48 and c <= 57:
+        return (c - 48) as u64
+    if c >= 97 and c <= 102:
+        return (c - 87) as u64
+    if c >= 65 and c <= 70:
+        return (c - 55) as u64
+    return 255
+
+## Encode `src[0..slen]` as lowercase hex into `dst`. Writes output byte count into `out_len[0..8]`.
+pub fn hex_encode(src: slice<u8>, slen: u64, dst: slice<mut u8>, out_len: slice<mut u8>) -> u64:
+    if slen > slice.len(src) or slice.len(out_len) < 8:
+        return ENC_ERR_BOUNDS
+    if slen > slice.len(dst) / 2:
+        return ENC_ERR_BOUNDS
+    mut i: u64 := 0
+    while i < slen:
+        b := src[i] as u64
+        dst[i * 2] = hex_nibble_char((b >> 4) & 15)
+        dst[i * 2 + 1] = hex_nibble_char(b & 15)
+        i = i + 1
+    enc_u64_set(out_len, 0, slen * 2)
+    return ENC_OK
+
+## Decode hex string `src[0..slen]` into `dst`. Rejects odd length and non-hex bytes.
+pub fn hex_decode(src: slice<u8>, slen: u64, dst: slice<mut u8>, out_len: slice<mut u8>) -> u64:
+    if slen > slice.len(src) or slice.len(out_len) < 8:
+        return ENC_ERR_BOUNDS
+    if (slen & 1) != 0:
+        return ENC_ERR_FORMAT
+    olen := slen / 2
+    if olen > slice.len(dst):
+        return ENC_ERR_BOUNDS
+    mut i: u64 := 0
+    while i < olen:
+        hi := hex_val(src[i * 2])
+        lo := hex_val(src[i * 2 + 1])
+        if hi == 255 or lo == 255:
+            return ENC_ERR_FORMAT
+        dst[i] = ((hi << 4) | lo) as u8
+        i = i + 1
+    enc_u64_set(out_len, 0, olen)
+    return ENC_OK
+
+fn b64_enc_char(v: u64) -> u8:
+    if v < 26:
+        return (65 + v) as u8
+    if v < 52:
+        return (97 + (v - 26)) as u8
+    if v < 62:
+        return (48 + (v - 52)) as u8
+    if v == 62:
+        return 43
+    return 47
+
+fn b64_dec_val(c: u8) -> u64:
+    if c >= 65 and c <= 90:
+        return (c - 65) as u64
+    if c >= 97 and c <= 122:
+        return (c - 71) as u64
+    if c >= 48 and c <= 57:
+        return (c + 4) as u64
+    if c == 43:
+        return 62
+    if c == 47:
+        return 63
+    return 255
+
+## Encode `src[0..slen]` using standard RFC 4648 Base64 with '=' padding.
+pub fn base64_encode(src: slice<u8>, slen: u64, dst: slice<mut u8>, out_len: slice<mut u8>) -> u64:
+    if slen > slice.len(src) or slice.len(out_len) < 8:
+        return ENC_ERR_BOUNDS
+    groups := (slen + 2) / 3
+    if slen == 0:
+        enc_u64_set(out_len, 0, 0)
+        return ENC_OK
+    if groups > slice.len(dst) / 4:
+        return ENC_ERR_BOUNDS
+    mut i: u64 := 0
+    mut o: u64 := 0
+    while i < slen:
+        b0 := src[i] as u64
+        mut b1: u64 := 0
+        mut b2: u64 := 0
+        mut rem: u64 := slen - i
+        if rem >= 2:
+            b1 = src[i + 1] as u64
+        if rem >= 3:
+            b2 = src[i + 2] as u64
+        triple := (b0 << 16) | (b1 << 8) | b2
+        dst[o] = b64_enc_char((triple >> 18) & 63)
+        dst[o + 1] = b64_enc_char((triple >> 12) & 63)
+        if rem >= 2:
+            dst[o + 2] = b64_enc_char((triple >> 6) & 63)
+        else:
+            dst[o + 2] = 61
+        if rem >= 3:
+            dst[o + 3] = b64_enc_char(triple & 63)
+        else:
+            dst[o + 3] = 61
+        i = i + 3
+        o = o + 4
+    enc_u64_set(out_len, 0, o)
+    return ENC_OK
+
+## Decode standard RFC 4648 Base64 strictly. Rejects non-multiple-of-4 length,
+## bad alphabet bytes, misplaced '=' padding, and non-zero unused pad bits.
+pub fn base64_decode(src: slice<u8>, slen: u64, dst: slice<mut u8>, out_len: slice<mut u8>) -> u64:
+    if slen > slice.len(src) or slice.len(out_len) < 8:
+        return ENC_ERR_BOUNDS
+    if slen == 0:
+        enc_u64_set(out_len, 0, 0)
+        return ENC_OK
+    if (slen & 3) != 0:
+        return ENC_ERR_PADDING
+    mut i: u64 := 0
+    mut o: u64 := 0
+    while i < slen:
+        c0 := src[i]
+        c1 := src[i + 1]
+        c2 := src[i + 2]
+        c3 := src[i + 3]
+        v0 := b64_dec_val(c0)
+        v1 := b64_dec_val(c1)
+        if v0 == 255 or v1 == 255:
+            return ENC_ERR_FORMAT
+        is_last := (i + 4 == slen)
+        if c2 == 61:
+            if not is_last or c3 != 61:
+                return ENC_ERR_PADDING
+            if (v1 & 15) != 0:
+                return ENC_ERR_FORMAT
+            if o >= slice.len(dst):
+                return ENC_ERR_BOUNDS
+            dst[o] = ((v0 << 2) | (v1 >> 4)) as u8
+            o = o + 1
+        elif c3 == 61:
+            if not is_last:
+                return ENC_ERR_PADDING
+            v2 := b64_dec_val(c2)
+            if v2 == 255:
+                return ENC_ERR_FORMAT
+            if (v2 & 3) != 0:
+                return ENC_ERR_FORMAT
+            if o + 2 > slice.len(dst):
+                return ENC_ERR_BOUNDS
+            dst[o] = ((v0 << 2) | (v1 >> 4)) as u8
+            dst[o + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
+            o = o + 2
+        else:
+            v2 := b64_dec_val(c2)
+            v3 := b64_dec_val(c3)
+            if v2 == 255 or v3 == 255:
+                return ENC_ERR_FORMAT
+            if o + 3 > slice.len(dst):
+                return ENC_ERR_BOUNDS
+            dst[o] = ((v0 << 2) | (v1 >> 4)) as u8
+            dst[o + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
+            dst[o + 2] = (((v2 & 3) << 6) | v3) as u8
+            o = o + 3
+        i = i + 4
+    enc_u64_set(out_len, 0, o)
+    return ENC_OK

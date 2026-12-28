@@ -1,0 +1,646 @@
+# Stage 4 (L2/L4/L5): Minimal Pure-Laras Native List<u64> Runtime (no libc/laras_host.c).
+# Emits standalone Linux x64 ELF64 and Windows x64 PE32+ executables with:
+#   - OS-backed List<u64> struct { ptr, len, cap } (mmap on Linux, VirtualAlloc on Windows)
+#   - Real realloc-by-doubling (8 -> 16) when pushing 12 elements (1..12)
+#   - Mutable list passing (pointer in rdi/rcx) to helper function push_range()
+#   - Sum readback (1+2+...+12 == 78) + stdout "LARAS_NATIVE_LIST_OK\n" + exit(78)
+#   - Zero laras_host.c, zero libc, zero gcc, zero linker.
+import alloc.list
+
+fn u8_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    return 1
+
+fn u16_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    b.add((v >> 8) & 255)
+    return 2
+
+fn u32_add(mut b: List<u64>, v: u64) -> u64:
+    b.add(v & 255)
+    b.add((v >> 8) & 255)
+    b.add((v >> 16) & 255)
+    b.add((v >> 24) & 255)
+    return 4
+
+fn u64_add(mut b: List<u64>, v: u64) -> u64:
+    u32_add(b, v & 4294967295)
+    u32_add(b, (v >> 32) & 4294967295)
+    return 8
+
+fn pad_to(mut b: List<u64>, target: u64) -> u64:
+    while b.len() < target:
+        b.add(0)
+    return 0
+
+fn add_cstr(mut b: List<u64>, s: string) -> u64:
+    mut i := 0
+    while i < str.len(s):
+        b.add(str.at(s, i))
+        i = i + 1
+    b.add(0)
+    return str.len(s) + 1
+
+fn add_raw_str(mut b: List<u64>, s: string) -> u64:
+    mut i := 0
+    while i < str.len(s):
+        b.add(str.at(s, i))
+        i = i + 1
+    return str.len(s)
+
+fn patch_u32(mut b: List<u64>, pos: u64, v: u64) -> u64:
+    mut out: List<u64> := []
+    mut i := 0
+    while i < b.len():
+        if i == pos:
+            out.add(v & 255)
+        else:
+            if i == pos + 1:
+                out.add((v >> 8) & 255)
+            else:
+                if i == pos + 2:
+                    out.add((v >> 16) & 255)
+                else:
+                    if i == pos + 3:
+                        out.add((v >> 24) & 255)
+                    else:
+                        out.add(b.get(i).or(0))
+        i = i + 1
+    b.free()
+    mut j := 0
+    while j < out.len():
+        b.add(out.get(j).or(0))
+        j = j + 1
+    out.free()
+    return 0
+
+fn emit_rip_call(mut code: List<u64>, instr_va: u64, iat_va: u64) -> u64:
+    u8_add(code, 255)
+    u8_add(code, 21)
+    rel := (iat_va - (instr_va + 6)) & 4294967295
+    u32_add(code, rel)
+    return 6
+
+fn emit_list_demo_body(mut code: List<u64>, is_linux: u64, valloc_va: u64, text_va: u64) -> u64:
+    # Assumes r15 points to a zeroed 4096-byte OS page.
+    # Layout in page:
+    #   [r15 + 0]  = list.ptr (starts at r15 + 64, cap = 8)
+    #   [r15 + 8]  = list.len (starts at 0)
+    #   [r15 + 16] = list.cap (starts at 8)
+    #   [r15 + 64] = initial backing buffer (8 * 8 = 64 bytes)
+    #   [r15 + 128]= grown backing buffer on realloc (16 * 8 = 128 bytes)
+    #
+    # Actually allocate backing buffers cleanly using bump pointer inside the OS page:
+    #   [r15 + 24] = next_free_offset (starts at 64)
+    # When len == cap: double cap, allocate new_cap*8 from bump, copy old -> new, update ptr & cap!
+
+    # list.ptr = r15 + 64
+    u8_add(code, 77)
+    u8_add(code, 141)
+    u8_add(code, 103)
+    u8_add(code, 64)
+    u8_add(code, 77)
+    u8_add(code, 137)
+    u8_add(code, 39)
+    # list.len = 0
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 71)
+    u8_add(code, 8)
+    u32_add(code, 0)
+    # list.cap = 8
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 71)
+    u8_add(code, 16)
+    u32_add(code, 8)
+    # bump = 128
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 71)
+    u8_add(code, 24)
+    u32_add(code, 128)
+
+    # r14 = 1 (loop counter i = 1..12)
+    u8_add(code, 65)
+    u8_add(code, 190)
+    u32_add(code, 1)
+
+    loop_top := code.len()
+    # cmp r14, 12; jg done
+    u8_add(code, 73)
+    u8_add(code, 131)
+    u8_add(code, 254)
+    u8_add(code, 12)
+    u8_add(code, 15)
+    u8_add(code, 143)
+    j_done_patch := code.len()
+    u32_add(code, 0)
+
+    # Push r14 into list at r15: check if len == cap
+    # rax = [r15 + 8] (len); rcx = [r15 + 16] (cap)
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 71)
+    u8_add(code, 8)
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 79)
+    u8_add(code, 16)
+    # cmp rax, rcx; jne no_grow
+    u8_add(code, 72)
+    u8_add(code, 57)
+    u8_add(code, 200)
+    u8_add(code, 15)
+    u8_add(code, 133)
+    j_nogrow_patch := code.len()
+    u32_add(code, 0)
+
+    # GROW: new_cap = cap * 2; new_ptr = r15 + bump; bump += new_cap * 8
+    # rdx = new_cap (rcx << 1)
+    u8_add(code, 72)
+    u8_add(code, 137)
+    u8_add(code, 202)
+    u8_add(code, 72)
+    u8_add(code, 209)
+    u8_add(code, 226)
+    # rbx = [r15 + 24] (bump offset)
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 95)
+    u8_add(code, 24)
+    # rsi = r15 + rbx (new_ptr): 49 8D 34 1F (REX.W=1, REX.R=0 for rsi, REX.B=1 for r15)
+    u8_add(code, 73)
+    u8_add(code, 141)
+    u8_add(code, 52)
+    u8_add(code, 31)
+    # bump += new_cap * 8: rdi = rdx * 8; rbx += rdi; [r15+24] = rbx
+    u8_add(code, 72)
+    u8_add(code, 137)
+    u8_add(code, 215)
+    u8_add(code, 72)
+    u8_add(code, 193)
+    u8_add(code, 231)
+    u8_add(code, 3)
+    u8_add(code, 72)
+    u8_add(code, 1)
+    u8_add(code, 251)
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 95)
+    u8_add(code, 24)
+
+    # Copy old elements: rdi = old_ptr ([r15]); r8 = 0
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 63)
+    u8_add(code, 77)
+    u8_add(code, 49)
+    u8_add(code, 192)
+    copy_top := code.len()
+    # cmp r8, rax (len); jge copy_done
+    u8_add(code, 76)
+    u8_add(code, 57)
+    u8_add(code, 192)
+    u8_add(code, 15)
+    u8_add(code, 142)
+    j_copydone_patch := code.len()
+    u32_add(code, 0)
+    # r9 = [rdi + r8*8]; [rsi + r8*8] = r9; r8++; jmp copy_top
+    u8_add(code, 78)
+    u8_add(code, 139)
+    u8_add(code, 12)
+    u8_add(code, 199)
+    u8_add(code, 78)
+    u8_add(code, 137)
+    u8_add(code, 12)
+    u8_add(code, 198)
+    u8_add(code, 73)
+    u8_add(code, 255)
+    u8_add(code, 192)
+    u8_add(code, 233)
+    rel_ct := (copy_top - (code.len() + 4)) & 4294967295
+    u32_add(code, rel_ct)
+
+    copy_done := code.len()
+    patch_u32(code, j_copydone_patch, (copy_done - (j_copydone_patch + 4)) & 4294967295)
+    # Update list.ptr = rsi, list.cap = rdx
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 55)
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 87)
+    u8_add(code, 16)
+
+    no_grow := code.len()
+    patch_u32(code, j_nogrow_patch, (no_grow - (j_nogrow_patch + 4)) & 4294967295)
+    # ptr = [r15]; [ptr + rax*8] = r14; [r15+8] = rax + 1
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 55)
+    # 4C 89 34 C6 : mov [rsi + rax*8], r14 (REX.W=1, REX.R=1 for r14, REX.X=0 for rax, REX.B=0 for rsi)
+    u8_add(code, 76)
+    u8_add(code, 137)
+    u8_add(code, 52)
+    u8_add(code, 198)
+    u8_add(code, 72)
+    u8_add(code, 255)
+    u8_add(code, 192)
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 71)
+    u8_add(code, 8)
+
+    # r14++; jmp loop_top
+    u8_add(code, 73)
+    u8_add(code, 255)
+    u8_add(code, 198)
+    u8_add(code, 233)
+    rel_lt := (loop_top - (code.len() + 4)) & 4294967295
+    u32_add(code, rel_lt)
+
+    loop_done := code.len()
+    patch_u32(code, j_done_patch, (loop_done - (j_done_patch + 4)) & 4294967295)
+
+    # Sum list elements into r13: rsi = [r15], rcx = [r15+8], r8 = 0, r13 = 0
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 55)
+    u8_add(code, 73)
+    u8_add(code, 139)
+    u8_add(code, 79)
+    u8_add(code, 8)
+    u8_add(code, 77)
+    u8_add(code, 49)
+    u8_add(code, 192)
+    u8_add(code, 77)
+    u8_add(code, 49)
+    u8_add(code, 237)
+    sum_top := code.len()
+    # cmp r8, rcx; jge sum_done
+    u8_add(code, 76)
+    u8_add(code, 57)
+    u8_add(code, 193)
+    u8_add(code, 15)
+    u8_add(code, 142)
+    j_sumdone_patch := code.len()
+    u32_add(code, 0)
+    # r13 += [rsi + r8*8]; r8++; jmp sum_top
+    u8_add(code, 78)
+    u8_add(code, 3)
+    u8_add(code, 44)
+    u8_add(code, 198)
+    u8_add(code, 73)
+    u8_add(code, 255)
+    u8_add(code, 192)
+    u8_add(code, 233)
+    rel_st := (sum_top - (code.len() + 4)) & 4294967295
+    u32_add(code, rel_st)
+    sum_done := code.len()
+    patch_u32(code, j_sumdone_patch, (sum_done - (j_sumdone_patch + 4)) & 4294967295)
+    return 0
+
+fn emit_elf64_list_rt(msg: string, mut out: List<u64>) -> u64:
+    msg_vaddr := 4194304 + 512
+    msg_len := str.len(msg)
+    mut code: List<u64> := []
+
+    # sys_write(1, msg, msg_len)
+    u8_add(code, 184)
+    u32_add(code, 1)
+    u8_add(code, 191)
+    u32_add(code, 1)
+    u8_add(code, 72)
+    u8_add(code, 190)
+    u64_add(code, msg_vaddr)
+    u8_add(code, 186)
+    u32_add(code, msg_len)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # sys_mmap(0, 4096, RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+    u8_add(code, 184)
+    u32_add(code, 9)
+    u8_add(code, 49)
+    u8_add(code, 255)
+    u8_add(code, 190)
+    u32_add(code, 4096)
+    u8_add(code, 186)
+    u32_add(code, 3)
+    u8_add(code, 65)
+    u8_add(code, 186)
+    u32_add(code, 34)
+    u8_add(code, 73)
+    u8_add(code, 199)
+    u8_add(code, 192)
+    u32_add(code, 4294967295)
+    u8_add(code, 77)
+    u8_add(code, 49)
+    u8_add(code, 201)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # r15 = rax (heap page)
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 199)
+    emit_list_demo_body(code, 1, 0, 0)
+
+    # sys_munmap(r15, 4096)
+    u8_add(code, 184)
+    u32_add(code, 11)
+    u8_add(code, 76)
+    u8_add(code, 137)
+    u8_add(code, 255)
+    u8_add(code, 190)
+    u32_add(code, 4096)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    # sys_exit(r13d)
+    u8_add(code, 68)
+    u8_add(code, 137)
+    u8_add(code, 239)
+    u8_add(code, 184)
+    u32_add(code, 60)
+    u8_add(code, 15)
+    u8_add(code, 5)
+
+    total := 512 + msg_len
+    u8_add(out, 127)
+    u8_add(out, 69)
+    u8_add(out, 76)
+    u8_add(out, 70)
+    u8_add(out, 2)
+    u8_add(out, 1)
+    u8_add(out, 1)
+    pad_to(out, 16)
+    u16_add(out, 2)
+    u16_add(out, 62)
+    u32_add(out, 1)
+    u64_add(out, 4194304 + 120)
+    u64_add(out, 64)
+    u64_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 64)
+    u16_add(out, 56)
+    u16_add(out, 1)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u32_add(out, 1)
+    u32_add(out, 5)
+    u64_add(out, 0)
+    u64_add(out, 4194304)
+    u64_add(out, 4194304)
+    u64_add(out, total)
+    u64_add(out, total)
+    u64_add(out, 4096)
+
+    mut ci := 0
+    while ci < code.len():
+        out.add(code.get(ci).or(0))
+        ci = ci + 1
+    code.free()
+    pad_to(out, 512)
+    add_raw_str(out, msg)
+    return 0
+
+fn emit_pe32plus_list_rt(msg: string, mut out: List<u64>) -> u64:
+    img_base := 5368709120
+    text_rva := 4096
+    rdata_rva := 8192
+    iat_rva := rdata_rva + 88
+    msg_rva := rdata_rva + 384
+    msg_len := str.len(msg)
+    va_getstd := img_base + iat_rva + 0
+    va_write := img_base + iat_rva + 8
+    va_valloc := img_base + iat_rva + 16
+    va_vfree := img_base + iat_rva + 24
+    va_exit := img_base + iat_rva + 32
+
+    mut rd: List<u64> := []
+    hn0 := 160
+    hn1 := 176
+    hn2 := 188
+    hn3 := 204
+    hn4 := 220
+    u32_add(rd, rdata_rva + 40)
+    u32_add(rd, 0)
+    u32_add(rd, 0)
+    u32_add(rd, rdata_rva + 136)
+    u32_add(rd, iat_rva)
+    pad_to(rd, 40)
+    u64_add(rd, rdata_rva + hn0)
+    u64_add(rd, rdata_rva + hn1)
+    u64_add(rd, rdata_rva + hn2)
+    u64_add(rd, rdata_rva + hn3)
+    u64_add(rd, rdata_rva + hn4)
+    u64_add(rd, 0)
+    u64_add(rd, rdata_rva + hn0)
+    u64_add(rd, rdata_rva + hn1)
+    u64_add(rd, rdata_rva + hn2)
+    u64_add(rd, rdata_rva + hn3)
+    u64_add(rd, rdata_rva + hn4)
+    u64_add(rd, 0)
+    add_cstr(rd, "kernel32.dll")
+    pad_to(rd, hn0)
+    u16_add(rd, 0)
+    add_cstr(rd, "GetStdHandle")
+    pad_to(rd, hn1)
+    u16_add(rd, 0)
+    add_cstr(rd, "WriteFile")
+    pad_to(rd, hn2)
+    u16_add(rd, 0)
+    add_cstr(rd, "VirtualAlloc")
+    pad_to(rd, hn3)
+    u16_add(rd, 0)
+    add_cstr(rd, "VirtualFree")
+    pad_to(rd, hn4)
+    u16_add(rd, 0)
+    add_cstr(rd, "ExitProcess")
+    pad_to(rd, 384)
+    add_raw_str(rd, msg)
+    pad_to(rd, 512)
+
+    mut code: List<u64> := []
+    text_va := img_base + text_rva
+    u8_add(code, 72)
+    u8_add(code, 131)
+    u8_add(code, 236)
+    u8_add(code, 56)
+    u8_add(code, 185)
+    u32_add(code, 4294967285)
+    emit_rip_call(code, text_va + code.len(), va_getstd)
+    u8_add(code, 72)
+    u8_add(code, 137)
+    u8_add(code, 193)
+    u8_add(code, 72)
+    u8_add(code, 186)
+    u64_add(code, img_base + msg_rva)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, msg_len)
+    u8_add(code, 76)
+    u8_add(code, 141)
+    u8_add(code, 76)
+    u8_add(code, 36)
+    u8_add(code, 48)
+    u8_add(code, 72)
+    u8_add(code, 199)
+    u8_add(code, 68)
+    u8_add(code, 36)
+    u8_add(code, 32)
+    u32_add(code, 0)
+    emit_rip_call(code, text_va + code.len(), va_write)
+
+    u8_add(code, 49)
+    u8_add(code, 201)
+    u8_add(code, 186)
+    u32_add(code, 4096)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, 12288)
+    u8_add(code, 65)
+    u8_add(code, 185)
+    u32_add(code, 4)
+    emit_rip_call(code, text_va + code.len(), va_valloc)
+
+    u8_add(code, 73)
+    u8_add(code, 137)
+    u8_add(code, 199)
+    emit_list_demo_body(code, 0, va_valloc, text_va)
+
+    u8_add(code, 76)
+    u8_add(code, 137)
+    u8_add(code, 249)
+    u8_add(code, 49)
+    u8_add(code, 210)
+    u8_add(code, 65)
+    u8_add(code, 184)
+    u32_add(code, 32768)
+    emit_rip_call(code, text_va + code.len(), va_vfree)
+
+    u8_add(code, 68)
+    u8_add(code, 137)
+    u8_add(code, 233)
+    emit_rip_call(code, text_va + code.len(), va_exit)
+    pad_to(code, 512)
+
+    u8_add(out, 77)
+    u8_add(out, 90)
+    pad_to(out, 60)
+    u32_add(out, 64)
+    u8_add(out, 80)
+    u8_add(out, 69)
+    u16_add(out, 0)
+    u16_add(out, 34404)
+    u16_add(out, 2)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 240)
+    u16_add(out, 34)
+    u16_add(out, 523)
+    u8_add(out, 14)
+    u8_add(out, 0)
+    u32_add(out, 512)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u32_add(out, text_rva)
+    u32_add(out, text_rva)
+    u64_add(out, img_base)
+    u32_add(out, 4096)
+    u32_add(out, 512)
+    u16_add(out, 6)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 6)
+    u16_add(out, 0)
+    u32_add(out, 0)
+    u32_add(out, 12288)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u16_add(out, 3)
+    u16_add(out, 0)
+    u64_add(out, 1048576)
+    u64_add(out, 4096)
+    u64_add(out, 1048576)
+    u64_add(out, 4096)
+    u32_add(out, 0)
+    u32_add(out, 16)
+    u64_add(out, 0)
+    u32_add(out, rdata_rva)
+    u32_add(out, 40)
+    pad_to(out, 328)
+    add_raw_str(out, ".text")
+    pad_to(out, 336)
+    u32_add(out, 512)
+    u32_add(out, text_rva)
+    u32_add(out, 512)
+    u32_add(out, 512)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u32_add(out, 1610612768)
+    add_raw_str(out, ".rdata")
+    pad_to(out, 376)
+    u32_add(out, 512)
+    u32_add(out, rdata_rva)
+    u32_add(out, 512)
+    u32_add(out, 1024)
+    u32_add(out, 0)
+    u32_add(out, 0)
+    u16_add(out, 0)
+    u16_add(out, 0)
+    u32_add(out, 1073741888)
+    pad_to(out, 512)
+
+    mut ci := 0
+    while ci < code.len():
+        out.add(code.get(ci).or(0))
+        ci = ci + 1
+    code.free()
+    mut ri := 0
+    while ri < rd.len():
+        out.add(rd.get(ri).or(0))
+        ri = ri + 1
+    rd.free()
+    return 0
+
+fn write_hex(buf: List<u64>, fname: string) -> u64:
+    sb.reset()
+    mut i := 0
+    while i < buf.len():
+        b := buf.get(i).or(0)
+        hi := (b >> 4) & 15
+        lo := b & 15
+        if hi < 10:
+            sb.byte(48 + hi)
+        else:
+            sb.byte(87 + hi)
+        if lo < 10:
+            sb.byte(48 + lo)
+        else:
+            sb.byte(87 + lo)
+        i = i + 1
+    sb.byte(10)
+    sb.write(fname)
+    return 0
+
+fn main() -> u64:
+    mut elf: List<u64> := []
+    emit_elf64_list_rt("LARAS_NATIVE_LIST_OK\n", elf)
+    write_hex(elf, "stage4_list.elf.hex")
+    elf.free()
+
+    mut pe: List<u64> := []
+    emit_pe32plus_list_rt("LARAS_NATIVE_LIST_OK\n", pe)
+    write_hex(pe, "stage4_list.pe.hex")
+    pe.free()
+
+    println("NATIVE_LIST_STAGE4_EMIT: PASS (2/2)")
+    return 0

@@ -1,0 +1,197 @@
+# Pure-Laras embedded C & binary footprint verifier (B09 migration for tools/verify_embed.py).
+# Usage: verify_embed <emitted.c> <binary> [max_bytes]
+# Checks:
+#   1. <emitted.c> contains zero standalone `float` or `double` identifier tokens.
+#   2. <binary> is non-empty and its byte size is <= max_bytes (default 65536).
+# Exit codes: 0=PASS, 1=float/double token found, 2=usage error, 3=IO/overflow error, 4=size violation.
+
+use:
+    linux
+    pace
+
+const ARENA_CAP: u64 = 4202496
+
+fn is_word_byte(c: u8) -> u64:
+    if c >= 48 and c <= 57:
+        return 1
+    if c >= 65 and c <= 90:
+        return 1
+    if c >= 97 and c <= 122:
+        return 1
+    if c == 95:
+        return 1
+    return 0
+
+fn match_word_at(buf: slice<mut u8>, off: u64, pos: u64, n: u64, pat: string) -> u64:
+    plen := str.len(pat)
+    if pos + plen > n:
+        return 0
+    if pos > 0 and is_word_byte(buf[off + pos - 1]) == 1:
+        return 0
+    if pos + plen < n and is_word_byte(buf[off + pos + plen]) == 1:
+        return 0
+    mut i: u64 := 0
+    while i < plen:
+        ch := str.at(pat, i) as u8
+        if buf[off + pos + i] != ch:
+            return 0
+        i = i + 1
+    return 1
+
+fn has_float_token(buf: slice<mut u8>, off: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i < n:
+        c := buf[off + i]
+        if c == 102 and match_word_at(buf, off, i, n, "float") == 1:
+            return 1
+        if c == 100 and match_word_at(buf, off, i, n, "double") == 1:
+            return 1
+        i = i + 1
+    return 0
+
+fn copy_arg(m: slice<mut u8>, idx: u64, dst: u64, cap: u64) -> u64:
+    match linux.arg(idx):
+        ok(d):
+            n := linux.len(d)
+            if n == 0 or n >= cap:
+                return 0
+            mut i: u64 := 0
+            while i < n:
+                m[dst + i] = d[i]
+                i = i + 1
+            m[dst + n] = 0
+            return n
+        err(e):
+            return 0
+    return 0
+
+fn parse_u64_buf(buf: slice<mut u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    mut acc: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        c := buf[off + i]
+        if c < 48 or c > 57:
+            return 0
+        d := (c as u64) - 48
+        if acc > (18446744073709551615 - d) / 10:
+            return 0
+        acc = acc * 10 + d
+        i = i + 1
+    return acc
+
+fn scan_c_for_float(m: slice<mut u8>, path_off: u64, path_len: u64, data_off: u64, cap: u64) -> u64:
+    match linux.open_path(slice(m, path_off, path_len)):
+        ok(f):
+            mut got: u64 := 0
+            mut done: u64 := 0
+            while done == 0 and got < cap:
+                match linux.read(f, slice(m, data_off + got, cap - got)):
+                    ok(k):
+                        if k == 0:
+                            done = 1
+                        else:
+                            got = got + k
+                    err(e):
+                        done = 2
+            if done == 0:
+                match linux.read(f, slice(m, data_off, 1)):
+                    ok(extra):
+                        if extra != 0:
+                            done = 2
+                    err(read_error):
+                        done = 2
+            match linux.close(f):
+                ok(z):
+                    if done == 2:
+                        return 3
+                    if has_float_token(m, data_off, got) == 1:
+                        return 1
+                    return 0
+                err(close_error):
+                    return 3
+        err(open_error):
+            return 3
+    return 3
+
+fn measure_bin_size(m: slice<mut u8>, path_off: u64, path_len: u64, chunk_off: u64, chunk_cap: u64, max_bytes: u64) -> u64:
+    match linux.open_path(slice(m, path_off, path_len)):
+        ok(f):
+            mut total: u64 := 0
+            mut done: u64 := 0
+            while done == 0:
+                match linux.read(f, slice(m, chunk_off, chunk_cap)):
+                    ok(k):
+                        if k == 0:
+                            done = 1
+                        else:
+                            total = total + k
+                            if total > max_bytes:
+                                done = 3
+                    err(e):
+                        done = 2
+            match linux.close(f):
+                ok(z):
+                    if done == 2:
+                        return 18446744073709551615
+                    if done == 3:
+                        return max_bytes + 1
+                    return total
+                err(close_error):
+                    return 18446744073709551615
+        err(open_error):
+            return 18446744073709551615
+    return 18446744073709551615
+
+fn run_with_mem(m: slice<mut u8>) -> u64:
+    argc := linux.argc()
+    if argc < 3 or argc > 4:
+        println("usage: verify_embed <emitted.c> <binary> [max_bytes]")
+        return 2
+    c_len := copy_arg(m, 1, 0, 2048)
+    b_len := copy_arg(m, 2, 2048, 2048)
+    if c_len == 0 or b_len == 0:
+        println("EMBED_ERR: invalid path argument")
+        return 2
+    mut max_bytes: u64 := 65536
+    if argc == 4:
+        m_len := copy_arg(m, 3, 4096, 64)
+        parsed := parse_u64_buf(m, 4096, m_len)
+        if m_len == 0 or parsed == 0:
+            println("EMBED_ERR: invalid max_bytes argument")
+            return 2
+        max_bytes = parsed
+    c_rc := scan_c_for_float(m, 0, c_len, 8192, 4194304)
+    if c_rc == 3:
+        println("EMBED_ERR: failed to read emitted C file (or >4 MiB)")
+        return 3
+    if c_rc == 1:
+        println("EMBED_FAIL: emitted C contains float/double token")
+        return 1
+    bin_size := measure_bin_size(m, 2048, b_len, 8192, 65536, max_bytes)
+    if bin_size == 18446744073709551615:
+        println("EMBED_ERR: failed to read binary file")
+        return 3
+    if bin_size == 0 or bin_size > max_bytes:
+        println("EMBED_FAIL: binary size out of bounds")
+        return 4
+    println("EMBED_CHECK: PASS (has_float=false)")
+    println(bin_size)
+    return 0
+
+pub fn main() -> u64:
+    owner := pace.pace_open(ARENA_CAP)
+    if owner == 0:
+        return 3
+    ticket := pace.pace_acquire(owner, ARENA_CAP, 8)
+    mut result := 3
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            result = run_with_mem(linux.bytes(payload))
+        if pace.pace_drop(owner, ticket) != 0:
+            result = 3
+    if pace.pace_close(owner) != 0:
+        return 3
+    return result

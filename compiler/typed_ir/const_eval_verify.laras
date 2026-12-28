@@ -1,0 +1,53 @@
+#! Verification suite for H15 / M10 T01 const evaluator policy & bounds.
+
+use:
+    linux
+    const_eval
+
+fn run_ce(out: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    # const square(12) == 144
+    if const_eval.ce_square(12, 1, 0, out) == 0 and const_eval.ce_get_u64(out) == 144:
+        p = p + 1
+    # Runtime input rejected distinctly
+    if const_eval.ce_square(12, 0, 0, out) == 1:
+        p = p + 1
+    # Forbidden IO rejected distinctly
+    if const_eval.ce_square(12, 1, 1, out) == 2:
+        p = p + 1
+    # Overflow rejected distinctly
+    if const_eval.ce_square(18446744073709551615, 1, 0, out) == 3:
+        p = p + 1
+    # Recursion limit boundary: fact(5) needs depth 4 (passes at max_depth=4, fails at max_depth=3)
+    if const_eval.ce_fact(5, 0, 4, out) == 0 and const_eval.ce_get_u64(out) == 120:
+        p = p + 1
+    if const_eval.ce_fact(5, 0, 3, out) == 4:
+        p = p + 1
+    limit := 18446744073709551615
+    if const_eval.ce_fact(20, 0, 19, out) != 0:
+        return 0
+    if const_eval.ce_fact(limit, 0, limit, out) != 3:
+        return 0
+    if const_eval.ce_fact(2, limit, limit, out) != 4:
+        return 0
+    if const_eval.ce_get_u64(out) != 2432902008176640000:
+        return 0
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(16):
+        ok(h):
+            out := linux.bytes(h)
+            p := run_ce(out)
+            match linux.free(h):
+                ok(z):
+                    if p == 6:
+                        println(6)
+                        return 0
+                    println(p)
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3
+    return 4

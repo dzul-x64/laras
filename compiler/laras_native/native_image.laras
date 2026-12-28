@@ -1,0 +1,108 @@
+use:
+    alloc.list
+    tokens
+    diag
+    rules
+    diagnostics
+    consts
+    lexer
+    source_graph
+    tac
+    tac_x64
+    laras_to_tac
+
+# Report the parser cursor relative to its module. Columns count UTF-8 bytes.
+fn report_cursor(src: string, modules: List<u64>, offset: u64, code: u64, structured: u64) -> u64:
+    base := laras_to_tac.source_start(modules, offset)
+    mut i := base
+    mut line := 1
+    mut column := 1
+    while i < offset and i < str.len(src):
+        if str.at(src, i) == 10:
+            line = line + 1
+            column = 1
+        else:
+            column = column + 1
+        i = i + 1
+    return emit_diagnostic(code, base, line, column, structured)
+
+## Zero coordinates denote a failure with no source cursor.
+pub fn emit_diagnostic(code: u64, base: u64, line: u64, column: u64, structured: u64) -> u64:
+    sb.reset()
+    if structured == 1:
+        sb.str("{\"ok\":false,\"code\":\"LARAS_")
+        sb.u64(code)
+        sb.str("\",\"message\":\"")
+        sb.str(diagnostics.diagnostic_message(code))
+        sb.str("\"")
+        if line > 0:
+            sb.str(",\"moduleOffset\":")
+            sb.u64(base)
+            sb.str(",\"line\":")
+            sb.u64(line)
+            sb.str(",\"byteColumn\":")
+            sb.u64(column)
+        sb.str("}")
+    else:
+        sb.str("LARAS_")
+        sb.u64(code)
+        if line > 0:
+            sb.str(" module-offset=")
+            sb.u64(base)
+            sb.str(" cursor=")
+            sb.u64(line)
+            sb.str(":")
+            sb.u64(column)
+        sb.str(" ")
+        sb.str(diagnostics.diagnostic_message(code))
+    println(sb.as_str())
+    return code
+
+## Build a verified executable image from the current source graph.
+pub fn build_image(is_linux: u64, src: string, modules: List<u64>, mut bin: List<u64>, structured: u64) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut str_bytes: List<u64> := []
+    mut str_offs: List<u64> := []
+    mut str_lens: List<u64> := []
+    rc := laras_to_tac.compile_modules(src, modules, entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+    if rc != 0:
+        if entry.len() == 1:
+            return report_cursor(src, modules, entry.get(0).or(0), rc, structured)
+        return emit_diagnostic(rc, 0, 0, 0, structured)
+
+    mut need_io := str_lens.len()
+    mut oi := 0
+    while oi < ops.len():
+        oop := ops.get(oi).or(0)
+        if oop == tac.op_alloc() or oop == tac.op_release() or oop == tac.op_print_u64() or oop == tac.op_print_str_val() or oop == tac.op_list_new() or oop == tac.op_list_free() or oop == tac.op_str_lit() or oop == tac.op_fs_write() or oop == tac.op_fs_read() or oop == tac.op_str_mod_path() or oop == tac.op_argc() or oop == tac.op_arg() or tac.host_service(oop) == 1 or (oop >= tac.op_sb_byte() and oop <= tac.op_sb_as_str()):
+            need_io = 1
+        oi = oi + 1
+
+    mut code: List<u64> := []
+    crc := tac_x64.compile_tac_to_x64_str(ops, dsts, a1s, a2s, str_bytes, str_offs, str_lens, entry.get(0).or(0), is_linux, code)
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    if crc != 0:
+        return emit_diagnostic(crc, 0, 0, 0, structured)
+
+    if is_linux == 1:
+        if need_io > 0:
+            tac_x64.pack_elf64_rodata(code, str_bytes, bin)
+        else:
+            tac_x64.pack_elf64(code, bin)
+    else:
+        if need_io > 0:
+            tac_x64.pack_pe32plus_rdata(code, str_bytes, bin)
+        else:
+            tac_x64.pack_pe32plus(code, bin)
+    code.free()
+    str_bytes.free()
+    str_offs.free()
+    str_lens.free()
+
+    return 0
