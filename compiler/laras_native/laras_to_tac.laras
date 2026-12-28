@@ -54,6 +54,43 @@ pub fn resolve_ty_annotation(src: string, kinds: List<u64>, sts: List<u64>, lens
         return rules.ty_list()
     if tok_word_eq(src, sts, lens, p, "WriteHandle") == 1:
         return rules.ty_write_handle()
+    # Resolve top-level `type Alias = Target` declarations (slow path only; bounded hops prevent cycles).
+    mut cur_p := p
+    mut hops := 0
+    while hops < 8:
+        mut found := 0
+        mut depth := 0
+        mut k := 0
+        while k < kinds.len():
+            tk := tk_at(kinds, k)
+            if tk == 91:
+                depth = depth + 1
+            elif tk == 92 and depth > 0:
+                depth = depth - 1
+            elif depth == 0 and tk == 10 and tk_at(kinds, k + 1) == 10 and tk_at(kinds, k + 2) == 25 and tk_at(kinds, k + 4) == 90:
+                if tok_word_eq(src, sts, lens, k, "type") == 1 and same_name(src, sts, lens, k + 1, cur_p) == 1:
+                    tgt := k + 3
+                    if tok_word_eq(src, sts, lens, tgt, "u64") == 1:
+                        return rules.ty_u64()
+                    if tok_word_eq(src, sts, lens, tgt, "u8") == 1:
+                        return rules.ty_u8()
+                    if tok_word_eq(src, sts, lens, tgt, "i8") == 1:
+                        return rules.ty_i8()
+                    if tok_word_eq(src, sts, lens, tgt, "i64") == 1:
+                        return rules.ty_i64()
+                    if tok_word_eq(src, sts, lens, tgt, "bool") == 1:
+                        return rules.ty_bool()
+                    if tok_word_eq(src, sts, lens, tgt, "string") == 1:
+                        return rules.ty_string()
+                    if tok_word_eq(src, sts, lens, tgt, "WriteHandle") == 1:
+                        return rules.ty_write_handle()
+                    cur_p = tgt
+                    found = 1
+                    break
+            k = k + 1
+        if found == 0:
+            break
+        hops = hops + 1
     # Unknown type names must never fall back to integer slots.
     return 999
 
@@ -2408,6 +2445,16 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
         st_set(st_buf, 0, p)
         if tk_at(kinds, p) == 99:
             break
+        if tk_at(kinds, p) == 10 and tok_word_eq(src, sts, lens, p, "type") == 1:
+            if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 25 or tk_at(kinds, p + 4) != 90:
+                return 92
+            if find_constant(src, sts, lens, modules, st_buf, signature_offset(fn_names.len() + 1), p + 1) != 0:
+                return 92
+            if resolve_ty_annotation(src, kinds, sts, lens, p + 3) == 999:
+                return 92
+            st_buf.add(p + 1)
+            st_set(st_buf, 0, p + 5)
+            continue
         if tk_at(kinds, p) == 59:
             if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tk_at(kinds, p + 3) != 90 or tk_at(kinds, p + 4) != 91:
                 return 92
