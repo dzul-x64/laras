@@ -1,0 +1,203 @@
+#! Strict INI/TOML-style key=value configuration parser.
+#! Pure Laras: zero OS imports, zero heap allocation, caller-owned entry buffer.
+#! Supports `#` full-line comments, blank lines, `[section]` headers, bare keys
+#! `[A-Za-z0-9_-]`, unquoted trimmed values, and double-quoted values with
+#! `\"`, `\\`, `\n`, `\t`, `\r` escapes. Rejects duplicate section.key pairs,
+#! unclosed quotes, malformed headers, missing `=`, and buffer overflow.
+#!
+#! Entry table layout (32 bytes per entry):
+#!   +0:  section_off (u64 LE)
+#!   +8:  section_len (u64 LE)
+#!   +16: key_off (u64 LE)
+#!   +24: key_len (u64 LE)
+#! Value span for each entry is stored in parallel `val_spans` (16 bytes/entry: off, len).
+
+const CFG_OK: u64 = 0
+const CFG_ERR_SYNTAX: u64 = 1
+const CFG_ERR_DUP_KEY: u64 = 2
+const CFG_ERR_UNCLOSED: u64 = 3
+const CFG_ERR_CAPACITY: u64 = 4
+const CFG_ERR_BOUNDS: u64 = 5
+
+fn cfg_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn cfg_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return 0
+
+fn is_key_byte(c: u8) -> u64:
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45:
+        return 1
+    return 0
+
+fn is_ws(c: u8) -> u64:
+    if c == 32 or c == 9:
+        return 1
+    return 0
+
+fn span_eq(src: slice<u8>, aoff: u64, alen: u64, boff: u64, blen: u64) -> u64:
+    if alen != blen:
+        return 0
+    mut i: u64 := 0
+    while i < alen:
+        if src[aoff + i] != src[boff + i]:
+            return 0
+        i = i + 1
+    return 1
+
+## Parse `src[0..slen]` into `entries` (32B/entry) and `val_spans` (16B/entry).
+## Writes the number of parsed entries into `out_count[0..8]`.
+pub fn config_parse(src: slice<u8>, slen: u64, entries: slice<mut u8>, val_spans: slice<mut u8>, out_count: slice<mut u8>) -> u64:
+    if slen > slice.len(src) or slice.len(out_count) < 8:
+        return CFG_ERR_BOUNDS
+    max_e := slice.len(entries) / 32
+    max_v := slice.len(val_spans) / 16
+    mut cap: u64 := max_e
+    if max_v < cap:
+        cap = max_v
+    mut i: u64 := 0
+    mut sec_off: u64 := 0
+    mut sec_len: u64 := 0
+    mut count: u64 := 0
+    while i < slen:
+        mut le: u64 := i
+        while le < slen and src[le] != 10:
+            le = le + 1
+        mut end: u64 := le
+        if end > i and src[end - 1] == 13:
+            end = end - 1
+        mut p: u64 := i
+        while p < end and is_ws(src[p]) == 1:
+            p = p + 1
+        if p < end and src[p] != 35:
+            if src[p] == 91:
+                p = p + 1
+                sstart := p
+                while p < end and src[p] != 93:
+                    if is_key_byte(src[p]) == 0 and src[p] != 46:
+                        return CFG_ERR_SYNTAX
+                    p = p + 1
+                if p >= end or p == sstart:
+                    return CFG_ERR_SYNTAX
+                slen_cur := p - sstart
+                p = p + 1
+                while p < end and is_ws(src[p]) == 1:
+                    p = p + 1
+                if p < end and src[p] != 35:
+                    return CFG_ERR_SYNTAX
+                sec_off = sstart
+                sec_len = slen_cur
+            else:
+                kstart := p
+                while p < end and is_key_byte(src[p]) == 1:
+                    p = p + 1
+                klen := p - kstart
+                if klen == 0:
+                    return CFG_ERR_SYNTAX
+                while p < end and is_ws(src[p]) == 1:
+                    p = p + 1
+                if p >= end or src[p] != 61:
+                    return CFG_ERR_SYNTAX
+                p = p + 1
+                while p < end and is_ws(src[p]) == 1:
+                    p = p + 1
+                mut vstart: u64 := p
+                mut vlen: u64 := 0
+                if p < end and src[p] == 34:
+                    p = p + 1
+                    vstart = p
+                    mut closed: u64 := 0
+                    while p < end and closed == 0:
+                        if src[p] == 92:
+                            if p + 1 >= end:
+                                return CFG_ERR_UNCLOSED
+                            p = p + 2
+                        elif src[p] == 34:
+                            vlen = p - vstart
+                            p = p + 1
+                            closed = 1
+                        else:
+                            p = p + 1
+                    if closed == 0:
+                        return CFG_ERR_UNCLOSED
+                    while p < end and is_ws(src[p]) == 1:
+                        p = p + 1
+                    if p < end and src[p] != 35:
+                        return CFG_ERR_SYNTAX
+                else:
+                    mut vend: u64 := end
+                    # Strip trailing whitespace on unquoted values
+                    while vend > vstart and is_ws(src[vend - 1]) == 1:
+                        vend = vend - 1
+                    vlen = vend - vstart
+                # Reject duplicate (section, key)
+                mut ei: u64 := 0
+                while ei < count:
+                    eoff := ei * 32
+                    es_off := cfg_u64_get(entries, eoff)
+                    es_len := cfg_u64_get(entries, eoff + 8)
+                    ek_off := cfg_u64_get(entries, eoff + 16)
+                    ek_len := cfg_u64_get(entries, eoff + 24)
+                    if span_eq(src, es_off, es_len, sec_off, sec_len) == 1 and span_eq(src, ek_off, ek_len, kstart, klen) == 1:
+                        return CFG_ERR_DUP_KEY
+                    ei = ei + 1
+                if count >= cap:
+                    return CFG_ERR_CAPACITY
+                w := count * 32
+                cfg_u64_set(entries, w, sec_off)
+                cfg_u64_set(entries, w + 8, sec_len)
+                cfg_u64_set(entries, w + 16, kstart)
+                cfg_u64_set(entries, w + 24, klen)
+                vw := count * 16
+                cfg_u64_set(val_spans, vw, vstart)
+                cfg_u64_set(val_spans, vw + 8, vlen)
+                count = count + 1
+        i = le + 1
+    cfg_u64_set(out_count, 0, count)
+    return CFG_OK
+
+## Look up `(sec, key)` among `count` parsed entries. Writes `(val_off, val_len)` to `out_val[0..16]`.
+## Returns 0 if found, 1 if not found, 5 on bounds error.
+pub fn config_get(src: slice<u8>, entries: slice<u8>, val_spans: slice<u8>, count: u64, sec: slice<u8>, sec_len: u64, key: slice<u8>, key_len: u64, out_val: slice<mut u8>) -> u64:
+    if slice.len(out_val) < 16 or sec_len > slice.len(sec) or key_len > slice.len(key):
+        return CFG_ERR_BOUNDS
+    if count > slice.len(entries) / 32 or count > slice.len(val_spans) / 16:
+        return CFG_ERR_BOUNDS
+    mut i: u64 := 0
+    while i < count:
+        eoff := i * 32
+        es_off := cfg_u64_get(entries, eoff)
+        es_len := cfg_u64_get(entries, eoff + 8)
+        ek_off := cfg_u64_get(entries, eoff + 16)
+        ek_len := cfg_u64_get(entries, eoff + 24)
+        mut smatch: u64 := 0
+        if es_len == sec_len:
+            smatch = 1
+            mut j: u64 := 0
+            while j < sec_len:
+                if src[es_off + j] != sec[j]:
+                    smatch = 0
+                j = j + 1
+        mut kmatch: u64 := 0
+        if smatch == 1 and ek_len == key_len:
+            kmatch = 1
+            mut j: u64 := 0
+            while j < key_len:
+                if src[ek_off + j] != key[j]:
+                    kmatch = 0
+                j = j + 1
+        if kmatch == 1:
+            vo := i * 16
+            cfg_u64_set(out_val, 0, cfg_u64_get(val_spans, vo))
+            cfg_u64_set(out_val, 8, cfg_u64_get(val_spans, vo + 8))
+            return CFG_OK
+        i = i + 1
+    return CFG_ERR_SYNTAX
