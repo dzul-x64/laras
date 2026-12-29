@@ -2190,7 +2190,56 @@ fn fixed_array_end(kinds: List<u64>, vals: List<u64>, start: u64) -> u64:
         return 0
     return cursor + 1
 
-fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, scope_cleanup_base: u64) -> u64:
+# Destructuring pattern: `[name1, name2, ...] := [expr1, expr2, ...]`.
+# Parses the LHS pattern `[a, b, c]` and returns a list of name hashes.
+# Advances cursor past the closing `]`.
+fn parse_destructure_pattern(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut st_buf: List<u64>, mut out_names: List<u64>) -> u64:
+    mut p := st_get(st_buf, 0)
+    # Expect `[`
+    if tk_at(kinds, p) != 46:
+        return 0
+    p = p + 1
+    while tk_at(kinds, p) != 47 and tk_at(kinds, p) != 99:
+        # Expect identifier
+        if tk_at(kinds, p) != 10:
+            st_set(st_buf, 3, 40)
+            return 0
+        out_names.add(consts.hash_span(src, sts.get(p).or(0), lens.get(p).or(0)))
+        p = p + 1
+        if tk_at(kinds, p) == 26:
+            p = p + 1
+            if tk_at(kinds, p) == 47:
+                break
+            continue
+        if tk_at(kinds, p) != 47:
+            st_set(st_buf, 3, 40)
+            return 0
+    if tk_at(kinds, p) != 47:
+        st_set(st_buf, 3, 40)
+        return 0
+    p = p + 1
+    st_set(st_buf, 0, p)
+    return out_names.len()
+
+# Emit destructuring: split list register `src_v` into individual bindings.
+# Each binding gets list_get(src_v, index) at the given index.
+fn emit_destructure_assign(src_v: u64, out_names: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, brk_depth: u64) -> u64:
+    mut i := 0
+    while i < out_names.len():
+        mut nh := out_names.get(i).or(0)
+        # Avoid duplicate bindings in same pattern
+        if binding_index(sym_h, nh) != 999999:
+            st_set(st_buf, 3, 49)
+            return 0
+        dv := fresh_vreg(st_buf)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), dv, src_v, i, rules.ty_u64())
+        sym_h.add(nh)
+        bind_register(sym_v, dv, 1)
+        cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_depth)
+        i = i + 1
+    return 0
+
+fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, scope_cleanup_base: u64) -> u64:
     while st_get(st_buf, 3) == 0:
         mut p := st_get(st_buf, 0)
         while tk_at(kinds, p) == 90:
@@ -2598,6 +2647,35 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
             mut np := p
             if tk == 5:
                 np = p + 1
+            # Destructuring: [mut] [a, b, c] := [1, 2, 3]
+            mut np2 := np
+            while tk_at(kinds, np2) == 90:
+                np2 = np2 + 1
+            if tk_at(kinds, np2) == 46:
+                st_set(st_buf, 0, np2)
+                mut pat_names: List<u64> := []
+                pat_len := parse_destructure_pattern(src, kinds, vals, sts, lens, st_buf, pat_names)
+                if pat_len == 0:
+                    return 0
+                if tk_at(kinds, st_get(st_buf, 0)) != 24:
+                    st_set(st_buf, 3, 40)
+                    return 0
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                # RHS can be [] (empty list literal) or a variable reference
+                mut ev := 0
+                if tk_at(kinds, st_get(st_buf, 0)) == 46 and tk_at(kinds, st_get(st_buf, 0) + 1) == 47:
+                    # [] empty list
+                    st_set(st_buf, 0, st_get(st_buf, 0) + 2)
+                    ev := fresh_vreg(st_buf)
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), ev, 0, 0, rules.ty_mut_list())
+                else:
+                    ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if st_get(st_buf, 3) != 0:
+                        return 0
+                drc := emit_destructure_assign(ev, pat_names, sym_h, sym_v, st_buf, ops, dsts, a1s, a2s, tys, brk_stk.len())
+                if drc != 0:
+                    return 0
+                continue
             nh := consts.hash_span(src, sts.get(np).or(0), lens.get(np).or(0))
             if tk_at(kinds, np + 1) == 26 or (tk_at(kinds, np + 1) == 22 and tk_at(kinds, np + 3) == 26):
                 mut pending: List<u64> := []
