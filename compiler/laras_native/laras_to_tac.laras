@@ -53,6 +53,14 @@ pub fn resolve_ty_annotation(src: string, kinds: List<u64>, sts: List<u64>, lens
         return rules.ty_string()
     if tk_at(kinds, p) == 54 and tk_at(kinds, p + 1) == 42:
         return rules.ty_list()
+    if tk_at(kinds, p) == 10 and tk_at(kinds, p + 1) == 42:
+        # Generic type application: Result<T, E> or Option<T>
+        name_st := sts.get(p).or(0)
+        name_ln := lens.get(p).or(0)
+        if consts.str_eq(src, name_st, name_ln, "Result") == 1:
+            return rules.ty_result()
+        if consts.str_eq(src, name_st, name_ln, "Option") == 1:
+            return rules.ty_option()
     if tok_word_eq(src, sts, lens, p, "WriteHandle") == 1:
         return rules.ty_write_handle()
     # Resolve top-level `type Alias = Target` and `type Name = distinct Base` declarations.
@@ -251,12 +259,22 @@ fn scan_signature(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
         else:
             if tk_at(kinds, cursor) != 21:
                 return 93
-    if tk_at(kinds, cursor + 1) != 23 or tk_at(kinds, cursor + 3) != 22:
+    # Find the return type end (the : that terminates the signature).
+    # Return types may span multiple tokens (e.g. Result<T, E>, Option<T>).
+    mut ret_end := cursor + 2
+    mut ret_depth := 0
+    while ret_end < kinds.len() and tk_at(kinds, ret_end) != 22:
+        if tk_at(kinds, ret_end) == 20:
+            ret_depth = ret_depth + 1
+        elif tk_at(kinds, ret_end) == 21:
+            ret_depth = ret_depth - 1
+        ret_end = ret_end + 1
+    if ret_end >= kinds.len() or tk_at(kinds, ret_end) != 22:
         return 93
     result := resolve_ty_annotation(src, kinds, sts, lens, cursor + 2)
     if result == 999:
         return 93
-    state.set(base, cursor + 4)
+    state.set(base, ret_end + 1)
     state.set(base + 1, result)
     state.set(base + 2, count)
     return 0
@@ -3087,7 +3105,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                             # Mark source binding as moved (released) so it is not cleaned up.
                             sym_v.set(src_bi, sym_v.get(src_bi).or(0) | 2)
                             # Destination now owns the List: clear released flag.
-                            sym_v.set(binding_index(sym_h, nh), bflags & ~2)
+                            sym_v.set(binding_index(sym_h, nh), bflags - (bflags & 2))
                             continue
                     st_set(st_buf, 0, ap + 1)
                     st_set(st_buf, 3, crc2)
