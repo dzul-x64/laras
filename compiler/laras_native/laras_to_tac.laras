@@ -155,6 +155,16 @@ pub fn find_sym_vreg(keys: List<u64>, vals: List<u64>, h: u64) -> u64:
         return index
     return vals.get(index).or(0) / 4
 
+# Reverse lookup: find binding index by register value.
+# Each binding stores reg * 4 + flags in sym_v (bit 1=writable, bit 2=released).
+fn find_binding_by_reg(keys: List<u64>, vals: List<u64>, reg: u64) -> u64:
+    mut i := 0
+    while i < vals.len():
+        if vals.get(i).or(0) / 4 == reg:
+            return i
+        i = i + 1
+    return 999999
+
 # Each signature stores body position, result type, arity and pairs
 # of parameter name hashes and types for the shared native argument limit.
 fn signature_offset(fid: u64) -> u64:
@@ -1558,7 +1568,7 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
     mut values: List<u64> := []
     inherit_bindings(sym_h, names)
     inherit_bindings(sym_v, values)
-    status := parse_statements(src, kinds, vals, sts, lens, fn_names, modules, names, values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+    status := parse_statements(src, kinds, vals, sts, lens, fn_names, modules, names, values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, cleanup_count(st_buf))
     # A returning arm cannot invalidate a binding on the sibling path.
     # Keep conservative state when a jump may escape via break or continue.
     mut reaches_join := 1
@@ -2141,6 +2151,7 @@ fn emit_cleanup_frees(mut st_buf: List<u64>, sym_v: List<u64>, mut ops: List<u64
                 continue
             mut vr := sym_v.get(bi).or(0) / 4
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, vr, 0, 0)
+            sym_v.set(bi, flags | 2)
     return 0
 
 fn loop_target(token: u64, exits: List<u64>, headers: List<u64>, mut state: List<u64>) -> u64:
@@ -2179,7 +2190,7 @@ fn fixed_array_end(kinds: List<u64>, vals: List<u64>, start: u64) -> u64:
         return 0
     return cursor + 1
 
-fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, fn_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut cnt_stk: List<u64>, mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, scope_cleanup_base: u64) -> u64:
     while st_get(st_buf, 3) == 0:
         mut p := st_get(st_buf, 0)
         while tk_at(kinds, p) == 90:
@@ -2191,8 +2202,8 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
             # live in this scope, in reverse acquisition order. `with` bindings
             # use a separate stack (slot 6) and are released by their caller;
             # this only releases resources registered via cleanup_push (slot 7).
-            emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
-            cleanup_pop_to(st_buf, 0)
+            emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, scope_cleanup_base, 0)
+            cleanup_pop_to(st_buf, scope_cleanup_base)
             break
         if tk == 50:
             if tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 22:
@@ -2224,8 +2235,10 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                 return 0
             if tk == 15:
                 emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, brk_stk.len())
+                emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, scope_cleanup_base, brk_stk.len())
             else:
                 emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, cnt_stk.len())
+                emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, scope_cleanup_base, cnt_stk.len())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), target, 0, 0, 0)
             continue
         if tk == 9:
@@ -2262,6 +2275,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                 st_set(st_buf, 3, result_err)
                 return 0
             emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, 0)
+            emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, rv, 0, result_ty)
             continue
         if tk == 6:
@@ -2986,6 +3000,17 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                         c_val2 = a1s.get(d_idx2).or(0)
                 crc2 := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, sv, ev, dst_ty, src_ty2, is_c2, c_val2)
                 if crc2 != 0:
+                    # List-to-List move: transfer ownership instead of copy.
+                    # Source is invalidated (moved), destination takes ownership.
+                    if crc2 == rules.err_type_mismatch() and (dst_ty == rules.ty_mut_list() or dst_ty == rules.ty_list()) and (src_ty2 == rules.ty_mut_list() or src_ty2 == rules.ty_list()):
+                        mut src_bi := find_binding_by_reg(sym_h, sym_v, ev)
+                        if src_bi != 999999:
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), sv, ev, 0, dst_ty)
+                            # Mark source binding as moved (released) so it is not cleaned up.
+                            sym_v.set(src_bi, sym_v.get(src_bi).or(0) | 2)
+                            # Destination now owns the List: clear released flag.
+                            sym_v.set(binding_index(sym_h, nh), bflags & ~2)
+                            continue
                     st_set(st_buf, 0, ap + 1)
                     st_set(st_buf, 3, crc2)
                     return 0
@@ -3984,7 +4009,7 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
         mut brk_stk: List<u64> := []
         mut cnt_stk: List<u64> := []
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), fid, nparams, 0, 0)
-        parse_statements(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+        parse_statements(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, 0)
         brk_stk.free()
         cnt_stk.free()
         if st_get(st_buf, 3) == 0 and tk_at(kinds, st_get(st_buf, 0)) == 92:
