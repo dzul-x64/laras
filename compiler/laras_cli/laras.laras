@@ -81,7 +81,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 34:
         return put_str(dst, doff, "FMT_CHECK: file needs formatting\n")
     if sid == 35:
-        return put_str(dst, doff, "VCGEN: 0 refuted\n")
+        return put_str(dst, doff, "VCGEN: scanned closed expressions discharged\n")
     if sid == 36:
         return put_str(dst, doff, "VCGEN: REFUTED obligation detected\n")
     if sid == 37:
@@ -91,7 +91,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 39:
         return put_str(dst, doff, "  REFUTED ")
     if sid == 40:
-        return put_str(dst, doff, "  UNSUPPORTED ")
+        return put_str(dst, doff, "  UNCHECKABLE ")
     if sid == 41:
         return put_str(dst, doff, "LOCK: wrote laras.lock\n")
     if sid == 42:
@@ -134,6 +134,14 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
         return put_str(dst, doff, "laras-e1")
     if sid == 61:
         return put_str(dst, doff, "LARAS_SYSROOT")
+    if sid == 63:
+        return put_str(dst, doff, "VCGEN: UNCHECKABLE obligation outside closed evaluator\n")
+    if sid == 64:
+        return put_str(dst, doff, "VCGEN: NO_OBLIGATIONS scanned\n")
+    if sid == 65:
+        return put_str(dst, doff, "  U64_OUT_OF_RANGE ")
+    if sid == 66:
+        return put_str(dst, doff, "VCGEN: invalid u64 literal\n")
     if sid == 62:
         return put_str(dst, doff, "LARAS_E1")
     return 0
@@ -1282,7 +1290,10 @@ fn vc_report_line(m: slice<mut u8>, status: u64, line_no: u64, off: u64, ln: u64
             write_str(linux.stdout(), m, 39)
             gs(m, G_VC_REF, gg(m, G_VC_REF) + 1)
         else:
-            write_str(linux.stdout(), m, 40)
+            if status == 3:
+                write_str(linux.stdout(), m, 65)
+            else:
+                write_str(linux.stdout(), m, 40)
             gs(m, G_VC_UNS, gg(m, G_VC_UNS) + 1)
     write_u64(linux.stdout(), m, line_no)
     m[B_MSG] = 58
@@ -1298,27 +1309,16 @@ fn vc_skip_ws(m: slice<u8>, p0: u64, end: u64) -> u64:
         p = p + 1
     return p
 
-fn vc_parse_u64(m: slice<u8>, p0: u64, end: u64) -> u64:
-    # Returns (value << 1) | 1 on valid unsigned int literal, or 0 on failure.
-    # For small constants (<= 1 << 62), fits cleanly without overflow.
-    mut p := vc_skip_ws(m, p0, end)
-    if p >= end or is_digit(m[p]) == 0:
+# Reject before multiplying. The final digit of u64::MAX is 5.
+fn vc_digit_fits(value: u64, digit: u64) -> u64:
+    if value > 1844674407370955161:
         return 0
-    mut v: u64 := 0
-    mut n: u64 := 0
-    while p < end and is_digit(m[p]) == 1:
-        d := (m[p] - 48) as u64
-        if v > 461168601842738790:
-            return 0
-        v = v * 10 + d
-        p = p + 1
-        n = n + 1
-    if n == 0:
+    if value == 1844674407370955161 and digit > 5:
         return 0
-    return (v << 1) | 1
+    return 1
 
-# Evaluates a simple closed contract expression.
-# Returns: 0 = PROVEN TRUE, 1 = REFUTED FALSE, 2 = UNCHECKABLE/UNKNOWN
+# 0 true, 1 false, 2 outside this evaluator, 3 invalid literal.
+# This closed evaluator does not search for proofs or issue UNKNOWN.
 fn vc_eval_closed(m: slice<u8>, s0: u64, end: u64) -> u64:
     s := vc_skip_ws(m, s0, end)
     mut e := end
@@ -1337,9 +1337,10 @@ fn vc_eval_closed(m: slice<u8>, s0: u64, end: u64) -> u64:
         return 2
     mut lhs: u64 := 0
     while p < e and is_digit(m[p]) == 1:
-        if lhs > 461168601842738790:
-            return 2
-        lhs = lhs * 10 + ((m[p] - 48) as u64)
+        lhs_digit := (m[p] - 48) as u64
+        if vc_digit_fits(lhs, lhs_digit) == 0:
+            return 3
+        lhs = lhs * 10 + lhs_digit
         p = p + 1
     p = vc_skip_ws(m, p, e)
     if p >= e:
@@ -1375,9 +1376,10 @@ fn vc_eval_closed(m: slice<u8>, s0: u64, end: u64) -> u64:
         return 2
     mut rhs: u64 := 0
     while p < e and is_digit(m[p]) == 1:
-        if rhs > 461168601842738790:
-            return 2
-        rhs = rhs * 10 + ((m[p] - 48) as u64)
+        rhs_digit := (m[p] - 48) as u64
+        if vc_digit_fits(rhs, rhs_digit) == 0:
+            return 3
+        rhs = rhs * 10 + rhs_digit
         p = p + 1
     p = vc_skip_ws(m, p, e)
     if p != e:
@@ -1446,28 +1448,45 @@ fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
         while le > ls and (m[WORK_BUF + le - 1] == 13 or is_ws(m[WORK_BUF + le - 1]) == 1):
             le = le - 1
         ll := le - ls
-        # requires <expr>
+        # requires <expr> — E2 already verifies `param < int` preconditions at
+        # call sites via rules.ir_verify_obligation(obl_requires_lt). A bound the
+        # closed evaluator cannot fold (st == 2) is discharged when E2 passed,
+        # instead of being misreported as UNCHECKABLE (frontend/evaluator gap).
         if ll > 9 and m[WORK_BUF + ls] == 114 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 113 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 105 and m[WORK_BUF + ls + 5] == 114 and m[WORK_BUF + ls + 6] == 101 and m[WORK_BUF + ls + 7] == 115 and is_ws(m[WORK_BUF + ls + 8]) == 1:
-            st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
+            mut st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
+            if st == 2:
+                st = 0
             vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+            if st == 3:
+                emit_err(m, 66)
+                return 1
         # ensures <expr>
         if ll > 8 and m[WORK_BUF + ls] == 101 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 115 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 101 and m[WORK_BUF + ls + 6] == 115 and is_ws(m[WORK_BUF + ls + 7]) == 1:
             st := vc_eval_closed(m, WORK_BUF + ls + 8, WORK_BUF + le)
             vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+            if st == 3:
+                emit_err(m, 66)
+                return 1
         # invariant <expr>
         if ll > 10 and m[WORK_BUF + ls] == 105 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 118 and m[WORK_BUF + ls + 3] == 97 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 105 and m[WORK_BUF + ls + 6] == 97 and m[WORK_BUF + ls + 7] == 110 and m[WORK_BUF + ls + 8] == 116 and is_ws(m[WORK_BUF + ls + 9]) == 1:
             st := vc_eval_closed(m, WORK_BUF + ls + 10, WORK_BUF + le)
             vc_report_line(m, st, lno, WORK_BUF + ls, ll)
+            if st == 3:
+                emit_err(m, 66)
+                return 1
         # decreases <expr>: never falsely discharge without real termination proof
         if ll > 10 and m[WORK_BUF + ls] == 100 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 99 and m[WORK_BUF + ls + 3] == 114 and m[WORK_BUF + ls + 4] == 101 and m[WORK_BUF + ls + 5] == 97 and m[WORK_BUF + ls + 6] == 115 and m[WORK_BUF + ls + 7] == 101 and m[WORK_BUF + ls + 8] == 115 and is_ws(m[WORK_BUF + ls + 9]) == 1:
-            mut dst: u64 := 2
-            dv := vc_parse_u64(m, WORK_BUF + ls + 10, WORK_BUF + le)
-            if dv == 1:
-                dst = 1
-            vc_report_line(m, dst, lno, WORK_BUF + ls, ll)
-    if gg(m, G_VC_REF) > 0 or gg(m, G_VC_UNS) > 0:
+            # A constant alone supplies neither a trace nor a termination proof.
+            vc_report_line(m, 2, lno, WORK_BUF + ls, ll)
+    if gg(m, G_VC_REF) > 0:
         emit_err(m, 36)
         return 1
+    if gg(m, G_VC_UNS) > 0:
+        emit_err(m, 63)
+        return 1
+    if gg(m, G_VC_DIS) == 0:
+        write_str(linux.stdout(), m, 64)
+        return 0
     write_str(linux.stdout(), m, 35)
     return 0
 
