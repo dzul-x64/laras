@@ -1311,34 +1311,42 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                     emb_st := sts.get(st_get(st_buf, 0)).or(0)
                     emb_ln := lens.get(st_get(st_buf, 0)).or(0)
                     st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                    # Read the embedded file contents
-                    emb_content := read_embed_file(src, emb_st, emb_ln)
-                    if emb_content == 0:
-                        println("E2_SELF_ERR: embed failed to read file")
-                        return 1
-                    sb.str("\"")
-                    # Emit escaped string content
-                    emb_i := 0
-                    emb_len := str.len(emb_content)
-                    while emb_i < emb_len:
-                        c := str.at(emb_content, emb_i)
-                        if c == 34:
-                            sb.str("\\\"")
-                        elif c == 92:
-                            sb.str("\\\\")
-                        elif c == 10:
-                            sb.str("\\n")
-                        elif c == 13:
-                            sb.str("\\r")
-                        elif c == 9:
-                            sb.str("\\t")
-                        elif c < 32 or c == 127:
-                            sb.str("\\x")
-                            sb.u64(c)
-                        else:
-                            sb.byte(c)
-                        emb_i = emb_i + 1
-                    sb.str("\"")
+                    # Build file path from string literal (strip quotes)
+                    mut path := List<u64>()
+                    mut pi := emb_st + 1
+                    mut pend := emb_st + emb_ln - 1
+                    while pi < pend:
+                        path.add(str.at(src, pi).or(0))
+                        pi = pi + 1
+                    path.add(0)
+                    # Read file at compile time
+                    match fs.read_text(path):
+                        ok(content):
+                            sb.str("\"")
+                            mut ci := 0
+                            mut clen := str.len(content)
+                            while ci < clen:
+                                c := str.at(content, ci).or(0)
+                                if c == 34:
+                                    sb.str("\\\"")
+                                elif c == 92:
+                                    sb.str("\\\\")
+                                elif c == 10:
+                                    sb.str("\\n")
+                                elif c == 13:
+                                    sb.str("\\r")
+                                elif c == 9:
+                                    sb.str("\\t")
+                                elif c < 32 or c == 127:
+                                    sb.str("\\x")
+                                    sb.u64(c)
+                                else:
+                                    sb.byte(c)
+                                ci = ci + 1
+                            sb.str("\"")
+                        err(e):
+                            println("E2_SELF_ERR: embed failed to read file")
+                            return 1
                     prev_val = 1
                     continue
                 if et == 20:
@@ -1461,53 +1469,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
         _msz := preamble.emit_main_stub()
         if sb.write("output.c") == 0:
             return 4
-    return 0
-
-# Read a file at compile time for `embed "path"`. Returns the file contents
-# as a string, or 0 on failure.
-fn read_embed_file(src: string, st: u64, ln: u64) -> u64:
-    # Build the file path from the string literal span (strip surrounding quotes)
-    mut path := List<u64>()
-    mut i := st + 1
-    mut end := st + ln - 1
-    while i < end:
-        path.add(str.at(src, i).or(0))
-        i = i + 1
-    path.add(0)
-    # Read the file
-    mut buf: List<u64> := []
-    mut fh := 0
-    match fs.open_path(path):
-        ok(f):
-            fh = f
-        err(e):
-            return 0
-    mut done := 0
-    while done == 0:
-        match fs.read(fh, slice(buf, buf.len(), 1024)):
-            ok(k):
-                if k == 0:
-                    done = 1
-                else:
-                    mut bi := 0
-                    while bi < k:
-                        buf.add(0)
-                        bi = bi + 1
-            err(e):
-                done = 2
-    match fs.close(fh):
-        ok(z): {}
-        err(e): return 0
-    if done == 2:
-        return 0
-    # Convert byte list to string
-    mut result := ""
-    mut ri := 0
-    while ri < buf.len():
-        result = result + str.at("", 0)  # placeholder
-        result = result + str.at("", 0)  # placeholder
-        ri = ri + 1
-    # Actually build string from bytes - need a different approach
     return 0
 
 pub fn translate() -> u64:
