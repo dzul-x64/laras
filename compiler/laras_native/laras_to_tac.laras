@@ -1,6 +1,7 @@
 # Lower source expressions and statements to typed linear instructions.
 use:
     alloc.list
+    linux
     tokens
     rules
     consts
@@ -15,6 +16,8 @@ use:
 #   st_buf[4] = entry function ID
 #   st_buf[5] = active signature offset
 #   st_buf[6] = structured `with` stack base (0 = none), followed by signatures
+
+const OP_READ_FILE: u64 = 430
 
 pub fn st_get(st_buf: List<u64>, idx: u64) -> u64:
     return st_buf.get(idx).or(0)
@@ -1146,6 +1149,39 @@ pub fn parse_expr(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
                                 # Match l_sb_write contract: 1 on success (op_fs_write==0), 0 on error
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zr_v, 0, 0, rules.ty_u64())
                                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_eq(), lhs_v, wr_rc, zr_v, rules.ty_u64())
+                            elif tk_word_eq(src, sts, lens, p, "embed") == 1:
+                                # embed "path" - read file at compile time, emit string literal
+                                st_set(st_buf, 0, p + 1)
+                                if tk_at(kinds, st_get(st_buf, 0)) != 60:
+                                    st_set(st_buf, 3, 40)
+                                    return 0
+                                emb_st := sts.get(st_get(st_buf, 0)).or(0)
+                                emb_ln := lens.get(st_get(st_buf, 0)).or(0)
+                                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                                # Build file path from string literal (strip surrounding quotes)
+                                mut fpath := List<u64>()
+                                mut fi := emb_st + 1
+                                mut fend := emb_st + emb_ln - 1
+                                while fi < fend:
+                                    fpath.add(str.at(src, fi).or(0))
+                                    fi = fi + 1
+                                fpath.add(0)
+                                # Intern file path into string table
+                                mut path_sid := str_lens.len()
+                                str_offs.add(str_bytes.len())
+                                mut ci := 0
+                                while ci < fpath.len():
+                                    str_bytes.add(fpath.get(ci).or(0))
+                                    ci = ci + 1
+                                str_lens.add(fpath.len())
+                                # Emit fs_read to obtain file content as a string at runtime
+                                mut path_v := fresh_vreg(st_buf)
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_str_lit(), path_v, path_sid, 0, rules.ty_string())
+                                mut content_v := fresh_vreg(st_buf)
+                                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fs_read(), content_v, path_v, 0, rules.ty_string())
+                                lhs_v = content_v
+                                st_set(st_buf, 0, st_get(st_buf, 0))
+                                continue
                             elif tok_word_eq(src, sts, lens, p, "fs") == 1 and tk_at(kinds, p + 1) == 27 and tk_at(kinds, p + 2) == 10 and tk_at(kinds, p + 3) == 20:
                                 if tok_word_eq(src, sts, lens, p + 2, "write") == 1:
                                     st_set(st_buf, 0, p + 4)
@@ -1586,7 +1622,11 @@ pub fn parse_block(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64
     mut values: List<u64> := []
     inherit_bindings(sym_h, names)
     inherit_bindings(sym_v, values)
-    status := parse_statements(src, kinds, vals, sts, lens, fn_names, modules, names, values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, 0)
+    mut scope_base: u64 := 0
+    base := st_get(st_buf, 7)
+    if base != 0:
+        scope_base = st_get(st_buf, base)
+    status := parse_statements(src, kinds, vals, sts, lens, fn_names, modules, names, values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, scope_base)
     # A returning arm cannot invalidate a binding on the sibling path.
     # Keep conservative state when a jump may escape via break or continue.
     mut reaches_join := 1
@@ -2253,7 +2293,9 @@ fn emit_destructure_assign(src_v: u64, out_names: List<u64>, mut sym_h: List<u64
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_get(), dv, src_v, i, rules.ty_u64())
         sym_h.add(nh)
         bind_register(sym_v, dv, 1)
-        cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_depth)
+        # Destructured elements from list_get are extracted from an existing
+        # list; they are not new owned list resources. Do not register them
+        # for list_free (would double-free or free borrowed memory).
         i = i + 1
     return 0
 
@@ -3059,7 +3101,11 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     return 0
                 sym_h.add(nh)
                 bind_register(sym_v, dv, writable)
-                cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_stk.len())
+                # Only register owned list resources for list_free cleanup.
+                # Scalars, borrowed references and non-owning copies must not
+                # be registered (would emit spurious list_free on non-list data).
+                if ann_ty == rules.ty_list() or ann_ty == rules.ty_mut_list():
+                    cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_stk.len())
                 continue
             if op_tk == 25:
                 # assignment =
