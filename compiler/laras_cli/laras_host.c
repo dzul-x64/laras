@@ -788,6 +788,23 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         if (errno == EINTR || l_sigint_seen) { l_sigint_seen = 0; return 257; }
         return 258;
     }
+    if (n == 430) { /* read_file(path_buf, out_buf, cap) -> bytes_read */
+        const char *path = (const char *)(uintptr_t)a1;
+        char *out = (char *)(uintptr_t)a2;
+        size_t cap = (size_t)a3;
+        if (!path || !out || cap == 0) return 0;
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return 0;
+        ssize_t total = 0;
+        while (total < (ssize_t)cap) {
+            ssize_t k = read(fd, out + total, (size_t)(cap - total));
+            if (k < 0) { if (errno == EINTR) continue; close(fd); return 0; }
+            if (k == 0) break;
+            total += k;
+        }
+        close(fd);
+        return (uint64_t)total;
+    }
     if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, timeout_ms) -> exit_code (124 on timeout) */
         const char *cmd = (const char *)(uintptr_t)a1;
         const char *outp = (const char *)(uintptr_t)a2;
