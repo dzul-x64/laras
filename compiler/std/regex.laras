@@ -320,21 +320,80 @@ fn match_from(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, s
 
 ## Search `text[0..tlen]` for the first leftmost match of compiled `prog`.
 ## On REGEX_OK (0), writes `[start, end)` as two little-endian u64 values in `out_span[0..16]`.
+##
+## Bounded single active-state scan: the Thompson NFA is advanced once over the
+## input while the candidate start position only moves forward. Each input byte
+## is consumed at most once per live start, so an unanchored `a*b` over a long
+## run of `a` characters no longer revisits suffixes (no quadratic restart).
+## Earliest start is preserved; for a fixed start the longest end is reported,
+## matching the previous restart-based semantics. The end-anchored policy
+## (flag bit 1) is honoured: a match is accepted only at end of text.
 pub fn regex_find(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, work: slice<mut u8>, out_span: slice<mut u8>) -> u64:
     if slice.len(prog) < 16 or tlen > slice.len(text) or slice.len(out_span) < 16:
         return REGEX_ERR_BOUNDS
+    na := rx_u64_get(prog, 0)
     flags := rx_u64_get(prog, 8)
+    nstates := na + 1
+    if slice.len(work) < nstates * 2:
+        return REGEX_ERR_BOUNDS
     mut s: u64 := 0
     mut limit: u64 := tlen
     if (flags & 1) != 0:
         limit = 0
     while s <= limit:
-        rc := match_from(prog, cls_buf, text, tlen, s, work, slice(out_span, 8, 8))
-        if rc == REGEX_OK:
+        # Single bounded scan starting at `s`, two-row state buffer in `work`.
+        mut i: u64 := 0
+        while i < nstates * 2:
+            work[i] = 0
+            i = i + 1
+        add_eps_closure(prog, na, slice(work, 0, nstates), 0)
+        mut last_end: u64 := 0
+        mut have_match := 0
+        if work[na] != 0:
+            if (flags & 2) == 0 or s == tlen:
+                have_match = 1
+                last_end = s
+        mut pos: u64 := s
+        mut cur_off: u64 := 0
+        mut nxt_off: u64 := nstates
+        while pos < tlen:
+            ch := text[pos]
+            i = 0
+            while i < nstates:
+                work[nxt_off + i] = 0
+                i = i + 1
+            mut any_live := 0
+            i = 0
+            while i < na:
+                if work[cur_off + i] != 0:
+                    if atom_matches(prog, cls_buf, i, ch) == 1:
+                        q := prog[16 + i * 8 + 1] as u64
+                        if q == RQ_STAR or q == RQ_PLUS:
+                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i)
+                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                        else:
+                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                        any_live = 1
+                i = i + 1
+            mut tmp := cur_off
+            cur_off = nxt_off
+            nxt_off = tmp
+            pos = pos + 1
+            if work[cur_off + na] != 0:
+                if (flags & 2) == 0 or pos == tlen:
+                    have_match = 1
+                    last_end = pos
+            if any_live == 0:
+                break
+        if have_match == 1:
             rx_u64_set(out_span, 0, s)
+            rx_u64_set(out_span, 8, last_end)
             return REGEX_OK
-        if rc != REGEX_NO_MATCH:
-            return rc
+        if pos == tlen:
+            # Reached end of text while still live and no match for start `s`;
+            # no later start can match a suffix of already-consumed text.
+            return REGEX_NO_MATCH
+        # The NFA died before end of text: try the next start position.
         s = s + 1
     return REGEX_NO_MATCH
 

@@ -11,6 +11,34 @@ Keputusan ini mengatur konflik dengan contoh terdahulu. Pertahankan H1–H16 dan
 - Core bebas OS. Gunakan array tetap jika cukup, stack bila aman dan PACE internal untuk heap tanpa GC atau pemilihan allocator rutin. Ukur pemakaian aktual, reuse, invalid handle dan double free. Pisahkan biaya adaptasi platform. Pertahankan seed pemulihan sampai jalur pengganti terbukti. Build normal mandiri menghasilkan ELF dan PE langsung.
 - Satu branch laras-independent. Satu batch dengan checkpoint lokal yang dapat dipulihkan. Satu penulis per antarmuka. Jalankan pekerjaan independen saat input tersedia dan periksa hanya dampak transitif. Pertahankan bukti yang masih berlaku. Tidak ada CI atau siklus audit tambahan.
 
+## Keputusan ekosistem • 28 Desember 2026
+
+**Status desain dibekukan.** B01–B12 tetap berlaku. Bagian ini menentukan prioritas setelahnya dan mengatur konflik arah produk dengan contoh lama. Kemampuan rilis tetap memerlukan bukti per target.
+
+### Satu bahasa, tiga target strategis
+
+Satu frontend menentukan simbol, tipe, ownership, efek, urutan evaluasi dan aturan numerik. Backend menerima IR bertipe yang telah divalidasi. Backend boleh memilih representasi mesin dan ABI. Semua target yang mendukung suatu operasi wajib mempertahankan hasil, efek, kegagalan, pemeriksaan batas dan cleanup yang ditentukan Laras.
+
+| Target | Peran | Batas |
+|---|---|---|
+| Native | Jalur utama aplikasi dan regenerasi mandiri. ELF Linux x64 dan PE Windows x64 langsung. | Build normal tidak memanggil compiler C. Seed tepercaya dan pemulihan dingin dilaporkan terpisah. |
+| C | Transpiler publik opsional untuk portabilitas, embedded dan toolchain vendor. | Menghasilkan C yang dapat dibaca tanpa compiler eksternal. Kompilasi hasil C adalah langkah terpisah. Hindari undefined behavior, urutan operand yang tidak ditentukan dan ketergantungan tersembunyi. |
+| WASM | Modul portabel untuk browser dan host terisolasi. | Nyatakan impor host, layout memori, batas dan hak akses. Akses berkas, jaringan dan waktu memerlukan kapabilitas host yang jelas. |
+
+Tolak fitur yang tidak tersedia dengan diagnostik target dan lokasi sumber sebelum menerbitkan artefak. Hindari fallback diam-diam, runtime berlebih dan semantik ganda. Translator privat untuk recovery tidak otomatis memenuhi kontrak C publik. JavaScript, C++, Python dan Rust berada di luar tiga target strategis. Interoperabilitas melalui ABI tetap dimungkinkan.
+
+### PACE dan GPMDI
+
+Laras memiliki kontrak koleksi. PACE mengelola heap internal sesuai H16, termasuk anggaran, alignment, lease, reuse dan rollback. GPMDI (General-Purpose Morphable Data Infrastructure) adalah eksperimen pemilihan representasi data di atas layanan tersebut. Tidak ada kewajiban GPMDI pada core, List standar, compiler atau CVN.
+
+Integritas mendahului efisiensi. Pilih hanya representasi yang memenuhi kontrak akses, urutan, identitas, kompleksitas yang dijanjikan serta validitas borrow dan iterator. Jangan memindahkan data saat pin atau alias aktif melarangnya. Siapkan bentuk pengganti dengan anggaran untuk puncak memori, validasi, lalu alihkan kepemilikan secara konsisten. Kegagalan harus mempertahankan keadaan lama. Penyimpanan persisten memerlukan kontrak I/O, durabilitas dan pemulihan eksplisit. Jangan mengubah List biasa menjadi koleksi berbasis disk secara diam-diam.
+
+### Produk unggulan pertama
+
+CVN (Compositional Visual Notation) menghubungkan persamaan, makna domain, penjelasan manusia, representasi visual dan kode Laras. Pertahankan ekspresi asli, cakupan simbol, satuan, asumsi, domain dan ketidakpastian. Pisahkan identitas simbol, makna dan glyph. Ambiguitas tetap terlihat sampai konteks menyelesaikannya. Interoperabilitas Typst dan LaTeX harus menyatakan subset dan kehilangan informasi. Glyph serta validasi kognitif masih eksperimental.
+
+Satu produk aktif pada satu waktu. Inventori B12 tetap konsumen integrasi. CVN menjadi produk unggulan pertama sesudahnya. Turunkan fitur baru dari kebutuhan konsumen nyata atau masalah fundamental yang direproduksi. Pertahankan core kecil, paket domain opsional, dan gunakan kembali komponen matang. Jangan menjadikan pembangunan database, web framework, GPMDI, UI atau game engine sebagai prasyarat CVN.
+
 ## Keputusan sebelumnya • M6–M16 • 27 Desember 2026
 
 H13–H16 memperbarui ejaan kontrak, abstraksi perilaku, pemilihan target dan kebijakan memori. Bila contoh lama berbeda, gunakan bagian ini. H1–H12 dan kewajiban teknis M1–M5 tetap berlaku. Ini spesifikasi tujuan. Status implementasi memerlukan bukti tersendiri.

@@ -1,111 +1,149 @@
-# LARAS
+# Laras
 
-LARAS is a small, self-hosted systems language and compiler targeting Linux
-x86-64 (static ELF64) and Windows x86-64 (PE32+ via portable C11 emission).
-There are **no active Rust sources or Cargo dependencies** in the repository.
+**Made for humans. Built for machines.**
 
-- Language profile: `e1` / `0.9.0-alpha.1` (baseline64, `opt=none`), experimental.
-- Status: **public alpha**, **not independently qualified**.
-- Production status: **HOLD**. Do not treat this alpha as a production compiler.
-- Verified hosts/targets (this build):
-  - Linux x86-64 (Debian WSL2, `gcc` 14.2.0, `x86_64-w64-mingw32-gcc` 14.2.0)
-  - Windows x86-64 (Windows 11, LLVM-MinGW UCRT `clang`)
-  - All 4 host-to-target paths (`Linux->Linux`, `Linux->Windows`,
-    `Windows->Windows`, `Windows->Linux`) built and verified.
+Laras is a general-purpose programming language designed to be readable by humans and efficient for machines to execute. The name comes from the Indonesian word *laras*, meaning harmony or alignment. In this context, the alignment between humans and machines.
 
-## Quickstart (no Rust, no checkout)
+## Why?
 
-Extract the release archive for your platform (`laras-0.9.0-alpha.1-linux-x86_64.tar.gz`
-or `laras-0.9.0-alpha.1-windows-x86_64.zip`), add its `bin` directory to `PATH`,
-and verify checksums against the companion `.sha256` file.
+Well, I have a few problems with existing programming languages.
 
-```text
-laras --version
-laras --help
-laras new hello
-cd hello
-laras check
-laras run
-laras build
+For instance, I don't particularly enjoy reading something like this.
+
+```cpp
+template <typename T>
+std::enable_if_t<std::is_arithmetic_v<T>, T>
+sum(const std::vector<T>& values) {
+    return std::accumulate(values.begin(), values.end(), T{});
+}
 ```
 
-- `laras new <dir>` writes `laras.toml` and `src/main.laras` into a new
-  directory (refuses to overwrite existing paths).
-- `laras check`, `laras run`, and `laras build` auto-resolve the sysroot from
-  `<prefix>/share/laras/sysroot/linux` (override with `--sysroot <dir>` or
-  `LARAS_SYSROOT`).
-- Legacy `laras.mod` projects continue to parse into the same internal model.
-  A directory containing both `laras.toml` and `laras.mod` is rejected as a
-  `MANIFEST_CONFLICT`.
-- `laras run` compiles to a temporary path outside the project, executes it,
-  propagates the exit code, and cleans up the temporary executable.
-- `laras build [dir|file] [out] --target linux-x64|windows-x64` supports both
-  native ELF64 and PE32+ output on both hosts (PE32+ uses `clang` on Windows or
-  `x86_64-w64-mingw32-gcc` on Linux).
-- `laras lock [dir]` computes a portable `laras.lock` digest without absolute
-  machine paths.
-- `laras fmt [--check] <file>` formats Laras source canonically.
-- `laras vcgen <file>` checks `requires`, `ensures`, `invariant`, and
-  `decreases` verification obligations.
-- `laras explain <code>` explains diagnostic codes; `--json` emits structured
-  JSON errors.
+Or this.
 
-## Interactive REPL
-
-Start a stateful in-memory session with:
-
-```text
-laras repl
+```rust
+fn sum<T>(values: &[T]) -> T
+where
+    T: Copy + std::iter::Sum<T>,
+{
+    values.iter().copied().sum()
+}
 ```
 
-- On a TTY, prompts are `>>> ` (main) and `... ` (continuation). On a pipe,
-  there are no banners, prompts, ANSI codes, or echoes.
-- Supports expressions, `mut`/immutable/const bindings, compound assignments,
-  multiline `fn` definitions (closed with a blank line), `print`/`println`,
-  checked arithmetic traps, and borrow/mutability diagnostics.
-- Session commands: `:help`, `:reset`, `:quit`.
-- Recoverable errors (syntax, type, immutable assignment, borrow conflict,
-  division by zero) preserve previous valid bindings. On a pipe, execution
-  continues and exits non-zero if any error occurred.
-- Ctrl+C cancels the pending unit and returns to the prompt.
-- Zero per-unit disk writes and no persistent history file by default.
+And sometimes, I'm just too lazy to type all of this.
 
-## Offline Bootstrap (Maintainers)
-
-No Rust, Git, or cache is required to rebuild the compiler from the sealed
-snapshot pair in `bootstrap/C/`:
-
-- Linux x86-64: `bash bootstrap/C/bootstrap.sh <workdir>`
-- Windows x86-64: `powershell -File bootstrap/C/bootstrap.ps1 -WorkDir <workdir>`
-
-Both scripts verify `bootstrap/C/pair_verify.c` strictly against
-`bootstrap/C/pair_pin.txt`, `snapshot.c`, and `snapshot.c.meta.json` before
-compiling the seed.
-
-To build the unified product CLI & REPL from `compiler/laras_cli/laras.laras`
-using the bootstrapped E1 compiler:
-
-```text
-python3 compiler/laras_cli/build_cli.py \
-  --e1 <path-to-seed> \
-  --sysroot compiler/sysroot/linux \
-  --src compiler/laras_cli/laras.laras \
-  --out <output-laras-binary> \
-  --cc <gcc-or-clang> \
-  --work <scratch-dir>
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, World!");
+    }
+}
 ```
 
-## Limits
+Fuck you, Java. I've hated this language ever since my university decided to use it for my Object-Oriented Programming course.
 
-- Alpha compiler: not independently qualified; production status is **HOLD**.
-- Single-path operations in the E1 sysroot currently cap path lengths at 255
-  UTF-8 bytes (`copy_arg` cap in E1 is 240 bytes; `emit-c` output path cap is
-  211 bytes to leave room for `.meta.json` staging).
-- Cross-target PE32+ emission requires a host C compiler (`clang` on Windows,
-  `x86_64-w64-mingw32-gcc` on Linux).
-- No package registry, LSP, optimizer, or telemetry in this alpha.
-- The REPL runs user code with the current process permissions (no sandbox).
+Anyway, I've spent quite some time exploring different programming languages, and I'm genuinely impressed by what people have managed to accomplish with them. What bothers me is how many seemingly unnecessary trade-offs I have to deal with just to enjoy their advantages.
+
+I like Rust's approach to memory safety, but the amount of time and storage consumed during development is ridiculous. I like Go's simplicity, but it comes with a garbage collector, which, in my opinion, is the garbage itself. I like Dart's developer experience, but I'd rather have that experience without paying as much for its development runtime.
+
+And before anyone tells me to buy a better laptop, I have a better idea. How about we make better software?
+
+That's pretty much how Laras came into existence. I wanted a language that I could comfortably read, write, compile, and run on my own machine without constantly having to reconsider my hardware specifications.
+
+## What does it look like?
+
+```laras
+fn main() -> u64:
+    println("Hello, World!")
+    return 0
+```
+
+Here's a slightly more practical example.
+
+```laras
+fn passed(score: u64) -> bool:
+    return score >= 60
+
+fn main() -> u64:
+    mut scores: List<u64> := []
+
+    scores.add(45)
+    scores.add(80)
+    scores.add(90)
+
+    println(scores.iter().filter(passed).count())
+
+    scores.free()
+    return 0
+```
+
+If you can figure out what the code does without having to learn Laras beforehand, then I'm heading in the right direction.
+
+## Philosophy
+
+I'm particularly interested in how much complexity we can eliminate from programming without sacrificing the capabilities that made things complex in the first place.
+
+There's a difference between eliminating complexity and hiding it somewhere else. I'd prefer to do the former whenever possible. When complexity is unavoidable, at least make it explicit, understandable, and worth its existence.
+
+A few things I care about:
+
+- **Readability.** I shouldn't have to mentally transpile someone else's code into a language I understand.
+- **Simplicity.** If we already have a perfectly reasonable way to do something, why introduce three more?
+- **Correctness.** Let the compiler deal with mistakes it can identify instead of making me discover them at runtime.
+- **Performance.** I paid for my hardware. I'd like to actually benefit from it.
+- **Productivity.** Compilation time, memory consumption, disk writes, and tooling responsiveness are part of the developer experience.
+- **Independence.** Installing an entire collection of unrelated development tools just to compile a program feels a little excessive.
+- **Predictability.** I want to know when my program allocates memory, releases resources, performs expensive operations, or does something potentially stupid.
+
+Also, no garbage collector. I'm quite serious about that one.
+
+## Where did the ideas come from?
+
+Laras takes inspiration from Python, C, Rust, Go, Dart, V, and several other programming languages that I honestly can't remember at the moment.
+
+I don't think any particular language has figured everything out, including this one. I'm simply taking the ideas I find useful, reconsidering their trade-offs, and figuring out how well they work together.
+
+## Getting started
+
+Assuming you already have Laras installed, create a `hello.laras` file and run:
+
+```sh
+laras run hello.laras
+```
+
+Or compile it into a standalone executable:
+
+```sh
+laras build hello.laras hello
+```
+
+## What's the plan?
+
+Laras is intended to be a self-hosted programming language with a coherent toolchain, a practical standard library, and minimal external dependencies. Native compilation is the primary focus, with C and WebAssembly as additional compilation targets.
+
+I'm also interested in exploring a few ideas beyond the language itself.
+
+| Project | What I'm trying to accomplish |
+|---|---|
+| PACE | Make memory management efficient without forcing everyone to become an allocator engineer. |
+| GPMDI | Explore whether data structures can adapt to their actual usage without compromising data integrity. |
+| CVN | Make mathematical expressions easier to understand through contextual and visual representations. |
+
+Eventually, I'd like to use Laras to build web applications, databases, graphical interfaces, game engines, and whatever else I become unnecessarily curious about.
+
+That being said, I'd like to finish the damn compiler first.
+
+## Current status
+
+Experimental. Things will break, APIs will change, and some of the ideas described above might turn out to be terrible once implemented.
+
+I'd rather find that out through actual development than spend the next ten years arguing about programming language design.
+
+## Contributing
+
+If you have a better way to solve something, I'm interested. Just explain the problem, why the existing approach is insufficient, what your solution improves, and what it costs.
+
+I'm particularly fond of contributions that make the project smaller while making it more capable.
 
 ## License
 
-Apache License 2.0. Copyright 2026 Dzulkifli Anwar. See `LICENSE` and `NOTICE`.
+See [LICENSE](LICENSE).

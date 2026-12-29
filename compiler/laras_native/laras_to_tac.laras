@@ -13,7 +13,8 @@ use:
 #   st_buf[2] = next label id
 #   st_buf[3] = error code (0 = ok)
 #   st_buf[4] = entry function ID
-#   st_buf[5] = active signature offset, followed by signatures
+#   st_buf[5] = active signature offset
+#   st_buf[6] = structured `with` stack base (0 = none), followed by signatures
 
 pub fn st_get(st_buf: List<u64>, idx: u64) -> u64:
     return st_buf.get(idx).or(0)
@@ -157,7 +158,7 @@ pub fn find_sym_vreg(keys: List<u64>, vals: List<u64>, h: u64) -> u64:
 # Each signature stores body position, result type, arity and pairs
 # of parameter name hashes and types for the shared native argument limit.
 fn signature_offset(fid: u64) -> u64:
-    return 6 + (fid - 1) * (3 + 4 * tac.max_arguments())
+    return 7 + (fid - 1) * (3 + 4 * tac.max_arguments())
 
 # Keep declaration tokens for exact named lookup, and zero for an absent default.
 fn parameter_token(base: u64, position: u64) -> u64:
@@ -1683,8 +1684,10 @@ fn emit_try_enum(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>,
     if err_pty == 0:
         ez := fresh_vreg(st_buf)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), ez, 0, 0, rules.ty_u64())
+        emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, 0)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, ez, 0, result_ty)
     else:
+        emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, 0)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, val_reg, 0, result_ty)
     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_ok, 0, 0, 0)
     st_set(st_buf, 0, p + 2)
@@ -2004,6 +2007,77 @@ fn parse_parallel(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
     return 0
 
 # Resolve the innermost loop before emitting any control transfer.
+# Structured `with` resource stack, appended at st_buf[6]:
+#   base+0 = entry count; entries are (vreg, loop_depth) pairs.
+# loop_depth is the number of enclosing loops when the binding was acquired,
+# so break/continue only release entries they actually cross.
+fn with_base(mut st_buf: List<u64>) -> u64:
+    mut base := st_get(st_buf, 6)
+    if base != 0:
+        return base
+    base = st_buf.len()
+    st_set(st_buf, 6, base)
+    st_buf.add(0)
+    return base
+
+fn with_count(mut st_buf: List<u64>) -> u64:
+    base := st_get(st_buf, 6)
+    if base == 0:
+        return 0
+    return st_get(st_buf, base)
+
+fn with_push(mut st_buf: List<u64>, vreg: u64, loop_depth: u64) -> u64:
+    base := with_base(st_buf)
+    count := st_get(st_buf, base)
+    slot := base + 1 + count * 2
+    if slot >= st_buf.len():
+        st_buf.add(vreg)
+    else:
+        st_set(st_buf, slot, vreg)
+    if slot + 1 >= st_buf.len():
+        st_buf.add(loop_depth)
+    else:
+        st_set(st_buf, slot + 1, loop_depth)
+    st_set(st_buf, base, count + 1)
+    return count + 1
+
+fn with_pop_to(mut st_buf: List<u64>, keep: u64) -> u64:
+    base := st_get(st_buf, 6)
+    if base != 0:
+        st_set(st_buf, base, keep)
+    return keep
+
+fn with_contains(mut st_buf: List<u64>, vreg: u64) -> u64:
+    base := st_get(st_buf, 6)
+    if base == 0:
+        return 0
+    mut i := st_get(st_buf, base)
+    while i > 0:
+        i = i - 1
+        if st_get(st_buf, base + 1 + i * 2) == vreg:
+            return 1
+    return 0
+
+# Emit releases in reverse acquisition order for entries at index >= keep
+# whose loop_depth >= min_loop_depth. Return and `?` propagation pass
+# keep=0, min_loop_depth=0 (release everything still owned).
+fn emit_with_frees(mut st_buf: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, keep: u64, min_loop_depth: u64) -> u64:
+    base := st_get(st_buf, 6)
+    if base == 0:
+        return 0
+    mut i := st_get(st_buf, base)
+    while i > keep:
+        i = i - 1
+        if st_get(st_buf, base + 1 + i * 2 + 1) >= min_loop_depth:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, st_get(st_buf, base + 1 + i * 2), 0, 0)
+    return 0
+
+fn with_lists_free(mut a: List<u64>, mut b: List<u64>, mut c: List<u64>) -> u64:
+    a.free()
+    b.free()
+    c.free()
+    return 0
+
 fn loop_target(token: u64, exits: List<u64>, headers: List<u64>, mut state: List<u64>) -> u64:
     if token == 15:
         if exits.len() == 0:
@@ -2077,6 +2151,10 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
             if following != 90 and following != 92 and following != 99:
                 st_set(st_buf, 3, 81)
                 return 0
+            if tk == 15:
+                emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, brk_stk.len())
+            else:
+                emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, cnt_stk.len())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), target, 0, 0, 0)
             continue
         if tk == 9:
@@ -2112,6 +2190,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                 st_set(st_buf, 0, p + 1)
                 st_set(st_buf, 3, result_err)
                 return 0
+            emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, rv, 0, result_ty)
             continue
         if tk == 6:
@@ -2302,6 +2381,133 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), l_top, 0, 0, 0)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), l_done, 0, 0, 0)
             continue
+        if tk == 76:
+            # with <name> [`: List<u64>`] `:=` <expr> [, ...] `:` INDENT body DEDENT
+            # Each binding acquires one List resource. Release (free) runs once
+            # in reverse acquisition order on fallthrough here, and before
+            # return, break, continue and `?` propagation above. The binding
+            # is scoped to the body: use after the block is an unknown name,
+            # manual free or reassignment of a with-bound name is rejected.
+            mut with_names: List<u64> := []
+            mut with_values: List<u64> := []
+            mut hdr_names: List<u64> := []
+            inherit_bindings(sym_h, with_names)
+            inherit_bindings(sym_v, with_values)
+            keep_count := with_count(st_buf)
+            mut cp := p + 1
+            mut hdr_count := 0
+            mut hdr_done := 0
+            while hdr_done == 0:
+                if tk_at(kinds, cp) != 10:
+                    st_set(st_buf, 3, 81)
+                    with_lists_free(with_names, with_values, hdr_names)
+                    return 0
+                nh2 := consts.hash_span(src, sts.get(cp).or(0), lens.get(cp).or(0))
+                if binding_index(hdr_names, nh2) != 999999:
+                    st_set(st_buf, 3, 81)
+                    with_lists_free(with_names, with_values, hdr_names)
+                    return 0
+                cp = cp + 1
+                if tk_at(kinds, cp) == 22:
+                    # Only `List<u64>` resources can be acquired by `with`.
+                    if tk_at(kinds, cp + 1) != 54 or tk_at(kinds, cp + 2) != 42 or tk_at(kinds, cp + 3) != 4 or tk_at(kinds, cp + 4) != 44:
+                        st_set(st_buf, 3, rules.err_type_mismatch())
+                        with_lists_free(with_names, with_values, hdr_names)
+                        return 0
+                    cp = cp + 5
+                if tk_at(kinds, cp) != 24:
+                    st_set(st_buf, 3, 81)
+                    with_lists_free(with_names, with_values, hdr_names)
+                    return 0
+                cp = cp + 1
+                rhs_start := cp
+                mut bv := 0
+                if tk_at(kinds, cp) == 46 and tk_at(kinds, cp + 1) == 47:
+                    bv = fresh_vreg(st_buf)
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), bv, 0, 0, rules.ty_mut_list())
+                    st_set(st_buf, 0, cp + 2)
+                elif tk_at(kinds, cp) == 54 and tk_at(kinds, cp + 1) == 20 and tk_at(kinds, cp + 2) == 21:
+                    bv = fresh_vreg(st_buf)
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), bv, 0, 0, rules.ty_mut_list())
+                    st_set(st_buf, 0, cp + 3)
+                elif tk_at(kinds, cp) == 46:
+                    # Non-empty list literal: list_new + one add per element.
+                    bv = fresh_vreg(st_buf)
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), bv, 0, 0, rules.ty_mut_list())
+                    st_set(st_buf, 0, cp + 1)
+                    mut lit_done := 0
+                    while lit_done == 0:
+                        el := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, with_names, with_values, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                        if st_get(st_buf, 3) != 0:
+                            with_lists_free(with_names, with_values, hdr_names)
+                            return 0
+                        if check_value(st_buf, ops, dsts, a1s, tys, el, rules.ty_u64()) != 0:
+                            st_set(st_buf, 3, 40)
+                            with_lists_free(with_names, with_values, hdr_names)
+                            return 0
+                        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_add(), bv, el, 0, rules.ty_u64())
+                        if tk_at(kinds, st_get(st_buf, 0)) == 26:
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                        elif tk_at(kinds, st_get(st_buf, 0)) == 47:
+                            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+                            lit_done = 1
+                        else:
+                            st_set(st_buf, 3, 81)
+                            with_lists_free(with_names, with_values, hdr_names)
+                            return 0
+                else:
+                    st_set(st_buf, 0, cp)
+                    ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, with_names, with_values, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if st_get(st_buf, 3) != 0:
+                        with_lists_free(with_names, with_values, hdr_names)
+                        return 0
+                    if tk_at(kinds, rhs_start) == 10 and (tk_at(kinds, rhs_start + 1) == 26 or tk_at(kinds, rhs_start + 1) == 22):
+                        alias_h := consts.hash_span(src, sts.get(rhs_start).or(0), lens.get(rhs_start).or(0))
+                        if find_sym_vreg(with_names, with_values, alias_h) == ev:
+                            st_set(st_buf, 3, 52)
+                            with_lists_free(with_names, with_values, hdr_names)
+                            return 0
+                    ev_ty := register_type(st_buf, ops, dsts, tys, ev)
+                    ev_def := last_def_idx(ops, dsts, ev)
+                    if ev_ty != rules.ty_mut_list() and ev_ty != rules.ty_list():
+                        if ev_def == 999999 or ops.get(ev_def).or(0) != tac.op_list_new():
+                            st_set(st_buf, 3, rules.err_type_mismatch())
+                            with_lists_free(with_names, with_values, hdr_names)
+                            return 0
+                    bv = ev
+                with_names.add(nh2)
+                bind_register(with_values, bv, 1)
+                hdr_names.add(nh2)
+                with_push(st_buf, bv, brk_stk.len())
+                hdr_count = hdr_count + 1
+                cp = st_get(st_buf, 0)
+                if tk_at(kinds, cp) == 26:
+                    cp = cp + 1
+                else:
+                    hdr_done = 1
+            if tk_at(kinds, cp) != 22:
+                st_set(st_buf, 3, 86)
+                with_lists_free(with_names, with_values, hdr_names)
+                return 0
+            st_set(st_buf, 0, cp + 1)
+            while tk_at(kinds, st_get(st_buf, 0)) == 90:
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            if tk_at(kinds, st_get(st_buf, 0)) != 91:
+                st_set(st_buf, 3, 84)
+                with_lists_free(with_names, with_values, hdr_names)
+                return 0
+            st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            parse_block(src, kinds, vals, sts, lens, fn_names, modules, with_names, with_values, brk_stk, cnt_stk, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+            if st_get(st_buf, 3) != 0:
+                with_lists_free(with_names, with_values, hdr_names)
+                return 0
+            if tk_at(kinds, st_get(st_buf, 0)) == 92:
+                st_set(st_buf, 0, st_get(st_buf, 0) + 1)
+            emit_with_frees(st_buf, ops, dsts, a1s, a2s, tys, keep_count, 0)
+            with_pop_to(st_buf, keep_count)
+            merge_bindings(sym_v, with_values)
+            with_lists_free(with_names, with_values, hdr_names)
+            continue
         if tk == 5 or tk == 10:
             # [mut] name [: u64 | : List<u64>] := expr  |  name = expr  |  name(...)  |  name.add(expr)  |  name.free()
             mut np := p
@@ -2464,6 +2670,28 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     return 0
                 binding := binding_index(sym_h, nh)
                 flags := sym_v.get(binding).or(0)
+                # Struct field assignment: p.field = value
+                if sv >= 4294967296 and tk_at(kinds, np + 1) == 27 and tk_at(kinds, np + 2) == 10 and tk_at(kinds, np + 3) == 25:
+                    mut struct_decl := sv - 4294967296
+                    slot := field_slot(src, kinds, sts, lens, struct_decl, np + 2)
+                    if slot == 0:
+                        st_set(st_buf, 3, 42)
+                        return 0
+                    field_reg := sym_v.get(binding + slot).or(0) / 4
+                    mut field_ty := resolve_ty_annotation(src, kinds, sts, lens, struct_decl + 7 + (slot - 1) * 4)
+                    if field_ty == 999:
+                        st_set(st_buf, 3, rules.err_type_mismatch())
+                        return 0
+                    st_set(st_buf, 0, np + 4)
+                    ev := parse_expr(src, kinds, vals, sts, lens, fn_names, modules, sym_h, sym_v, 1, st_buf, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens)
+                    if st_get(st_buf, 3) != 0:
+                        return 0
+                    src_ty := register_type(st_buf, ops, dsts, tys, ev)
+                    crc := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, field_reg, ev, field_ty, src_ty, 0, 0)
+                    if crc != 0:
+                        st_set(st_buf, 3, crc)
+                        return 0
+                    continue
                 if register_type(st_buf, ops, dsts, tys, sv) != rules.ty_mut_list():
                     st_set(st_buf, 3, rules.err_type_mismatch())
                     return 0
@@ -2504,6 +2732,9 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_add(), sv, ev, 0, rules.ty_u64())
                     continue
                 if tok_word_eq(src, sts, lens, np + 2, "free") == 1 and tk_at(kinds, np + 4) == 21:
+                    if with_contains(st_buf, sv) == 1:
+                        st_set(st_buf, 3, 52)
+                        return 0
                     sym_v.set(binding, flags | 2)
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, sv, 0, 0)
                     st_set(st_buf, 0, np + 5)
@@ -2654,6 +2885,9 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     return 0
                 binding := sym_v.get(binding_index(sym_h, nh)).or(0)
                 if (binding & 1) == 0:
+                    st_set(st_buf, 3, 49)
+                    return 0
+                if with_contains(st_buf, sv) == 1:
                     st_set(st_buf, 3, 49)
                     return 0
                 dst_ty := register_type(st_buf, ops, dsts, tys, sv)
@@ -3535,6 +3769,7 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
     st_buf.add(0)
     st_buf.add(0)
     st_buf.add(1)
+    st_buf.add(0)
     st_buf.add(0)
     st_buf.add(0)
     st_buf.add(0)
