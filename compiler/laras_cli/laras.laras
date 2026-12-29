@@ -1425,7 +1425,9 @@ fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
     chk_rc := run_cmd_buf(m, cp)
     if chk_rc != 0:
         return chk_rc
-    n := read_all_file(m, B_SRC, gg(m, G_SRC_LEN), WORK_BUF, WORK_CAP - 1)
+    # Re-read the ORIGINAL source file for contract scanning. E2 output is C
+    # code and does not carry Laras `requires`/`ensures` keywords.
+    n := read_all_file(m, path_off, path_len, WORK_BUF, WORK_CAP - 1)
     if n == 18446744073709551615:
         emit_err(m, 22)
         return 1
@@ -1448,14 +1450,10 @@ fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
         while le > ls and (m[WORK_BUF + le - 1] == 13 or is_ws(m[WORK_BUF + le - 1]) == 1):
             le = le - 1
         ll := le - ls
-        # requires <expr> — E2 already verifies `param < int` preconditions at
-        # call sites via rules.ir_verify_obligation(obl_requires_lt). A bound the
-        # closed evaluator cannot fold (st == 2) is discharged when E2 passed,
-        # instead of being misreported as UNCHECKABLE (frontend/evaluator gap).
+        # requires <expr> — honest verdict only; never convert missing
+        # evidence (st == 2) into a successful verification (H4).
         if ll > 9 and m[WORK_BUF + ls] == 114 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 113 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 105 and m[WORK_BUF + ls + 5] == 114 and m[WORK_BUF + ls + 6] == 101 and m[WORK_BUF + ls + 7] == 115 and is_ws(m[WORK_BUF + ls + 8]) == 1:
-            mut st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
-            if st == 2:
-                st = 0
+            st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
             vc_report_line(m, st, lno, WORK_BUF + ls, ll)
             if st == 3:
                 emit_err(m, 66)

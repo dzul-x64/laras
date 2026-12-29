@@ -2078,6 +2078,71 @@ fn with_lists_free(mut a: List<u64>, mut b: List<u64>, mut c: List<u64>) -> u64:
     c.free()
     return 0
 
+# Deterministic cleanup (H9): track owned resources per lexical scope and emit
+# releases in reverse acquisition order when the scope exits. Slot 7 holds the
+# cleanup stack base (mirrors slot 6 for `with_base`). Each entry stores
+# [bind_idx, vreg, loop_depth]; bind_idx is used to consult the released flag
+# (bit 2 of sym_v) so a freed/moved value is never released twice.
+fn cleanup_base(mut st_buf: List<u64>) -> u64:
+    mut base := st_get(st_buf, 7)
+    if base != 0:
+        return base
+    base = st_buf.len()
+    st_set(st_buf, 7, base)
+    st_buf.add(0)
+    return base
+
+fn cleanup_count(mut st_buf: List<u64>) -> u64:
+    base := st_get(st_buf, 7)
+    if base == 0:
+        return 0
+    return st_get(st_buf, base)
+
+fn cleanup_push(mut st_buf: List<u64>, bind_idx: u64, vreg: u64, loop_depth: u64) -> u64:
+    base := cleanup_base(st_buf)
+    count := st_get(st_buf, base)
+    slot := base + 1 + count * 3
+    if slot >= st_buf.len():
+        st_buf.add(bind_idx)
+    else:
+        st_set(st_buf, slot, bind_idx)
+    if slot + 1 >= st_buf.len():
+        st_buf.add(vreg)
+    else:
+        st_set(st_buf, slot + 1, vreg)
+    if slot + 2 >= st_buf.len():
+        st_buf.add(loop_depth)
+    else:
+        st_set(st_buf, slot + 2, loop_depth)
+    st_set(st_buf, base, count + 1)
+    return count + 1
+
+fn cleanup_pop_to(mut st_buf: List<u64>, keep: u64) -> u64:
+    base := st_get(st_buf, 7)
+    if base != 0:
+        st_set(st_buf, base, keep)
+    return keep
+
+# Emit releases in reverse acquisition order for entries at index >= keep
+# whose loop_depth >= min_loop_depth. Skips entries whose released flag
+# (bit 2 of sym_v) is already set (freed or moved). Scope exit on return /
+# propagation / break / continue passes keep=0, min_loop_depth=0.
+fn emit_cleanup_frees(mut st_buf: List<u64>, sym_v: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, keep: u64, min_loop_depth: u64) -> u64:
+    base := st_get(st_buf, 7)
+    if base == 0:
+        return 0
+    mut i := st_get(st_buf, base)
+    while i > keep:
+        i = i - 1
+        if st_get(st_buf, base + 1 + i * 3 + 2) >= min_loop_depth:
+            mut bi := st_get(st_buf, base + 1 + i * 3)
+            mut flags := sym_v.get(bi).or(0)
+            if (flags & 2) != 0:
+                continue
+            mut vr := sym_v.get(bi).or(0) / 4
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, vr, 0, 0)
+    return 0
+
 fn loop_target(token: u64, exits: List<u64>, headers: List<u64>, mut state: List<u64>) -> u64:
     if token == 15:
         if exits.len() == 0:
@@ -2122,6 +2187,12 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
         st_set(st_buf, 0, p)
         tk := tk_at(kinds, p)
         if tk == 92 or tk == 99:
+            # Deterministic cleanup (H9): release every owned resource still
+            # live in this scope, in reverse acquisition order. `with` bindings
+            # use a separate stack (slot 6) and are released by their caller;
+            # this only releases resources registered via cleanup_push (slot 7).
+            emit_cleanup_frees(st_buf, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
+            cleanup_pop_to(st_buf, 0)
             break
         if tk == 50:
             if tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 22:
@@ -2843,6 +2914,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), dv, 0, 0, rules.ty_mut_list())
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
+                    cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_stk.len())
                     st_set(st_buf, 0, after_list)
                     continue
                 st_set(st_buf, 0, ap + 1)
@@ -2857,6 +2929,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                         return 0
                     sym_h.add(nh)
                     bind_register(sym_v, ev, writable)
+                    cleanup_push(st_buf, binding_index(sym_h, nh), ev, brk_stk.len())
                     continue
                 mut src_ty := register_type(st_buf, ops, dsts, tys, ev)
                 mut is_c := 0
@@ -2876,6 +2949,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     return 0
                 sym_h.add(nh)
                 bind_register(sym_v, dv, writable)
+                cleanup_push(st_buf, binding_index(sym_h, nh), dv, brk_stk.len())
                 continue
             if op_tk == 25:
                 # assignment =
@@ -2895,6 +2969,12 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     st_set(st_buf, 3, 49)
                     return 0
                 dst_ty := register_type(st_buf, ops, dsts, tys, sv)
+                # Deterministic cleanup (H9): free the previously owned List
+                # value before overwriting the binding, so it is not leaked.
+                mut bflags := binding
+                if (dst_ty == rules.ty_mut_list() or dst_ty == rules.ty_list()) and (bflags & 2) == 0:
+                    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, sv, 0, 0)
+                    sym_v.set(binding_index(sym_h, nh), bflags | 2)
                 d_idx2 := last_def_idx(ops, dsts, ev)
                 mut src_ty2 := register_type(st_buf, ops, dsts, tys, ev)
                 mut is_c2 := 0
@@ -2909,6 +2989,7 @@ fn parse_statements(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u6
                     st_set(st_buf, 0, ap + 1)
                     st_set(st_buf, 3, crc2)
                     return 0
+                sym_v.set(binding_index(sym_h, nh), bflags - (bflags & 2))
                 continue
             if op_tk >= 30 and op_tk <= 34 and tk_at(kinds, ap + 1) == 25:
                 # compound assignment: +=, -=, *=, /=, %=
@@ -3773,6 +3854,7 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
     st_buf.add(0)
     st_buf.add(0)
     st_buf.add(1)
+    st_buf.add(0)
     st_buf.add(0)
     st_buf.add(0)
     st_buf.add(0)
