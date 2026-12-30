@@ -1,0 +1,69 @@
+#! Laras Exact Decimal Module (B08)
+# Pure Laras: zero OS imports, zero heap allocations, zero binary float.
+# Amounts are stored as exact scaled unsigned integers (e.g. scale=2: 0.10 -> 10).
+
+const DEC_OK: u64 = 0
+const DEC_ERR_OVERFLOW: u64 = 1
+const DEC_ERR_DIV_ZERO: u64 = 2
+const DEC_ERR_SCALE: u64 = 3
+const DEC_U64_MAX: u64 = 18446744073709551615
+
+## Read a scaled unsigned amount from eight little-endian bytes.
+pub fn dec_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+## Write a scaled unsigned amount into eight little-endian bytes.
+pub fn dec_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    m[off + 4] = ((v >> 32) & 255) as u8
+    m[off + 5] = ((v >> 40) & 255) as u8
+    m[off + 6] = ((v >> 48) & 255) as u8
+    m[off + 7] = ((v >> 56) & 255) as u8
+    return DEC_OK
+
+## Add two scaled amounts with matching scale. Reject overflow.
+pub fn dec_add(a: u64, b: u64, scale: u64, out: slice<mut u8>) -> u64:
+    if scale == 0:
+        return DEC_ERR_SCALE
+    if a > DEC_U64_MAX - b:
+        return DEC_ERR_OVERFLOW
+    dec_u64_set(out, 0, a + b)
+    return DEC_OK
+
+## Subtract two scaled amounts with matching scale. Reject underflow.
+pub fn dec_sub(a: u64, b: u64, scale: u64, out: slice<mut u8>) -> u64:
+    if scale == 0:
+        return DEC_ERR_SCALE
+    if a < b:
+        return DEC_ERR_OVERFLOW
+    dec_u64_set(out, 0, a - b)
+    return DEC_OK
+
+## Multiply two scaled amounts. Result scale is sum of input scales.
+pub fn dec_mul(a: u64, b: u64, scale_a: u64, scale_b: u64, out: slice<mut u8>) -> u64:
+    if scale_a == 0 or scale_b == 0:
+        return DEC_ERR_SCALE
+    if a != 0 and b > DEC_U64_MAX / a:
+        return DEC_ERR_OVERFLOW
+    dec_u64_set(out, 0, a * b)
+    return DEC_OK
+
+## Divide two scaled amounts. Result scale is scale_a - scale_b.
+pub fn dec_div(a: u64, b: u64, scale_a: u64, scale_b: u64, out: slice<mut u8>) -> u64:
+    if scale_a == 0 or scale_b == 0:
+        return DEC_ERR_SCALE
+    if b == 0:
+        return DEC_ERR_DIV_ZERO
+    dec_u64_set(out, 0, a / b)
+    return DEC_OK
+
+## Compare two scaled amounts. Returns -1, 0, or 1.
+pub fn dec_cmp(a: u64, b: u64) -> i64:
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0

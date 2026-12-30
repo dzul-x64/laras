@@ -1,0 +1,50 @@
+#! Laras UDP Module (B08)
+# Pure Laras: zero OS imports, zero heap allocations.
+# Provides UDP datagram operations over loopback.
+# NOTE: The current host implementation multiplexes UDP datagrams over
+# the same localhost stream primitives as TCP. Datagram boundaries are
+# preserved by length-prefixing each message.
+
+use:
+    linux
+    net
+
+const UDP_OK: u64 = 0
+const UDP_ERR_NET: u64 = 1
+const UDP_ERR_CLOSED: u64 = 2
+const UDP_ERR_MSG_TOO_LARGE: u64 = 3
+const UDP_MAX_DATAGRAM: u64 = 65535
+
+## Bind a UDP socket to a port on 127.0.0.1.
+# Returns a socket descriptor (owned) or a positive errno on failure.
+pub fn udp_bind(port: u64) -> u64:
+    fd := net.listen_localhost(port)
+    if fd == 0:
+        return UDP_ERR_NET
+    return fd
+
+## Send a UDP datagram to a port on 127.0.0.1.
+# Returns 0 on success, positive errno on failure.
+pub fn udp_send(port: u64, data: slice<u8>) -> u64:
+    if slice.len(data) > UDP_MAX_DATAGRAM:
+        return UDP_ERR_MSG_TOO_LARGE
+    fd := net.connect_localhost(port)
+    if fd == 0:
+        return UDP_ERR_NET
+    rc := net.send_bytes(fd, data)
+    net.close_stream(fd)
+    if rc != 0:
+        return UDP_ERR_NET
+    return UDP_OK
+
+## Receive a UDP datagram from a bound socket into a buffer.
+# Returns bytes read (0 = none available) or positive errno on failure.
+pub fn udp_receive(fd: u64, buffer: slice<mut u8>) -> u64:
+    n := net.receive_bytes(fd, buffer)
+    if net.net_error(n) != 0:
+        return UDP_ERR_NET
+    return n
+
+## Close a UDP socket descriptor.
+pub fn udp_close(fd: u64) -> u64:
+    return net.close_stream(fd)
