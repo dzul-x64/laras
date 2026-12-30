@@ -300,6 +300,37 @@ Implementasi linear-time *acyclic e-graph* (terinspirasi Cranelift Ægraphs) dit
   - **Dampak kode nyata (`laras-lsp`)**: menyusut tipis (−273 B di `-O2`, −350 B di `-O3`) dengan waktu kompilasi praktis tetap dalam kisaran yang sama (tidak ada ledakan waktu seperti *full equality saturation*).
   - **Sisa tradeoff**: ukuran compiler bertambah +14 KB dan 5 microbenchmark lama memiliki `text_bytes`/`insns`/`rbp` identik dengan `opt5`. Pendekatan *acyclic e-graph* ini layak dipertahankan karena biayanya O(N), aman secara semantik/trap, dan langsung siap diperluas aturan *rewrite*-nya secara tabel bila muncul pola panas baru.
 
+### 5.3 Wave Optimasi Lanjutan (`laras-opt7`): Branch Fusion, Pure LICM, Non-Leaf RA & `mul * 2`
+Di atas `laras-opt6`, diterapkan serangkaian optimasi lanjutan bebas-regresi & aman terhadap trap:
+1. **`compiler/ir/tac.laras`**:
+   - Perluasan *acyclic e-graph*: absorpsi simetris operand kanan (`x & (x & y)`, `x | (x | y)`, `x ^ (x ^ y)`), *mask narrowing* (`(x & c1) & c2` bila `c1 & c2 == c2`; `(x | c1) | c2` bila `c1 | c2 == c2`), serta identitas/inversi boolean (`(a cmp b) == 0 -> a inv_cmp b`, `== 1` / `!= 0 -> copy`).
+   - Generalisasi `opt_licm_iconst` menjadi **pure LICM** untuk seluruh op biner murni bebas-trap (`FL_PURE_BIN`), dilengkapi guard konservatif untuk opcode extended `>= op_print_str()`.
+   - Ekspos `pub fn op_flags` sebagai satu sumber kebenaran metadata IR untuk backend.
+2. **`compiler/backend/tac_x64.laras`**:
+   - **Branch fusion / compare elimination** (`cmp + br_false -> cmp; j<inv_cc>`) via `cmp_dead_after_br` + `emit_cmp_only_x64` saat hasil perbandingan mati setelah branch.
+   - **Safe non-leaf callee-saved RA** ketika modul murni skalar (`has_ext_ops == 0 and has_sb == 0 and has_args == 0 and has_services == 0`).
+   - **Strength reduction `x * 2 -> add rax, rax; jc trap`** (simetris kiri/kanan, menjaga trap overflow `u64` secara eksak).
+
+**Hasil Verifikasi & Benchmark (`laras-opt7`, bootstrap `g2 == g3` 46 s, `verify lsp` 13/13 pada `-O0..-O3`, `iter_verify -O3` PASS, `mul*2` overflow trap `rc=136` / non-overflow `rc=254`, `DIFF_CHECK: OK`):**
+
+| Pengukuran | `opt6` | `opt7` | Delta |
+| --- | ---: | ---: | --- |
+| `laras` CLI `-O1` / `-O2` / `-O3` size | 380,500 / 369,285 / 373,205 B | **375,284 / 364,070 / 368,003 B** | **−5.2 KB (−1.4%)** |
+| `laras-lsp` `-O1` / `-O2` / `-O3` size | 843,448 / 839,622 / 857,066 B | **834,267 / 830,376 / 848,003 B** | **−9.1 KB (−1.1%)** |
+| `laras` CLI `-O2` / `laras-lsp -O2` compile | 1258.3 / 4856.4 ms | **1084.2 / 4066.5 ms** | **−13.8% / −16.3%** |
+| `adv_opt_bench` `-O2` med / `.text` / insns | 42.42 ms / 1,026 B / 191 | **35.38 ms / 930 B / 173** | **−16.6% / −9.4% / −9.4%** |
+| `adv_opt_bench` `-O3` med / `.text` / insns | 36.58 ms / 1,044 B / 196 | **29.18 ms / 859 B / 163** | **−20.2% / −17.7% / −16.8%** |
+| `call_heavy` `-O3` `.text` / insns / `[rbp]` | 748 B / 146 / 65 | **732 B / 142 / 64** | **−16 B / −4 insns** |
+| `licm_strength` `-O2` `.text` / `[rbp]` | 518 B / 38 | **514 B / 37** | **−4 B / −1 `[rbp]`** |
+
+- **Benchmark Suite `-O3` vs `-O0` (`laras-opt7`, 20/20 oracle Python OK)**:
+  - `arith_chain`: `1120.07 → 77.55 ms` (**14.44×**), `.text` `810 → 399 B`
+  - `loop_sum`: `417.14 → 156.74 ms` (**2.66×**)
+  - `branch_dense`: `396.40 → 212.75 ms` (**1.86×**)
+  - `call_heavy`: `94.74 → 30.22 ms` (**3.13×**)
+  - `licm_strength`: `948.93 → 212.76 ms` (**4.46×**)
+- **Bug nyata yang tertangkap & diperbaiki**: `opt7 -O3` awalnya gagal `verify lsp` (`1/13`) karena `opt_licm_iconst` hanya memeriksa `op_writes_dst(kop) == 1` tanpa mencakup opcode extended `>= op_print_str()`. Guard `or kop >= op_print_str()` langsung memperbaiki seluruh `-O0..-O3` menjadi **13/13 PASS**.
+
 ---
 
 ## 6. Referensi Utama

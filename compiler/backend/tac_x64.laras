@@ -2865,6 +2865,38 @@ fn emit_alu_binop_x64(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: Lis
     emit_store_v_rax(code, rv_vregs, d)
     return 0
 
+fn cmp_dead_after_br(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, br_i: u64, d: u64) -> u64:
+    # Conservative forward scan: returns 1 iff vreg d is definitely not read before
+    # being overwritten or hitting fn_end / ret. Returns 0 on any branch/label.
+    mut k := br_i + 1
+    while k < ops.len():
+        kop := ops.get(k).or(0)
+        if kop == tac.op_fn_end() or kop == tac.op_ret():
+            return 1
+        if kop == tac.op_label() or kop == tac.op_jmp() or kop == tac.op_br_false():
+            return 0
+        kfl := tac.op_flags(kop)
+        if ((kfl & 8) != 0 and a1s.get(k).or(0) == d) or ((kfl & 16) != 0 and a2s.get(k).or(0) == d):
+            return 0
+        if kop >= tac.op_print_str() and (a1s.get(k).or(0) == d or a2s.get(k).or(0) == d):
+            return 0
+        if (kfl & 4) != 0 and dsts.get(k).or(0) == d:
+            return 1
+        k = k + 1
+    return 1
+
+fn emit_cmp_only_x64(mut code: List<u64>, rv_vregs: List<u64>, bc_gen: List<u64>, bc_val: List<u64>, bc_cur: u64, opt_level: u64, rax_valid: u64, rax_vreg: u64, a1: u64, a2: u64) -> u64:
+    if not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
+        emit_load_rax_v(code, rv_vregs, a1)
+    if opt_level >= 1 and bc_has(bc_gen, bc_cur, a2) == 1 and bc_val.get(a2).or(0) <= 2147483647:
+        emit_alu_rax_imm(code, 7, bc_val.get(a2).or(0))
+    else:
+        emit_load_rcx_v(code, rv_vregs, a2)
+        b_u8(code, 72)
+        b_u8(code, 57)
+        b_u8(code, 200)
+    return 0
+
 # --- Phase 2: Per-function Register Allocation (callee-saved rbx/r12/r13/r14/r15) & Shrink Wrapping ---
 
 fn emit_push_cs_reg(mut code: List<u64>, reg: u64) -> u64:
@@ -3066,13 +3098,13 @@ fn emit_load_arg_v(mut code: List<u64>, is_linux: u64, rv_vregs: List<u64>, arg_
             b_u32(code, 32 + (arg_idx - 4) * 8)
     return 0
 
-fn fn_is_pure_scalar_for_ra(ops: List<u64>, start_i: u64) -> u64:
+fn fn_is_pure_scalar_for_ra(ops: List<u64>, start_i: u64, allow_nonleaf: u64) -> u64:
     mut j := start_i + 1
     while j < ops.len():
         sop := ops.get(j).or(0)
         if sop == tac.op_fn_end():
             return 1
-        if sop == tac.op_call():
+        if sop == tac.op_call() and allow_nonleaf == 0:
             return 0
         if sop >= tac.op_print_str():
             return 0
@@ -3090,9 +3122,9 @@ fn bump_weight(mut wv: List<u64>, mut ww: List<u64>, vreg: u64, w: u64) -> u64:
         ww.add(w)
     return 0
 
-fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64, max_k: u64, mut rv_vregs: List<u64>) -> u64:
+fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64, max_k: u64, allow_nonleaf: u64, mut rv_vregs: List<u64>) -> u64:
     _r := clear_list(rv_vregs)
-    if fn_is_pure_scalar_for_ra(ops, start_i) == 0:
+    if fn_is_pure_scalar_for_ra(ops, start_i, allow_nonleaf) == 0:
         return 0
     # Find loop body range heuristically: any label followed later by jmp/br_false to it
     mut l_ids: List<u64> := []
@@ -3186,9 +3218,12 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
     mut has_services := 0
     mut has_args := 0
     mut has_sb := 0
+    mut has_ext_ops := 0
     mut si_chk := 0
     while si_chk < ops.len():
         sop := ops.get(si_chk).or(0)
+        if sop >= tac.op_print_str():
+            has_ext_ops = 1
         if is_linux == 2:
             if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_str() or sop == tac.op_print_str_val() or sop == tac.op_str_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_str()):
                 return 70
@@ -3394,7 +3429,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     max_cs = 5
                 else:
                     max_cs = 4
-            num_cs := pick_hot_vregs(ops, dsts, a1s, a2s, i, max_cs, rv_vregs)
+            mut allow_nonleaf := 0
+            if opt_level >= 2 and has_ext_ops == 0 and has_sb == 0 and has_args == 0 and has_services == 0:
+                allow_nonleaf = 1
+            num_cs := pick_hot_vregs(ops, dsts, a1s, a2s, i, max_cs, allow_nonleaf, rv_vregs)
             cs_extra := ((num_cs + 1) / 2) * 16
             base_frame := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16
             cs_save_base = (mx_v + 2 + view_count * 2) * 8
@@ -3495,16 +3533,36 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             continue
 
         if op == tac.op_mul():
-            if not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
-                emit_load_rax_v(code, rv_vregs, a1)
-            emit_load_rcx_v(code, rv_vregs, a2)
-            # mul rcx; jo trap
-            b_u8(code, 72)
-            b_u8(code, 247)
-            b_u8(code, 225)
-            b_u8(code, 15)
-            b_u8(code, 128)
-            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            if opt_level >= 2 and bc_has(bc_gen, bc_cur, a2) == 1 and bc_val.get(a2).or(0) == 2:
+                if not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
+                    emit_load_rax_v(code, rv_vregs, a1)
+                # add rax, rax; jc trap (exact unsigned *2 overflow check!)
+                b_u8(code, 72)
+                b_u8(code, 1)
+                b_u8(code, 192)
+                b_u8(code, 15)
+                b_u8(code, 130)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            elif opt_level >= 2 and bc_has(bc_gen, bc_cur, a1) == 1 and bc_val.get(a1).or(0) == 2:
+                emit_load_rax_v(code, rv_vregs, a2)
+                # add rax, rax; jc trap
+                b_u8(code, 72)
+                b_u8(code, 1)
+                b_u8(code, 192)
+                b_u8(code, 15)
+                b_u8(code, 130)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
+            else:
+                if not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
+                    emit_load_rax_v(code, rv_vregs, a1)
+                emit_load_rcx_v(code, rv_vregs, a2)
+                # mul rcx; jo trap
+                b_u8(code, 72)
+                b_u8(code, 247)
+                b_u8(code, 225)
+                b_u8(code, 15)
+                b_u8(code, 128)
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 3, 0)
             emit_store_v_rax(code, rv_vregs, d)
             rax_valid = 1
             rax_vreg = d
@@ -3638,6 +3696,30 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             continue
 
         if op >= tac.op_cmp_lt() and op <= tac.op_cmp_ge():
+            # Branch fusion / compare elimination: cmp + br_false (when cmp result is dead after branch)
+            if opt_level >= 1 and i + 1 < ops.len() and ops.get(i + 1).or(0) == tac.op_br_false() and a1s.get(i + 1).or(0) == d and cmp_dead_after_br(ops, dsts, a1s, a2s, i + 1, d) == 1:
+                emit_cmp_only_x64(code, rv_vregs, bc_gen, bc_val, bc_cur, opt_level, rax_valid, rax_vreg, a1, a2)
+                mut inv_jcc := 131
+                if op == tac.op_cmp_eq():
+                    inv_jcc = 133
+                elif op == tac.op_cmp_ne():
+                    inv_jcc = 132
+                elif op == tac.op_cmp_le():
+                    inv_jcc = 135
+                elif op == tac.op_cmp_gt():
+                    inv_jcc = 134
+                elif op == tac.op_cmp_ge():
+                    inv_jcc = 130
+                b_u8(code, 15)
+                b_u8(code, inv_jcc)
+                lidx := p_lbl_fns.len()
+                p_lbl_fns.add(cur_fn)
+                p_lbl_ids.add(dsts.get(i + 1).or(0))
+                emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, lidx)
+                rax_valid = 0
+                bc_cur = bc_cur + 1
+                i = i + 2
+                continue
             mut cc := 146
             if op == tac.op_cmp_eq():
                 cc = 148

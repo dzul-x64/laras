@@ -79,7 +79,7 @@ Private verified archive of baseline `formal/` (68 files, 64 `.lean`, `0` `sorry
 
 | Old Module (`formal/`) | `.lean` Files | Scope / Propositions | Affected Product Path | Status (Opsi A) | Replacement Checker |
 |---|---|---|---|---|---|
-| `Source.*` + `SourceCheck.lean` | 6 | Indentation, lexer, parser, format | `E2` `tokens.laras` + `proof_checker` | **REPLACED (native)** | `compiler/proof_checker/main.laras` (tab indentation `rc=15`) + `verify_e2.py` |
+| `Source.*` + `SourceCheck.lean` | 6 | Indentation, lexer, parser, format | `E2` `tokens.laras` + `proof_checker` | **REPLACED (native)** | `tooling/verify/main.laras` (tab indentation `rc=15`) |
 | `Semantic.*` + `SemCheck.lean` | 5 | Type checking, eval, named narrowing | `G3` `main.laras` + `proof_checker` | **REPLACED (native)** | `G3` (`E2_ERR 40 5:5`) + `proof_checker` (`rc=10`) |
 | `Sir.*` + `SirCheck.lean` | 6 | SIR IR, lowering, validation, eval | HOVA-only Rust `driver.rs` SIR | **RETIRED (HOVA-only)** | Superseded by self-hosted `G3` C11 backend |
 | `Mir.*` + `MirCheck.lean` | 8 | MIR IR, ISA, width/signedness | HOVA-only Rust `driver.rs` MIR | **RETIRED (HOVA-only)** | Superseded by `G3` C11 checked ops & `F04` bounds |

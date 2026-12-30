@@ -24,23 +24,31 @@ The left column records the original layout. Follow the target path for complete
 | `compiler/laras_native/host_x64.laras` | `compiler/backend/host_x64.laras` | `stage-compiler.sh` | DONE |
 | `compiler/laras_native/native_image.laras` | `compiler/backend/native_image.laras` | `stage-compiler.sh` | DONE |
 | `compiler/laras_native/native_cc.laras` | `compiler/driver/native_cc.laras` | `stage-compiler.sh` | DONE |
-| `compiler/laras_cli/laras.laras` | `compiler/driver/laras.laras` | `install-linux.sh`, `recover-linux.sh` | PLANNED |
+| `compiler/laras_cli/laras.laras` | `compiler/driver/laras.laras` | `install-linux.sh`, `recover-linux.sh` | DONE |
 
 ## Library (`library/`)
 
-| Current path | Target path | Notes |
+| Current path | Target path | Status / Notes |
 |---|---|---|
-| `compiler/std/core.laras` | `library/core/core.laras` | Pure core primitives |
-| `compiler/std/pace.laras`, `pace_coord.laras`, `owned.laras` | `library/alloc/` | PACE allocator and owned buffers |
-| Remaining 44 public `compiler/std/*.laras` modules | `library/std/` | Keep `tls.laras` optional per `docs/B08_FEATURE_STATUS.md` |
+| `compiler/std/core.laras` | `library/core/core.laras` | DONE — Pure core primitives |
+| `compiler/std/pace.laras`, `pace_coord.laras`, `owned.laras` | `library/alloc/` | DONE — PACE allocator and owned buffers |
+| Remaining public `compiler/std/*.laras` modules | `library/std/` | DONE — Keep `tls.laras` optional per `docs/B08_FEATURE_STATUS.md`; `*_verify.laras` fixtures stay in `compiler/std/` |
 
 ## Tooling (`tooling/`)
 
-| Current path | Target path | Notes |
+| Current path | Target path | Status / Notes |
 |---|---|---|
-| `compiler/laras_lsp/main.laras`, `editor.laras` | `tooling/lsp/` | Active LSP server |
-| `compiler/proof_checker/kernel.laras`, `main.laras` | `tooling/verify/` | Native proof checker (`fnv1a_64` fixed) |
-| `tools/*.py` | `tooling/verify/` (native replacements) | Retire only after parity + replay |
+| `compiler/laras_lsp/main.laras`, `editor.laras` | `tooling/lsp/` | DONE — Active LSP server |
+| `compiler/proof_checker/kernel.laras`, `main.laras` | `tooling/verify/` | DONE — Native proof checker |
+| `tools/verify_std.py` | `laras verify std` (native CLI) | DONE — Retired after `PATH=/nonexistent laras verify std` (55 checks, `rc=0`) |
+| `tools/bench_laras.py` | `laras bench` (native CLI) | DONE — Retired after `PATH=/nonexistent laras bench examples/business_sim/main.laras` (`runs=5`, `rc=0`) |
+| `tools/verify_http.py` | `playground/inventory` HTTP + `compiler/std/http_verify.laras` | DONE — Retired after live loopback HTTP parity + 14 parser cases PASS |
+| `tools/verify_stage04.py` | `tooling/verify/stage04_verify.laras` | DONE — Retired after native build/run (`rc=0`) + 3 negative compile checks PASS |
+| `tools/verify_wasm.py` | `tooling/verify/wasm_emit.laras` (+ external `node`/`bun`) | DONE — Retired after byte-for-byte 90 B match, `node` & `bun` `(45000,42)` PASS |
+| `tools/verify_e2.py` | `tooling/verify/main.laras` (`proof_checker`) | DONE — Retired after valid (`rc=0`), false hash (`rc=14`), tab indent (`rc=15`) PASS & arch doc updated |
+| `tools/verify_sqlite.py`, `tools/verify_business_sim_e2e.py` | External `sqlite3` CLI (3.55.0) + HTTP E2E | KEEP (verified PASS: ACID, rollback, concurrent race `[201, 409]`) |
+| `tools/verify_arm64.py` | `clang -target aarch64-w64-mingw32` | KEEP (cross-compile only; WAIT on non-ARM64 host) |
+| `tools/verify_corpus_inventory.py` | Pinned historical references | KEEP (referenced by frozen HOVA/reaudit specs) |
 
 ## Retained directories
 

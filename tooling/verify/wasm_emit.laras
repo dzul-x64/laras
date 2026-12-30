@@ -1,0 +1,129 @@
+# Pure-Laras standalone WebAssembly v1 module emitter (B09 migration for tools/verify_wasm.py).
+# Emits the 90-byte module exporting:
+#   - order_total(qty: i64, price: i64) -> i64
+#   - sim_check() -> i64  (returns 42 when 3 * 15000 == 45000)
+# Prints lowercase hex bytes to stdout (binary-safe on Linux x64 and Windows x64).
+
+fn emit_hex_byte(b: u64) -> u64:
+    hi := (b >> 4) & 15
+    lo := b & 15
+    if hi < 10:
+        sb.byte(48 + hi)
+    else:
+        sb.byte(87 + hi)
+    if lo < 10:
+        sb.byte(48 + lo)
+    else:
+        sb.byte(87 + lo)
+    return 0
+
+fn emit_sec(sec_id: u64, payload: List<u64>) -> u64:
+    emit_hex_byte(sec_id)
+    emit_hex_byte(payload.len())
+    mut i := 0
+    while i < payload.len():
+        emit_hex_byte(payload.get(i).or(0))
+        i = i + 1
+    return 0
+
+fn add_bytes(mut out: List<u64>, s: string) -> u64:
+    n := str.len(s)
+    out.add(n)
+    mut i := 0
+    while i < n:
+        out.add(str.at(s, i))
+        i = i + 1
+    return 0
+
+pub fn main() -> u64:
+    # WASM magic "\0asm" + version 1
+    emit_hex_byte(0)
+    emit_hex_byte(97)
+    emit_hex_byte(115)
+    emit_hex_byte(109)
+    emit_hex_byte(1)
+    emit_hex_byte(0)
+    emit_hex_byte(0)
+    emit_hex_byte(0)
+
+    # Type section (id=1): type0=(i64,i64)->i64, type1=()->i64
+    mut sec_type: List<u64> := []
+    sec_type.add(2)
+    sec_type.add(96)
+    sec_type.add(2)
+    sec_type.add(126)
+    sec_type.add(126)
+    sec_type.add(1)
+    sec_type.add(126)
+    sec_type.add(96)
+    sec_type.add(0)
+    sec_type.add(1)
+    sec_type.add(126)
+    emit_sec(1, sec_type)
+
+    # Function section (id=3): fn0 -> type0, fn1 -> type1
+    mut sec_fn: List<u64> := []
+    sec_fn.add(2)
+    sec_fn.add(0)
+    sec_fn.add(1)
+    emit_sec(3, sec_fn)
+
+    # Export section (id=7): "order_total" -> fn0, "sim_check" -> fn1
+    mut sec_exp: List<u64> := []
+    sec_exp.add(2)
+    add_bytes(sec_exp, "order_total")
+    sec_exp.add(0)
+    sec_exp.add(0)
+    add_bytes(sec_exp, "sim_check")
+    sec_exp.add(0)
+    sec_exp.add(1)
+    emit_sec(7, sec_exp)
+
+    # Code section (id=10):
+    #   fn0: local.get 0; local.get 1; i64.mul; end
+    #   fn1: i64.const 3; i64.const 15000; call 0; i64.const 45000; i64.eq; if i64 42 else 1 end; end
+    mut sec_code: List<u64> := []
+    sec_code.add(2)
+    # fn0 body (len=7)
+    sec_code.add(7)
+    sec_code.add(0)
+    sec_code.add(32)
+    sec_code.add(0)
+    sec_code.add(32)
+    sec_code.add(1)
+    sec_code.add(126)
+    sec_code.add(11)
+    # fn1 body (len=23)
+    sec_code.add(23)
+    sec_code.add(0)
+    sec_code.add(66)
+    sec_code.add(3)
+    sec_code.add(66)
+    sec_code.add(152)
+    sec_code.add(245)
+    sec_code.add(0)
+    sec_code.add(16)
+    sec_code.add(0)
+    sec_code.add(66)
+    sec_code.add(200)
+    sec_code.add(223)
+    sec_code.add(2)
+    sec_code.add(81)
+    sec_code.add(4)
+    sec_code.add(126)
+    sec_code.add(66)
+    sec_code.add(42)
+    sec_code.add(5)
+    sec_code.add(66)
+    sec_code.add(1)
+    sec_code.add(11)
+    sec_code.add(11)
+    emit_sec(10, sec_code)
+
+    sb.byte(10)
+    sb.flush()
+    sec_type.free()
+    sec_fn.free()
+    sec_exp.free()
+    sec_code.free()
+    return 0

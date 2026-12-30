@@ -826,7 +826,7 @@ pub fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut
 #   64  = FL_FOLDABLE     (foldable binary op)
 #   128 = FL_PURE_BIN     (pure non-trapping binary op eligible for CSE)
 
-fn op_flags(op: u64) -> u64:
+pub fn op_flags(op: u64) -> u64:
     if op == op_iconst():
         return 5
     if op == op_copy():
@@ -1278,11 +1278,12 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                         rw_kind = 1
                         rw_val = 1
                 # 1-level acyclic e-node rewrites:
-                #   (x & y) & x -> x & y, (x | y) | x -> x | y
-                #   (x ^ y) ^ y -> x,     (x ^ y) ^ x -> y
-                #   (x & c1) & c2 -> 0 (if c1&c2==0) or (x & c1) (if c1&c2==c1)
-                #   (x | c1) | c2 -> x | c1 (if c1|c2==c1)
+                #   (x & y) & x -> x & y, (x | y) | x -> x | y  (and symmetric on a2)
+                #   (x ^ y) ^ y -> x,     (x ^ y) ^ x -> y      (and symmetric on a2)
+                #   (x & c1) & c2 -> 0 / x & c1 / x & c2
+                #   (x | c1) | c2 -> x | c1 / x | c2
                 #   (x ^ c1) ^ c2 -> x (if c1==c2)
+                #   (a cmp b) == 0 -> a inv_cmp b; == 1 / != 0 -> copy a1
                 if rw_kind == 0 and (fl & 128) != 0 and (op == op_bit_and() or op == op_bit_or() or op == op_bit_xor()):
                     if a1 < cap and def_gen.get(a1).or(0) == gen and def_op.get(a1).or(0) == op:
                         da := def_a.get(a1).or(0)
@@ -1314,6 +1315,10 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                         elif (dc & c2) == dc:
                                             rw_kind = 2
                                             rw_val = a1
+                                        elif (dc & c2) == c2:
+                                            a1 = da
+                                            a1s.set(i, a1)
+                                            changes = changes + 1
                                     elif cgen.get(da).or(0) == gen:
                                         dc := cval.get(da).or(0)
                                         if (dc & c2) == 0:
@@ -1322,13 +1327,97 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                         elif (dc & c2) == dc:
                                             rw_kind = 2
                                             rw_val = a1
+                                        elif (dc & c2) == c2:
+                                            a1 = db
+                                            a1s.set(i, a1)
+                                            changes = changes + 1
                                 elif op == op_bit_or() and has_c2:
-                                    if cgen.get(db).or(0) == gen and (cval.get(db).or(0) | c2) == cval.get(db).or(0):
-                                        rw_kind = 2
-                                        rw_val = a1
-                                    elif cgen.get(da).or(0) == gen and (cval.get(da).or(0) | c2) == cval.get(da).or(0):
-                                        rw_kind = 2
-                                        rw_val = a1
+                                    if cgen.get(db).or(0) == gen:
+                                        dc := cval.get(db).or(0)
+                                        if (dc | c2) == dc:
+                                            rw_kind = 2
+                                            rw_val = a1
+                                        elif (dc | c2) == c2:
+                                            a1 = da
+                                            a1s.set(i, a1)
+                                            changes = changes + 1
+                                    elif cgen.get(da).or(0) == gen:
+                                        dc := cval.get(da).or(0)
+                                        if (dc | c2) == dc:
+                                            rw_kind = 2
+                                            rw_val = a1
+                                        elif (dc | c2) == c2:
+                                            a1 = db
+                                            a1s.set(i, a1)
+                                            changes = changes + 1
+                    # Symmetric right-operand absorption: x op (x op y)
+                    if rw_kind == 0 and a2 < cap and def_gen.get(a2).or(0) == gen and def_op.get(a2).or(0) == op:
+                        da2 := def_a.get(a2).or(0)
+                        db2 := def_b.get(a2).or(0)
+                        if da2 < cap and db2 < cap and ver.get(da2).or(0) == def_av.get(a2).or(0) and ver.get(db2).or(0) == def_bv.get(a2).or(0):
+                            if op == op_bit_xor():
+                                if db2 == a1:
+                                    rw_kind = 2
+                                    rw_val = da2
+                                elif da2 == a1:
+                                    rw_kind = 2
+                                    rw_val = db2
+                            else:
+                                if da2 == a1 or db2 == a1:
+                                    rw_kind = 2
+                                    rw_val = a2
+                # Boolean / comparison identities on cmp_* results
+                if rw_kind == 0 and (op == op_cmp_eq() or op == op_cmp_ne()):
+                    mut bsrc := 999999
+                    mut bconst := 999999
+                    if has_c2 and (c2 == 0 or c2 == 1) and a1 < cap and def_gen.get(a1).or(0) == gen:
+                        bsrc = a1
+                        bconst = c2
+                    elif has_c1 and (c1 == 0 or c1 == 1) and a2 < cap and def_gen.get(a2).or(0) == gen:
+                        bsrc = a2
+                        bconst = c1
+                    if bsrc < cap:
+                        bop := def_op.get(bsrc).or(0)
+                        if bop >= op_cmp_lt() and bop <= op_cmp_ge():
+                            if (op == op_cmp_eq() and bconst == 1) or (op == op_cmp_ne() and bconst == 0):
+                                rw_kind = 2
+                                rw_val = bsrc
+                            else:
+                                bda := def_a.get(bsrc).or(0)
+                                bdb := def_b.get(bsrc).or(0)
+                                if bda < cap and bdb < cap and ver.get(bda).or(0) == def_av.get(bsrc).or(0) and ver.get(bdb).or(0) == def_bv.get(bsrc).or(0):
+                                    mut inv_op := op_cmp_ge()
+                                    if bop == op_cmp_le():
+                                        inv_op = op_cmp_gt()
+                                    elif bop == op_cmp_eq():
+                                        inv_op = op_cmp_ne()
+                                    elif bop == op_cmp_ne():
+                                        inv_op = op_cmp_eq()
+                                    elif bop == op_cmp_gt():
+                                        inv_op = op_cmp_le()
+                                    elif bop == op_cmp_ge():
+                                        inv_op = op_cmp_lt()
+                                    ops.set(i, inv_op)
+                                    a1 = bda
+                                    a2 = bdb
+                                    a1s.set(i, a1)
+                                    a2s.set(i, a2)
+                                    changes = changes + 1
+                                    if d < cap:
+                                        ver.set(d, ver.get(d).or(0) + 1)
+                                        cgen.set(d, 0)
+                                        pgen.set(d, 0)
+                                        if d != bda and d != bdb:
+                                            def_gen.set(d, gen)
+                                            def_op.set(d, inv_op)
+                                            def_a.set(d, bda)
+                                            def_av.set(d, ver.get(bda).or(0))
+                                            def_b.set(d, bdb)
+                                            def_bv.set(d, ver.get(bdb).or(0))
+                                        else:
+                                            def_gen.set(d, 0)
+                                    i = i + 1
+                                    continue
                 if rw_kind == 1:
                     ops.set(i, op_iconst())
                     a1s.set(i, rw_val)
@@ -1872,17 +1961,30 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                     q = q + 1
             if back_j > i + 1 and ext_jmp == 0:
                 _rh := reset_list(hoisted_idx)
+                mut p_fn := i
+                while p_fn > 0 and ops.get(p_fn).or(0) != op_fn_begin():
+                    p_fn = p_fn - 1
                 mut s := i + 1
                 while s < back_j:
-                    if ops.get(s).or(0) == op_iconst():
+                    sop := ops.get(s).or(0)
+                    is_hoistable := sop == op_iconst() or (op_flags(sop) & 128) != 0
+                    if is_hoistable:
                         cand_d := dsts.get(s).or(0)
+                        cand_a1 := a1s.get(s).or(0)
+                        cand_a2 := a2s.get(s).or(0)
                         mut defs := 0
                         mut read_before := 0
+                        mut op_inv := 1
                         mut k := i + 1
                         while k < back_j:
                             kop := ops.get(k).or(0)
-                            if op_writes_dst(kop) == 1 and dsts.get(k).or(0) == cand_d:
-                                defs = defs + 1
+                            kd := dsts.get(k).or(0)
+                            if op_writes_dst(kop) == 1 or kop >= op_print_str():
+                                if kd == cand_d:
+                                    defs = defs + 1
+                                if sop != op_iconst() and (kd == cand_a1 or kd == cand_a2):
+                                    if map_find(hoisted_idx, k) == hoisted_idx.len():
+                                        op_inv = 0
                             if k < s:
                                 if (op_reads_a1(kop) == 1 and a1s.get(k).or(0) == cand_d) or (op_reads_a2(kop) == 1 and a2s.get(k).or(0) == cand_d):
                                     read_before = 1
@@ -1890,21 +1992,19 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                                     read_before = 1
                             k = k + 1
                         # Ensure cand_d is not defined anywhere outside [i+1, back_j] in this function
-                        mut p_fn := i
-                        while p_fn > 0 and ops.get(p_fn).or(0) != op_fn_begin():
-                            p_fn = p_fn - 1
-                        mut q_fn := p_fn + 1
-                        while q_fn < ops.len() and ops.get(q_fn).or(0) != op_fn_end():
-                            if q_fn < i + 1 or q_fn >= back_j:
-                                qop := ops.get(q_fn).or(0)
-                                if op_writes_dst(qop) == 1 and dsts.get(q_fn).or(0) == cand_d:
-                                    defs = defs + 1
-                            q_fn = q_fn + 1
-                        if defs == 1 and read_before == 0:
-                            out_ops.add(op_iconst())
+                        if defs == 1 and read_before == 0 and op_inv == 1:
+                            mut q_fn := p_fn + 1
+                            while q_fn < ops.len() and ops.get(q_fn).or(0) != op_fn_end():
+                                if q_fn < i + 1 or q_fn >= back_j:
+                                    qop := ops.get(q_fn).or(0)
+                                    if (op_writes_dst(qop) == 1 or qop >= op_print_str()) and dsts.get(q_fn).or(0) == cand_d:
+                                        defs = defs + 1
+                                q_fn = q_fn + 1
+                        if defs == 1 and read_before == 0 and op_inv == 1:
+                            out_ops.add(sop)
                             out_dsts.add(cand_d)
-                            out_a1s.add(a1s.get(s).or(0))
-                            out_a2s.add(0)
+                            out_a1s.add(cand_a1)
+                            out_a2s.add(cand_a2)
                             hoisted_idx.add(s)
                             changes = changes + 1
                     s = s + 1
