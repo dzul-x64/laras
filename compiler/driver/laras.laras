@@ -5,6 +5,12 @@ use:
     consts
     lexer
     rules
+    diagnostics
+    source_graph
+    tac
+    laras_to_tac
+    tac_c11
+    tac_wasm
 
 
 fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
@@ -148,6 +154,8 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
         return put_str(dst, doff, "VCGEN: invalid u64 literal\n")
     if sid == 67:
         return put_str(dst, doff, "EMIT_C_UNAVAILABLE: separate legacy E2/C translator (laras-e1) not found\n")
+    if sid == 68:
+        return put_str(dst, doff, "UNSUPPORTED_OP: target backend rejected an unsupported TAC opcode\n")
     if sid == 62:
         return put_str(dst, doff, "LARAS_E1")
     return 0
@@ -3213,6 +3221,86 @@ fn replaceable_image(m: slice<mut u8>, path: u64, size: u64) -> u64:
             return 0
     return 0
 
+fn cmd_emit_c_ir(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
+    if resolve_target_input(m, src_off, src_len) != 0:
+        return 1
+    n := read_all_file(m, B_SRC, gg(m, G_SRC_LEN), WORK_BUF, WORK_CAP - 1)
+    if n == 18446744073709551615:
+        emit_err(m, 22)
+        return 1
+    sb.reset()
+    mut bi: u64 := 0
+    while bi < n:
+        sb.byte(m[WORK_BUF + bi] as u64)
+        bi = bi + 1
+    mut entry := List<u64>()
+    mut ops := List<u64>()
+    mut dsts := List<u64>()
+    mut a1s := List<u64>()
+    mut a2s := List<u64>()
+    mut tys := List<u64>()
+    crc := laras_to_tac.compile_src_to_tac(sb.as_str(), entry, ops, dsts, a1s, a2s, tys)
+    if crc != 0:
+        emit_err(m, 24)
+        return crc
+    erc := tac_c11.emit_c11(entry, ops, dsts, a1s, a2s, tys)
+    if erc != 0:
+        emit_err(m, 68)
+        return 98
+    out_s := sb.as_str()
+    on := str.len(out_s)
+    if on >= WORK_CAP:
+        emit_err(m, 23)
+        return 1
+    mut oi: u64 := 0
+    while oi < on:
+        m[WORK_BUF + oi] = str.at(out_s, oi) as u8
+        oi = oi + 1
+    if write_file_replace(m, out_off, out_len, WORK_BUF, on) != 0:
+        emit_err(m, 23)
+        return 1
+    return 0
+
+fn cmd_build_wasm(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
+    if resolve_target_input(m, src_off, src_len) != 0:
+        return 1
+    n := read_all_file(m, B_SRC, gg(m, G_SRC_LEN), WORK_BUF, WORK_CAP - 1)
+    if n == 18446744073709551615:
+        emit_err(m, 22)
+        return 1
+    sb.reset()
+    mut bi: u64 := 0
+    while bi < n:
+        sb.byte(m[WORK_BUF + bi] as u64)
+        bi = bi + 1
+    mut entry := List<u64>()
+    mut ops := List<u64>()
+    mut dsts := List<u64>()
+    mut a1s := List<u64>()
+    mut a2s := List<u64>()
+    mut tys := List<u64>()
+    crc := laras_to_tac.compile_src_to_tac(sb.as_str(), entry, ops, dsts, a1s, a2s, tys)
+    if crc != 0:
+        emit_err(m, 24)
+        return crc
+    mut wasm_bytes := List<u64>()
+    wrc := tac_wasm.emit_wasm(ops, dsts, a1s, a2s, wasm_bytes)
+    if wrc != 0:
+        emit_err(m, 68)
+        return 98
+    wn := wasm_bytes.len()
+    if wn >= WORK_CAP:
+        emit_err(m, 23)
+        return 1
+    mut wi: u64 := 0
+    while wi < wn:
+        m[WORK_BUF + wi] = wasm_bytes.get(wi).or(0) as u8
+        wi = wi + 1
+    if write_file_replace(m, out_off, out_len, WORK_BUF, wn) != 0:
+        emit_err(m, 23)
+        return 1
+    return 0
+
 fn cmd_build(m: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64, out_len: u64) -> u64:
     if resolve_target_input(m, src_off, src_len) != 0:
         return 1
@@ -4562,6 +4650,8 @@ fn run_cli(m: slice<mut u8>) -> u64:
                 gs(m, G_TGT, 1)
             elif matches_arg(m, B_VAL, tl, "windows-x64") == 1:
                 gs(m, G_TGT, 2)
+            elif matches_arg(m, B_VAL, tl, "wasm") == 1:
+                gs(m, G_TGT, 3)
             else:
                 emit_err(m, 20)
                 return 1
@@ -4646,6 +4736,8 @@ fn run_cli(m: slice<mut u8>) -> u64:
         if measure == 1:
             return cmd_run(m, bso, bsl, argc, 1)
         if pos_a2 == 1:
+            if gg(m, G_TGT) == 3:
+                return cmd_build_wasm(m, bso, bsl, B_ARG2, a2_len)
             return cmd_build(m, bso, bsl, B_ARG2, a2_len)
         m[B_NAME] = 97
         m[B_NAME + 1] = 112
@@ -4657,9 +4749,18 @@ fn run_cli(m: slice<mut u8>) -> u64:
             m[B_NAME + 5] = 120
             m[B_NAME + 6] = 101
             on = 7
+        elif gg(m, G_TGT) == 3:
+            m[B_NAME + 3] = 46
+            m[B_NAME + 4] = 119
+            m[B_NAME + 5] = 97
+            m[B_NAME + 6] = 115
+            m[B_NAME + 7] = 109
+            on = 8
         ol := path_join(m, B_OUT, (B_CWD << 16) | gg(m, G_CWD_LEN), (B_NAME << 16) | on)
         if clean == 1:
             return clean_default(m, bso, bsl, ol)
+        if gg(m, G_TGT) == 3:
+            return cmd_build_wasm(m, bso, bsl, B_OUT, ol)
         return cmd_build(m, bso, bsl, B_OUT, ol)
     if matches_arg(m, B_DIR, cmd_len, "run") == 1:
         if pos_a1 == 1:
@@ -4670,8 +4771,7 @@ fn run_cli(m: slice<mut u8>) -> u64:
             emit_err(m, 19)
             return 1
         if gg(m, G_E2_LEN) == 0:
-            emit_err(m, 67)
-            return 98
+            return cmd_emit_c_ir(m, B_ARG1, a1_len, B_ARG2, a2_len)
         mut p: u64 := 0
         p = cmd_append(m, p, B_E2, gg(m, G_E2_LEN), 1)
         p = cmd_append(m, p, B_DIR, cmd_len, 0)
