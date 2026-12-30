@@ -1,5 +1,8 @@
-#! CVN mean acceptance slice (CV1-CV2).
-#! Pure Laras: exact rational arithmetic with explicit unit and length checks.
+use:
+    linux
+
+#! CVN mean acceptance slice (CV1-CV2) with dynamic CLI mode.
+#! Pure Laras: exact rational arithmetic with explicit unit, uncertainty, and unbound-symbol checks.
 
 const ERR_OK: u64 = 0
 const ERR_EMPTY: u64 = 1
@@ -111,8 +114,154 @@ fn check_notation_roundtrip(fmt: u64, out: List<u64>) -> u64:
         return ERR_OK
     return ERR_UNSUPPORTED
 
-## Program entry point running positive and adverse CVN mean checks.
+fn parse_csv_u64(s: string, mut vals: List<u64>) -> u64:
+    n := str.len(s)
+    if n == 0:
+        return ERR_EMPTY
+    mut i: u64 := 0
+    mut cur: u64 := 0
+    mut has_digit: u64 := 0
+    max_u64: u64 := 18446744073709551615
+    while i < n:
+        c := str.at(s, i)
+        if c == 44:
+            if has_digit == 0:
+                return ERR_LEN
+            vals.add(cur)
+            cur = 0
+            has_digit = 0
+        elif c >= 48 and c <= 57:
+            d := c - 48
+            if cur > 1844674407370955161 or (cur == 1844674407370955161 and d > 5):
+                return ERR_OVERFLOW
+            cur = cur * 10 + d
+            has_digit = 1
+        elif c == 32 or c == 9:
+            skip := 0
+        else:
+            return ERR_UNSUPPORTED
+        i = i + 1
+    if has_digit == 0:
+        return ERR_EMPTY
+    vals.add(cur)
+    return ERR_OK
+
+fn parse_unit_arg(s: string) -> u64:
+    if validate_static_symbol(s) != ERR_OK:
+        return 0
+    if str.len(s) == 5 and str.at(s, 0) == 115 and str.at(s, 1) == 99 and str.at(s, 2) == 111 and str.at(s, 3) == 114 and str.at(s, 4) == 101:
+        return UNIT_SCORE
+    if str.len(s) == 1 and str.at(s, 0) == 109:
+        return UNIT_METER
+    if str.len(s) == 1 and str.at(s, 0) == 115:
+        return UNIT_SECOND
+    return 0
+
+fn str_eq_lit(s: string, pat: string) -> u64:
+    n := str.len(s)
+    if n != str.len(pat):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if str.at(s, i) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn run_cli_mode() -> u64:
+    argc := linux.argc()
+    if argc < 3:
+        println("usage: cvn_mean <unit|unbound> <v1,v2,...|symbol> [uncertainty]")
+        return ERR_LEN
+    unit_arg := linux.arg(1)
+    val_arg := linux.arg(2)
+    if str_eq_lit(unit_arg, "unbound") == 1:
+        if validate_static_symbol(val_arg) != ERR_OK:
+            println("ERROR: ERR_UNSUPPORTED")
+            return ERR_UNSUPPORTED
+        println("STATUS: UNBOUND_SYMBOL")
+        println("  expr: sum(x_1..x_n) / n")
+        println("  symbol:")
+        println(val_arg)
+        println("  missing_context: symbol has no bound data series or unit; meaning not invented")
+        println("  comprehension: provide numeric values and a shared unit to evaluate")
+        return 0
+    if validate_static_symbol(unit_arg) != ERR_OK:
+        println("ERROR: ERR_UNSUPPORTED")
+        return ERR_UNSUPPORTED
+    unit := parse_unit_arg(unit_arg)
+    if unit == 0:
+        println("ERROR: ERR_UNIT")
+        return ERR_UNIT
+    mut vals := List<u64>()
+    prc := parse_csv_u64(val_arg, vals)
+    if prc != ERR_OK:
+        if prc == ERR_EMPTY:
+            println("ERROR: ERR_EMPTY")
+        elif prc == ERR_OVERFLOW:
+            println("ERROR: ERR_OVERFLOW")
+        elif prc == ERR_UNSUPPORTED:
+            println("ERROR: ERR_UNSUPPORTED")
+        else:
+            println("ERROR: ERR_LEN")
+        return prc
+    mut units := List<u64>()
+    mut i: u64 := 0
+    while i < vals.len():
+        units.add(unit)
+        i = i + 1
+    mut unc_abs: u64 := 0
+    if argc >= 4:
+        uarg := linux.arg(3)
+        mut uvals := List<u64>()
+        if str.len(uarg) > 0 and parse_csv_u64(uarg, uvals) == ERR_OK and uvals.len() == 1:
+            unc_abs = uvals.get(0).or(0)
+        elif str.len(uarg) > 0:
+            println("ERROR: ERR_UNSUPPORTED")
+            return ERR_UNSUPPORTED
+    mut out := List<u64>()
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    rc := eval_mean(vals, units, vals.len(), out)
+    if rc != ERR_OK:
+        println("ERROR: eval_mean failed")
+        return rc
+    sum := out.get(1).or(0)
+    n := out.get(2).or(0)
+    rnum := out.get(3).or(0)
+    rden := out.get(4).or(0)
+    gu := gcd_u64(unc_abs, n)
+    println("STATUS: OK")
+    println("  source: sum(x_1..x_n) / n (1-based index, n > 0, uniform unit)")
+    println("  identity: mean_rational_v1")
+    println("  sum:")
+    println(sum)
+    println("  divisor:")
+    println(n)
+    println("  mean_num:")
+    println(rnum)
+    println("  mean_den:")
+    println(rden)
+    println("  unit:")
+    println(unit_name(unit))
+    println("  uncertainty_num:")
+    println(unc_abs / gu)
+    println("  uncertainty_den:")
+    println(n / gu)
+    println("  typst: (sum(x_1..x_n)) / (n)")
+    println("  latex: \\frac{\\sum_{i=1}^{n} x_i}{n}")
+    println("  laras: pub fn mean_num() -> u64: return sum; pub fn mean_den() -> u64: return n")
+    println("  comprehension: sum of all n readings divided by n, kept as exact reduced fraction")
+    return 0
+
+## Program entry point running CLI mode when args are provided, or self-test suite.
 pub fn main() -> u64:
+    if linux.argc() > 1:
+        return run_cli_mode()
     mut out := List<u64>()
     out.add(0)
     out.add(0)

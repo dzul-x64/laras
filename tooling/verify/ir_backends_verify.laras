@@ -1,0 +1,171 @@
+#! End-to-end verifier connecting validated Laras frontend TAC to both C11 and WASM.
+use:
+    linux
+    pace
+    tokens
+    consts
+    lexer
+    rules
+    diagnostics
+    source_graph
+    tac
+    laras_to_tac
+    tac_c11
+    tac_wasm
+
+fn write_sb_to(path: string) -> u64:
+    data := sb.as_str()
+    n := str.len(data)
+    owner := pace.pace_open(65536)
+    if owner == 0:
+        println("pace_open fail")
+        return 4
+    ticket := pace.pace_acquire(owner, n + 16, 8)
+    mut rc: u64 := 4
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            dst := linux.bytes(payload)
+            mut i: u64 := 0
+            while i < n:
+                dst[i] = str.at(data, i) as u8
+                i = i + 1
+            match linux.create_file(linux.bytes(path)):
+                ok(wf):
+                    match linux.write_all(wf, slice(dst, 0, n)):
+                        ok(_):
+                            rc = 0
+                        err(_):
+                            rc = 2
+                    match linux.close(wf):
+                        ok(_):
+                            skip := 0
+                        err(_):
+                            rc = 5
+                err(_):
+                    rc = 1
+        if pace.pace_drop(owner, ticket) != 0:
+            rc = 3
+    if pace.pace_close(owner) != 0:
+        return 3
+    return rc
+
+fn write_list_to(path: string, data: List<u64>) -> u64:
+    n := data.len()
+    owner := pace.pace_open(65536)
+    if owner == 0:
+        println("pace_open fail")
+        return 4
+    ticket := pace.pace_acquire(owner, n + 16, 8)
+    mut rc: u64 := 4
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            dst := linux.bytes(payload)
+            mut i: u64 := 0
+            while i < n:
+                dst[i] = data.get(i).or(0) as u8
+                i = i + 1
+            match linux.create_file(linux.bytes(path)):
+                ok(wf):
+                    match linux.write_all(wf, slice(dst, 0, n)):
+                        ok(_):
+                            rc = 0
+                        err(_):
+                            rc = 2
+                    match linux.close(wf):
+                        ok(_):
+                            skip := 0
+                        err(_):
+                            rc = 5
+                err(_):
+                    rc = 1
+        if pace.pace_drop(owner, ticket) != 0:
+            rc = 3
+    if pace.pace_close(owner) != 0:
+        return 3
+    return rc
+
+fn emit_pair(src: string, c_path: string, wasm_path: string) -> u64:
+    mut entry := List<u64>()
+    mut ops := List<u64>()
+    mut dsts := List<u64>()
+    mut a1s := List<u64>()
+    mut a2s := List<u64>()
+    mut tys := List<u64>()
+    crc := laras_to_tac.compile_src_to_tac(src, entry, ops, dsts, a1s, a2s, tys)
+    if crc != 0:
+        println("FAIL frontend:")
+        println(crc)
+        return 10
+    rc_c := tac_c11.emit_c11(entry, ops, dsts, a1s, a2s, tys)
+    if rc_c != 0:
+        println("FAIL c11 emit:")
+        println(rc_c)
+        return 11
+    if write_sb_to(c_path) != 0:
+        println("FAIL write c")
+        return 12
+    mut wasm_bytes := List<u64>()
+    rc_w := tac_wasm.emit_wasm(ops, dsts, a1s, a2s, wasm_bytes)
+    if rc_w != 0:
+        println("FAIL wasm emit:")
+        println(rc_w)
+        return 13
+    if write_list_to(wasm_path, wasm_bytes) != 0:
+        println("FAIL write wasm")
+        return 14
+    return 0
+
+pub fn main() -> u64:
+    # 1. Arithmetic + comparisons + shifts + bitwise (expected 42)
+    src_ok := "pub fn main() -> u64:\n    a := 10\n    b := 7\n    c := (a * b) - 28\n    d := (1 << 3) & 15\n    if c == 42:\n        return c\n    return d\n"
+    src_ok_flat := "pub fn main() -> u64:\n    a := 10\n    b := 7\n    c := (a * b) - 28\n    d := (c >> 1) ^ 21\n    return c + d - d\n"
+    if emit_pair(src_ok_flat, "ir_arith.c", "ir_arith.wasm") != 0:
+        return 1
+    # 2. Division by zero trap (expected trap in WASM, exit 136 in C11)
+    src_div0 := "pub fn main() -> u64:\n    x := 100\n    y := 0\n    return x / y\n"
+    if emit_pair(src_div0, "ir_div0.c", "ir_div0.wasm") != 0:
+        return 2
+    # 3. C11 supports loops/branches (expected sum 1..10 = 55)
+    src_loop := "pub fn main() -> u64:\n    mut s := 0\n    mut i := 1\n    while i <= 10:\n        s = s + i\n        i = i + 1\n    return s\n"
+    mut e3 := List<u64>()
+    mut o3 := List<u64>()
+    mut d3 := List<u64>()
+    mut x3 := List<u64>()
+    mut y3 := List<u64>()
+    mut t3 := List<u64>()
+    if laras_to_tac.compile_src_to_tac(src_loop, e3, o3, d3, x3, y3, t3) != 0:
+        return 3
+    if tac_c11.emit_c11(e3, o3, d3, x3, y3, t3) != 0:
+        return 4
+    if write_sb_to("ir_loop.c") != 0:
+        return 5
+    # Verify WASM explicitly rejects branch/loop ops (op_label=20)
+    mut w3 := List<u64>()
+    rej_w := tac_wasm.emit_wasm(o3, d3, x3, y3, w3)
+    if rej_w == 0:
+        println("FAIL wasm did not reject loop opcode")
+        return 6
+    # Verify both C11 and WASM explicitly reject unsupported OS op (op_fs_write=60)
+    mut e4 := List<u64>()
+    mut o4 := List<u64>()
+    mut d4 := List<u64>()
+    mut x4 := List<u64>()
+    mut y4 := List<u64>()
+    mut t4 := List<u64>()
+    e4.add(0)
+    o4.add(60)
+    d4.add(0)
+    x4.add(0)
+    y4.add(0)
+    t4.add(1)
+    if tac_c11.emit_c11(e4, o4, d4, x4, y4, t4) != 60:
+        println("FAIL c11 did not reject op_fs_write")
+        return 7
+    mut w4 := List<u64>()
+    if tac_wasm.emit_wasm(o4, d4, x4, y4, w4) != 60:
+        println("FAIL wasm did not reject op_fs_write")
+        return 8
+    println("IR_BACKENDS_EMIT: PASS (arith, div0, loop-c11, reject-loop-wasm, reject-fs-write)")
+    return 0

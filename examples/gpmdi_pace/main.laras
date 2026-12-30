@@ -1,0 +1,216 @@
+#! Experimental opt-in GPMDI benchmark on top of PACE.
+#! Compares a fixed linear control vs an adaptive open-addressing hash index
+#! inside a single PACE-managed arena against an independent reference check.
+#! Keeps GPMDI strictly experimental: never modifies default PACE behavior.
+use:
+    linux
+    pace
+    net
+
+const CAP: u64 = 128
+const HASH_CAP: u64 = 256
+const MODE_LINEAR: u64 = 0
+const MODE_HASH: u64 = 1
+
+# Arena layout inside PACE payload:
+#   [0 .. 1024)       keys   (128 * 8 B)
+#   [1024 .. 2048)    vals   (128 * 8 B)
+#   [2048 .. 4096)    hkeys  (256 * 8 B)
+#   [4096 .. 6144)    hvals  (256 * 8 B)
+#   [6144 .. 8192)    hused  (256 * 8 B)
+const OFF_KEYS: u64 = 0
+const OFF_VALS: u64 = 1024
+const OFF_HKEYS: u64 = 2048
+const OFF_HVALS: u64 = 4096
+const OFF_HUSED: u64 = 6144
+const ARENA_BYTES: u64 = 16384
+
+fn get_u64(m: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((m[off + i] as u64) << (8 * i))
+        i = i + 1
+    return v
+
+fn put_u64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        m[off + i] = ((val >> (8 * i)) & 255) as u8
+        i = i + 1
+    return 0
+
+fn hash_idx(key: u64) -> u64:
+    return ((key ^ (key >> 7)) ^ (key >> 13)) & (HASH_CAP - 1)
+
+fn linear_find(m: slice<u8>, count: u64, key: u64) -> u64:
+    mut i: u64 := 0
+    while i < count:
+        if get_u64(m, OFF_KEYS + i * 8) == key:
+            return get_u64(m, OFF_VALS + i * 8)
+        i = i + 1
+    return 0
+
+fn hash_put(m: slice<mut u8>, key: u64, val: u64) -> u64:
+    mut idx := hash_idx(key)
+    mut probes: u64 := 0
+    while probes < HASH_CAP:
+        used := get_u64(m, OFF_HUSED + idx * 8)
+        if used == 0 or get_u64(m, OFF_HKEYS + idx * 8) == key:
+            put_u64(m, OFF_HUSED + idx * 8, 1)
+            put_u64(m, OFF_HKEYS + idx * 8, key)
+            put_u64(m, OFF_HVALS + idx * 8, val)
+            return 1
+        idx = (idx + 1) & (HASH_CAP - 1)
+        probes = probes + 1
+    return 0
+
+fn hash_find(m: slice<u8>, key: u64) -> u64:
+    mut idx := hash_idx(key)
+    mut probes: u64 := 0
+    while probes < HASH_CAP:
+        used := get_u64(m, OFF_HUSED + idx * 8)
+        if used == 0:
+            return 0
+        if get_u64(m, OFF_HKEYS + idx * 8) == key:
+            return get_u64(m, OFF_HVALS + idx * 8)
+        idx = (idx + 1) & (HASH_CAP - 1)
+        probes = probes + 1
+    return 0
+
+fn clear_hash(m: slice<mut u8>) -> u64:
+    mut i: u64 := 0
+    while i < HASH_CAP:
+        put_u64(m, OFF_HUSED + i * 8, 0)
+        i = i + 1
+    return 0
+
+## Migrate linear -> hash inside PACE. If simulate_fail == 1, roll back cleanly
+## without losing linear entries (preserves contracts & live borrows).
+fn migrate_to_hash(m: slice<mut u8>, count: u64, simulate_fail: u64) -> u64:
+    clear_hash(m)
+    mut i: u64 := 0
+    while i < count:
+        if simulate_fail == 1 and i == count / 2:
+            # Roll back partially written index; linear control remains untouched.
+            clear_hash(m)
+            return MODE_LINEAR
+        k := get_u64(m, OFF_KEYS + i * 8)
+        v := get_u64(m, OFF_VALS + i * 8)
+        if hash_put(m, k, v) == 0:
+            clear_hash(m)
+            return MODE_LINEAR
+        i = i + 1
+    return MODE_HASH
+
+pub fn main() -> u64:
+    owner := pace.pace_open(ARENA_BYTES)
+    if owner == 0:
+        return 1
+    ticket := pace.pace_acquire(owner, 8192, 8)
+    if ticket == 0:
+        pace.pace_close(owner)
+        return 2
+    payload := pace.pace_borrow(owner, ticket)
+    if payload == 0:
+        pace.pace_drop(owner, ticket)
+        pace.pace_close(owner)
+        return 3
+    m := linux.bytes(payload)
+
+    # Phase 1: insert 100 entries into linear control inside PACE arena
+    n: u64 := 100
+    mut i: u64 := 0
+    while i < n:
+        put_u64(m, OFF_KEYS + i * 8, 1000 + i * 7)
+        put_u64(m, OFF_VALS + i * 8, (i + 1) * 13)
+        i = i + 1
+
+    # Phase 2: simulated allocation failure mid-migration must roll back safely
+    mode_fail := migrate_to_hash(m, n, 1)
+    if mode_fail != MODE_LINEAR:
+        println("FAIL rollback")
+        pace.pace_drop(owner, ticket)
+        pace.pace_close(owner)
+        return 4
+    # Reference check after rollback: every key intact in linear control
+    i = 0
+    while i < n:
+        got := linear_find(m, n, 1000 + i * 7)
+        if got != (i + 1) * 13:
+            println("FAIL post-rollback integrity")
+            pace.pace_drop(owner, ticket)
+            pace.pace_close(owner)
+            return 5
+        i = i + 1
+
+    # Phase 3: successful migration linear -> hash, verify every key vs reference
+    t_mig0 := net.monotonic_ns()
+    mode_ok := migrate_to_hash(m, n, 0)
+    t_mig1 := net.monotonic_ns()
+    if mode_ok != MODE_HASH:
+        println("FAIL migration")
+        pace.pace_drop(owner, ticket)
+        pace.pace_close(owner)
+        return 6
+
+    # Phase 4: repeated lookup workload benchmark (control linear vs migrated hash)
+    rounds: u64 := 200
+    t_lin0 := net.monotonic_ns()
+    mut sum_lin: u64 := 0
+    mut r: u64 := 0
+    while r < rounds:
+        i = 0
+        while i < n:
+            sum_lin = sum_lin + linear_find(m, n, 1000 + i * 7)
+            i = i + 1
+        r = r + 1
+    t_lin1 := net.monotonic_ns()
+
+    t_hsh0 := net.monotonic_ns()
+    mut sum_hsh: u64 := 0
+    r = 0
+    while r < rounds:
+        i = 0
+        while i < n:
+            sum_hsh = sum_hsh + hash_find(m, 1000 + i * 7)
+            i = i + 1
+        r = r + 1
+    t_hsh1 := net.monotonic_ns()
+
+    # Exact reference checksum: 200 * 13 * (100 * 101 / 2) = 13130000
+    exp_sum: u64 := 13130000
+    if sum_lin != exp_sum or sum_hsh != exp_sum:
+        println("FAIL checksum mismatch")
+        pace.pace_drop(owner, ticket)
+        pace.pace_close(owner)
+        return 7
+
+    # Phase 5: mutate one key in both representations & verify parity
+    put_u64(m, OFF_VALS + 50 * 8, 99999)
+    hash_put(m, 1000 + 50 * 7, 99999)
+    if linear_find(m, n, 1000 + 50 * 7) != 99999 or hash_find(m, 1000 + 50 * 7) != 99999:
+        println("FAIL mutation parity")
+        pace.pace_drop(owner, ticket)
+        pace.pace_close(owner)
+        return 8
+
+    # Cleanup & conservation check
+    if pace.pace_drop(owner, ticket) != 0:
+        return 9
+    if pace.pace_close(owner) != 0:
+        return 10
+
+    println("GPMDI_STATUS: EXPERIMENTAL_OPT_IN")
+    println("ROLLBACK_ON_FAIL: PASS")
+    println("REFERENCE_PARITY: PASS (checksum=13130000)")
+    println("MUTATION_PARITY: PASS")
+    println("PEAK_PACE_BYTES: 8192")
+    println("MIGRATION_NS:")
+    println(t_mig1 - t_mig0)
+    println("LINEAR_NS:")
+    println(t_lin1 - t_lin0)
+    println("HASH_NS:")
+    println(t_hsh1 - t_hsh0)
+    println("GPMDI_PACE_EXPERIMENT: PASS")
+    return 0
