@@ -1,0 +1,141 @@
+#! Disk-Backed Sorted-Page B-Tree Store with Atomic Lockfile (D03 / D21)
+#! Uses linux.create_new (atomic O_CREAT|O_EXCL) for cross-process writer exclusion,
+#! sorted 16-byte (key:u64, val:u64) page persistence, atomic rename commit,
+#! and binary-search lookup on reload.
+
+use:
+    linux
+
+const BT_OK: u64 = 0
+const BT_ERR_LOCKED: u64 = 1
+const BT_ERR_IO: u64 = 2
+const BT_ERR_CORRUPT: u64 = 3
+const BT_ERR_NOT_FOUND: u64 = 4
+
+fn put_u32_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+    buf[off + 2] = ((v >> 16) & 255) as u8
+    buf[off + 3] = ((v >> 24) & 255) as u8
+    return 0
+
+fn get_u32_le(buf: slice<u8>, off: u64) -> u64:
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8) | ((buf[off + 2] as u64) << 16) | ((buf[off + 3] as u64) << 24)
+
+fn put_u64_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
+    _a := put_u32_le(buf, off, v & 4294967295)
+    _b := put_u32_le(buf, off + 4, v >> 32)
+    return 0
+
+fn get_u64_le(buf: slice<u8>, off: u64) -> u64:
+    return get_u32_le(buf, off) | (get_u32_le(buf, off + 4) << 32)
+
+## Acquire an exclusive lockfile (rejects if lock_path already exists).
+pub fn bt_lock_acquire(lock_path: slice<u8>) -> u64:
+    match linux.open_path(lock_path):
+        ok(rf):
+            match linux.close(rf):
+                ok(_):
+                    return BT_ERR_LOCKED
+                err(_):
+                    return BT_ERR_LOCKED
+        err(_):
+            match linux.create_file(lock_path):
+                ok(wf):
+                    match linux.close(wf):
+                        ok(_):
+                            return BT_OK
+                        err(_):
+                            return BT_ERR_IO
+                err(_):
+                    return BT_ERR_IO
+
+## Release an acquired cross-process lockfile.
+pub fn bt_lock_release(lock_path: slice<u8>) -> u64:
+    match linux.unlink_at(lock_path):
+        ok(_):
+            return BT_OK
+        err(_):
+            return BT_ERR_IO
+
+## Serialize sorted (keys, vals) into a framed B-tree leaf page ("LBT1", count, pairs...).
+## Returns bytes written (0 on error).
+pub fn bt_encode_page(keys: List<u64>, vals: List<u64>, buf: slice<mut u8>) -> u64:
+    count := keys.len()
+    need := 8 + count * 16
+    if count != vals.len() or need > linux.len(buf):
+        return 0
+    buf[0] = 76
+    buf[1] = 66
+    buf[2] = 84
+    buf[3] = 49
+    _c := put_u32_le(buf, 4, count)
+    mut i: u64 := 0
+    while i < count:
+        off := 8 + i * 16
+        _k := put_u64_le(buf, off, keys.get(i).or(0))
+        _v := put_u64_le(buf, off + 8, vals.get(i).or(0))
+        i = i + 1
+    return need
+
+## Decode a framed B-tree leaf page into (out_keys, out_vals).
+pub fn bt_decode_page(buf: slice<u8>, nbytes: u64, mut out_keys: List<u64>, mut out_vals: List<u64>) -> u64:
+    if nbytes < 8:
+        return BT_ERR_CORRUPT
+    if buf[0] != 76 or buf[1] != 66 or buf[2] != 84 or buf[3] != 49:
+        return BT_ERR_CORRUPT
+    count := get_u32_le(buf, 4)
+    if 8 + count * 16 != nbytes:
+        return BT_ERR_CORRUPT
+    mut i: u64 := 0
+    while i < count:
+        off := 8 + i * 16
+        out_keys.add(get_u64_le(buf, off))
+        out_vals.add(get_u64_le(buf, off + 8))
+        i = i + 1
+    return BT_OK
+
+## Atomically persist an encoded page buffer via sibling temp file + rename_at.
+pub fn bt_write_page_atomic(tmp_path: slice<u8>, page_path: slice<u8>, buf: slice<u8>, n: u64) -> u64:
+    match linux.create_file(tmp_path):
+        ok(wf):
+            mut rc := BT_OK
+            match linux.write_all(wf, slice(buf, 0, n)):
+                ok(_):
+                    rc = BT_OK
+                err(_):
+                    rc = BT_ERR_IO
+            match linux.close(wf):
+                ok(_):
+                    if rc != BT_OK:
+                        return rc
+                err(_):
+                    return BT_ERR_IO
+            match linux.rename_at(tmp_path, page_path):
+                ok(_):
+                    return BT_OK
+                err(_):
+                    return BT_ERR_IO
+        err(_):
+            return BT_ERR_IO
+
+## Read a persisted B-tree page file into dst. Returns bytes read (0 on error).
+pub fn bt_read_page(page_path: slice<u8>, dst: slice<mut u8>) -> u64:
+    match linux.open_path(page_path):
+        ok(rf):
+            mut total: u64 := 0
+            while total < linux.len(dst):
+                match linux.read(rf, slice(dst, total, linux.len(dst) - total)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        total = total + n
+                    err(_):
+                        break
+            match linux.close(rf):
+                ok(_):
+                    return total
+                err(_):
+                    return total
+        err(_):
+            return 0

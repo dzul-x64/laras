@@ -27,7 +27,7 @@
 
 ## Absent External Inputs
 - `LARAS_AUD_6a10eaa.md` (SHA-256 `9330a00d8b7f7b69630dbfb9d302ef18c07eb520956b7742fef045c92b1c410c`): not present in workspace; essential reproductions are embedded in Appendix A.
-- External `software-engineering-standard` checkout (`241a33ba767c1869da1c7579b3721fe433510763`): not present under `/home/da578/Documents/Projects`. SES AUD-01..AUD-08 obligations embedded in the contract are applied directly.
+- External `software-engineering-standard` checkout (`241a33ba767c1869da1c7579b3721fe433510763`): not present under `$HOME/Documents/Projects`. SES AUD-01..AUD-08 obligations embedded in the contract are applied directly.
 
 ## Scope Locks
 - Zero external Cargo dependencies in `compiler/` (LSS-09).

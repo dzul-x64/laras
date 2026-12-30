@@ -1,0 +1,110 @@
+#! Live OS engine verification harness for compiler/std/os_engine.laras.
+use:
+    linux
+    tcp
+    os_engine
+
+fn set_ok_path(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_os_ok" (16 bytes)
+    b[0] = 47
+    b[1] = 116
+    b[2] = 109
+    b[3] = 112
+    b[4] = 47
+    b[5] = 108
+    b[6] = 97
+    b[7] = 114
+    b[8] = 97
+    b[9] = 115
+    b[10] = 95
+    b[11] = 111
+    b[12] = 115
+    b[13] = 95
+    b[14] = 111
+    b[15] = 107
+    return 0
+
+fn set_traversal(b: slice<mut u8>) -> u64:
+    # "../etc/passwd" (13 bytes)
+    b[0] = 46
+    b[1] = 46
+    b[2] = 47
+    b[3] = 101
+    b[4] = 116
+    b[5] = 99
+    b[6] = 47
+    b[7] = 112
+    b[8] = 97
+    b[9] = 115
+    b[10] = 115
+    b[11] = 119
+    b[12] = 100
+    return 0
+
+fn run_os_engine(st: slice<mut u8>, ok_path: slice<mut u8>, bad_path: slice<mut u8>) -> u64:
+    _r := set_ok_path(ok_path)
+    _b := set_traversal(bad_path)
+    st[0] = 79
+    # Create an isolated temp file so this verifier is CWD-independent
+    match linux.create_file(ok_path):
+        ok(wf):
+            mut wrc: u64 := 0
+            match linux.write_all(wf, slice(st, 0, 1)):
+                ok(_):
+                    wrc = 0
+                err(_):
+                    wrc = 10
+            match linux.close(wf):
+                ok(_):
+                    if wrc != 0:
+                        return wrc
+                err(_):
+                    return 11
+        err(_):
+            return 12
+    # 1. Safe existing path with matching grant (res=1, READ=1)
+    mut rc: u64 := 0
+    if os_engine.os_safe_stat(ok_path, 1, 1, 1, 1, st) != 0:
+        rc = 1
+    # 2. Traversal path rejected before syscall
+    if rc == 0 and os_engine.os_safe_stat(bad_path, 1, 1, 1, 1, st) != 1:
+        rc = 2
+    # 3. Unauthorized sibling resource rejected before syscall
+    if rc == 0 and os_engine.os_safe_stat(ok_path, 1, 1, 2, 1, st) != 2:
+        rc = 3
+    # 4. Hardware/MMIO/DMA guards
+    if rc == 0 and os_engine.os_hw_acquire(1, 2, 1, 0, 0) != 0:
+        rc = 4
+    if rc == 0 and os_engine.os_hw_acquire(2, 2, 1, 0, 0) != 4:
+        rc = 5
+    if rc == 0 and os_engine.os_hw_acquire(1, 2, 2, 0, 0) != 4:
+        rc = 6
+    if rc == 0 and os_engine.os_hw_acquire(1, 2, 1, 1, 0) != 4:
+        rc = 7
+    if rc == 0 and os_engine.os_hw_acquire(1, 2, 1, 0, 1) != 4:
+        rc = 8
+    # 5. Live monotonic deadline check (overflow-safe)
+    t0 := tcp.tcp_monotonic_ns()
+    if rc == 0 and os_engine.os_check_elapsed_ns(t0, 5000000000) != 0:
+        rc = 9
+    match linux.unlink_at(ok_path):
+        ok(_):
+            _z := 0
+        err(_):
+            _z := 0
+    if rc == 0:
+        println("OS_ENGINE_VERIFY: PASS")
+    return rc
+
+pub fn main() -> u64:
+    match linux.alloc(173):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_os_engine(slice(mem, 0, 144), slice(mem, 144, 16), slice(mem, 160, 13))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

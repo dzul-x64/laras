@@ -10,7 +10,7 @@
 - **Trap encoding:** `ud2` (`0x0F 0x0B`), strictly distinct from architectural breakpoint `int3` (`0xCC`)
 
 ## 2. Pinned Toolchain & Proof Roots
-- **Lean kernel & prover:** Lean `4.37.1` (`ELAN_HOME=/home/da578/.cache/m00/elan-home`)
+- **Lean kernel & prover:** Lean `4.37.1` (`ELAN_HOME=$HOME/.cache/m00/elan-home`)
 - **Rust compiler:** `rustc` / `cargo` `1.100.1` (pinned via `compiler/rust-toolchain.toml`; `#![no_std]` + `alloc`, zero external Cargo dependencies; host default outside `compiler/` may differ)
 - **Assembler / disassembler:** NASM `2.16.03`, GNU `objdump` `2.44`, GNU `objcopy` `2.44`
 - **External linker:** GNU `ld` `2.44` (`-m elf_x86_64 -nostdlib`)

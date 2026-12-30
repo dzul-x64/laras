@@ -1,9 +1,8 @@
 # Laras Compiler Architecture
 
-- **Active reference revision**: `fa1e090610e631564090daa0152e3eb6d4385ae4` (`main`; note below retains historical `97075b16` migration inventory)
-- **Active native compiler pipeline**: `compiler/laras_native/native_cc.laras` → `laras_to_tac.laras` → `tac_x64.laras` → `native_image.laras` (`host_x64.laras`), staged via `bootstrap/native/stage-compiler.sh`
-- **Shared semantic modules**: `compiler/e2/selfhost/{tokens,diag,consts,lexer}.laras`, `compiler/typed_ir/{rules,diagnostics,source_graph,tac}.laras`, `compiler/std/pace.laras`
-- **Active CLI / LSP**: `compiler/laras_cli/laras.laras` + `laras_host.c`, `compiler/laras_lsp/main.laras` + `editor.laras`
+- [Native compiler](compiler/driver/native_cc.laras) → [lowering](compiler/ir/laras_to_tac.laras) → [x64 encoding](compiler/backend/tac_x64.laras) → [image generation](compiler/backend/native_image.laras).
+- The [staging script](bootstrap/native/stage-compiler.sh) lists the exact frontend, diagnostics, semantic, IR, PACE and host dependencies.
+- [CLI](compiler/laras_cli/laras.laras) and [language server](compiler/laras_lsp/main.laras) are native programs. Cold recovery compiles the C host adapter.
 - **Historical bootstrap / C translator**: `compiler/e2/selfhost/main.laras` (`G2`/`G3` fixed point used in offline recovery `bootstrap/native/recover-linux.sh`)
 - **Active native proof checker**: `compiler/proof_checker/main.laras` (Track V, Lean-free)
 

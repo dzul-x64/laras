@@ -1,6 +1,6 @@
 # B09 Layout Migration Map
 
-Authoritative source-to-target mapping before executing any directory move (`tested replacement before removal`). No existing path has been removed yet.
+The left column records the original layout. Follow the target path for completed moves.
 
 ## Compiler (`compiler/`)
 

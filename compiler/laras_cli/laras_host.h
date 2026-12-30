@@ -1,8 +1,4 @@
-/* Explicit platform host-operation ABI for the Laras CLI, REPL, and LSP (ops 401..419).
- *
- * Pure OS glue only: implemented in compiler/laras_cli/laras_host.c and linked
- * explicitly as a separate C translation unit.
- */
+/* Host operations for the CLI, REPL and language server. Keep the ABI in sync with the caller. */
 #ifndef LARAS_HOST_H
 #define LARAS_HOST_H
 

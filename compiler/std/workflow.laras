@@ -1,12 +1,36 @@
-#! Laras Workflow Reconciliation Module (D30)
-#! Pure Laras: zero OS imports, zero heap allocation.
+#! Laras Workflow Reconciliation Module
 const WF_DONE: u64 = 0
 const WF_RECONCILE: u64 = 1
 const WF_REJECTED: u64 = 2
+const WF_DUP: u64 = 3
 ## Classify uncertain vs settled payment state before retrying or releasing stock.
+## Unknown state codes fail safe to WF_RECONCILE.
 pub fn classify_payment(pay_state: u64) -> u64:
     if pay_state == 1:
         return WF_DONE
     if pay_state == 2:
         return WF_REJECTED
     return WF_RECONCILE
+fn op_seen(items: List<u64>, op_id: u64) -> u64:
+    mut i: u64 := 0
+    while i < items.len():
+        if items.get(i).or(0) == op_id:
+            return 1
+        i = i + 1
+    return 0
+## Reconcile a payment operation with idempotent operation identity.
+## Lost/unknown replies return WF_RECONCILE without releasing stock or recording settlement.
+## Definitive rejection releases stock at most once per op_id.
+pub fn reconcile_op(pay_state: u64, op_id: u64, mut settled_ops: List<u64>, mut released_ops: List<u64>) -> u64:
+    state := classify_payment(pay_state)
+    if state == WF_RECONCILE:
+        return WF_RECONCILE
+    if state == WF_DONE:
+        if op_seen(settled_ops, op_id) == 1:
+            return WF_DUP
+        settled_ops.add(op_id)
+        return WF_DONE
+    if op_seen(released_ops, op_id) == 1:
+        return WF_REJECTED
+    released_ops.add(op_id)
+    return WF_REJECTED

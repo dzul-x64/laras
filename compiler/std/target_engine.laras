@@ -1,0 +1,81 @@
+#! Freestanding OS IPC, Embedded Pin/DMA Lifecycle & Real-Time Engine (D09 / D10 / D18)
+#! Composes osguard.laras, embguard.laras, and rtguard.laras.
+#! Simulates peripheral/DMA ownership and IPC message passing without physical hardware.
+
+use:
+    osguard
+    embguard
+    rtguard
+
+const TGT_OK: u64 = 0
+const TGT_ERR_ADDR: u64 = 1
+const TGT_ERR_OWNED: u64 = 2
+const TGT_ERR_DMA_BUSY: u64 = 3
+const TGT_ERR_EMPTY: u64 = 4
+const TGT_ERR_RT: u64 = 5
+
+## Validate MMIO mapping with separated physical and virtual spaces.
+pub fn tgt_map_mmio(phys_space: u64, virt_space: u64, has_mmio_cap: u64) -> u64:
+    if osguard.check_map(phys_space, virt_space, has_mmio_cap) != 0:
+        return TGT_ERR_ADDR
+    return TGT_OK
+
+## Acquire a GPIO pin exclusively; pin_state[0] holds 0 (free) or 1 (owned).
+pub fn tgt_pin_acquire(mut pin_state: List<u64>) -> u64:
+    if embguard.acquire_pin(pin_state.get(0).or(1)) != 0:
+        return TGT_ERR_OWNED
+    pin_state.set(0, 1)
+    return TGT_OK
+
+## Toggle an owned GPIO pin; pin_state[1] holds 0 (low) or 1 (high).
+pub fn tgt_pin_toggle(mut pin_state: List<u64>) -> u64:
+    if pin_state.get(0).or(0) != 1:
+        return TGT_ERR_OWNED
+    cur := pin_state.get(1).or(0)
+    pin_state.set(1, 1 - cur)
+    return TGT_OK
+
+## Release a GPIO pin back to free state.
+pub fn tgt_pin_release(mut pin_state: List<u64>) -> u64:
+    if pin_state.get(0).or(0) != 1:
+        return TGT_ERR_OWNED
+    pin_state.set(0, 0)
+    return TGT_OK
+
+## Start DMA transfer on buffer; dma_state[0] is in_flight flag (0/1).
+pub fn tgt_dma_start(mut dma_state: List<u64>) -> u64:
+    if embguard.reuse_dma(dma_state.get(0).or(1)) != 0:
+        return TGT_ERR_DMA_BUSY
+    dma_state.set(0, 1)
+    return TGT_OK
+
+## Complete in-flight DMA transfer, making buffer reusable again.
+pub fn tgt_dma_complete(mut dma_state: List<u64>) -> u64:
+    if dma_state.get(0).or(0) != 1:
+        return TGT_ERR_DMA_BUSY
+    dma_state.set(0, 0)
+    return TGT_OK
+
+## Enqueue a typed IPC message (msg_id, payload) into queue lists.
+pub fn tgt_ipc_send(mut q_ids: List<u64>, mut q_vals: List<u64>, msg_id: u64, payload: u64) -> u64:
+    q_ids.add(msg_id)
+    q_vals.add(payload)
+    return TGT_OK
+
+## Receive the oldest IPC message FIFO into out[0..2] (msg_id, payload).
+pub fn tgt_ipc_recv(mut q_ids: List<u64>, mut q_vals: List<u64>, mut head: List<u64>, mut out: List<u64>) -> u64:
+    h := head.get(0).or(0)
+    if h >= q_ids.len():
+        return TGT_ERR_EMPTY
+    out.set(0, q_ids.get(h).or(0))
+    out.set(1, q_vals.get(h).or(0))
+    head.set(0, h + 1)
+    return TGT_OK
+
+## Verify real-time no_alloc and overflow-safe deadline constraints together.
+pub fn tgt_rt_check(callee_allocs: u64, release: u64, deadline: u64, finish: u64) -> u64:
+    if rtguard.check_no_alloc(callee_allocs) != 0:
+        return TGT_ERR_RT
+    if rtguard.check_deadline(release, deadline, finish) != 0:
+        return TGT_ERR_RT
+    return TGT_OK

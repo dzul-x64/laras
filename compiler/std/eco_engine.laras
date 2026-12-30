@@ -1,0 +1,105 @@
+#! Ecosystem, Serialization Codec, Semantic Revision & i18n Engine (D32 / D27 / D31 / D20)
+#! Composes i18n.laras and lockcheck.laras.
+#! Supports schema-versioned record codecs (optional fields, required-field rejection,
+#! migration compatibility), semantic ID preservation across rename/split, and
+#! locale-aware plural message selection.
+
+use:
+    i18n
+    lockcheck
+
+const CODEC_OK: u64 = 0
+const CODEC_ERR_MAGIC: u64 = 1
+const CODEC_ERR_SCHEMA: u64 = 2
+const CODEC_ERR_REQUIRED: u64 = 3
+const CODEC_ERR_OVERFLOW: u64 = 4
+
+const EDIT_RENAME_MOVE: u64 = 1
+const EDIT_SPLIT: u64 = 2
+
+const PLURAL_ONE: u64 = 0
+const PLURAL_OTHER: u64 = 1
+
+## Encode a schema-versioned inventory record into buf[0..28].
+## Fields: magic "LRSC"(4), schema_ver(4), item_id(8), qty(8), has_note(4).
+pub fn codec_encode_item(buf: slice<mut u8>, schema_ver: u64, item_id: u64, qty: u64, has_note: u64) -> u64:
+    if schema_ver == 0 or item_id == 0:
+        return CODEC_ERR_REQUIRED
+    if has_note > 1:
+        return CODEC_ERR_OVERFLOW
+    if qty > 1000000000:
+        return CODEC_ERR_OVERFLOW
+    # Magic "LRSC"
+    buf[0] = 76
+    buf[1] = 82
+    buf[2] = 83
+    buf[3] = 67
+    buf[4] = (schema_ver & 255) as u8
+    buf[5] = ((schema_ver >> 8) & 255) as u8
+    buf[6] = ((schema_ver >> 16) & 255) as u8
+    buf[7] = ((schema_ver >> 24) & 255) as u8
+    buf[8] = (item_id & 255) as u8
+    buf[9] = ((item_id >> 8) & 255) as u8
+    buf[10] = ((item_id >> 16) & 255) as u8
+    buf[11] = ((item_id >> 24) & 255) as u8
+    buf[16] = (qty & 255) as u8
+    buf[17] = ((qty >> 8) & 255) as u8
+    buf[18] = ((qty >> 16) & 255) as u8
+    buf[19] = ((qty >> 24) & 255) as u8
+    buf[24] = (has_note & 255) as u8
+    buf[25] = 0
+    buf[26] = 0
+    buf[27] = 0
+    return CODEC_OK
+
+## Decode and validate a schema-versioned item record with compatibility check.
+## Accepts schema_ver == min_ver (optional note may be absent) or min_ver + 1.
+## Rejects incompatible schema versions, missing required item_id, or overflow qty.
+pub fn codec_decode_item(buf: slice<u8>, avail: u64, min_ver: u64, max_ver: u64, mut out: List<u64>) -> u64:
+    if avail < 28:
+        return CODEC_ERR_MAGIC
+    if buf[0] != 76 or buf[1] != 82 or buf[2] != 83 or buf[3] != 67:
+        return CODEC_ERR_MAGIC
+    sver := (buf[4] as u64) | ((buf[5] as u64) << 8) | ((buf[6] as u64) << 16) | ((buf[7] as u64) << 24)
+    if sver < min_ver or sver > max_ver:
+        return CODEC_ERR_SCHEMA
+    item_id := (buf[8] as u64) | ((buf[9] as u64) << 8) | ((buf[10] as u64) << 16) | ((buf[11] as u64) << 24)
+    if item_id == 0:
+        return CODEC_ERR_REQUIRED
+    qty := (buf[16] as u64) | ((buf[17] as u64) << 8) | ((buf[18] as u64) << 16) | ((buf[19] as u64) << 24)
+    if qty > 1000000000:
+        return CODEC_ERR_OVERFLOW
+    has_note := buf[24] as u64
+    if has_note > 1:
+        return CODEC_ERR_OVERFLOW
+    out.set(0, sver)
+    out.set(1, item_id)
+    out.set(2, qty)
+    out.set(3, has_note)
+    return CODEC_OK
+
+## Classify semantic identity evolution:
+##   EDIT_RENAME_MOVE preserves base_id.
+##   EDIT_SPLIT allocates a distinct child ID derived from base_id.
+pub fn rev_evolve_id(base_id: u64, edit_kind: u64, next_free_id: u64) -> u64:
+    if edit_kind == EDIT_RENAME_MOVE:
+        return base_id
+    if edit_kind == EDIT_SPLIT:
+        return next_free_id
+    return 0
+
+## Select plural form for locale_tag (0 = en, 1 = id) and check translation freshness.
+pub fn i18n_select_plural(src_meaning: u64, tr_meaning: u64, need_params: u64, got_params: u64, locale_tag: u64, count: u64) -> u64:
+    status := i18n.check_message(src_meaning, tr_meaning, need_params, got_params)
+    if status != 0:
+        return status + 10
+    # Indonesian (locale_tag == 1) uses invariant PLURAL_OTHER; English differentiates count == 1.
+    if locale_tag == 1:
+        return PLURAL_OTHER
+    if count == 1:
+        return PLURAL_ONE
+    return PLURAL_OTHER
+
+## Verify an offline locked dependency via lockcheck.
+pub fn eco_verify_lock(lock_major: u64, lock_digest: u64, prov_major: u64, art_digest: u64, in_cache: u64) -> u64:
+    return lockcheck.verify_locked_dep(lock_major, lock_digest, prov_major, art_digest, in_cache)

@@ -1,0 +1,59 @@
+#! Verification harness for compiler/std/media_gfx_engine.laras (D07 / D08 / GFX / UI / D28).
+use:
+    linux
+    media_gfx_engine
+
+fn run_mg(fb: slice<mut u8>, ppm: slice<mut u8>) -> u64:
+    # 1. Rasterize clipped 2x2 red rect into 4x4 RGBA8 framebuffer (starts at 3,3 -> clipped to 1x1)
+    if media_gfx_engine.gfx_fill_rect(fb, 4, 4, 3, 3, 2, 2, 255, 0, 0, 255) != 0:
+        return 1
+    # Check pixel (3,3) is red and pixel (0,0) is untouched
+    off := (3 * 4 + 3) * 4
+    if fb[off] != 255 or fb[off + 1] != 0 or fb[off + 2] != 0 or fb[off + 3] != 255:
+        return 2
+    if fb[0] != 0:
+        return 3
+    # 2. Export to PPM RGB buffer (4*4*3 = 48 bytes)
+    if media_gfx_engine.gfx_write_ppm_rgb(fb, 4, 4, ppm, 48) != 48:
+        return 4
+    if ppm[45] != 255 or ppm[46] != 0 or ppm[47] != 0:
+        return 5
+    # 3. Trim 2000ms clip at 1000ms with keyframe alignment + undo
+    mut mout: List<u64> := []
+    mout.add(0)
+    mout.add(0)
+    mout.add(0)
+    if media_gfx_engine.media_trim_clip(2000, 1000, 0, mout) != 2:
+        return 6
+    if media_gfx_engine.media_trim_clip(2000, 1000, 1, mout) != 0:
+        return 7
+    if mout.get(0).or(0) != 1000 or mout.get(1).or(0) != 1000 or mout.get(2).or(0) != 2000:
+        return 8
+    if media_gfx_engine.media_undo_trim(mout.get(2).or(0), mout) != 0 or mout.get(0).or(0) != 2000:
+        return 9
+    # 4. Deterministic game replay sequence check
+    if media_gfx_engine.game_check_replay(10, 10) != 0 or media_gfx_engine.game_check_replay(10, 9) != 3:
+        return 10
+    # 5. Accessibility check: named ok, unnamed or invalid role rejected
+    if media_gfx_engine.ui_check_control("Submit", 1) != 0:
+        return 11
+    if media_gfx_engine.ui_check_control("", 1) != 4:
+        return 12
+    if media_gfx_engine.ui_check_control("Submit", 2) != 4:
+        return 13
+    mout.free()
+    println("MEDIA_GFX_ENGINE_VERIFY: PASS")
+    return 0
+
+pub fn main() -> u64:
+    match linux.alloc(112):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_mg(slice(mem, 0, 64), slice(mem, 64, 48))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

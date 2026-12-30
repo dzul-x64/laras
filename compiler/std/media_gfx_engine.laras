@@ -1,0 +1,84 @@
+#! Multimedia, Software RGBA8/PPM Graphics, Replay & Accessibility Engine (D07 / D08 / GFX / UI / D28)
+#! Composes mediacut.laras, a11y.laras, and replayhist.laras.
+
+use:
+    mediacut
+    a11y
+    replayhist
+
+const MG_OK: u64 = 0
+const MG_ERR_BOUNDS: u64 = 1
+const MG_ERR_CUT: u64 = 2
+const MG_ERR_REPLAY: u64 = 3
+const MG_ERR_A11Y: u64 = 4
+
+## Rasterize a clipped RGBA8 rectangle into fb (width * height * 4 bytes).
+## Clips coordinates cleanly to [0, width) x [0, height).
+pub fn gfx_fill_rect(fb: slice<mut u8>, width: u64, height: u64, rx: u64, ry: u64, rw: u64, rh: u64, r: u8, g: u8, b: u8, a: u8) -> u64:
+    if width == 0 or height == 0:
+        return MG_ERR_BOUNDS
+    mut x_end: u64 := rx + rw
+    if x_end > width:
+        x_end = width
+    mut y_end: u64 := ry + rh
+    if y_end > height:
+        y_end = height
+    mut y: u64 := ry
+    while y < y_end:
+        mut x: u64 := rx
+        while x < x_end:
+            off := (y * width + x) * 4
+            fb[off] = r
+            fb[off + 1] = g
+            fb[off + 2] = b
+            fb[off + 3] = a
+            x = x + 1
+        y = y + 1
+    return MG_OK
+
+## Export an RGBA8 framebuffer to PPM P6 RGB bytes in out_buf.
+## Returns bytes written (0 if out_buf is too small).
+pub fn gfx_write_ppm_rgb(fb: slice<u8>, width: u64, height: u64, out_buf: slice<mut u8>, out_cap: u64) -> u64:
+    need := width * height * 3
+    if out_cap < need:
+        return 0
+    mut i: u64 := 0
+    pixels := width * height
+    while i < pixels:
+        src := i * 4
+        dst := i * 3
+        out_buf[dst] = fb[src]
+        out_buf[dst + 1] = fb[src + 1]
+        out_buf[dst + 2] = fb[src + 2]
+        i = i + 1
+    return need
+
+## Trim a media clip at cut_ms with keyframe alignment check and caption sync offset.
+## out[0] = new_duration_ms, out[1] = caption_offset_ms, out[2] = saved_orig_duration_ms (for undo).
+pub fn media_trim_clip(orig_ms: u64, cut_ms: u64, keyframe_aligned: u64, mut out: List<u64>) -> u64:
+    if mediacut.check_stream_copy(keyframe_aligned) != 0:
+        return MG_ERR_CUT
+    if cut_ms == 0 or cut_ms >= orig_ms:
+        return MG_ERR_BOUNDS
+    out.set(0, cut_ms)
+    out.set(1, cut_ms)
+    out.set(2, orig_ms)
+    return MG_OK
+
+## Restore original clip duration on undo.
+pub fn media_undo_trim(saved_orig_ms: u64, mut out: List<u64>) -> u64:
+    out.set(0, saved_orig_ms)
+    out.set(1, 0)
+    return MG_OK
+
+## Validate deterministic game replay sequence via replayhist.laras.
+pub fn game_check_replay(expected_seq: u64, got_seq: u64) -> u64:
+    if replayhist.check_history(expected_seq, got_seq) != 0:
+        return MG_ERR_REPLAY
+    return MG_OK
+
+## Check UI control accessibility (requires non-empty name and has_role == 1).
+pub fn ui_check_control(name: string, has_role: u64) -> u64:
+    if a11y.check_control(name, has_role) != 0:
+        return MG_ERR_A11Y
+    return MG_OK

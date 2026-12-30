@@ -1,0 +1,203 @@
+#! Persistent Write-Ahead Log (WAL) & Crash-Recovery Engine (D03 / D21 / D30)
+#! Framed 40-byte records with magic, version, op_id, kind, arg, and FNV-1a checksum.
+#! Backed by real Linux file I/O (linux.create_file, rename_at, open_path, read, close).
+
+use:
+    linux
+
+const WAL_REC_SIZE: u64 = 40
+const WAL_VERSION: u64 = 1
+
+const WAL_KIND_INIT: u64 = 1
+const WAL_KIND_PURCHASE: u64 = 2
+const WAL_KIND_RESTOCK: u64 = 3
+const WAL_KIND_REJECT: u64 = 4
+
+const WAL_OK: u64 = 0
+const WAL_ERR_IO: u64 = 1
+const WAL_ERR_CORRUPT: u64 = 2
+const WAL_ERR_FULL: u64 = 3
+
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+fn put_u32_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+    buf[off + 2] = ((v >> 16) & 255) as u8
+    buf[off + 3] = ((v >> 24) & 255) as u8
+    return 0
+
+fn get_u32_le(buf: slice<u8>, off: u64) -> u64:
+    b0 := buf[off] as u64
+    b1 := buf[off + 1] as u64
+    b2 := buf[off + 2] as u64
+    b3 := buf[off + 3] as u64
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn put_u64_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
+    _a := put_u32_le(buf, off, v & 4294967295)
+    _b := put_u32_le(buf, off + 4, v >> 32)
+    return 0
+
+fn get_u64_le(buf: slice<u8>, off: u64) -> u64:
+    lo := get_u32_le(buf, off)
+    hi := get_u32_le(buf, off + 4)
+    return lo | (hi << 32)
+
+## Compute overflow-safe 64-bit checksum over buf[off .. off + n].
+pub fn wal_fnv1a(buf: slice<u8>, off: u64, n: u64) -> u64:
+    mut h: u64 := 1469598103934665603
+    mut i: u64 := 0
+    while i < n:
+        b := buf[off + i] as u64
+        mut x: u64 := h ^ (b & 255)
+        x = x ^ (x >> 12)
+        x = x ^ ((x & 33554431) << 25)
+        x = x ^ (x >> 27)
+        h = x
+        i = i + 1
+    return h
+
+## Encode one 40-byte WAL record into buf[off .. off + 40].
+pub fn wal_encode_record(buf: slice<mut u8>, off: u64, op_id: u64, kind: u64, arg: u64) -> u64:
+    if off + WAL_REC_SIZE > linux.len(buf):
+        return WAL_ERR_FULL
+    # Magic "LWAL"
+    buf[off] = 76
+    buf[off + 1] = 87
+    buf[off + 2] = 65
+    buf[off + 3] = 76
+    _p1 := put_u32_le(buf, off + 4, WAL_VERSION)
+    _p2 := put_u64_le(buf, off + 8, op_id)
+    _p3 := put_u64_le(buf, off + 16, kind)
+    _p4 := put_u64_le(buf, off + 24, arg)
+    ck := wal_fnv1a(buf, off, 32)
+    _p5 := put_u64_le(buf, off + 32, ck)
+    return WAL_OK
+
+## Verify magic, version, and FNV-1a checksum of a 40-byte WAL record.
+pub fn wal_verify_record(buf: slice<u8>, off: u64, avail: u64) -> u64:
+    if avail < WAL_REC_SIZE:
+        return WAL_ERR_CORRUPT
+    if buf[off] != 76 or buf[off + 1] != 87 or buf[off + 2] != 65 or buf[off + 3] != 76:
+        return WAL_ERR_CORRUPT
+    ver := get_u32_le(buf, off + 4)
+    if ver != WAL_VERSION:
+        return WAL_ERR_CORRUPT
+    want := get_u64_le(buf, off + 32)
+    got := wal_fnv1a(buf, off, 32)
+    if want != got:
+        return WAL_ERR_CORRUPT
+    return WAL_OK
+
+## Read op_id, kind, and arg from an already verified record at buf[off].
+pub fn wal_rec_op_id(buf: slice<u8>, off: u64) -> u64:
+    return get_u64_le(buf, off + 8)
+
+pub fn wal_rec_kind(buf: slice<u8>, off: u64) -> u64:
+    return get_u64_le(buf, off + 16)
+
+pub fn wal_rec_arg(buf: slice<u8>, off: u64) -> u64:
+    return get_u64_le(buf, off + 24)
+
+## Atomically write buf[0..n] to target_path via sibling tmp_path + rename_at.
+pub fn wal_write_atomic(tmp_path: slice<u8>, target_path: slice<u8>, buf: slice<u8>, n: u64) -> u64:
+    match linux.create_file(tmp_path):
+        ok(wf):
+            mut rc := WAL_OK
+            match linux.write_all(wf, slice(buf, 0, n)):
+                ok(_):
+                    rc = WAL_OK
+                err(_):
+                    rc = WAL_ERR_IO
+            match linux.close(wf):
+                ok(_):
+                    if rc != WAL_OK:
+                        return rc
+                err(_):
+                    return WAL_ERR_IO
+            match linux.rename_at(tmp_path, target_path):
+                ok(_):
+                    return WAL_OK
+                err(_):
+                    return WAL_ERR_IO
+        err(_):
+            return WAL_ERR_IO
+
+## Read up to len(dst) bytes from path into dst. Returns bytes read or 0 on error.
+pub fn wal_read_file(path: slice<u8>, dst: slice<mut u8>) -> u64:
+    match linux.open_path(path):
+        ok(rf):
+            mut total: u64 := 0
+            while total < linux.len(dst):
+                match linux.read(rf, slice(dst, total, linux.len(dst) - total)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        total = total + n
+                    err(_):
+                        break
+            match linux.close(rf):
+                ok(_):
+                    return total
+                err(_):
+                    return total
+        err(_):
+            return 0
+
+fn seen_contains(seen: List<u64>, op_id: u64) -> u64:
+    mut i: u64 := 0
+    while i < seen.len():
+        if seen.get(i).or(0) == op_id:
+            return 1
+        i = i + 1
+    return 0
+
+## Replay valid WAL records from buf[0..nbytes] into out_state:
+##   out_state[0] = stock
+##   out_state[1] = sales
+##   out_state[2] = valid_records
+##   out_state[3] = dup_skipped
+##   out_state[4] = rejected_insufficient
+##   out_state[5] = stopped_corrupt (1 if trailing corruption/truncation detected)
+## Stops at the first corrupt or truncated trailing record (crash-safe recovery).
+pub fn wal_replay_buf(buf: slice<u8>, nbytes: u64, mut seen_ops: List<u64>, mut out_state: List<u64>) -> u64:
+    mut stock: u64 := 0
+    mut sales: u64 := 0
+    mut valid_cnt: u64 := 0
+    mut dup_cnt: u64 := 0
+    mut rej_cnt: u64 := 0
+    mut corrupt: u64 := 0
+    mut off: u64 := 0
+    while off < nbytes:
+        avail := nbytes - off
+        if wal_verify_record(buf, off, avail) != WAL_OK:
+            corrupt = 1
+            break
+        op_id := wal_rec_op_id(buf, off)
+        kind := wal_rec_kind(buf, off)
+        arg := wal_rec_arg(buf, off)
+        valid_cnt = valid_cnt + 1
+        if seen_contains(seen_ops, op_id) == 1:
+            dup_cnt = dup_cnt + 1
+        else:
+            seen_ops.add(op_id)
+            if kind == WAL_KIND_INIT:
+                stock = arg
+            elif kind == WAL_KIND_RESTOCK:
+                stock = stock + arg
+            elif kind == WAL_KIND_PURCHASE:
+                if arg <= stock:
+                    stock = stock - arg
+                    sales = sales + 1
+                else:
+                    rej_cnt = rej_cnt + 1
+        off = off + WAL_REC_SIZE
+    out_state.add(stock)
+    out_state.add(sales)
+    out_state.add(valid_cnt)
+    out_state.add(dup_cnt)
+    out_state.add(rej_cnt)
+    out_state.add(corrupt)
+    return WAL_OK

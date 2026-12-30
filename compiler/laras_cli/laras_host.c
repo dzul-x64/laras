@@ -1,9 +1,4 @@
-/* Host-OS syscall shim for the Laras product CLI & REPL (ops 401..409).
- *
- * Pure OS glue only: contains NO parser, type checker, formatter, manifest,
- * or evaluator logic (all language logic lives in compiler/laras_cli/laras.laras
- * and is compiled by the sealed E1 Laras compiler via emit-c).
- */
+/* Host operations for the CLI, REPL and language server. Keep the ABI in sync with the caller. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif

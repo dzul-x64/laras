@@ -1,0 +1,56 @@
+#! Verification harness for compiler/std/codec_gfx.laras (D07 / GFX / D01).
+use:
+    linux
+    codec_gfx
+
+fn run_cg(src: slice<mut u8>, enc: slice<mut u8>, dec: slice<mut u8>, fb: slice<mut u8>) -> u64:
+    # 1. RLE encode/decode lossless round-trip: [7,7,7,7, 9, 42,42]
+    src[0] = 7
+    src[1] = 7
+    src[2] = 7
+    src[3] = 7
+    src[4] = 9
+    src[5] = 42
+    src[6] = 42
+    en := codec_gfx.rle_encode(src, 7, enc, 32)
+    if en != 6:
+        return 1
+    dn := codec_gfx.rle_decode(enc, en, dec, 32)
+    if dn != 7:
+        return 2
+    mut i: u64 := 0
+    while i < 7:
+        if dec[i] != src[i]:
+            return 3
+        i = i + 1
+    # Odd-length corrupt stream rejected
+    if codec_gfx.rle_decode(enc, 5, dec, 32) != 0:
+        return 4
+    # Overflow destination rejected
+    if codec_gfx.rle_encode(src, 7, enc, 2) != 0:
+        return 5
+
+    # 2. Tiled RGBA8 brighten clamp (4x4 image, 2x2 tiles, +200)
+    fb[0] = 100
+    fb[1] = 50
+    fb[2] = 0
+    fb[3] = 255 # alpha untouched
+    if codec_gfx.gfx_tile_brighten(fb, 4, 4, 2, 200) != 0:
+        return 6
+    if fb[0] != 255 or fb[1] != 250 or fb[2] != 200 or fb[3] != 255:
+        return 7
+    println("CODEC_GFX_VERIFY: PASS")
+    return 0
+
+pub fn main() -> u64:
+    match linux.alloc(160):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_cg(slice(mem, 0, 32), slice(mem, 32, 32), slice(mem, 64, 32), slice(mem, 96, 64))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

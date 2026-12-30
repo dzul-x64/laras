@@ -1,0 +1,89 @@
+#! Live TCP loopback handshake verification for compiler/std/tls_handshake.laras.
+use:
+    linux
+    tcp
+    tls_handshake
+
+fn run_tls_hs(tx: slice<mut u8>, rx: slice<mut u8>) -> u64:
+    port: u64 := 18443
+    lst := tcp.tcp_listen(port)
+    if lst == 1 or lst == 0:
+        return 1
+    cli := tcp.tcp_connect(port)
+    if cli == 1 or cli == 0:
+        _c := tcp.tcp_close(lst)
+        return 2
+    srv := tcp.tcp_accept(lst)
+    if srv == 1 or srv == 0:
+        _c1 := tcp.tcp_close(cli)
+        _c2 := tcp.tcp_close(lst)
+        return 3
+
+    psk: u64 := 42424242
+    cli_rand: u64 := 111111
+    srv_rand: u64 := 222222
+    skey := tls_handshake.tls_derive_key(psk, cli_rand, srv_rand)
+
+    # 1. ClientHello (TLS record content_type=22 Handshake, body type=1)
+    _h1 := tls_handshake.tls_encode_hdr(tx, 22, 8)
+    tx[5] = 1
+    if tcp.tcp_send(cli, slice(tx, 0, 13)) != 0:
+        return 4
+    n1 := tcp.tcp_receive(srv, slice(rx, 0, 13))
+    if tls_handshake.tls_expect_hdr(rx, n1, 22) != 0 or rx[5] != 1:
+        return 5
+
+    # 2. ServerHello (TLS record content_type=22 Handshake, body type=2)
+    _h2 := tls_handshake.tls_encode_hdr(tx, 22, 8)
+    tx[5] = 2
+    if tcp.tcp_send(srv, slice(tx, 0, 13)) != 0:
+        return 6
+    n2 := tcp.tcp_receive(cli, slice(rx, 0, 13))
+    if tls_handshake.tls_expect_hdr(rx, n2, 22) != 0 or rx[5] != 2:
+        return 7
+    # Wrong expected record content type rejected
+    if tls_handshake.tls_expect_hdr(rx, n2, 23) != 2:
+        return 8
+
+    # 3. Encrypted Application Data round-trip + MAC verification
+    _h3 := tls_handshake.tls_encode_hdr(tx, 23, 5)
+    tx[5] = 72 # 'H'
+    tx[6] = 69 # 'E'
+    tx[7] = 76 # 'L'
+    tx[8] = 76 # 'L'
+    tx[9] = 79 # 'O'
+    _enc := tls_handshake.tls_xor_crypt(tx, 5, 5, skey, 1)
+    mac := tls_handshake.tls_record_tag(skey, 1, tx, 5, 5)
+    if tcp.tcp_send(cli, slice(tx, 0, 10)) != 0:
+        return 9
+    n3 := tcp.tcp_receive(srv, slice(rx, 0, 10))
+    if tls_handshake.tls_expect_hdr(rx, n3, 23) != 0:
+        return 10
+    got_mac := tls_handshake.tls_record_tag(skey, 1, rx, 5, 5)
+    if tls_handshake.tls_verify_tag(mac, got_mac) != 0:
+        return 11
+    # Tampered ciphertext MAC rejected
+    if tls_handshake.tls_verify_tag(mac, got_mac ^ 1) != 3:
+        return 12
+    _dec := tls_handshake.tls_xor_crypt(rx, 5, 5, skey, 1)
+    if rx[5] != 72 or rx[9] != 79:
+        return 13
+
+    _a := tcp.tcp_close(srv)
+    _b := tcp.tcp_close(cli)
+    _c := tcp.tcp_close(lst)
+    println("TLS_HANDSHAKE_VERIFY: PASS")
+    return 0
+
+pub fn main() -> u64:
+    match linux.alloc(64):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_tls_hs(slice(mem, 0, 32), slice(mem, 32, 32))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

@@ -1,0 +1,74 @@
+#! Verification harness for compiler/std/db_engine.laras (D03 / D21 / D14 / D24).
+use:
+    db_engine
+
+pub fn main() -> u64:
+    mut keys: List<u64> := []
+    mut vals: List<u64> := []
+    mut ik: List<u64> := []
+    mut ip: List<u64> := []
+    mut out: List<u64> := []
+    out.add(0)
+    mut out2: List<u64> := []
+    out2.add(0)
+
+    # 1. Insert unsorted keys (50, 10, 30, 20, 40, 80, 60, 70)
+    if db_engine.db_insert(keys, vals, ik, ip, 50, 500) != 0:
+        return 1
+    if db_engine.db_insert(keys, vals, ik, ip, 10, 100) != 0:
+        return 2
+    if db_engine.db_insert(keys, vals, ik, ip, 30, 300) != 0:
+        return 3
+    if db_engine.db_insert(keys, vals, ik, ip, 20, 200) != 0:
+        return 4
+    if db_engine.db_insert(keys, vals, ik, ip, 40, 400) != 0:
+        return 5
+    if db_engine.db_insert(keys, vals, ik, ip, 80, 800) != 0:
+        return 6
+    if db_engine.db_insert(keys, vals, ik, ip, 60, 600) != 0:
+        return 7
+    if db_engine.db_insert(keys, vals, ik, ip, 70, 700) != 0:
+        return 8
+    # Duplicate key rejected
+    if db_engine.db_insert(keys, vals, ik, ip, 30, 999) != 2:
+        return 9
+
+    # 2. Full scan == indexed lookup equivalence (present & absent)
+    if db_engine.db_scan_get(keys, vals, 30, out) != 0 or out.get(0).or(0) != 300:
+        return 10
+    if db_engine.db_index_get(ik, ip, vals, 30, out2) != 0 or out2.get(0).or(0) != 300:
+        return 11
+    if db_engine.db_scan_get(keys, vals, 99, out) != 1 or db_engine.db_index_get(ik, ip, vals, 99, out2) != 1:
+        return 12
+
+    # 3. Query planner chooses index for >= 8 rows, rejects ambiguous query
+    if db_engine.db_plan_query(4, 0) != 0:
+        return 13
+    if db_engine.db_plan_query(8, 0) != 1:
+        return 14
+    if db_engine.db_plan_query(8, 1) != 5:
+        return 15
+
+    # 4. Isolation switch guard
+    if db_engine.db_switch_provider(3, 3) != 0 or db_engine.db_switch_provider(3, 2) != 3:
+        return 16
+
+    # 5. Bounded tumbling window aggregation (unbounded rejected)
+    mut ev: List<u64> := []
+    ev.add(10)
+    ev.add(20)
+    ev.add(30)
+    if db_engine.db_window_sum(ev, 0, 2, out) != 4:
+        return 17
+    if db_engine.db_window_sum(ev, 1, 2, out) != 0 or out.get(0).or(0) != 30:
+        return 18
+
+    keys.free()
+    vals.free()
+    ik.free()
+    ip.free()
+    out.free()
+    out2.free()
+    ev.free()
+    println("DB_ENGINE_VERIFY: PASS")
+    return 0

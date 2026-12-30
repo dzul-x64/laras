@@ -1,0 +1,91 @@
+#! Live Loopback Network Request Engine (D04 / D05 / D06 / D18)
+#! Composes real TCP loopback sockets (tcp.laras), transport idempotency (transport.laras),
+#! security capability checks (security.laras), and overflow-safe deadlines (rtguard.laras).
+
+use:
+    linux
+    tcp
+    transport
+    security
+    rtguard
+
+const NET_FRAME_SIZE: u64 = 16
+const NET_OK: u64 = 0
+const NET_ERR_FRAME: u64 = 1
+const NET_ERR_TIMEOUT: u64 = 2
+const NET_ERR_DUP: u64 = 3
+const NET_ERR_AUTH: u64 = 4
+const NET_ERR_IO: u64 = 5
+
+fn put_u32(buf: slice<mut u8>, off: u64, v: u64) -> u64:
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+    buf[off + 2] = ((v >> 16) & 255) as u8
+    buf[off + 3] = ((v >> 24) & 255) as u8
+    return 0
+
+fn get_u32(buf: slice<u8>, off: u64) -> u64:
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8) | ((buf[off + 2] as u64) << 16) | ((buf[off + 3] as u64) << 24)
+
+## Encode a 16-byte request frame: magic "LNET" (4), req_key (4), qty (4), cap_ops (4).
+pub fn net_encode_req(buf: slice<mut u8>, req_key: u64, qty: u64, cap_ops: u64) -> u64:
+    if linux.len(buf) < NET_FRAME_SIZE:
+        return NET_ERR_FRAME
+    buf[0] = 76
+    buf[1] = 78
+    buf[2] = 69
+    buf[3] = 84
+    _p1 := put_u32(buf, 4, req_key)
+    _p2 := put_u32(buf, 8, qty)
+    _p3 := put_u32(buf, 12, cap_ops)
+    return NET_OK
+
+## Decode and validate a 16-byte request frame.
+pub fn net_check_magic(buf: slice<u8>, n: u64) -> u64:
+    if n < NET_FRAME_SIZE:
+        return 0
+    if buf[0] == 76 and buf[1] == 78 and buf[2] == 69 and buf[3] == 84:
+        return 1
+    return 0
+
+pub fn net_req_key(buf: slice<u8>) -> u64:
+    return get_u32(buf, 4)
+
+pub fn net_req_qty(buf: slice<u8>) -> u64:
+    return get_u32(buf, 8)
+
+pub fn net_req_cap(buf: slice<u8>) -> u64:
+    return get_u32(buf, 12)
+
+## Process one framed request with capability check, deadline check, and idempotency history.
+## Updates stock/sales only when authorized, valid, in-time, and not duplicate.
+pub fn net_handle_frame(buf: slice<u8>, n: u64, grant_res: u64, grant_ops: u64, req_res: u64, release_ns: u64, deadline_ns: u64, mut seen_keys: List<u64>, mut inv: List<u64>) -> u64:
+    now_ns := tcp.tcp_monotonic_ns()
+    if rtguard.check_deadline(release_ns, deadline_ns, now_ns) != 0:
+        return NET_ERR_TIMEOUT
+    if net_check_magic(buf, n) == 0:
+        return NET_ERR_FRAME
+    req_key := net_req_key(buf)
+    qty := net_req_qty(buf)
+    need_ops := net_req_cap(buf)
+    if security.check_grant(grant_res, grant_ops, req_res, need_ops) != 0:
+        return NET_ERR_AUTH
+    tx_rc := transport.check_request_history(0, 1, seen_keys, req_key)
+    if tx_rc != 0:
+        if tx_rc == 3:
+            return NET_ERR_DUP
+        return NET_ERR_FRAME
+    stock := inv.get(0).or(0)
+    sales := inv.get(1).or(0)
+    if qty <= stock:
+        inv.set(0, stock - qty)
+        inv.set(1, sales + 1)
+    return NET_OK
+
+## Send a 16-byte frame over a real connected TCP descriptor.
+pub fn net_send_frame(fd: u64, buf: slice<mut u8>) -> u64:
+    return tcp.tcp_send(fd, slice(buf, 0, NET_FRAME_SIZE))
+
+## Receive bytes from a real connected TCP descriptor into buf.
+pub fn net_recv_frame(fd: u64, buf: slice<mut u8>) -> u64:
+    return tcp.tcp_receive(fd, slice(buf, 0, NET_FRAME_SIZE))

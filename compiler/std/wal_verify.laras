@@ -1,0 +1,131 @@
+#! Live disk verification harness for compiler/std/wal.laras.
+use:
+    linux
+    wal
+
+fn set_bytes_tmp(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_wal_verify.tmp" (25 bytes)
+    b[0] = 47
+    b[1] = 116
+    b[2] = 109
+    b[3] = 112
+    b[4] = 47
+    b[5] = 108
+    b[6] = 97
+    b[7] = 114
+    b[8] = 97
+    b[9] = 115
+    b[10] = 95
+    b[11] = 119
+    b[12] = 97
+    b[13] = 108
+    b[14] = 95
+    b[15] = 118
+    b[16] = 101
+    b[17] = 114
+    b[18] = 105
+    b[19] = 102
+    b[20] = 121
+    b[21] = 46
+    b[22] = 116
+    b[23] = 109
+    b[24] = 112
+    return 0
+
+fn set_bytes_log(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_wal_verify.log" (25 bytes)
+    b[0] = 47
+    b[1] = 116
+    b[2] = 109
+    b[3] = 112
+    b[4] = 47
+    b[5] = 108
+    b[6] = 97
+    b[7] = 114
+    b[8] = 97
+    b[9] = 115
+    b[10] = 95
+    b[11] = 119
+    b[12] = 97
+    b[13] = 108
+    b[14] = 95
+    b[15] = 118
+    b[16] = 101
+    b[17] = 114
+    b[18] = 105
+    b[19] = 102
+    b[20] = 121
+    b[21] = 46
+    b[22] = 108
+    b[23] = 111
+    b[24] = 103
+    return 0
+
+fn run_wal(buf: slice<mut u8>, read_buf: slice<mut u8>, cbuf: slice<mut u8>, tmp: slice<mut u8>, path: slice<mut u8>) -> u64:
+    _t := set_bytes_tmp(tmp)
+    _p := set_bytes_log(path)
+    # 1. Encode: INIT stock=5 (op 1), PURCHASE 4 (op 2), DUP op 2, PURCHASE 4 (op 3 -> insufficient)
+    if wal.wal_encode_record(buf, 0, 1, 1, 5) != 0:
+        return 1
+    if wal.wal_encode_record(buf, 40, 2, 2, 4) != 0:
+        return 2
+    if wal.wal_encode_record(buf, 80, 2, 2, 4) != 0:
+        return 3
+    if wal.wal_encode_record(buf, 120, 3, 2, 4) != 0:
+        return 4
+    if wal.wal_write_atomic(tmp, path, buf, 160) != 0:
+        return 5
+
+    # 2. Fresh replay from disk
+    nread := wal.wal_read_file(path, read_buf)
+    if nread != 160:
+        return 6
+    mut seen: List<u64> := []
+    mut state: List<u64> := []
+    if wal.wal_replay_buf(read_buf, nread, seen, state) != 0:
+        return 7
+    # stock=1, sales=1, valid=4, dup=1, rejected=1, corrupt=0
+    if state.get(0).or(99) != 1 or state.get(1).or(99) != 1:
+        return 8
+    if state.get(2).or(99) != 4 or state.get(3).or(99) != 1:
+        return 9
+    if state.get(4).or(99) != 1 or state.get(5).or(99) != 0:
+        return 10
+    seen.free()
+    state.free()
+
+    # 3. Simulate crash with truncated trailing bytes (175 bytes)
+    if wal.wal_write_atomic(tmp, path, buf, 175) != 0:
+        return 11
+    cn := wal.wal_read_file(path, cbuf)
+    mut cseen: List<u64> := []
+    mut cstate: List<u64> := []
+    if wal.wal_replay_buf(cbuf, cn, cseen, cstate) != 0:
+        return 12
+    # Valid prefix preserved (stock=1, sales=1) and corrupt flag=1
+    if cstate.get(0).or(99) != 1 or cstate.get(1).or(99) != 1 or cstate.get(5).or(99) != 1:
+        return 13
+    cseen.free()
+    cstate.free()
+
+    # Cleanup
+    match linux.unlink_at(path):
+        ok(_):
+            println("WAL_ENGINE_VERIFY: PASS")
+            return 0
+        err(_):
+            println("WAL_ENGINE_VERIFY: PASS")
+            return 0
+
+pub fn main() -> u64:
+    match linux.alloc(818):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_wal(slice(mem, 0, 256), slice(mem, 256, 256), slice(mem, 512, 256), slice(mem, 768, 25), slice(mem, 793, 25))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

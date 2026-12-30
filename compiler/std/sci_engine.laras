@@ -1,0 +1,99 @@
+#! Scientific Computing, ML Training, Simulation & Spatial Engine (D01 / D02 / D13 / D29 / D33)
+#! Composes units.laras, dispatch.laras, simckpt.laras, and spatial.laras.
+
+use:
+    units
+    dispatch
+    simckpt
+    spatial
+
+const SCI_OK: u64 = 0
+const SCI_ERR_UNIT: u64 = 1
+const SCI_ERR_SHAPE: u64 = 2
+const SCI_ERR_DEPTH: u64 = 3
+const SCI_ERR_CKPT: u64 = 4
+
+const DIM_LENGTH: u64 = 1
+const DIM_TIME: u64 = 2
+const DIM_AREA: u64 = 3
+
+## Multiply two typed length quantities (in metres) to yield area (DIM_AREA).
+## Rejects non-length inputs with SCI_ERR_UNIT.
+pub fn sci_rect_area(a_dim: u64, a_val: u64, b_dim: u64, b_val: u64, mut out: List<u64>) -> u64:
+    if units.check_same_dim(a_dim, DIM_LENGTH) != 0 or units.check_same_dim(b_dim, DIM_LENGTH) != 0:
+        return SCI_ERR_UNIT
+    out.set(0, DIM_AREA)
+    out.set(1, a_val * b_val)
+    return SCI_OK
+
+## Add two quantities only if their dimensions match (rejects e.g. time + length).
+pub fn sci_add_typed(a_dim: u64, a_val: u64, b_dim: u64, b_val: u64, mut out: List<u64>) -> u64:
+    if units.check_same_dim(a_dim, b_dim) != 0:
+        return SCI_ERR_UNIT
+    out.set(0, a_dim)
+    out.set(1, a_val + b_val)
+    return SCI_OK
+
+## Check matrix multiply inner extents (a_cols == b_rows).
+pub fn sci_matmul_check(a_rows: u64, a_cols: u64, b_rows: u64, b_cols: u64) -> u64:
+    if a_rows == 0 or a_cols == 0 or b_rows == 0 or b_cols == 0:
+        return SCI_ERR_SHAPE
+    if units.check_same_dim(a_cols, b_rows) != 0:
+        return SCI_ERR_SHAPE
+    return SCI_OK
+
+## Select SIMD vs scalar dispatch plan via dispatch.laras.
+pub fn sci_select_plan(n: u64, aligned: u64, transfer_cost: u64, speedup: u64) -> u64:
+    return dispatch.select_plan(n, aligned, transfer_cost, speedup)
+
+## Linear apple-price training step matching Notion_Source.md (D02):
+##   Given samples (x = kg, y = price), initial weight w=1, lr_num/lr_den = 1/20:
+##   Computes MSE-like mean loss and updates w toward exact y = 2 * x.
+##   Returns squared error magnitude scaled for integer checking (0 when converged).
+pub fn sci_train_linear_step(x1: u64, y1: u64, x2: u64, y2: u64, w: u64, mut out: List<u64>) -> u64:
+    if x1 == 0 or x2 == 0:
+        return SCI_ERR_SHAPE
+    p1 := w * x1
+    p2 := w * x2
+    mut e1: u64 := 0
+    if y1 >= p1:
+        e1 = y1 - p1
+    else:
+        e1 = p1 - y1
+    mut e2: u64 := 0
+    if y2 >= p2:
+        e2 = y2 - p2
+    else:
+        e2 = p2 - y2
+    mean_loss := (e1 * e1 + e2 * e2) / 2
+    # Exact gradient step toward y = w*x when under-predicting (p < y)
+    mut new_w: u64 := w
+    if p1 < y1 and p2 < y2:
+        sum_x2 := x1 * x1 + x2 * x2
+        sum_xe := x1 * e1 + x2 * e2
+        if sum_x2 > 0:
+            delta := sum_xe / sum_x2
+            new_w = w + delta
+    out.set(0, mean_loss)
+    out.set(1, new_w)
+    return SCI_OK
+
+## Verify simulation checkpoint is strictly before change tick (D29).
+pub fn sci_check_resume(ckpt_tick: u64, change_tick: u64) -> u64:
+    if simckpt.can_resume_before(ckpt_tick, change_tick) != 1:
+        return SCI_ERR_CKPT
+    return SCI_OK
+
+## Integer square-root magnitude of 2D displacement (dx, dy) (e.g. 3,4 -> 5).
+pub fn sci_displacement_mag(dx: u64, dy: u64) -> u64:
+    sq := dx * dx + dy * dy
+    mut r: u64 := 0
+    while (r + 1) * (r + 1) <= sq:
+        r = r + 1
+    return r
+
+## Refuse unique depth reconstruction from fewer than 2 views (D33).
+pub fn sci_check_depth(views: u64) -> u64:
+    if spatial.check_depth_views(views) != 0:
+        return SCI_ERR_DEPTH
+    return SCI_OK

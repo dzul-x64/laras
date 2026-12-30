@@ -1,0 +1,68 @@
+#! Verification harness for compiler/std/target_engine.laras (D09 / D10 / D18).
+use:
+    target_engine
+
+pub fn main() -> u64:
+    # 1. MMIO mapping: separated spaces + cap ok, mixed rejected, invalid cap rejected
+    if target_engine.tgt_map_mmio(1, 2, 1) != 0:
+        return 1
+    if target_engine.tgt_map_mmio(2, 2, 1) != 1:
+        return 2
+    if target_engine.tgt_map_mmio(1, 2, 2) != 1:
+        return 3
+    # 2. GPIO pin lifecycle: acquire, reject 2nd owner, toggle, release once
+    mut pin: List<u64> := []
+    pin.add(0)
+    pin.add(0)
+    if target_engine.tgt_pin_acquire(pin) != 0:
+        return 4
+    if target_engine.tgt_pin_acquire(pin) != 2:
+        return 5
+    if target_engine.tgt_pin_toggle(pin) != 0 or pin.get(1).or(0) != 1:
+        return 6
+    if target_engine.tgt_pin_release(pin) != 0 or pin.get(0).or(1) != 0:
+        return 7
+    if target_engine.tgt_pin_release(pin) != 2:
+        return 8
+    # 3. DMA lifecycle: start, reject reuse while busy, complete, restart
+    mut dma: List<u64> := []
+    dma.add(0)
+    if target_engine.tgt_dma_start(dma) != 0:
+        return 9
+    if target_engine.tgt_dma_start(dma) != 3:
+        return 10
+    if target_engine.tgt_dma_complete(dma) != 0:
+        return 11
+    if target_engine.tgt_dma_start(dma) != 0:
+        return 12
+    # 4. Typed IPC FIFO message passing
+    mut qid: List<u64> := []
+    mut qval: List<u64> := []
+    mut head: List<u64> := []
+    head.add(0)
+    mut out: List<u64> := []
+    out.add(0)
+    out.add(0)
+    if target_engine.tgt_ipc_recv(qid, qval, head, out) != 4:
+        return 13
+    if target_engine.tgt_ipc_send(qid, qval, 7, 42) != 0:
+        return 14
+    if target_engine.tgt_ipc_recv(qid, qval, head, out) != 0:
+        return 15
+    if out.get(0).or(0) != 7 or out.get(1).or(0) != 42:
+        return 16
+    # 5. Real-time no_alloc + overflow-safe deadline
+    if target_engine.tgt_rt_check(0, 0, 10, 10) != 0:
+        return 17
+    if target_engine.tgt_rt_check(1, 0, 10, 5) != 5:
+        return 18
+    if target_engine.tgt_rt_check(0, 0, 10, 11) != 5:
+        return 19
+    pin.free()
+    dma.free()
+    qid.free()
+    qval.free()
+    head.free()
+    out.free()
+    println("TARGET_ENGINE_VERIFY: PASS")
+    return 0

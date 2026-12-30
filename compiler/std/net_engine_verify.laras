@@ -1,0 +1,102 @@
+#! Live TCP loopback verification harness for compiler/std/net_engine.laras.
+use:
+    linux
+    tcp
+    security
+    net_engine
+
+fn str_eq(a: string, b: string) -> u64:
+    n := str.len(a)
+    if n != str.len(b):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if str.at(a, i) != str.at(b, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn run_net(tx: slice<mut u8>, rx: slice<mut u8>) -> u64:
+    port: u64 := 18432
+    lst := tcp.tcp_listen(port)
+    if lst == 1 or lst == 0:
+        return 1
+    cli := tcp.tcp_connect(port)
+    if cli == 1 or cli == 0:
+        _c := tcp.tcp_close(lst)
+        return 2
+    srv := tcp.tcp_accept(lst)
+    if srv == 1 or srv == 0:
+        _c1 := tcp.tcp_close(cli)
+        _c2 := tcp.tcp_close(lst)
+        return 3
+
+    mut seen: List<u64> := []
+    mut inv: List<u64> := []
+    inv.add(5) # stock=5
+    inv.add(0) # sales=0
+    start := tcp.tcp_monotonic_ns()
+    budget: u64 := 5000000000 # 5s
+
+    # 1. Valid purchase frame over real TCP loopback: key=101, qty=4, cap=2 (WRITE)
+    if net_engine.net_encode_req(tx, 101, 4, 2) != 0:
+        return 4
+    if net_engine.net_send_frame(cli, tx) != 0:
+        return 5
+    n1 := net_engine.net_recv_frame(srv, rx)
+    if net_engine.net_handle_frame(rx, n1, 7, 3, 7, start, budget, seen, inv) != 0:
+        return 6
+    if inv.get(0).or(99) != 1 or inv.get(1).or(99) != 1:
+        return 7
+
+    # 2. Duplicate key=101 over TCP -> NET_ERR_DUP (3), stock untouched
+    if net_engine.net_send_frame(cli, tx) != 0:
+        return 8
+    n2 := net_engine.net_recv_frame(srv, rx)
+    if net_engine.net_handle_frame(rx, n2, 7, 3, 7, start, budget, seen, inv) != 3:
+        return 9
+    if inv.get(0).or(99) != 1 or inv.get(1).or(99) != 1:
+        return 10
+
+    # 3. Unauthorized capability (need WRITE=2, grant READ=1) -> NET_ERR_AUTH (4)
+    if net_engine.net_encode_req(tx, 102, 1, 2) != 0:
+        return 11
+    if net_engine.net_send_frame(cli, tx) != 0:
+        return 12
+    n3 := net_engine.net_recv_frame(srv, rx)
+    if net_engine.net_handle_frame(rx, n3, 7, 1, 7, start, budget, seen, inv) != 4:
+        return 13
+
+    # 4. Malformed magic frame -> NET_ERR_FRAME (1)
+    tx[0] = 88
+    if net_engine.net_send_frame(cli, tx) != 0:
+        return 14
+    n4 := net_engine.net_recv_frame(srv, rx)
+    if net_engine.net_handle_frame(rx, n4, 7, 3, 7, start, budget, seen, inv) != 1:
+        return 15
+
+    # 5. Secret redaction check
+    lbl := security.diag_label(0, 2)
+    if str_eq(lbl, "[REDACTED]") != 1:
+        return 16
+
+    seen.free()
+    inv.free()
+    _a := tcp.tcp_close(srv)
+    _b := tcp.tcp_close(cli)
+    _c := tcp.tcp_close(lst)
+    println("NET_ENGINE_VERIFY: PASS")
+    return 0
+
+pub fn main() -> u64:
+    match linux.alloc(32):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_net(slice(mem, 0, 16), slice(mem, 16, 16))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

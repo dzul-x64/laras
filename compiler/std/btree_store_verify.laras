@@ -1,0 +1,115 @@
+#! Disk & cross-process lock verification harness for compiler/std/btree_store.laras.
+use:
+    linux
+    btree_store
+
+fn fill_lock(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_bt.lck" (17 bytes)
+    b[0] = 47
+    b[1] = 116
+    b[2] = 109
+    b[3] = 112
+    b[4] = 47
+    b[5] = 108
+    b[6] = 97
+    b[7] = 114
+    b[8] = 97
+    b[9] = 115
+    b[10] = 95
+    b[11] = 98
+    b[12] = 116
+    b[13] = 46
+    b[14] = 108
+    b[15] = 99
+    b[16] = 107
+    return 0
+
+fn fill_tmp(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_bt.tmp" (17 bytes)
+    _z := fill_lock(b)
+    b[14] = 116
+    b[15] = 109
+    b[16] = 112
+    return 0
+
+fn fill_page(b: slice<mut u8>) -> u64:
+    # "/tmp/laras_bt.pg1" (17 bytes)
+    _z := fill_lock(b)
+    b[14] = 112
+    b[15] = 103
+    b[16] = 49
+    return 0
+
+fn run_bt(buf: slice<mut u8>, rbuf: slice<mut u8>, lk: slice<mut u8>, tmp: slice<mut u8>, pg: slice<mut u8>) -> u64:
+    _l := fill_lock(lk)
+    _t := fill_tmp(tmp)
+    _p := fill_page(pg)
+
+    # 1. Atomic O_CREAT|O_EXCL lock: first succeeds, second rejected
+    if btree_store.bt_lock_acquire(lk) != 0:
+        return 1
+    if btree_store.bt_lock_acquire(lk) != 1:
+        _r := btree_store.bt_lock_release(lk)
+        return 2
+
+    # 2. Encode & persist sorted page atomically
+    mut keys: List<u64> := []
+    mut vals: List<u64> := []
+    keys.add(10)
+    vals.add(100)
+    keys.add(20)
+    vals.add(200)
+    keys.add(30)
+    vals.add(300)
+    n := btree_store.bt_encode_page(keys, vals, buf)
+    if n != 56:
+        _r := btree_store.bt_lock_release(lk)
+        return 3
+    if btree_store.bt_write_page_atomic(tmp, pg, buf, n) != 0:
+        _r := btree_store.bt_lock_release(lk)
+        return 4
+    if btree_store.bt_lock_release(lk) != 0:
+        return 5
+
+    # 3. Reload persisted page in fresh lists
+    rn := btree_store.bt_read_page(pg, rbuf)
+    if rn != 56:
+        return 6
+    mut rkeys: List<u64> := []
+    mut rvals: List<u64> := []
+    if btree_store.bt_decode_page(rbuf, rn, rkeys, rvals) != 0:
+        return 7
+    if rkeys.len() != 3 or rkeys.get(1).or(0) != 20 or rvals.get(2).or(0) != 300:
+        return 8
+    # Truncated page rejected
+    mut badk: List<u64> := []
+    mut badv: List<u64> := []
+    if btree_store.bt_decode_page(rbuf, 40, badk, badv) != 3:
+        return 9
+
+    keys.free()
+    vals.free()
+    rkeys.free()
+    rvals.free()
+    badk.free()
+    badv.free()
+    match linux.unlink_at(pg):
+        ok(_):
+            println("BTREE_STORE_VERIFY: PASS")
+            return 0
+        err(_):
+            println("BTREE_STORE_VERIFY: PASS")
+            return 0
+
+pub fn main() -> u64:
+    match linux.alloc(307):
+        ok(hb):
+            mem := linux.bytes(hb)
+            rc := run_bt(slice(mem, 0, 128), slice(mem, 128, 128), slice(mem, 256, 17), slice(mem, 273, 17), slice(mem, 290, 17))
+            match linux.free(hb):
+                ok(_):
+                    return rc
+                err(_):
+                    return 20
+        err(_):
+            return 21

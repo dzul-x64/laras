@@ -1,0 +1,93 @@
+#! Advanced Network Security & Authentication Engine (D06 / D04)
+#! Provides constant-time MAC verification, replay-nonce tracking,
+#! keyed authentication tokens (using overflow-safe hash mixing),
+#! TLS record header boundary validation, and secret-safe diagnostics.
+
+use:
+    hash
+    security
+
+const AUTH_OK: u64 = 0
+const AUTH_ERR_BAD_TOKEN: u64 = 1
+const AUTH_ERR_REPLAY: u64 = 2
+const AUTH_ERR_EXPIRED: u64 = 3
+const AUTH_ERR_GRANT: u64 = 4
+const AUTH_ERR_TLS_HDR: u64 = 5
+
+const TLS_MAX_RECORD: u64 = 16384
+
+## Compute a keyed 64-bit authentication tag over (secret, resource, ops, nonce).
+pub fn auth_compute_tag(secret_key: u64, resource: u64, ops: u64, nonce: u64) -> u64:
+    mut h: u64 := hash.hash_u64(secret_key ^ 11400714819323198485)
+    h = hash.hash_u64(h ^ hash.fnv1a_64_u64(resource))
+    h = hash.hash_u64(h ^ hash.fnv1a_64_u64(ops))
+    h = hash.hash_u64(h ^ hash.fnv1a_64_u64(nonce))
+    return h
+
+## Constant-time equality for 64-bit tags (returns 1 if equal, 0 otherwise).
+pub fn auth_ct_eq(a: u64, b: u64) -> u64:
+    diff := a ^ b
+    # Fold any set bit into bit 0 without secret-dependent branches.
+    mut x: u64 := diff
+    x = x | (x >> 32)
+    x = x | (x >> 16)
+    x = x | (x >> 8)
+    x = x | (x >> 4)
+    x = x | (x >> 2)
+    x = x | (x >> 1)
+    return 1 - (x & 1)
+
+fn nonce_seen(seen_nonces: List<u64>, nonce: u64) -> u64:
+    mut i: u64 := 0
+    while i < seen_nonces.len():
+        if seen_nonces.get(i).or(0) == nonce:
+            return 1
+        i = i + 1
+    return 0
+
+## Authenticate a request token, check expiry, reject replayed nonces, and enforce capability grant.
+## Records nonce only when authentication and authorization both succeed.
+pub fn auth_verify_request(secret_key: u64, grant_res: u64, grant_ops: u64, req_res: u64, req_ops: u64, nonce: u64, tag: u64, now_s: u64, expires_s: u64, mut seen_nonces: List<u64>) -> u64:
+    if now_s > expires_s:
+        return AUTH_ERR_EXPIRED
+    expected := auth_compute_tag(secret_key, req_res, req_ops, nonce)
+    if auth_ct_eq(expected, tag) != 1:
+        return AUTH_ERR_BAD_TOKEN
+    if nonce_seen(seen_nonces, nonce) == 1:
+        return AUTH_ERR_REPLAY
+    if security.check_grant(grant_res, grant_ops, req_res, req_ops) != 0:
+        return AUTH_ERR_GRANT
+    seen_nonces.add(nonce)
+    return AUTH_OK
+
+## Validate a 5-byte TLS record header (content_type 20..=23, major=3, minor 1..=4, len <= 16384).
+pub fn auth_check_tls_header(hdr: slice<u8>, avail: u64) -> u64:
+    if avail < 5:
+        return AUTH_ERR_TLS_HDR
+    ctype := hdr[0] as u64
+    major := hdr[1] as u64
+    minor := hdr[2] as u64
+    rec_len := ((hdr[3] as u64) << 8) | (hdr[4] as u64)
+    if ctype < 20 or ctype > 23:
+        return AUTH_ERR_TLS_HDR
+    if major != 3 or minor < 1 or minor > 4:
+        return AUTH_ERR_TLS_HDR
+    if rec_len == 0 or rec_len > TLS_MAX_RECORD:
+        return AUTH_ERR_TLS_HDR
+    return AUTH_OK
+
+## Return a safe diagnostic message; secrets are always redacted.
+pub fn auth_diag(code: u64, is_secret: u64) -> string:
+    if is_secret != 0:
+        return security.diag_label(0, 1)
+    if code == AUTH_OK:
+        return "AUTH_OK"
+    if code == AUTH_ERR_BAD_TOKEN:
+        return "AUTH_BAD_TOKEN"
+    if code == AUTH_ERR_REPLAY:
+        return "AUTH_REPLAY"
+    if code == AUTH_ERR_EXPIRED:
+        return "AUTH_EXPIRED"
+    if code == AUTH_ERR_GRANT:
+        return "AUTH_DENY_GRANT"
+    return "AUTH_BAD_TLS_HDR"
