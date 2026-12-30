@@ -37,6 +37,8 @@ fn is_supported_op(op: u64) -> u64:
         return 1
     if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
         return 1
+    if op == tac.op_str_lit() or op == tac.op_print_str() or op == tac.op_print_str_val() or op == tac.op_str_len() or op == tac.op_str_at():
+        return 1
     return 0
 
 fn emit_fn_sig(fid: u64, argc: u64) -> u64:
@@ -59,12 +61,30 @@ fn emit_fn_sig(fid: u64, argc: u64) -> u64:
 ## Emit standalone C11 source into global sb from validated TAC arrays.
 ## Returns 0 on success, or the unsupported opcode (>0).
 pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
+    mut empty_b := List<u64>()
+    mut empty_o := List<u64>()
+    mut empty_l := List<u64>()
+    return emit_c11_str(out_entry, ops, dsts, a1s, a2s, tys, empty_b, empty_o, empty_l)
+
+## Emit standalone C11 source including interned string literals.
+pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>) -> u64:
     n := ops.len()
     if n == 0:
         return 99
     mut uses_div: u64 := 0
     mut uses_mod: u64 := 0
     mut uses_list: u64 := 0
+    mut uses_list_new: u64 := 0
+    mut uses_list_add: u64 := 0
+    mut uses_list_len: u64 := 0
+    mut uses_list_get: u64 := 0
+    mut uses_list_set: u64 := 0
+    mut uses_list_sum: u64 := 0
+    mut uses_list_free: u64 := 0
+    mut uses_str: u64 := 0
+    mut uses_str_len: u64 := 0
+    mut uses_str_at: u64 := 0
+    mut uses_print_str: u64 := 0
     mut fn_ids := List<u64>()
     mut fn_argcs := List<u64>()
     mut fn_starts := List<u64>()
@@ -84,8 +104,35 @@ pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List
             uses_div = 1
         if op == tac.op_mod():
             uses_mod = 1
-        if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+        if op == tac.op_list_new():
             uses_list = 1
+            uses_list_new = 1
+        if op == tac.op_list_add():
+            uses_list = 1
+            uses_list_add = 1
+        if op == tac.op_list_len():
+            uses_list = 1
+            uses_list_len = 1
+        if op == tac.op_list_get():
+            uses_list = 1
+            uses_list_get = 1
+        if op == tac.op_list_set():
+            uses_list = 1
+            uses_list_set = 1
+        if op == tac.op_list_sum():
+            uses_list = 1
+            uses_list_sum = 1
+        if op == tac.op_list_free():
+            uses_list = 1
+            uses_list_free = 1
+        if op == tac.op_str_lit() or op == tac.op_print_str() or op == tac.op_print_str_val() or op == tac.op_str_len() or op == tac.op_str_at():
+            uses_str = 1
+        if op == tac.op_str_len():
+            uses_str_len = 1
+        if op == tac.op_str_at():
+            uses_str_at = 1
+        if op == tac.op_print_str() or op == tac.op_print_str_val():
+            uses_print_str = 1
         if op == tac.op_fn_begin():
             in_fn = 1
             cur_mx = a1
@@ -143,13 +190,59 @@ pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List
         sb.str("    if (b == 0) { exit(136); }\n    return a % b;\n}\n")
     if uses_list == 1:
         sb.str("typedef struct { uint64_t *d; uint64_t n, c; } LarasList;\n")
-        sb.str("static uint64_t laras_list_new(void) { LarasList *p = calloc(1, sizeof(LarasList)); if (!p) exit(137); return (uint64_t)(uintptr_t)p; }\n")
-        sb.str("static void laras_list_add(uint64_t h, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (p->n == p->c) { uint64_t nc = p->c ? p->c * 2 : 8; p->d = realloc(p->d, nc * sizeof(uint64_t)); if (!p->d) exit(137); p->c = nc; } p->d[p->n++] = v; }\n")
-        sb.str("static uint64_t laras_list_len(uint64_t h) { return ((LarasList *)(uintptr_t)h)->n; }\n")
-        sb.str("static uint64_t laras_list_get(uint64_t h, uint64_t i) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); return p->d[i]; }\n")
-        sb.str("static void laras_list_set(uint64_t h, uint64_t i, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); p->d[i] = v; }\n")
-        sb.str("static uint64_t laras_list_sum(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; uint64_t s = 0; for (uint64_t i = 0; i < p->n; i++) s += p->d[i]; return s; }\n")
-        sb.str("static void laras_list_free(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; if (p) { free(p->d); free(p); } }\n")
+        if uses_list_new == 1:
+            sb.str("static uint64_t laras_list_new(void) { LarasList *p = calloc(1, sizeof(LarasList)); if (!p) exit(137); return (uint64_t)(uintptr_t)p; }\n")
+        if uses_list_add == 1:
+            sb.str("static void laras_list_add(uint64_t h, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (p->n == p->c) { uint64_t nc = p->c ? p->c * 2 : 8; p->d = realloc(p->d, nc * sizeof(uint64_t)); if (!p->d) exit(137); p->c = nc; } p->d[p->n++] = v; }\n")
+        if uses_list_len == 1:
+            sb.str("static uint64_t laras_list_len(uint64_t h) { return ((LarasList *)(uintptr_t)h)->n; }\n")
+        if uses_list_get == 1:
+            sb.str("static uint64_t laras_list_get(uint64_t h, uint64_t i) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); return p->d[i]; }\n")
+        if uses_list_set == 1:
+            sb.str("static void laras_list_set(uint64_t h, uint64_t i, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); p->d[i] = v; }\n")
+        if uses_list_sum == 1:
+            sb.str("static uint64_t laras_list_sum(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; uint64_t s = 0; for (uint64_t i = 0; i < p->n; i++) s += p->d[i]; return s; }\n")
+        if uses_list_free == 1:
+            sb.str("static void laras_list_free(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; if (p) { free(p->d); free(p); } }\n")
+    if uses_str == 1 and str_offs.len() > 0:
+        mut si: u64 := 0
+        while si < str_offs.len():
+            soff := str_offs.get(si).or(0)
+            slen := str_lens.get(si).or(0)
+            sb.str("static const unsigned char laras_str_")
+            emit_u64(si)
+            sb.str("[] = {")
+            mut sbj: u64 := 0
+            while sbj < slen:
+                if sbj > 0:
+                    sb.str(",")
+                emit_u64(str_bytes.get(soff + sbj).or(0))
+                sbj = sbj + 1
+            sb.str(",0};\n")
+            si = si + 1
+        sb.str("static const unsigned char *laras_str_tbl[] = {")
+        si = 0
+        while si < str_offs.len():
+            if si > 0:
+                sb.str(",")
+            sb.str("laras_str_")
+            emit_u64(si)
+            si = si + 1
+        sb.str("};\n")
+        sb.str("static const uint64_t laras_str_len_tbl[] = {")
+        si = 0
+        while si < str_offs.len():
+            if si > 0:
+                sb.str(",")
+            emit_u64(str_lens.get(si).or(0))
+            si = si + 1
+        sb.str("};\n")
+        if uses_str_len == 1:
+            sb.str("static uint64_t laras_c_str_len(uint64_t id) { return laras_str_len_tbl[id]; }\n")
+        if uses_str_at == 1:
+            sb.str("static uint64_t laras_c_str_at(uint64_t id, uint64_t i) { if (i >= laras_str_len_tbl[id]) exit(136); return (uint64_t)laras_str_tbl[id][i]; }\n")
+        if uses_print_str == 1:
+            sb.str("static void laras_c_print_str(uint64_t id) { fwrite(laras_str_tbl[id], 1, (size_t)laras_str_len_tbl[id], stdout); putchar('\\n'); }\n")
     sb.str("\n")
 
     # Forward declarations
@@ -358,6 +451,34 @@ pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List
             elif op == tac.op_print_u64():
                 sb.str("    printf(\"%\" PRIu64 \"\\n\", v")
                 emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_str_lit():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = UINT64_C(")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_print_str():
+                sb.str("    laras_c_print_str(UINT64_C(")
+                emit_u64(d)
+                sb.str("));\n")
+            elif op == tac.op_print_str_val():
+                sb.str("    laras_c_print_str(v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_str_len():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_c_str_len(v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_str_at():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_c_str_at(v")
+                emit_u64(a1)
+                sb.str(", v")
+                emit_u64(a2)
                 sb.str(");\n")
             elif op == tac.op_list_new():
                 sb.str("    v")

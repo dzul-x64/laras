@@ -168,13 +168,95 @@ fn str_eq_lit(s: string, pat: string) -> u64:
         i = i + 1
     return 1
 
+fn parse_rational_expr(expr: string, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    # Evaluates `<u64>(+<u64>)* / <u64>` into exact reduced fraction (no silent truncation).
+    n := str.len(expr)
+    if n == 0:
+        return ERR_EMPTY
+    mut i: u64 := 0
+    mut in_den: u64 := 0
+    mut sum: u64 := 0
+    mut den: u64 := 0
+    mut cur: u64 := 0
+    mut has_digit: u64 := 0
+    mut saw_slash: u64 := 0
+    max_u64: u64 := 18446744073709551615
+    while i < n:
+        c := str.at(expr, i)
+        if c == 32 or c == 9:
+            skip := 0
+        elif c >= 48 and c <= 57:
+            d := c - 48
+            if cur > 1844674407370955161 or (cur == 1844674407370955161 and d > 5):
+                return ERR_OVERFLOW
+            cur = cur * 10 + d
+            has_digit = 1
+        elif c == 43 and in_den == 0:
+            if has_digit == 0:
+                return ERR_LEN
+            if sum > max_u64 - cur:
+                return ERR_OVERFLOW
+            sum = sum + cur
+            cur = 0
+            has_digit = 0
+        elif c == 47 and in_den == 0:
+            if has_digit == 0:
+                return ERR_LEN
+            if sum > max_u64 - cur:
+                return ERR_OVERFLOW
+            sum = sum + cur
+            cur = 0
+            has_digit = 0
+            in_den = 1
+            saw_slash = 1
+        else:
+            return ERR_UNSUPPORTED
+        i = i + 1
+    if has_digit == 0:
+        return ERR_LEN
+    if saw_slash == 0:
+        if sum > max_u64 - cur:
+            return ERR_OVERFLOW
+        sum = sum + cur
+        den = 1
+    else:
+        den = cur
+        if den == 0:
+            return ERR_EMPTY
+    g := gcd_u64(sum, den)
+    out_num.add(sum / g)
+    out_den.add(den / g)
+    return ERR_OK
+
 fn run_cli_mode() -> u64:
     argc := linux.argc()
     if argc < 3:
-        println("usage: cvn_mean <unit|unbound> <v1,v2,...|symbol> [uncertainty]")
+        println("usage: cvn_mean <unit|unbound|expr> <v1,v2,...|symbol|a+b/d> [uncertainty|expr]")
         return ERR_LEN
     unit_arg := linux.arg(1)
     val_arg := linux.arg(2)
+    if str_eq_lit(unit_arg, "expr") == 1:
+        if argc < 4:
+            return ERR_LEN
+        expr_s := linux.arg(3)
+        unit_e := parse_unit_arg(val_arg)
+        if unit_e == 0:
+            println("ERROR: ERR_UNIT")
+            return ERR_UNIT
+        mut en := List<u64>()
+        mut ed := List<u64>()
+        erc := parse_rational_expr(expr_s, en, ed)
+        if erc != ERR_OK:
+            println("ERROR: expr rejected")
+            return erc
+        println("STATUS: OK_EXPR")
+        println("  mean_num:")
+        println(en.get(0).or(0))
+        println("  mean_den:")
+        println(ed.get(0).or(1))
+        println("  unit:")
+        println(unit_name(unit_e))
+        return 0
     if str_eq_lit(unit_arg, "unbound") == 1:
         if validate_static_symbol(val_arg) != ERR_OK:
             println("ERROR: ERR_UNSUPPORTED")

@@ -3,8 +3,10 @@
 #!   1. Information: trace borrow/contract decision source, retain on private edit, mark stale on contract change.
 #!   2. Adaptive context: fetch implementation only on specific gap, compare bytes vs full-context baseline.
 #!   3. Protocol: verify consumer + verifier evidence, stop when evidence missing, external resume point.
+#! Also supports cross-file contract comparison: `terse_cli diff <file1> <file2>`.
 use:
     linux
+    pace
 
 fn fnv1a(s: string) -> u64:
     # Non-overflowing rolling mixer (checked u64 arithmetic in Laras).
@@ -18,7 +20,97 @@ fn fnv1a(s: string) -> u64:
         i = i + 1
     return h
 
+fn hash_pub_contracts(buf: slice<u8>, n: u64, mut out_contract_bytes: List<u64>) -> u64:
+    mut h: u64 := 1469598103
+    mut cbytes: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        ls := i
+        while i < n and buf[i] != 10:
+            i = i + 1
+        le := i
+        if i < n:
+            i = i + 1
+        # Match lines starting with "pub fn " (7 bytes)
+        if le - ls >= 7 and buf[ls] == 112 and buf[ls + 1] == 117 and buf[ls + 2] == 98 and buf[ls + 3] == 32 and buf[ls + 4] == 102 and buf[ls + 5] == 110 and buf[ls + 6] == 32:
+            mut j := ls
+            while j < le:
+                c := buf[j] as u64
+                h = ((h ^ c) << 5) ^ (h >> 2) ^ (c + cbytes)
+                h = h & 281474976710655
+                cbytes = cbytes + 1
+                j = j + 1
+    out_contract_bytes.add(cbytes)
+    return h
+
+fn read_file_into(path: string, dst: slice<mut u8>, cap: u64) -> u64:
+    match linux.open_path(linux.bytes(path)):
+        ok(fd):
+            mut total: u64 := 0
+            mut more: u64 := 1
+            while more == 1 and total < cap:
+                match linux.read(fd, slice(dst, total, cap - total)):
+                    ok(got):
+                        if got == 0:
+                            more = 0
+                        else:
+                            total = total + got
+                    err(_):
+                        total = 18446744073709551615
+                        more = 0
+            match linux.close(fd):
+                ok(_):
+                    return total
+                err(_):
+                    return 18446744073709551615
+        err(_):
+            return 18446744073709551615
+
+fn run_file_diff(p1: string, p2: string) -> u64:
+    owner := pace.pace_open(262144)
+    if owner == 0:
+        return 10
+    ticket := pace.pace_acquire(owner, 131072, 8)
+    mut rc: u64 := 10
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            mem := linux.bytes(payload)
+            n1 := read_file_into(p1, slice(mem, 0, 65536), 65536)
+            n2 := read_file_into(p2, slice(mem, 65536, 65536), 65536)
+            if n1 == 18446744073709551615 or n2 == 18446744073709551615:
+                println("TERSE_DIFF: IO_ERROR")
+                rc = 11
+            else:
+                mut cb1 := List<u64>()
+                mut cb2 := List<u64>()
+                h1 := hash_pub_contracts(slice(mem, 0, n1), n1, cb1)
+                h2 := hash_pub_contracts(slice(mem, 65536, n2), n2, cb2)
+                if h1 == h2:
+                    println("TERSE_DIFF: RETAINED")
+                else:
+                    println("TERSE_DIFF: STALE")
+                println("  contract_bytes_v1:")
+                println(cb1.get(0).or(0))
+                println("  full_bytes_v1:")
+                println(n1)
+                println("  contract_bytes_v2:")
+                println(cb2.get(0).or(0))
+                println("  full_bytes_v2:")
+                println(n2)
+                rc = 0
+        if pace.pace_drop(owner, ticket) != 0:
+            rc = 12
+    if pace.pace_close(owner) != 0:
+        return 12
+    return rc
+
 pub fn main() -> u64:
+    if linux.argc() >= 4:
+        cmd := linux.arg(1)
+        if str.len(cmd) == 4 and str.at(cmd, 0) == 100 and str.at(cmd, 1) == 105 and str.at(cmd, 2) == 102 and str.at(cmd, 3) == 102:
+            return run_file_diff(linux.arg(2), linux.arg(3))
+
     # Step 1: Information — contract fingerprint stability vs invalidation
     contract_v1 := "pub fn pace_borrow(owner: u64, ticket: u64) -> u64"
     body_v1 := "return table_lookup(owner, ticket)"
