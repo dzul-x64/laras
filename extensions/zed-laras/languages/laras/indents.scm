@@ -1,0 +1,6 @@
+(function_declaration ":" @indent)
+(use_declaration ":" @indent)
+(if_statement ":" @indent)
+(else_statement ":" @indent)
+(while_statement ":" @indent)
+(match_statement ":" @indent)

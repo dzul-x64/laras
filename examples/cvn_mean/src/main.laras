@@ -168,64 +168,155 @@ fn str_eq_lit(s: string, pat: string) -> u64:
         i = i + 1
     return 1
 
-fn parse_rational_expr(expr: string, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
-    # Evaluates `<u64>(+<u64>)* / <u64>` into exact reduced fraction (no silent truncation).
+fn rat_skip_ws(expr: string, mut pos: List<u64>) -> u64:
     n := str.len(expr)
-    if n == 0:
+    mut i := pos.get(0).or(0)
+    while i < n and (str.at(expr, i) == 32 or str.at(expr, i) == 9):
+        i = i + 1
+    pos.set(0, i)
+    return 0
+
+fn rat_norm(num: u64, den: u64, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    if den == 0:
         return ERR_EMPTY
-    mut i: u64 := 0
-    mut in_den: u64 := 0
-    mut sum: u64 := 0
-    mut den: u64 := 0
+    g := gcd_u64(num, den)
+    out_num.add(num / g)
+    out_den.add(den / g)
+    return ERR_OK
+
+fn rat_parse_atom(expr: string, mut pos: List<u64>, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    rat_skip_ws(expr, pos)
+    n := str.len(expr)
+    i0 := pos.get(0).or(0)
+    if i0 >= n:
+        return ERR_LEN
+    c0 := str.at(expr, i0)
+    if c0 == 40:
+        pos.set(0, i0 + 1)
+        rc := rat_parse_add(expr, pos, out_num, out_den)
+        if rc != ERR_OK:
+            return rc
+        rat_skip_ws(expr, pos)
+        ic := pos.get(0).or(0)
+        if ic >= n or str.at(expr, ic) != 41:
+            return ERR_LEN
+        pos.set(0, ic + 1)
+        return ERR_OK
+    if c0 < 48 or c0 > 57:
+        return ERR_UNSUPPORTED
     mut cur: u64 := 0
-    mut has_digit: u64 := 0
-    mut saw_slash: u64 := 0
-    max_u64: u64 := 18446744073709551615
+    mut i := i0
     while i < n:
         c := str.at(expr, i)
-        if c == 32 or c == 9:
-            skip := 0
-        elif c >= 48 and c <= 57:
+        if c >= 48 and c <= 57:
             d := c - 48
             if cur > 1844674407370955161 or (cur == 1844674407370955161 and d > 5):
                 return ERR_OVERFLOW
             cur = cur * 10 + d
-            has_digit = 1
-        elif c == 43 and in_den == 0:
-            if has_digit == 0:
-                return ERR_LEN
-            if sum > max_u64 - cur:
-                return ERR_OVERFLOW
-            sum = sum + cur
-            cur = 0
-            has_digit = 0
-        elif c == 47 and in_den == 0:
-            if has_digit == 0:
-                return ERR_LEN
-            if sum > max_u64 - cur:
-                return ERR_OVERFLOW
-            sum = sum + cur
-            cur = 0
-            has_digit = 0
-            in_den = 1
-            saw_slash = 1
+            i = i + 1
         else:
-            return ERR_UNSUPPORTED
-        i = i + 1
-    if has_digit == 0:
-        return ERR_LEN
-    if saw_slash == 0:
-        if sum > max_u64 - cur:
-            return ERR_OVERFLOW
-        sum = sum + cur
-        den = 1
-    else:
-        den = cur
-        if den == 0:
-            return ERR_EMPTY
-    g := gcd_u64(sum, den)
-    out_num.add(sum / g)
-    out_den.add(den / g)
+            break
+    pos.set(0, i)
+    out_num.add(cur)
+    out_den.add(1)
+    return ERR_OK
+
+fn rat_parse_mul(expr: string, mut pos: List<u64>, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    mut ln := List<u64>()
+    mut ld := List<u64>()
+    rc := rat_parse_atom(expr, pos, ln, ld)
+    if rc != ERR_OK:
+        return rc
+    mut acc_n := ln.get(0).or(0)
+    mut acc_d := ld.get(0).or(1)
+    mut done: u64 := 0
+    while done == 0:
+        rat_skip_ws(expr, pos)
+        i := pos.get(0).or(0)
+        if i >= str.len(expr):
+            done = 1
+        else:
+            op := str.at(expr, i)
+            if op == 42 or op == 47:
+                pos.set(0, i + 1)
+                mut rn := List<u64>()
+                mut rd := List<u64>()
+                rrc := rat_parse_atom(expr, pos, rn, rd)
+                if rrc != ERR_OK:
+                    return rrc
+                rv_n := rn.get(0).or(0)
+                rv_d := rd.get(0).or(1)
+                mut num: u64 := 0
+                mut den: u64 := 1
+                if op == 42:
+                    num = acc_n * rv_n
+                    den = acc_d * rv_d
+                else:
+                    if rv_n == 0:
+                        return ERR_EMPTY
+                    num = acc_n * rv_d
+                    den = acc_d * rv_n
+                g := gcd_u64(num, den)
+                acc_n = num / g
+                acc_d = den / g
+            else:
+                done = 1
+    return rat_norm(acc_n, acc_d, out_num, out_den)
+
+fn rat_parse_add(expr: string, mut pos: List<u64>, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    mut ln := List<u64>()
+    mut ld := List<u64>()
+    rc := rat_parse_mul(expr, pos, ln, ld)
+    if rc != ERR_OK:
+        return rc
+    mut acc_n := ln.get(0).or(0)
+    mut acc_d := ld.get(0).or(1)
+    mut done: u64 := 0
+    while done == 0:
+        rat_skip_ws(expr, pos)
+        i := pos.get(0).or(0)
+        if i >= str.len(expr):
+            done = 1
+        else:
+            op := str.at(expr, i)
+            if op == 43 or op == 45:
+                pos.set(0, i + 1)
+                mut rn := List<u64>()
+                mut rd := List<u64>()
+                rrc := rat_parse_mul(expr, pos, rn, rd)
+                if rrc != ERR_OK:
+                    return rrc
+                rv_n := rn.get(0).or(0)
+                rv_d := rd.get(0).or(1)
+                t1 := acc_n * rv_d
+                t2 := rv_n * acc_d
+                mut num: u64 := 0
+                if op == 43:
+                    num = t1 + t2
+                else:
+                    if t1 < t2:
+                        return ERR_OVERFLOW
+                    num = t1 - t2
+                den := acc_d * rv_d
+                g := gcd_u64(num, den)
+                acc_n = num / g
+                acc_d = den / g
+            else:
+                done = 1
+    return rat_norm(acc_n, acc_d, out_num, out_den)
+
+fn parse_rational_expr(expr: string, mut out_num: List<u64>, mut out_den: List<u64>) -> u64:
+    # Evaluates exact non-negative rational expressions with +, -, *, / and ( ... ).
+    if str.len(expr) == 0:
+        return ERR_EMPTY
+    mut pos := List<u64>()
+    pos.add(0)
+    rc := rat_parse_add(expr, pos, out_num, out_den)
+    if rc != ERR_OK:
+        return rc
+    rat_skip_ws(expr, pos)
+    if pos.get(0).or(0) != str.len(expr):
+        return ERR_UNSUPPORTED
     return ERR_OK
 
 fn run_cli_mode() -> u64:
@@ -250,12 +341,29 @@ fn run_cli_mode() -> u64:
             println("ERROR: expr rejected")
             return erc
         println("STATUS: OK_EXPR")
+        println("  source:")
+        println(expr_s)
+        en0 := en.get(0).or(0)
+        ed0 := ed.get(0).or(1)
         println("  mean_num:")
-        println(en.get(0).or(0))
+        println(en0)
         println("  mean_den:")
-        println(ed.get(0).or(1))
+        println(ed0)
         println("  unit:")
         println(unit_name(unit_e))
+        if argc >= 5:
+            uarg_e := linux.arg(4)
+            mut uv_e := List<u64>()
+            if parse_csv_u64(uarg_e, uv_e) == ERR_OK and uv_e.len() == 1:
+                println("  uncertainty_abs:")
+                println(uv_e.get(0).or(0))
+            else:
+                println("ERROR: ERR_UNSUPPORTED")
+                return ERR_UNSUPPORTED
+        println("  typst_num_den:")
+        println(en0)
+        println(ed0)
+        println("  latex: \\frac{num}{den}")
         return 0
     if str_eq_lit(unit_arg, "unbound") == 1:
         if validate_static_symbol(val_arg) != ERR_OK:

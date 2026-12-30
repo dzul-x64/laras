@@ -20,6 +20,17 @@ fn fnv1a(s: string) -> u64:
         i = i + 1
     return h
 
+fn starts_with_bytes(buf: slice<u8>, ls: u64, le: u64, pat: string) -> u64:
+    plen := str.len(pat)
+    if le - ls < plen:
+        return 0
+    mut k: u64 := 0
+    while k < plen:
+        if (buf[ls + k] as u64) != str.at(pat, k):
+            return 0
+        k = k + 1
+    return 1
+
 fn hash_pub_contracts(buf: slice<u8>, n: u64, mut out_contract_bytes: List<u64>) -> u64:
     mut h: u64 := 1469598103
     mut cbytes: u64 := 0
@@ -31,8 +42,9 @@ fn hash_pub_contracts(buf: slice<u8>, n: u64, mut out_contract_bytes: List<u64>)
         le := i
         if i < n:
             i = i + 1
-        # Match lines starting with "pub fn " (7 bytes)
-        if le - ls >= 7 and buf[ls] == 112 and buf[ls + 1] == 117 and buf[ls + 2] == 98 and buf[ls + 3] == 32 and buf[ls + 4] == 102 and buf[ls + 5] == 110 and buf[ls + 6] == 32:
+        # Match contract lines: "pub fn ", "pub struct ", "pub enum "
+        is_contract := starts_with_bytes(buf, ls, le, "pub fn ") == 1 or starts_with_bytes(buf, ls, le, "pub struct ") == 1 or starts_with_bytes(buf, ls, le, "pub enum ") == 1
+        if is_contract:
             mut j := ls
             while j < le:
                 c := buf[j] as u64
@@ -66,7 +78,18 @@ fn read_file_into(path: string, dst: slice<mut u8>, cap: u64) -> u64:
         err(_):
             return 18446744073709551615
 
-fn run_file_diff(p1: string, p2: string) -> u64:
+fn str_eq_lit(s: string, pat: string) -> u64:
+    n := str.len(s)
+    if n != str.len(pat):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if str.at(s, i) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn run_file_diff(p1: string, p2: string, as_json: u64) -> u64:
     owner := pace.pace_open(262144)
     if owner == 0:
         return 10
@@ -86,18 +109,31 @@ fn run_file_diff(p1: string, p2: string) -> u64:
                 mut cb2 := List<u64>()
                 h1 := hash_pub_contracts(slice(mem, 0, n1), n1, cb1)
                 h2 := hash_pub_contracts(slice(mem, 65536, n2), n2, cb2)
-                if h1 == h2:
-                    println("TERSE_DIFF: RETAINED")
+                c1 := cb1.get(0).or(0)
+                c2 := cb2.get(0).or(0)
+                if as_json == 1:
+                    if h1 == h2:
+                        println("{\"format\":\"terse-context v1\",\"status\":\"RETAINED\",\"offline\":true}")
+                    else:
+                        println("{\"format\":\"terse-context v1\",\"status\":\"STALE\",\"offline\":true}")
                 else:
-                    println("TERSE_DIFF: STALE")
-                println("  contract_bytes_v1:")
-                println(cb1.get(0).or(0))
-                println("  full_bytes_v1:")
-                println(n1)
-                println("  contract_bytes_v2:")
-                println(cb2.get(0).or(0))
-                println("  full_bytes_v2:")
-                println(n2)
+                    println("terse-context v1")
+                    if h1 == h2:
+                        println("TERSE_DIFF: RETAINED")
+                    else:
+                        println("TERSE_DIFF: STALE")
+                    println("  contract_bytes_v1:")
+                    println(c1)
+                    println("  full_bytes_v1:")
+                    println(n1)
+                    println("  contract_bytes_v2:")
+                    println(c2)
+                    println("  full_bytes_v2:")
+                    println(n2)
+                    println("  blob_v1_hash:")
+                    println(h1)
+                    println("  blob_v2_hash:")
+                    println(h2)
                 rc = 0
         if pace.pace_drop(owner, ticket) != 0:
             rc = 12
@@ -105,11 +141,53 @@ fn run_file_diff(p1: string, p2: string) -> u64:
         return 12
     return rc
 
+fn run_recover(path: string) -> u64:
+    owner := pace.pace_open(131072)
+    if owner == 0:
+        return 10
+    ticket := pace.pace_acquire(owner, 65536, 8)
+    mut rc: u64 := 10
+    if ticket != 0:
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            mem := linux.bytes(payload)
+            n := read_file_into(path, slice(mem, 0, 65536), 65536)
+            if n == 18446744073709551615:
+                println("TERSE_RECOVER: IO_ERROR")
+                rc = 11
+            else:
+                mut cb := List<u64>()
+                h := hash_pub_contracts(slice(mem, 0, n), n, cb)
+                println("terse-context v1")
+                println("TERSE_RECOVER: OK")
+                println("  blob_hash:")
+                println(h)
+                println("  bytes:")
+                println(n)
+                println("  contract_bytes:")
+                println(cb.get(0).or(0))
+                println("---BEGIN_BLOB---")
+                match linux.write_all(linux.stdout(), slice(mem, 0, n)):
+                    ok(_):
+                        rc = 0
+                    err(_):
+                        rc = 11
+                println("---END_BLOB---")
+        if pace.pace_drop(owner, ticket) != 0:
+            rc = 12
+    if pace.pace_close(owner) != 0:
+        return 12
+    return rc
+
 pub fn main() -> u64:
-    if linux.argc() >= 4:
+    if linux.argc() >= 3:
         cmd := linux.arg(1)
-        if str.len(cmd) == 4 and str.at(cmd, 0) == 100 and str.at(cmd, 1) == 105 and str.at(cmd, 2) == 102 and str.at(cmd, 3) == 102:
-            return run_file_diff(linux.arg(2), linux.arg(3))
+        if str_eq_lit(cmd, "recover") == 1:
+            return run_recover(linux.arg(2))
+        if linux.argc() >= 4 and str_eq_lit(cmd, "diff") == 1:
+            if linux.argc() >= 5 and str_eq_lit(linux.arg(2), "--json") == 1:
+                return run_file_diff(linux.arg(3), linux.arg(4), 1)
+            return run_file_diff(linux.arg(2), linux.arg(3), 0)
 
     # Step 1: Information — contract fingerprint stability vs invalidation
     contract_v1 := "pub fn pace_borrow(owner: u64, ticket: u64) -> u64"

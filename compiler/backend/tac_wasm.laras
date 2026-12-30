@@ -3,7 +3,10 @@
 #!   - Multi-function definitions and calls (op_fn_begin/op_fn_end/op_param/op_call)
 #!   - Arbitrary branches and loops (op_label/op_jmp/op_br_false) via a linear $pc loop dispatcher
 #!   - Full u64 arithmetic, bitwise, shift, and unsigned comparisons
-#!   - Explicit bounded memory (min=1, max=1 page) and exports `main` + `memory`
+#!   - Explicit bounded linear memory (min=1, max=1 page = 65536 bytes)
+#!   - Dynamic List<u64> operations (new/add/len/get/set/sum/free) with bounds & OOM traps
+#!   - Interned string literals (str_lit/str_len/str_at) in data section
+#!   - Explicit host imports when used: env.print_u64(i64), env.print_str(i32, i32)
 #! Rejects unsupported opcodes explicitly with the offending opcode (>0).
 use:
     tac
@@ -38,6 +41,22 @@ fn put_sleb_i64(mut out: List<u64>, val: u64) -> u64:
         out.add(b)
     return 0
 
+fn put_u64_le(mut out: List<u64>, val: u64) -> u64:
+    mut k: u64 := 0
+    while k < 8:
+        out.add((val >> (k * 8)) & 255)
+        k = k + 1
+    return 0
+
+fn put_str_name(mut out: List<u64>, s: string) -> u64:
+    n := str.len(s)
+    put_uleb(out, n)
+    mut i: u64 := 0
+    while i < n:
+        out.add(str.at(s, i))
+        i = i + 1
+    return 0
+
 fn put_section(mut out: List<u64>, sec_id: u64, payload: List<u64>) -> u64:
     out.add(sec_id)
     put_uleb(out, payload.len())
@@ -60,6 +79,10 @@ fn is_supported_op(op: u64) -> u64:
         return 1
     if op == tac.op_fn_begin() or op == tac.op_fn_end():
         return 1
+    if op == tac.op_print_u64() or op == tac.op_str_lit() or op == tac.op_print_str() or op == tac.op_print_str_val() or op == tac.op_str_len() or op == tac.op_str_at():
+        return 1
+    if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+        return 1
     return 0
 
 fn find_fn_idx(fn_ids: List<u64>, target_id: u64) -> u64:
@@ -78,7 +101,32 @@ fn find_lbl_block(lbl_ids: List<u64>, lbl_blks: List<u64>, lbl: u64) -> u64:
         i = i + 1
     return 0
 
-fn emit_simple_op(op: u64, d: u64, a1: u64, a2: u64, fn_ids: List<u64>, mut pending_args: List<u64>, mut body: List<u64>) -> u64:
+fn emit_i32_mem_load_str_field(mut body: List<u64>, id_local: u64, field_off: u64) -> u64:
+    # addr = 8 + id * 16 + field_off
+    body.add(32)
+    put_uleb(body, id_local)
+    body.add(167) # i32.wrap_i64
+    body.add(65)
+    put_uleb(body, 16)
+    body.add(108) # i32.mul
+    body.add(65)
+    put_uleb(body, 8 + field_off)
+    body.add(106) # i32.add
+    body.add(41) # i64.load
+    body.add(3)
+    body.add(0)
+    return 0
+
+fn emit_simple_op(op: u64, d: u64, a1: u64, a2: u64, fn_ids: List<u64>, rt_meta: List<u64>, mut pending_args: List<u64>, mut body: List<u64>) -> u64:
+    # rt_meta: [imp_count, imp_print_u64, imp_print_str, list_new_fidx, list_add_fidx, list_get_fidx, list_set_fidx, list_sum_fidx]
+    imp_count := rt_meta.get(0).or(0)
+    imp_pu64 := rt_meta.get(1).or(0)
+    imp_pstr := rt_meta.get(2).or(0)
+    list_new_fidx := rt_meta.get(3).or(0)
+    list_add_fidx := rt_meta.get(4).or(0)
+    list_get_fidx := rt_meta.get(5).or(0)
+    list_set_fidx := rt_meta.get(6).or(0)
+    list_sum_fidx := rt_meta.get(7).or(0)
     if op == tac.op_iconst():
         body.add(66)
         put_sleb_i64(body, a1)
@@ -98,16 +146,124 @@ fn emit_simple_op(op: u64, d: u64, a1: u64, a2: u64, fn_ids: List<u64>, mut pend
             body.add(32)
             put_uleb(body, pending_args.get(arg_base + k).or(0))
             k = k + 1
-        mut _clr := 0
         fidx := find_fn_idx(fn_ids, a1)
         body.add(16) # call
-        put_uleb(body, fidx)
+        put_uleb(body, imp_count + fidx)
         body.add(33)
         put_uleb(body, d)
     elif op == tac.op_ret():
         body.add(32)
         put_uleb(body, a1)
         body.add(15) # return
+    elif op == tac.op_print_u64():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(16)
+        put_uleb(body, imp_pu64)
+    elif op == tac.op_str_lit():
+        body.add(66)
+        put_sleb_i64(body, a1)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_print_str():
+        # ptr = i32.wrap(i64.load(8 + sid*16)), len = i32.wrap(i64.load(8 + sid*16 + 8))
+        body.add(65)
+        put_uleb(body, 8 + d * 16)
+        body.add(41) # i64.load
+        body.add(3)
+        body.add(0)
+        body.add(167) # i32.wrap_i64
+        body.add(65)
+        put_uleb(body, 8 + d * 16 + 8)
+        body.add(41)
+        body.add(3)
+        body.add(0)
+        body.add(167)
+        body.add(16)
+        put_uleb(body, imp_pstr)
+    elif op == tac.op_print_str_val():
+        emit_i32_mem_load_str_field(body, a1, 0)
+        body.add(167)
+        emit_i32_mem_load_str_field(body, a1, 8)
+        body.add(167)
+        body.add(16)
+        put_uleb(body, imp_pstr)
+    elif op == tac.op_str_len():
+        emit_i32_mem_load_str_field(body, a1, 8)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_str_at():
+        # bounds check: if (idx >= len) unreachable
+        body.add(32)
+        put_uleb(body, a2)
+        emit_i32_mem_load_str_field(body, a1, 8)
+        body.add(90) # i64.ge_u
+        body.add(4)
+        body.add(64)
+        body.add(0) # unreachable
+        body.add(11)
+        # byte = i64.extend_i32_u(i32.load8_u(i32.wrap(ptr + idx)))
+        emit_i32_mem_load_str_field(body, a1, 0)
+        body.add(32)
+        put_uleb(body, a2)
+        body.add(124) # i64.add
+        body.add(167) # i32.wrap_i64
+        body.add(45) # i32.load8_u
+        body.add(0)
+        body.add(0)
+        body.add(173) # i64.extend_i32_u
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_list_new():
+        body.add(16)
+        put_uleb(body, list_new_fidx)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_list_add():
+        body.add(32)
+        put_uleb(body, d)
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(16)
+        put_uleb(body, list_add_fidx)
+        body.add(26) # drop
+    elif op == tac.op_list_len():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(167)
+        body.add(41) # i64.load align=3 offset=0
+        body.add(3)
+        body.add(0)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_list_get():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(32)
+        put_uleb(body, a2)
+        body.add(16)
+        put_uleb(body, list_get_fidx)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_list_set():
+        body.add(32)
+        put_uleb(body, d)
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(32)
+        put_uleb(body, a2)
+        body.add(16)
+        put_uleb(body, list_set_fidx)
+        body.add(26) # drop
+    elif op == tac.op_list_sum():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(16)
+        put_uleb(body, list_sum_fidx)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_list_free():
+        mut _noop := 0
     elif op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
         body.add(32)
         put_uleb(body, a1)
@@ -157,12 +313,424 @@ fn emit_simple_op(op: u64, d: u64, a1: u64, a2: u64, fn_ids: List<u64>, mut pend
         put_uleb(body, d)
     return 0
 
-## Compile validated TAC (single or multi-function, with loops/branches/calls)
-## into a WebAssembly v1 binary in `out`. Returns 0 on success or unsupported opcode.
+fn append_code_body(mut sec_code: List<u64>, body: List<u64>) -> u64:
+    put_uleb(sec_code, body.len())
+    mut j: u64 := 0
+    while j < body.len():
+        sec_code.add(body.get(j).or(0))
+        j = j + 1
+    return 0
+
+fn emit_list_helpers(mut sec_code: List<u64>, alloc_fidx: u64) -> u64:
+    # Helper 0: __list_alloc(bytes: i64) -> i64
+    mut b0 := List<u64>()
+    b0.add(1)
+    b0.add(2)
+    b0.add(126) # locals: 1=ptr, 2=next
+    # ptr = *(i64*)0
+    b0.add(65)
+    b0.add(0)
+    b0.add(41)
+    b0.add(3)
+    b0.add(0)
+    b0.add(34) # local.tee 1
+    b0.add(1)
+    # next = ptr + bytes
+    b0.add(32)
+    b0.add(0)
+    b0.add(124) # i64.add
+    b0.add(34) # local.tee 2
+    b0.add(2)
+    # if next > 65536 unreachable
+    b0.add(66)
+    put_sleb_i64(b0, 65536)
+    b0.add(86) # i64.gt_u
+    b0.add(4)
+    b0.add(64)
+    b0.add(0) # unreachable
+    b0.add(11)
+    # *(i64*)0 = next
+    b0.add(65)
+    b0.add(0)
+    b0.add(32)
+    b0.add(2)
+    b0.add(55) # i64.store
+    b0.add(3)
+    b0.add(0)
+    b0.add(32)
+    b0.add(1)
+    b0.add(11) # end
+    append_code_body(sec_code, b0)
+
+    # Helper 1: __list_new() -> i64
+    mut b1 := List<u64>()
+    b1.add(1)
+    b1.add(2)
+    b1.add(126) # locals: 0=h, 1=d
+    b1.add(66)
+    put_sleb_i64(b1, 24)
+    b1.add(16)
+    put_uleb(b1, alloc_fidx)
+    b1.add(33)
+    b1.add(0)
+    b1.add(66)
+    put_sleb_i64(b1, 64)
+    b1.add(16)
+    put_uleb(b1, alloc_fidx)
+    b1.add(33)
+    b1.add(1)
+    # h->n = 0
+    b1.add(32)
+    b1.add(0)
+    b1.add(167)
+    b1.add(66)
+    b1.add(0)
+    b1.add(55)
+    b1.add(3)
+    b1.add(0)
+    # h->c = 8
+    b1.add(32)
+    b1.add(0)
+    b1.add(167)
+    b1.add(66)
+    b1.add(8)
+    b1.add(55)
+    b1.add(3)
+    b1.add(8)
+    # h->d = d
+    b1.add(32)
+    b1.add(0)
+    b1.add(167)
+    b1.add(32)
+    b1.add(1)
+    b1.add(55)
+    b1.add(3)
+    b1.add(16)
+    b1.add(32)
+    b1.add(0)
+    b1.add(11)
+    append_code_body(sec_code, b1)
+
+    # Helper 2: __list_add(h: i64, v: i64) -> i64
+    mut b2 := List<u64>()
+    b2.add(1)
+    b2.add(5)
+    b2.add(126) # 2=n, 3=c, 4=d, 5=nd, 6=i
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(41)
+    b2.add(3)
+    b2.add(0)
+    b2.add(33)
+    b2.add(2)
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(41)
+    b2.add(3)
+    b2.add(8)
+    b2.add(33)
+    b2.add(3)
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(41)
+    b2.add(3)
+    b2.add(16)
+    b2.add(33)
+    b2.add(4)
+    # if (n == c) grow
+    b2.add(32)
+    b2.add(2)
+    b2.add(32)
+    b2.add(3)
+    b2.add(81) # i64.eq
+    b2.add(4)
+    b2.add(64)
+    # c = c * 2
+    b2.add(32)
+    b2.add(3)
+    b2.add(66)
+    b2.add(2)
+    b2.add(126)
+    b2.add(34)
+    b2.add(3)
+    # nd = alloc(c * 8)
+    b2.add(66)
+    b2.add(8)
+    b2.add(126)
+    b2.add(16)
+    put_uleb(b2, alloc_fidx)
+    b2.add(33)
+    b2.add(5)
+    # copy i = 0..n-1
+    b2.add(66)
+    b2.add(0)
+    b2.add(33)
+    b2.add(6)
+    b2.add(3) # loop
+    b2.add(64)
+    b2.add(32)
+    b2.add(6)
+    b2.add(32)
+    b2.add(2)
+    b2.add(84) # i64.lt_u
+    b2.add(4)
+    b2.add(64)
+    # nd[i] = d[i]
+    b2.add(32)
+    b2.add(5)
+    b2.add(32)
+    b2.add(6)
+    b2.add(66)
+    b2.add(8)
+    b2.add(126)
+    b2.add(124)
+    b2.add(167)
+    b2.add(32)
+    b2.add(4)
+    b2.add(32)
+    b2.add(6)
+    b2.add(66)
+    b2.add(8)
+    b2.add(126)
+    b2.add(124)
+    b2.add(167)
+    b2.add(41)
+    b2.add(3)
+    b2.add(0)
+    b2.add(55)
+    b2.add(3)
+    b2.add(0)
+    b2.add(32)
+    b2.add(6)
+    b2.add(66)
+    b2.add(1)
+    b2.add(124)
+    b2.add(33)
+    b2.add(6)
+    b2.add(12)
+    b2.add(1)
+    b2.add(11)
+    b2.add(11)
+    # h->c = c, h->d = nd, d = nd
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(32)
+    b2.add(3)
+    b2.add(55)
+    b2.add(3)
+    b2.add(8)
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(32)
+    b2.add(5)
+    b2.add(55)
+    b2.add(3)
+    b2.add(16)
+    b2.add(32)
+    b2.add(5)
+    b2.add(33)
+    b2.add(4)
+    b2.add(11) # end if grow
+    # d[n] = v
+    b2.add(32)
+    b2.add(4)
+    b2.add(32)
+    b2.add(2)
+    b2.add(66)
+    b2.add(8)
+    b2.add(126)
+    b2.add(124)
+    b2.add(167)
+    b2.add(32)
+    b2.add(1)
+    b2.add(55)
+    b2.add(3)
+    b2.add(0)
+    # h->n = n + 1
+    b2.add(32)
+    b2.add(0)
+    b2.add(167)
+    b2.add(32)
+    b2.add(2)
+    b2.add(66)
+    b2.add(1)
+    b2.add(124)
+    b2.add(55)
+    b2.add(3)
+    b2.add(0)
+    b2.add(66)
+    b2.add(0)
+    b2.add(11)
+    append_code_body(sec_code, b2)
+
+    # Helper 3: __list_get(h: i64, idx: i64) -> i64
+    mut b3 := List<u64>()
+    b3.add(0)
+    # if idx >= h->n unreachable
+    b3.add(32)
+    b3.add(1)
+    b3.add(32)
+    b3.add(0)
+    b3.add(167)
+    b3.add(41)
+    b3.add(3)
+    b3.add(0)
+    b3.add(90) # i64.ge_u
+    b3.add(4)
+    b3.add(64)
+    b3.add(0)
+    b3.add(11)
+    b3.add(32)
+    b3.add(0)
+    b3.add(167)
+    b3.add(41)
+    b3.add(3)
+    b3.add(16)
+    b3.add(32)
+    b3.add(1)
+    b3.add(66)
+    b3.add(8)
+    b3.add(126)
+    b3.add(124)
+    b3.add(167)
+    b3.add(41)
+    b3.add(3)
+    b3.add(0)
+    b3.add(11)
+    append_code_body(sec_code, b3)
+
+    # Helper 4: __list_set(h: i64, idx: i64, v: i64) -> i64
+    mut b4 := List<u64>()
+    b4.add(0)
+    b4.add(32)
+    b4.add(1)
+    b4.add(32)
+    b4.add(0)
+    b4.add(167)
+    b4.add(41)
+    b4.add(3)
+    b4.add(0)
+    b4.add(90)
+    b4.add(4)
+    b4.add(64)
+    b4.add(0)
+    b4.add(11)
+    b4.add(32)
+    b4.add(0)
+    b4.add(167)
+    b4.add(41)
+    b4.add(3)
+    b4.add(16)
+    b4.add(32)
+    b4.add(1)
+    b4.add(66)
+    b4.add(8)
+    b4.add(126)
+    b4.add(124)
+    b4.add(167)
+    b4.add(32)
+    b4.add(2)
+    b4.add(55)
+    b4.add(3)
+    b4.add(0)
+    b4.add(66)
+    b4.add(0)
+    b4.add(11)
+    append_code_body(sec_code, b4)
+
+    # Helper 5: __list_sum(h: i64) -> i64
+    mut b5 := List<u64>()
+    b5.add(1)
+    b5.add(4)
+    b5.add(126) # 1=n, 2=d, 3=i, 4=s
+    b5.add(32)
+    b5.add(0)
+    b5.add(167)
+    b5.add(41)
+    b5.add(3)
+    b5.add(0)
+    b5.add(33)
+    b5.add(1)
+    b5.add(32)
+    b5.add(0)
+    b5.add(167)
+    b5.add(41)
+    b5.add(3)
+    b5.add(16)
+    b5.add(33)
+    b5.add(2)
+    b5.add(66)
+    b5.add(0)
+    b5.add(33)
+    b5.add(3)
+    b5.add(66)
+    b5.add(0)
+    b5.add(33)
+    b5.add(4)
+    b5.add(3) # loop
+    b5.add(64)
+    b5.add(32)
+    b5.add(3)
+    b5.add(32)
+    b5.add(1)
+    b5.add(84) # i64.lt_u
+    b5.add(4)
+    b5.add(64)
+    b5.add(32)
+    b5.add(4)
+    b5.add(32)
+    b5.add(2)
+    b5.add(32)
+    b5.add(3)
+    b5.add(66)
+    b5.add(8)
+    b5.add(126)
+    b5.add(124)
+    b5.add(167)
+    b5.add(41)
+    b5.add(3)
+    b5.add(0)
+    b5.add(124)
+    b5.add(33)
+    b5.add(4)
+    b5.add(32)
+    b5.add(3)
+    b5.add(66)
+    b5.add(1)
+    b5.add(124)
+    b5.add(33)
+    b5.add(3)
+    b5.add(12)
+    b5.add(1)
+    b5.add(11)
+    b5.add(11)
+    b5.add(32)
+    b5.add(4)
+    b5.add(11)
+    append_code_body(sec_code, b5)
+    return 0
+
+## Compile validated TAC (without string pool) into a WebAssembly v1 binary in `out`.
 pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, mut out: List<u64>) -> u64:
+    mut eb := List<u64>()
+    mut eo := List<u64>()
+    mut el := List<u64>()
+    return emit_wasm_str(ops, dsts, a1s, a2s, eb, eo, el, out)
+
+## Compile validated TAC with interned string pool into a WebAssembly v1 binary in `out`.
+pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>, mut out: List<u64>) -> u64:
     n := ops.len()
     if n == 0:
         return 99
+    mut uses_pu64: u64 := 0
+    mut uses_pstr: u64 := 0
+    mut uses_list: u64 := 0
+    mut uses_str: u64 := 0
     mut fn_ids := List<u64>()
     mut fn_argcs := List<u64>()
     mut fn_starts := List<u64>()
@@ -179,6 +747,15 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
         a2 := a2s.get(i).or(0)
         if is_supported_op(op) == 0:
             return op
+        if op == tac.op_print_u64():
+            uses_pu64 = 1
+        if op == tac.op_print_str() or op == tac.op_print_str_val():
+            uses_pstr = 1
+            uses_str = 1
+        if op == tac.op_str_lit() or op == tac.op_str_len() or op == tac.op_str_at():
+            uses_str = 1
+        if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+            uses_list = 1
         if op == tac.op_fn_begin():
             in_fn = 1
             cur_st = i + 1
@@ -192,13 +769,13 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
             in_fn = 0
         else:
             if in_fn == 1:
-                if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret():
+                if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_print_u64() and op != tac.op_print_str() and op != tac.op_print_str_val() and op != tac.op_list_free() and op != tac.op_list_add() and op != tac.op_list_set():
                     if d > cur_mx:
                         cur_mx = d
-                if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp():
+                if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_print_str() and op != tac.op_str_lit() and op != tac.op_list_new():
                     if a1 > cur_mx:
                         cur_mx = a1
-                if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+                if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_str_at():
                     if a2 > cur_mx:
                         cur_mx = a2
         i = i + 1
@@ -213,17 +790,41 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
         i = 0
         while i < n:
             op := ops.get(i).or(0)
-            if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret():
+            if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_print_u64() and op != tac.op_print_str() and op != tac.op_print_str_val() and op != tac.op_list_free() and op != tac.op_list_add() and op != tac.op_list_set():
                 if dsts.get(i).or(0) > mx0:
                     mx0 = dsts.get(i).or(0)
-            if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp():
+            if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_print_str() and op != tac.op_str_lit() and op != tac.op_list_new():
                 if a1s.get(i).or(0) > mx0:
                     mx0 = a1s.get(i).or(0)
             i = i + 1
         fn_maxv.add(mx0)
 
     nfn := fn_ids.len()
-    # Export the last function as "main" (entry in laras_to_tac) unless id==0 exists
+    mut imp_count: u64 := 0
+    mut imp_pu64_idx: u64 := 0
+    mut imp_pstr_idx: u64 := 0
+    if uses_pu64 == 1:
+        imp_pu64_idx = imp_count
+        imp_count = imp_count + 1
+    if uses_pstr == 1:
+        imp_pstr_idx = imp_count
+        imp_count = imp_count + 1
+
+    mut helper_count: u64 := 0
+    if uses_list == 1:
+        helper_count = 6
+    helper_base := imp_count + nfn
+
+    mut rt_meta := List<u64>()
+    rt_meta.add(imp_count)
+    rt_meta.add(imp_pu64_idx)
+    rt_meta.add(imp_pstr_idx)
+    rt_meta.add(helper_base + 1) # __list_new
+    rt_meta.add(helper_base + 2) # __list_add
+    rt_meta.add(helper_base + 3) # __list_get
+    rt_meta.add(helper_base + 4) # __list_set
+    rt_meta.add(helper_base + 5) # __list_sum
+
     mut entry_idx := nfn - 1
     mut e0 := find_fn_idx(fn_ids, 0)
     if e0 != 18446744073709551615 and fn_argcs.get(e0).or(0) == 0:
@@ -239,9 +840,10 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
     out.add(0)
     out.add(0)
 
-    # Type section (1): one func type per function
+    # Type section (1): user fns + optional imports + optional list helper types
+    total_types := nfn + imp_count + helper_count
     mut sec_type := List<u64>()
-    put_uleb(sec_type, nfn)
+    put_uleb(sec_type, total_types)
     mut fi: u64 := 0
     while fi < nfn:
         argc := fn_argcs.get(fi).or(0)
@@ -254,18 +856,91 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
         sec_type.add(1)
         sec_type.add(126)
         fi = fi + 1
+    if uses_pu64 == 1:
+        # (i64) -> ()
+        sec_type.add(96)
+        sec_type.add(1)
+        sec_type.add(126)
+        sec_type.add(0)
+    if uses_pstr == 1:
+        # (i32, i32) -> ()
+        sec_type.add(96)
+        sec_type.add(2)
+        sec_type.add(127)
+        sec_type.add(127)
+        sec_type.add(0)
+    if uses_list == 1:
+        # alloc(i64)->i64, new()->i64, add(i64,i64)->i64, get(i64,i64)->i64, set(i64,i64,i64)->i64, sum(i64)->i64
+        sec_type.add(96)
+        sec_type.add(1)
+        sec_type.add(126)
+        sec_type.add(1)
+        sec_type.add(126)
+
+        sec_type.add(96)
+        sec_type.add(0)
+        sec_type.add(1)
+        sec_type.add(126)
+
+        sec_type.add(96)
+        sec_type.add(2)
+        sec_type.add(126)
+        sec_type.add(126)
+        sec_type.add(1)
+        sec_type.add(126)
+
+        sec_type.add(96)
+        sec_type.add(2)
+        sec_type.add(126)
+        sec_type.add(126)
+        sec_type.add(1)
+        sec_type.add(126)
+
+        sec_type.add(96)
+        sec_type.add(3)
+        sec_type.add(126)
+        sec_type.add(126)
+        sec_type.add(126)
+        sec_type.add(1)
+        sec_type.add(126)
+
+        sec_type.add(96)
+        sec_type.add(1)
+        sec_type.add(126)
+        sec_type.add(1)
+        sec_type.add(126)
     put_section(out, 1, sec_type)
+
+    # Import section (2): explicit env imports when used
+    if imp_count > 0:
+        mut sec_imp := List<u64>()
+        put_uleb(sec_imp, imp_count)
+        if uses_pu64 == 1:
+            put_str_name(sec_imp, "env")
+            put_str_name(sec_imp, "print_u64")
+            sec_imp.add(0) # func
+            put_uleb(sec_imp, nfn + imp_pu64_idx)
+        if uses_pstr == 1:
+            put_str_name(sec_imp, "env")
+            put_str_name(sec_imp, "print_str")
+            sec_imp.add(0) # func
+            put_uleb(sec_imp, nfn + imp_pstr_idx)
+        put_section(out, 2, sec_imp)
 
     # Function section (3)
     mut sec_fn := List<u64>()
-    put_uleb(sec_fn, nfn)
+    put_uleb(sec_fn, nfn + helper_count)
     fi = 0
     while fi < nfn:
         put_uleb(sec_fn, fi)
         fi = fi + 1
+    mut hi: u64 := 0
+    while hi < helper_count:
+        put_uleb(sec_fn, nfn + imp_count + hi)
+        hi = hi + 1
     put_section(out, 3, sec_fn)
 
-    # Memory section (5): bounded (limits=1, min=1, max=1)
+    # Memory section (5): bounded (limits=1, min=1, max=1 page = 65536 bytes)
     mut sec_mem := List<u64>()
     sec_mem.add(1)
     sec_mem.add(1)
@@ -273,30 +948,20 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
     sec_mem.add(1)
     put_section(out, 5, sec_mem)
 
-    # Export section (7): "main" -> entry_idx, "memory" -> 0
+    # Export section (7): "main" -> imp_count + entry_idx, "memory" -> 0
     mut sec_exp := List<u64>()
     sec_exp.add(2)
-    sec_exp.add(4)
-    sec_exp.add(109)
-    sec_exp.add(97)
-    sec_exp.add(105)
-    sec_exp.add(110)
+    put_str_name(sec_exp, "main")
     sec_exp.add(0)
-    put_uleb(sec_exp, entry_idx)
-    sec_exp.add(6)
-    sec_exp.add(109)
-    sec_exp.add(101)
-    sec_exp.add(109)
-    sec_exp.add(111)
-    sec_exp.add(114)
-    sec_exp.add(121)
+    put_uleb(sec_exp, imp_count + entry_idx)
+    put_str_name(sec_exp, "memory")
     sec_exp.add(2)
     sec_exp.add(0)
     put_section(out, 7, sec_exp)
 
     # Code section (10)
     mut sec_code := List<u64>()
-    put_uleb(sec_code, nfn)
+    put_uleb(sec_code, nfn + helper_count)
     fi = 0
     while fi < nfn:
         argc := fn_argcs.get(fi).or(0)
@@ -312,7 +977,6 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
             i = i + 1
 
         mut body := List<u64>()
-        # Locals: params are [0..argc-1], extra locals are [argc..mxv], plus optional $pc at mxv+1
         mut extra_locals: u64 := 0
         if mxv + 1 > argc:
             extra_locals = (mxv + 1) - argc
@@ -327,14 +991,12 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
             body.add(0)
 
         mut pending_args := List<u64>()
-        mut pending_base: u64 := 0
         if has_cfg == 0:
             i = fst
             while i < fend:
-                emit_simple_op(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), fn_ids, pending_args, body)
+                emit_simple_op(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), fn_ids, rt_meta, pending_args, body)
                 i = i + 1
         else:
-            # Build basic blocks split at every op_label
             mut blk_starts := List<u64>()
             mut blk_ends := List<u64>()
             mut lbl_ids := List<u64>()
@@ -354,27 +1016,24 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
             blk_ends.add(fend)
             nblk := blk_starts.len()
 
-            # $pc = 0
             body.add(66)
             body.add(0)
             body.add(33)
             put_uleb(body, pc_local)
 
-            # (loop $dispatch (result none) ... )
             body.add(3) # loop
-            body.add(64) # empty blocktype
+            body.add(64)
             mut bi: u64 := 0
             while bi < nblk:
                 bs := blk_starts.get(bi).or(0)
                 be := blk_ends.get(bi).or(0)
-                # if ($pc == bi)
                 body.add(32)
                 put_uleb(body, pc_local)
                 body.add(66)
                 put_sleb_i64(body, bi)
-                body.add(81) # i64.eq
-                body.add(4) # if
-                body.add(64) # empty blocktype
+                body.add(81)
+                body.add(4)
+                body.add(64)
                 mut terminated: u64 := 0
                 i = bs
                 while i < be:
@@ -388,7 +1047,7 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
                         put_sleb_i64(body, tgt)
                         body.add(33)
                         put_uleb(body, pc_local)
-                        body.add(12) # br 1 (dispatch loop)
+                        body.add(12)
                         body.add(1)
                         terminated = 1
                         break
@@ -396,45 +1055,91 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
                         tgt := find_lbl_block(lbl_ids, lbl_blks, d)
                         body.add(32)
                         put_uleb(body, a1)
-                        body.add(80) # i64.eqz
-                        body.add(4) # if
+                        body.add(80)
+                        body.add(4)
                         body.add(64)
                         body.add(66)
                         put_sleb_i64(body, tgt)
                         body.add(33)
                         put_uleb(body, pc_local)
-                        body.add(12) # br 2 (dispatch loop)
+                        body.add(12)
                         body.add(2)
-                        body.add(11) # end if
+                        body.add(11)
                     elif op == tac.op_ret():
                         body.add(32)
                         put_uleb(body, a1)
-                        body.add(15) # return
+                        body.add(15)
                         terminated = 1
                         break
                     else:
-                        emit_simple_op(op, d, a1, a2, fn_ids, pending_args, body)
+                        emit_simple_op(op, d, a1, a2, fn_ids, rt_meta, pending_args, body)
                     i = i + 1
                 if terminated == 0 and bi + 1 < nblk:
                     body.add(66)
                     put_sleb_i64(body, bi + 1)
                     body.add(33)
                     put_uleb(body, pc_local)
-                    body.add(12) # br 1 (dispatch loop)
+                    body.add(12)
                     body.add(1)
-                body.add(11) # end if
+                body.add(11)
                 bi = bi + 1
-            body.add(11) # end loop
+            body.add(11)
 
-        body.add(66) # default return 0
+        body.add(66)
         body.add(0)
-        body.add(11) # end function
-
-        put_uleb(sec_code, body.len())
-        mut bj: u64 := 0
-        while bj < body.len():
-            sec_code.add(body.get(bj).or(0))
-            bj = bj + 1
+        body.add(11)
+        append_code_body(sec_code, body)
         fi = fi + 1
+    if uses_list == 1:
+        emit_list_helpers(sec_code, helper_base)
     put_section(out, 10, sec_code)
+
+    # Data section (11): initialize bump heap cursor @ 0 and optional string table @ 8
+    if uses_list == 1 or (uses_str == 1 and str_offs.len() > 0):
+        nstr := str_offs.len()
+        mut data_bytes := List<u64>()
+        mut str_data_off: u64 := 8 + nstr * 16
+        mut total_str_bytes: u64 := 0
+        mut si: u64 := 0
+        while si < nstr:
+            total_str_bytes = total_str_bytes + str_lens.get(si).or(0)
+            si = si + 1
+        mut heap_base: u64 := str_data_off + total_str_bytes
+        # 8-byte align heap_base
+        rem := heap_base & 7
+        if rem != 0:
+            heap_base = heap_base + (8 - rem)
+        if heap_base > 65536:
+            return 97
+        put_u64_le(data_bytes, heap_base)
+        mut cur_off: u64 := str_data_off
+        si = 0
+        while si < nstr:
+            slen := str_lens.get(si).or(0)
+            put_u64_le(data_bytes, cur_off)
+            put_u64_le(data_bytes, slen)
+            cur_off = cur_off + slen
+            si = si + 1
+        si = 0
+        while si < nstr:
+            soff := str_offs.get(si).or(0)
+            slen := str_lens.get(si).or(0)
+            mut bj: u64 := 0
+            while bj < slen:
+                data_bytes.add(str_bytes.get(soff + bj).or(0))
+                bj = bj + 1
+            si = si + 1
+
+        mut sec_data := List<u64>()
+        sec_data.add(1) # 1 data segment
+        sec_data.add(0) # active, memidx 0
+        sec_data.add(65) # i32.const 0
+        sec_data.add(0)
+        sec_data.add(11) # end expr
+        put_uleb(sec_data, data_bytes.len())
+        mut di: u64 := 0
+        while di < data_bytes.len():
+            sec_data.add(data_bytes.get(di).or(0))
+            di = di + 1
+        put_section(out, 11, sec_data)
     return 0
