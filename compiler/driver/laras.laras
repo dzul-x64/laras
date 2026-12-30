@@ -1,6 +1,10 @@
 use:
     linux
     pace
+    tokens
+    consts
+    lexer
+    rules
 
 
 fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
@@ -1281,21 +1285,43 @@ fn match_kw_at(m: slice<u8>, off: u64, end: u64, word: u64, klen: u64) -> u64:
         return 0
     return 1
 
-fn vc_report_line(m: slice<mut u8>, status: u64, line_no: u64, off: u64, ln: u64) -> u64:
+fn vc_offset_to_line(m: slice<u8>, n: u64, off: u64) -> u64:
+    mut line: u64 := 1
+    mut i: u64 := 0
+    while i < n and i < off:
+        if m[WORK_BUF + i] == 10:
+            line = line + 1
+        i = i + 1
+    return line
+
+fn vc_offset_to_col(m: slice<u8>, n: u64, off: u64) -> u64:
+    mut col: u64 := 1
+    mut i: u64 := 0
+    while i < n and i < off:
+        if m[WORK_BUF + i] == 10:
+            col = 1
+        else:
+            col = col + 1
+        i = i + 1
+    return col
+
+fn vc_report_span(m: slice<mut u8>, status: u64, line_no: u64, col_no: u64, off: u64, ln: u64) -> u64:
     if status == 0:
         write_str(linux.stdout(), m, 38)
         gs(m, G_VC_DIS, gg(m, G_VC_DIS) + 1)
+    elif status == 1:
+        write_str(linux.stdout(), m, 39)
+        gs(m, G_VC_REF, gg(m, G_VC_REF) + 1)
+    elif status == 3:
+        write_str(linux.stdout(), m, 65)
+        gs(m, G_VC_UNS, gg(m, G_VC_UNS) + 1)
     else:
-        if status == 1:
-            write_str(linux.stdout(), m, 39)
-            gs(m, G_VC_REF, gg(m, G_VC_REF) + 1)
-        else:
-            if status == 3:
-                write_str(linux.stdout(), m, 65)
-            else:
-                write_str(linux.stdout(), m, 40)
-            gs(m, G_VC_UNS, gg(m, G_VC_UNS) + 1)
+        write_str(linux.stdout(), m, 40)
+        gs(m, G_VC_UNS, gg(m, G_VC_UNS) + 1)
     write_u64(linux.stdout(), m, line_no)
+    m[B_MSG] = 58
+    write_bytes(linux.stdout(), m, B_MSG, 1)
+    write_u64(linux.stdout(), m, col_no)
     m[B_MSG] = 58
     m[B_MSG + 1] = 32
     write_bytes(linux.stdout(), m, B_MSG, 2)
@@ -1303,107 +1329,60 @@ fn vc_report_line(m: slice<mut u8>, status: u64, line_no: u64, off: u64, ln: u64
     write_nl(linux.stdout(), m)
     return 0
 
-fn vc_skip_ws(m: slice<u8>, p0: u64, end: u64) -> u64:
-    mut p := p0
-    while p < end and is_ws(m[p]) == 1:
-        p = p + 1
-    return p
-
-# Reject before multiplying. The final digit of u64::MAX is 5.
-fn vc_digit_fits(value: u64, digit: u64) -> u64:
-    if value > 1844674407370955161:
+fn vc_span_eq(m: slice<u8>, st: u64, ln: u64, pat: string) -> u64:
+    if ln != str.len(pat):
         return 0
-    if value == 1844674407370955161 and digit > 5:
-        return 0
+    mut i: u64 := 0
+    while i < ln:
+        if (m[WORK_BUF + st + i] as u64) != str.at(pat, i):
+            return 0
+        i = i + 1
     return 1
 
-# 0 true, 1 false, 2 outside this evaluator, 3 invalid literal.
-# This closed evaluator does not search for proofs or issue UNKNOWN.
-fn vc_eval_closed(m: slice<u8>, s0: u64, end: u64) -> u64:
-    s := vc_skip_ws(m, s0, end)
-    mut e := end
-    while e > s and (m[e - 1] == 13 or is_ws(m[e - 1]) == 1):
-        e = e - 1
-    ln := e - s
-    if ln == 0:
+# 0=DISCHARGED, 1=REFUTED, 2=UNCHECKABLE.
+# Evaluates typed frontend tokens via shared semantic rules.
+fn vc_eval_tokens(m: slice<u8>, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, k0: u64, k1: u64) -> u64:
+    count := k1 - k0
+    if count == 0:
         return 2
-    if ln == 4 and m[s] == 116 and m[s + 1] == 114 and m[s + 2] == 117 and m[s + 3] == 101:
-        return 0
-    if ln == 5 and m[s] == 102 and m[s + 1] == 97 and m[s + 2] == 108 and m[s + 3] == 115 and m[s + 4] == 101:
-        return 1
-    # Try <u64> <cmp> <u64>
-    mut p := s
-    if p >= e or is_digit(m[p]) == 0:
-        return 2
-    mut lhs: u64 := 0
-    while p < e and is_digit(m[p]) == 1:
-        lhs_digit := (m[p] - 48) as u64
-        if vc_digit_fits(lhs, lhs_digit) == 0:
-            return 3
-        lhs = lhs * 10 + lhs_digit
-        p = p + 1
-    p = vc_skip_ws(m, p, e)
-    if p >= e:
-        return 2
-    mut op: u64 := 0
-    if p + 1 < e and m[p] == 61 and m[p + 1] == 61:
-        op = 1
-        p = p + 2
-    else:
-        if p + 1 < e and m[p] == 33 and m[p + 1] == 61:
-            op = 2
-            p = p + 2
-        else:
-            if p + 1 < e and m[p] == 60 and m[p + 1] == 61:
-                op = 3
-                p = p + 2
-            else:
-                if p + 1 < e and m[p] == 62 and m[p + 1] == 61:
-                    op = 4
-                    p = p + 2
-                else:
-                    if m[p] == 60:
-                        op = 5
-                        p = p + 1
-                    else:
-                        if m[p] == 62:
-                            op = 6
-                            p = p + 1
-                        else:
-                            return 2
-    p = vc_skip_ws(m, p, e)
-    if p >= e or is_digit(m[p]) == 0:
-        return 2
-    mut rhs: u64 := 0
-    while p < e and is_digit(m[p]) == 1:
-        rhs_digit := (m[p] - 48) as u64
-        if vc_digit_fits(rhs, rhs_digit) == 0:
-            return 3
-        rhs = rhs * 10 + rhs_digit
-        p = p + 1
-    p = vc_skip_ws(m, p, e)
-    if p != e:
-        return 2
-    mut matched: u64 := 0
-    if op == 1 and lhs == rhs:
-        matched = 1
-    if op == 2 and lhs != rhs:
-        matched = 1
-    if op == 3 and lhs <= rhs:
-        matched = 1
-    if op == 4 and lhs >= rhs:
-        matched = 1
-    if op == 5 and lhs < rhs:
-        matched = 1
-    if op == 6 and lhs > rhs:
-        matched = 1
-    if matched == 1:
-        return 0
-    return 1
-
-fn vc_match_word(m: slice<u8>, s: u64, e: u64, sid_len: u64) -> u64:
-    # Exact keyword match helper not used; kept inline below with delimiter check.
-    return 0
+    if count == 1:
+        tk0 := kinds.get(k0).or(99)
+        if tk0 == 10:
+            st0 := sts.get(k0).or(0)
+            ln0 := lens.get(k0).or(0)
+            if vc_span_eq(m, st0, ln0, "true") == 1:
+                return rules.proof_verified()
+            if vc_span_eq(m, st0, ln0, "false") == 1:
+                return rules.proof_counterexample()
+        return rules.proof_unknown()
+    if count == 3:
+        tkl := kinds.get(k0).or(99)
+        op := kinds.get(k0 + 1).or(99)
+        tkr := kinds.get(k0 + 2).or(99)
+        if tkl == 11 and tkr == 11:
+            lhs := vals.get(k0).or(0)
+            rhs := vals.get(k0 + 2).or(0)
+            if op == 40:
+                return rules.ir_verify_obligation(rules.obl_lit_eq(), lhs, rhs, 1)
+            if op == 42:
+                return rules.ir_verify_obligation(rules.obl_requires_lt(), lhs, rhs, 1)
+            if op == 41:
+                if lhs != rhs:
+                    return rules.proof_verified()
+                return rules.proof_counterexample()
+            if op == 43:
+                if lhs <= rhs:
+                    return rules.proof_verified()
+                return rules.proof_counterexample()
+            if op == 44:
+                if lhs > rhs:
+                    return rules.proof_verified()
+                return rules.proof_counterexample()
+            if op == 45:
+                if lhs >= rhs:
+                    return rules.proof_verified()
+                return rules.proof_counterexample()
+    return rules.proof_unknown()
 
 fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
     # Unified semantic check pipeline FIRST so invalid syntax/types/placements
@@ -1429,57 +1408,88 @@ fn cmd_vcgen(m: slice<mut u8>, path_off: u64, path_len: u64) -> u64:
         chk_rc = run_cmd_buf(m, cp)
     if chk_rc != 0:
         return chk_rc
-    # Re-read the ORIGINAL source file for contract scanning. E2 output is C
-    # code and does not carry Laras `requires`/`ensures` keywords.
+    # Re-read the ORIGINAL source file and tokenize with the shared frontend lexer.
     n := read_all_file(m, path_off, path_len, WORK_BUF, WORK_CAP - 1)
     if n == 18446744073709551615:
         emit_err(m, 22)
         return 1
+    sb.reset()
+    mut bi: u64 := 0
+    while bi < n:
+        sb.byte(m[WORK_BUF + bi] as u64)
+        bi = bi + 1
+    mut kinds := List<u64>()
+    mut vals := List<u64>()
+    mut sts := List<u64>()
+    mut lens := List<u64>()
+    mut ind := List<u64>()
     gs(m, G_VC_DIS, 0)
     gs(m, G_VC_REF, 0)
     gs(m, G_VC_UNS, 0)
     write_str(linux.stdout(), m, 37)
-    mut i: u64 := 0
-    mut lno: u64 := 0
-    while i < n:
-        lno = lno + 1
-        mut ls := i
-        while i < n and m[WORK_BUF + i] != 10:
-            i = i + 1
-        mut le := i
-        if i < n:
-            i = i + 1
-        while ls < le and is_ws(m[WORK_BUF + ls]) == 1:
-            ls = ls + 1
-        while le > ls and (m[WORK_BUF + le - 1] == 13 or is_ws(m[WORK_BUF + le - 1]) == 1):
-            le = le - 1
-        ll := le - ls
-        # requires <expr> — honest verdict only; never convert missing
-        # evidence (st == 2) into a successful verification.
-        if ll > 9 and m[WORK_BUF + ls] == 114 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 113 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 105 and m[WORK_BUF + ls + 5] == 114 and m[WORK_BUF + ls + 6] == 101 and m[WORK_BUF + ls + 7] == 115 and is_ws(m[WORK_BUF + ls + 8]) == 1:
-            st := vc_eval_closed(m, WORK_BUF + ls + 9, WORK_BUF + le)
-            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
-            if st == 3:
-                emit_err(m, 66)
-                return 1
-        # ensures <expr>
-        if ll > 8 and m[WORK_BUF + ls] == 101 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 115 and m[WORK_BUF + ls + 3] == 117 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 101 and m[WORK_BUF + ls + 6] == 115 and is_ws(m[WORK_BUF + ls + 7]) == 1:
-            st := vc_eval_closed(m, WORK_BUF + ls + 8, WORK_BUF + le)
-            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
-            if st == 3:
-                emit_err(m, 66)
-                return 1
-        # invariant <expr>
-        if ll > 10 and m[WORK_BUF + ls] == 105 and m[WORK_BUF + ls + 1] == 110 and m[WORK_BUF + ls + 2] == 118 and m[WORK_BUF + ls + 3] == 97 and m[WORK_BUF + ls + 4] == 114 and m[WORK_BUF + ls + 5] == 105 and m[WORK_BUF + ls + 6] == 97 and m[WORK_BUF + ls + 7] == 110 and m[WORK_BUF + ls + 8] == 116 and is_ws(m[WORK_BUF + ls + 9]) == 1:
-            st := vc_eval_closed(m, WORK_BUF + ls + 10, WORK_BUF + le)
-            vc_report_line(m, st, lno, WORK_BUF + ls, ll)
-            if st == 3:
-                emit_err(m, 66)
-                return 1
-        # decreases <expr>: never falsely discharge without real termination proof
-        if ll > 10 and m[WORK_BUF + ls] == 100 and m[WORK_BUF + ls + 1] == 101 and m[WORK_BUF + ls + 2] == 99 and m[WORK_BUF + ls + 3] == 114 and m[WORK_BUF + ls + 4] == 101 and m[WORK_BUF + ls + 5] == 97 and m[WORK_BUF + ls + 6] == 115 and m[WORK_BUF + ls + 7] == 101 and m[WORK_BUF + ls + 8] == 115 and is_ws(m[WORK_BUF + ls + 9]) == 1:
-            # A constant alone supplies neither a trace nor a termination proof.
-            vc_report_line(m, 2, lno, WORK_BUF + ls, ll)
+    lex_rc := lexer.tokenize_lines(sb.as_str(), kinds, vals, sts, lens, ind, 0)
+    if lex_rc != 0:
+        mut err_off: u64 := 0
+        if ind.len() > 0:
+            err_off = ind.get(ind.len() - 1).or(0)
+        err_line := vc_offset_to_line(m, n, err_off)
+        err_col := vc_offset_to_col(m, n, err_off)
+        mut err_end := err_off
+        while err_end < n and m[WORK_BUF + err_end] != 10 and m[WORK_BUF + err_end] != 13:
+            err_end = err_end + 1
+        if lex_rc == 43:
+            vc_report_span(m, 3, err_line, err_col, WORK_BUF + err_off, err_end - err_off)
+            emit_err(m, 66)
+            return 1
+        vc_report_span(m, 2, err_line, err_col, WORK_BUF + err_off, err_end - err_off)
+        emit_err(m, 24)
+        return 1
+    mut ti: u64 := 0
+    mut at_bol: u64 := 1
+    ntok := kinds.len()
+    while ti < ntok:
+        tk := kinds.get(ti).or(99)
+        if tk == 99:
+            break
+        if tk == 90 or tk == 91 or tk == 92:
+            at_bol = 1
+            ti = ti + 1
+            continue
+        if at_bol == 1:
+            mut is_obl: u64 := 0
+            mut is_dec: u64 := 0
+            if tk == 56 or tk == 57 or tk == 71:
+                is_obl = 1
+            elif tk == 10:
+                kst := sts.get(ti).or(0)
+                kln := lens.get(ti).or(0)
+                if vc_span_eq(m, kst, kln, "decreases") == 1:
+                    is_obl = 1
+                    is_dec = 1
+            if is_obl == 1:
+                stmt_st := sts.get(ti).or(0)
+                mut ke := ti + 1
+                while ke < ntok:
+                    tk2 := kinds.get(ke).or(99)
+                    if tk2 == 90 or tk2 == 92 or tk2 == 99:
+                        break
+                    ke = ke + 1
+                mut stmt_end := stmt_st + lens.get(ti).or(0)
+                if ke > ti + 1:
+                    last_st := sts.get(ke - 1).or(stmt_st)
+                    last_ln := lens.get(ke - 1).or(0)
+                    stmt_end = last_st + last_ln
+                mut st: u64 := 2
+                if is_dec == 0:
+                    st = vc_eval_tokens(m, kinds, vals, sts, lens, ti + 1, ke)
+                lno := vc_offset_to_line(m, n, stmt_st)
+                cno := vc_offset_to_col(m, n, stmt_st)
+                vc_report_span(m, st, lno, cno, WORK_BUF + stmt_st, stmt_end - stmt_st)
+                ti = ke
+                at_bol = 1
+                continue
+        at_bol = 0
+        ti = ti + 1
     if gg(m, G_VC_REF) > 0:
         emit_err(m, 36)
         return 1
