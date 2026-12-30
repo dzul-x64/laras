@@ -60,6 +60,38 @@ pub fn emit_diagnostic(code: u64, base: u64, line: u64, column: u64, structured:
 
 ## Build a verified executable image from the current source graph.
 pub fn build_image(is_linux: u64, src: string, modules: List<u64>, mut bin: List<u64>, structured: u64) -> u64:
+    return build_image_opt(is_linux, src, modules, bin, structured, 0)
+
+fn dedup_strings(mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>) -> u64:
+    # Phase 4b: Merge identical string literals by redirecting duplicate offsets.
+    if str_lens.len() < 2:
+        return 0
+    mut dedup := 0
+    mut i := 0
+    while i < str_lens.len():
+        li := str_lens.get(i).or(0)
+        oi := str_offs.get(i).or(0)
+        mut j := 0
+        while j < i:
+            lj := str_lens.get(j).or(0)
+            if lj == li:
+                oj := str_offs.get(j).or(0)
+                mut eq := 1
+                mut k := 0
+                while k < li:
+                    if str_bytes.get(oi + k).or(0) != str_bytes.get(oj + k).or(0):
+                        eq = 0
+                        break
+                    k = k + 1
+                if eq == 1:
+                    str_offs.set(i, oj)
+                    dedup = dedup + 1
+                    break
+            j = j + 1
+        i = i + 1
+    return dedup
+
+pub fn build_image_opt(is_linux: u64, src: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64) -> u64:
     mut entry: List<u64> := []
     mut ops: List<u64> := []
     mut dsts: List<u64> := []
@@ -75,6 +107,11 @@ pub fn build_image(is_linux: u64, src: string, modules: List<u64>, mut bin: List
             return report_cursor(src, modules, entry.get(0).or(0), rc, structured)
         return emit_diagnostic(rc, 0, 0, 0, structured)
 
+    if opt_level > 0:
+        _opt_changes := tac.optimize_tac(ops, dsts, a1s, a2s, opt_level)
+    if opt_level >= 3:
+        _dd := dedup_strings(str_bytes, str_offs, str_lens)
+
     mut need_io := str_lens.len()
     mut oi := 0
     while oi < ops.len():
@@ -84,7 +121,11 @@ pub fn build_image(is_linux: u64, src: string, modules: List<u64>, mut bin: List
         oi = oi + 1
 
     mut code: List<u64> := []
-    crc := tac_x64.compile_tac_to_x64_str(ops, dsts, a1s, a2s, str_bytes, str_offs, str_lens, entry.get(0).or(0), is_linux, code)
+    mut crc := 0
+    if is_linux == 2 and (need_io > 0 or str_lens.len() > 0):
+        crc = 70
+    else:
+        crc = tac_x64.compile_tac_to_x64_str_opt(ops, dsts, a1s, a2s, str_bytes, str_offs, str_lens, entry.get(0).or(0), is_linux, opt_level, code)
     tac.clear_ir(ops, dsts, a1s, a2s, tys)
     entry.free()
     if crc != 0:
@@ -95,6 +136,11 @@ pub fn build_image(is_linux: u64, src: string, modules: List<u64>, mut bin: List
             tac_x64.pack_elf64_rodata(code, str_bytes, bin)
         else:
             tac_x64.pack_elf64(code, bin)
+    elif is_linux == 2:
+        mut ci := 0
+        while ci < code.len():
+            bin.add(code.get(ci).or(0) & 255)
+            ci = ci + 1
     else:
         if need_io > 0:
             tac_x64.pack_pe32plus_rdata(code, str_bytes, bin)

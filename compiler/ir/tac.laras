@@ -813,3 +813,1168 @@ pub fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut
     tys.free()
     return 0
 
+# --- Table-Driven Opcode Metadata & Unified O(1) Optimizer ---
+# opt_level: 0=none, 1=Phase1, 2=Phase1+2+3a, 3=Phase1+2+3+4
+#
+# Bitflags returned by op_flags(op):
+#   1   = FL_PURE_NONTRAP (pure, guaranteed non-trapping)
+#   2   = FL_COMMUTATIVE  (a op b == b op a)
+#   4   = FL_WRITES_DST   (writes virtual register dst)
+#   8   = FL_READS_A1     (reads virtual register a1)
+#   16  = FL_READS_A2     (reads virtual register a2)
+#   32  = FL_BB_BARRIER   (starts/ends a basic block)
+#   64  = FL_FOLDABLE     (foldable binary op)
+#   128 = FL_PURE_BIN     (pure non-trapping binary op eligible for CSE)
+
+fn op_flags(op: u64) -> u64:
+    if op == op_iconst():
+        return 5
+    if op == op_copy():
+        return 13
+    if op == op_add():
+        return 94
+    if op == op_sub() or op == op_div() or op == op_mod() or op == op_shl() or op == op_shr():
+        return 92
+    if op == op_mul():
+        return 94
+    if op == op_bit_and() or op == op_bit_or() or op == op_bit_xor():
+        return 223
+    if op == op_cmp_eq() or op == op_cmp_ne():
+        return 223
+    if op == op_cmp_lt() or op == op_cmp_le() or op == op_cmp_gt() or op == op_cmp_ge():
+        return 221
+    if op == op_label() or op == op_jmp() or op == op_fn_begin() or op == op_fn_end():
+        return 32
+    if op == op_br_false() or op == op_ret():
+        return 40
+    if op == op_param() or op == op_print_u64() or op == op_print_str_val() or op == op_list_free() or op == op_sb_byte() or op == op_release():
+        return 8
+    if op == op_call():
+        return 36
+    if op == op_list_new() or op == op_str_lit() or op == op_stack_words() or op == op_stack_bytes() or op == op_sb_len() or op == op_sb_as_str() or op == op_argc() or op == op_alloc():
+        return 4
+    if op == op_list_len() or op == op_list_sum() or op == op_str_len() or op == op_fs_read() or op == op_arg():
+        return 12
+    if op == op_list_add() or op == op_list_get() or op == op_str_at() or op == op_tail_view() or op == op_word_tail():
+        return 28
+    if op == op_fs_write():
+        return 24
+    if op >= op_read() and op <= op_stat_path():
+        return 4
+    if op == op_stdin_ready() or host_service(op) == 1:
+        return 4
+    return 0
+
+fn is_pure_binary_op(op: u64) -> u64:
+    if (op_flags(op) & 128) != 0:
+        return 1
+    return 0
+
+fn is_pure_nontrap_op(op: u64) -> u64:
+    if (op_flags(op) & 1) != 0:
+        return 1
+    return 0
+
+fn op_writes_dst(op: u64) -> u64:
+    if (op_flags(op) & 4) != 0:
+        return 1
+    return 0
+
+fn op_reads_a1(op: u64) -> u64:
+    if (op_flags(op) & 8) != 0:
+        return 1
+    return 0
+
+fn op_reads_a2(op: u64) -> u64:
+    if (op_flags(op) & 16) != 0:
+        return 1
+    return 0
+
+fn op_is_bb_barrier(op: u64) -> u64:
+    if (op_flags(op) & 32) != 0:
+        return 1
+    return 0
+
+fn is_foldable_binop(op: u64) -> u64:
+    if (op_flags(op) & 64) != 0:
+        return 1
+    return 0
+
+fn op_is_commutative(op: u64) -> u64:
+    if (op_flags(op) & 2) != 0:
+        return 1
+    return 0
+
+fn map_sentinel() -> u64:
+    return 18446744073709551615
+
+fn map_find(keys: List<u64>, key: u64) -> u64:
+    mut i := 0
+    while i < keys.len():
+        if keys.get(i).or(0) == key:
+            return i
+        i = i + 1
+    return keys.len()
+
+fn map_set(mut keys: List<u64>, mut vals: List<u64>, key: u64, val: u64) -> u64:
+    idx := map_find(keys, key)
+    if idx < keys.len():
+        vals.set(idx, val)
+    else:
+        sent := map_find(keys, map_sentinel())
+        if sent < keys.len():
+            keys.set(sent, key)
+            vals.set(sent, val)
+        else:
+            keys.add(key)
+            vals.add(val)
+    return 0
+
+fn map_del(mut keys: List<u64>, mut vals: List<u64>, key: u64) -> u64:
+    idx := map_find(keys, key)
+    if idx < keys.len():
+        keys.set(idx, map_sentinel())
+        vals.set(idx, 0)
+    return 0
+
+fn map_clear(mut keys: List<u64>, mut vals: List<u64>) -> u64:
+    keys.free()
+    vals.free()
+    return 0
+
+fn reset_list(mut xs: List<u64>) -> u64:
+    xs.free()
+    return 0
+
+fn try_fold_binop(op: u64, x: u64, y: u64, mut out_val: List<u64>) -> u64:
+    max_u64 := 18446744073709551615
+    if op == op_add():
+        if x <= max_u64 - y:
+            out_val.set(0, x + y)
+            return 1
+        return 0
+    if op == op_sub():
+        if x >= y:
+            out_val.set(0, x - y)
+            return 1
+        return 0
+    if op == op_mul():
+        if x == 0 or y <= max_u64 / x:
+            out_val.set(0, x * y)
+            return 1
+        return 0
+    if op == op_div():
+        if y != 0:
+            out_val.set(0, x / y)
+            return 1
+        return 0
+    if op == op_mod():
+        if y != 0:
+            out_val.set(0, x % y)
+            return 1
+        return 0
+    if op == op_bit_and():
+        out_val.set(0, x & y)
+        return 1
+    if op == op_bit_or():
+        out_val.set(0, x | y)
+        return 1
+    if op == op_bit_xor():
+        out_val.set(0, x ^ y)
+        return 1
+    if op == op_shl():
+        if y < 64:
+            out_val.set(0, x << y)
+            return 1
+        return 0
+    if op == op_shr():
+        if y < 64:
+            out_val.set(0, x >> y)
+            return 1
+        return 0
+    if op == op_cmp_lt():
+        mut r := 0
+        if x < y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    if op == op_cmp_eq():
+        mut r := 0
+        if x == y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    if op == op_cmp_ne():
+        mut r := 0
+        if x != y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    if op == op_cmp_le():
+        mut r := 0
+        if x <= y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    if op == op_cmp_gt():
+        mut r := 0
+        if x > y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    if op == op_cmp_ge():
+        mut r := 0
+        if x >= y:
+            r = 1
+        out_val.set(0, r)
+        return 1
+    return 0
+
+fn is_pow2_nz(v: u64) -> u64:
+    if v == 0:
+        return 0
+    if (v & (v - 1)) == 0:
+        return 1
+    return 0
+
+fn log2_exact(v: u64) -> u64:
+    mut k := 0
+    mut t := v
+    while t > 1:
+        t = t >> 1
+        k = k + 1
+    return k
+
+fn ensure_len(mut xs: List<u64>, need: u64) -> u64:
+    while xs.len() < need:
+        xs.add(0)
+    return 0
+
+fn init_zeros(mut xs: List<u64>, n: u64) -> u64:
+    mut i := 0
+    while i < n:
+        xs.add(0)
+        i = i + 1
+    return 0
+
+fn vreg_ver(ver: List<u64>, v: u64) -> u64:
+    if v < ver.len():
+        return ver.get(v).or(0)
+    return 0
+
+fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, do_strength: u64, do_cse: u64) -> u64:
+    # Unified O(N) single-pass intra-block optimizer using direct-indexed vreg state
+    # with generation stamps & per-vreg version counters:
+    #   - O(1) basic-block reset (gen = gen + 1, zero frees/allocs)
+    #   - O(1) copy propagation + invalidation via ver[src] == pver[dst]
+    #   - O(1) safe constant folding (overflow/underflow/div0/shift>=64 checked)
+    #   - O(1) algebraic simplification / strength reduction
+    #   - O(1) constant branch folding (br_false 0 -> jmp)
+    #   - O(1) hash-consed local CSE for pure non-trapping binary ops (256 slots)
+    cap := 512
+    mut ver: List<u64> := []
+    mut cgen: List<u64> := []
+    mut cval: List<u64> := []
+    mut pgen: List<u64> := []
+    mut psrc: List<u64> := []
+    mut pver: List<u64> := []
+    init_zeros(ver, cap)
+    init_zeros(cgen, cap)
+    init_zeros(cval, cap)
+    init_zeros(pgen, cap)
+    init_zeros(psrc, cap)
+    init_zeros(pver, cap)
+
+    # Acyclic e-graph (AEgraph) per-vreg defining e-node metadata (1-level deep, O(1) reset via def_gen)
+    mut def_gen: List<u64> := []
+    mut def_op: List<u64> := []
+    mut def_a: List<u64> := []
+    mut def_av: List<u64> := []
+    mut def_b: List<u64> := []
+    mut def_bv: List<u64> := []
+    init_zeros(def_gen, cap)
+    init_zeros(def_op, cap)
+    init_zeros(def_a, cap)
+    init_zeros(def_av, cap)
+    init_zeros(def_b, cap)
+    init_zeros(def_bv, cap)
+
+    # 256-slot open hash table for O(1) pure binary CSE
+    mut h_gen: List<u64> := []
+    mut h_op: List<u64> := []
+    mut h_x: List<u64> := []
+    mut h_y: List<u64> := []
+    mut h_xv: List<u64> := []
+    mut h_yv: List<u64> := []
+    mut h_d: List<u64> := []
+    mut h_dv: List<u64> := []
+    init_zeros(h_gen, 256)
+    init_zeros(h_op, 256)
+    init_zeros(h_x, 256)
+    init_zeros(h_y, 256)
+    init_zeros(h_xv, 256)
+    init_zeros(h_yv, 256)
+    init_zeros(h_d, 256)
+    init_zeros(h_dv, 256)
+
+    mut folded: List<u64> := []
+    folded.add(0)
+    mut gen := 1
+    mut changes := 0
+
+    mut i := 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        d := dsts.get(i).or(0)
+        mut a1 := a1s.get(i).or(0)
+        mut a2 := a2s.get(i).or(0)
+        fl := op_flags(op)
+
+        if (fl & 32) != 0:
+            if op == op_br_false() and a1 < cap:
+                if pgen.get(a1).or(0) == gen:
+                    s1 := psrc.get(a1).or(0)
+                    if s1 < cap and ver.get(s1).or(0) == pver.get(a1).or(0):
+                        a1 = s1
+                        a1s.set(i, a1)
+                        changes = changes + 1
+                if cgen.get(a1).or(0) == gen and cval.get(a1).or(0) == 0:
+                    ops.set(i, op_jmp())
+                    a1s.set(i, 0)
+                    a2s.set(i, 0)
+                    changes = changes + 1
+            elif op == op_ret() and a1 < cap:
+                if pgen.get(a1).or(0) == gen:
+                    s1 := psrc.get(a1).or(0)
+                    if s1 < cap and ver.get(s1).or(0) == pver.get(a1).or(0):
+                        a1 = s1
+                        a1s.set(i, a1)
+                        changes = changes + 1
+            gen = gen + 1
+            i = i + 1
+            continue
+
+        # Rewrite reads via O(1) copy alias table
+        if (fl & 8) != 0 and a1 < cap and pgen.get(a1).or(0) == gen:
+            s1 := psrc.get(a1).or(0)
+            if s1 < cap and ver.get(s1).or(0) == pver.get(a1).or(0):
+                a1 = s1
+                a1s.set(i, a1)
+                changes = changes + 1
+        if (fl & 16) != 0 and a2 < cap and pgen.get(a2).or(0) == gen:
+            s2 := psrc.get(a2).or(0)
+            if s2 < cap and ver.get(s2).or(0) == pver.get(a2).or(0):
+                a2 = s2
+                a2s.set(i, a2)
+                changes = changes + 1
+
+        if op == op_iconst():
+            if d < cap:
+                ver.set(d, ver.get(d).or(0) + 1)
+                pgen.set(d, 0)
+                def_gen.set(d, 0)
+                cgen.set(d, gen)
+                cval.set(d, a1)
+            i = i + 1
+            continue
+
+        if op == op_copy():
+            if d == a1:
+                i = i + 1
+                continue
+            if d < cap:
+                if a1 < cap and cgen.get(a1).or(0) == gen:
+                    cv0 := cval.get(a1).or(0)
+                    ops.set(i, op_iconst())
+                    a1s.set(i, cv0)
+                    a2s.set(i, 0)
+                    ver.set(d, ver.get(d).or(0) + 1)
+                    pgen.set(d, 0)
+                    def_gen.set(d, 0)
+                    cgen.set(d, gen)
+                    cval.set(d, cv0)
+                    changes = changes + 1
+                else:
+                    ver.set(d, ver.get(d).or(0) + 1)
+                    cgen.set(d, 0)
+                    def_gen.set(d, 0)
+                    if a1 < cap:
+                        pgen.set(d, gen)
+                        psrc.set(d, a1)
+                        pver.set(d, ver.get(a1).or(0))
+                    else:
+                        pgen.set(d, 0)
+            i = i + 1
+            continue
+
+        if (fl & 64) != 0:
+            # 1. Constant folding when both operands are known constants in this block
+            if a1 < cap and a2 < cap and cgen.get(a1).or(0) == gen and cgen.get(a2).or(0) == gen:
+                if try_fold_binop(op, cval.get(a1).or(0), cval.get(a2).or(0), folded) == 1:
+                    fval := folded.get(0).or(0)
+                    ops.set(i, op_iconst())
+                    a1s.set(i, fval)
+                    a2s.set(i, 0)
+                    if d < cap:
+                        ver.set(d, ver.get(d).or(0) + 1)
+                        pgen.set(d, 0)
+                        def_gen.set(d, 0)
+                        cgen.set(d, gen)
+                        cval.set(d, fval)
+                    changes = changes + 1
+                    i = i + 1
+                    continue
+
+            # 2. Acyclic E-Graph algebraic identities, tautologies & strength reduction
+            if do_strength == 1:
+                max_u64 := 18446744073709551615
+                has_c1 := a1 < cap and cgen.get(a1).or(0) == gen
+                has_c2 := a2 < cap and cgen.get(a2).or(0) == gen
+                mut c1 := 0
+                mut c2 := 0
+                if has_c1:
+                    c1 = cval.get(a1).or(0)
+                if has_c2:
+                    c2 = cval.get(a2).or(0)
+                mut rw_kind := 0
+                mut rw_val := 0
+                # Self-identities: a1 == a2 (exact for all u64, trap-free)
+                if a1 == a2:
+                    if op == op_bit_and() or op == op_bit_or():
+                        rw_kind = 2
+                        rw_val = a1
+                    elif op == op_sub() or op == op_bit_xor() or op == op_cmp_lt() or op == op_cmp_gt() or op == op_cmp_ne():
+                        rw_kind = 1
+                        rw_val = 0
+                    elif op == op_cmp_eq() or op == op_cmp_le() or op == op_cmp_ge():
+                        rw_kind = 1
+                        rw_val = 1
+                # Right-constant identities & unsigned comparison bounds
+                if rw_kind == 0 and has_c2:
+                    if ((op == op_add() or op == op_sub() or op == op_bit_or() or op == op_bit_xor() or op == op_shl() or op == op_shr()) and c2 == 0) or ((op == op_mul() or op == op_div()) and c2 == 1) or (op == op_bit_and() and c2 == max_u64):
+                        rw_kind = 2
+                        rw_val = a1
+                    elif ((op == op_mul() or op == op_bit_and()) and c2 == 0) or (op == op_mod() and c2 == 1) or (op == op_cmp_lt() and c2 == 0) or (op == op_cmp_gt() and c2 == max_u64):
+                        rw_kind = 1
+                        rw_val = 0
+                    elif (op == op_bit_or() and c2 == max_u64):
+                        rw_kind = 1
+                        rw_val = max_u64
+                    elif (op == op_cmp_ge() and c2 == 0) or (op == op_cmp_le() and c2 == max_u64):
+                        rw_kind = 1
+                        rw_val = 1
+                # Left-constant identities (safe commutative/unsigned bounds)
+                if rw_kind == 0 and has_c1:
+                    if ((op == op_add() or op == op_bit_or() or op == op_bit_xor()) and c1 == 0) or (op == op_mul() and c1 == 1) or (op == op_bit_and() and c1 == max_u64):
+                        rw_kind = 2
+                        rw_val = a2
+                    elif ((op == op_mul() or op == op_bit_and()) and c1 == 0) or (op == op_cmp_gt() and c1 == 0) or (op == op_cmp_lt() and c1 == max_u64):
+                        rw_kind = 1
+                        rw_val = 0
+                    elif op == op_bit_or() and c1 == max_u64:
+                        rw_kind = 1
+                        rw_val = max_u64
+                    elif (op == op_cmp_le() and c1 == 0) or (op == op_cmp_ge() and c1 == max_u64):
+                        rw_kind = 1
+                        rw_val = 1
+                # 1-level acyclic e-node rewrites:
+                #   (x & y) & x -> x & y, (x | y) | x -> x | y
+                #   (x ^ y) ^ y -> x,     (x ^ y) ^ x -> y
+                #   (x & c1) & c2 -> 0 (if c1&c2==0) or (x & c1) (if c1&c2==c1)
+                #   (x | c1) | c2 -> x | c1 (if c1|c2==c1)
+                #   (x ^ c1) ^ c2 -> x (if c1==c2)
+                if rw_kind == 0 and (fl & 128) != 0 and (op == op_bit_and() or op == op_bit_or() or op == op_bit_xor()):
+                    if a1 < cap and def_gen.get(a1).or(0) == gen and def_op.get(a1).or(0) == op:
+                        da := def_a.get(a1).or(0)
+                        db := def_b.get(a1).or(0)
+                        if da < cap and db < cap and ver.get(da).or(0) == def_av.get(a1).or(0) and ver.get(db).or(0) == def_bv.get(a1).or(0):
+                            if op == op_bit_xor():
+                                if db == a2:
+                                    rw_kind = 2
+                                    rw_val = da
+                                elif da == a2:
+                                    rw_kind = 2
+                                    rw_val = db
+                                elif has_c2 and cgen.get(db).or(0) == gen and cval.get(db).or(0) == c2:
+                                    rw_kind = 2
+                                    rw_val = da
+                                elif has_c2 and cgen.get(da).or(0) == gen and cval.get(da).or(0) == c2:
+                                    rw_kind = 2
+                                    rw_val = db
+                            else:
+                                if da == a2 or db == a2:
+                                    rw_kind = 2
+                                    rw_val = a1
+                                elif op == op_bit_and() and has_c2:
+                                    if cgen.get(db).or(0) == gen:
+                                        dc := cval.get(db).or(0)
+                                        if (dc & c2) == 0:
+                                            rw_kind = 1
+                                            rw_val = 0
+                                        elif (dc & c2) == dc:
+                                            rw_kind = 2
+                                            rw_val = a1
+                                    elif cgen.get(da).or(0) == gen:
+                                        dc := cval.get(da).or(0)
+                                        if (dc & c2) == 0:
+                                            rw_kind = 1
+                                            rw_val = 0
+                                        elif (dc & c2) == dc:
+                                            rw_kind = 2
+                                            rw_val = a1
+                                elif op == op_bit_or() and has_c2:
+                                    if cgen.get(db).or(0) == gen and (cval.get(db).or(0) | c2) == cval.get(db).or(0):
+                                        rw_kind = 2
+                                        rw_val = a1
+                                    elif cgen.get(da).or(0) == gen and (cval.get(da).or(0) | c2) == cval.get(da).or(0):
+                                        rw_kind = 2
+                                        rw_val = a1
+                if rw_kind == 1:
+                    ops.set(i, op_iconst())
+                    a1s.set(i, rw_val)
+                    a2s.set(i, 0)
+                    if d < cap:
+                        ver.set(d, ver.get(d).or(0) + 1)
+                        pgen.set(d, 0)
+                        def_gen.set(d, 0)
+                        cgen.set(d, gen)
+                        cval.set(d, rw_val)
+                    changes = changes + 1
+                    i = i + 1
+                    continue
+                elif rw_kind == 2:
+                    ops.set(i, op_copy())
+                    a1s.set(i, rw_val)
+                    a2s.set(i, 0)
+                    if d < cap:
+                        ver.set(d, ver.get(d).or(0) + 1)
+                        cgen.set(d, 0)
+                        def_gen.set(d, 0)
+                        if rw_val < cap and d != rw_val:
+                            pgen.set(d, gen)
+                            psrc.set(d, rw_val)
+                            pver.set(d, ver.get(rw_val).or(0))
+                        else:
+                            pgen.set(d, 0)
+                    changes = changes + 1
+                    i = i + 1
+                    continue
+
+            # 3. O(1) Hash-consed local CSE for pure non-trapping binary ops
+            if do_cse == 1 and (fl & 128) != 0 and a1 < cap and a2 < cap and d < cap:
+                mut x := a1
+                mut y := a2
+                if (fl & 2) != 0 and x > y:
+                    t := x
+                    x = y
+                    y = t
+                xv := ver.get(x).or(0)
+                yv := ver.get(y).or(0)
+                slot := ((op * 31) ^ (x * 131) ^ (y * 17)) & 255
+                if h_gen.get(slot).or(0) == gen and h_op.get(slot).or(0) == op and h_x.get(slot).or(0) == x and h_y.get(slot).or(0) == y and h_xv.get(slot).or(0) == xv and h_yv.get(slot).or(0) == yv:
+                    pd := h_d.get(slot).or(0)
+                    if pd < cap and ver.get(pd).or(0) == h_dv.get(slot).or(0):
+                        ops.set(i, op_copy())
+                        a1s.set(i, pd)
+                        a2s.set(i, 0)
+                        ver.set(d, ver.get(d).or(0) + 1)
+                        cgen.set(d, 0)
+                        def_gen.set(d, 0)
+                        if d != pd:
+                            pgen.set(d, gen)
+                            psrc.set(d, pd)
+                            pver.set(d, ver.get(pd).or(0))
+                        else:
+                            pgen.set(d, 0)
+                        changes = changes + 1
+                        i = i + 1
+                        continue
+                # Bump d version before recording so self-overwriting ops don't alias old d
+                ver.set(d, ver.get(d).or(0) + 1)
+                cgen.set(d, 0)
+                pgen.set(d, 0)
+                if d != x and d != y:
+                    def_gen.set(d, gen)
+                    def_op.set(d, op)
+                    def_a.set(d, x)
+                    def_av.set(d, xv)
+                    def_b.set(d, y)
+                    def_bv.set(d, yv)
+                    h_gen.set(slot, gen)
+                    h_op.set(slot, op)
+                    h_x.set(slot, x)
+                    h_y.set(slot, y)
+                    h_xv.set(slot, xv)
+                    h_yv.set(slot, yv)
+                    h_d.set(slot, d)
+                    h_dv.set(slot, ver.get(d).or(0))
+                else:
+                    def_gen.set(d, 0)
+                i = i + 1
+                continue
+
+        if (fl & 4) != 0 and d < cap:
+            ver.set(d, ver.get(d).or(0) + 1)
+            cgen.set(d, 0)
+            pgen.set(d, 0)
+            def_gen.set(d, 0)
+        i = i + 1
+
+    ver.free()
+    cgen.free()
+    cval.free()
+    pgen.free()
+    psrc.free()
+    pver.free()
+    def_gen.free()
+    def_op.free()
+    def_a.free()
+    def_av.free()
+    def_b.free()
+    def_bv.free()
+    h_gen.free()
+    h_op.free()
+    h_x.free()
+    h_y.free()
+    h_xv.free()
+    h_yv.free()
+    h_d.free()
+    h_dv.free()
+    folded.free()
+    return changes
+
+fn opt_simplify_cfg(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>) -> u64:
+    # 1. Build label -> target forwarding map inside each function (L1: jmp L2)
+    mut changes := 0
+    mut f_lbls: List<u64> := []
+    mut f_tgts: List<u64> := []
+    mut out_ops: List<u64> := []
+    mut out_dsts: List<u64> := []
+    mut out_a1s: List<u64> := []
+    mut out_a2s: List<u64> := []
+
+    mut i := 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        d := dsts.get(i).or(0)
+        a1 := a1s.get(i).or(0)
+        a2 := a2s.get(i).or(0)
+
+        if op == op_fn_begin():
+            map_clear(f_lbls, f_tgts)
+            # Scan this function for trivial forwarding labels: label L; jmp T
+            mut s := i + 1
+            while s + 1 < ops.len() and ops.get(s).or(0) != op_fn_end():
+                if ops.get(s).or(0) == op_label() and ops.get(s + 1).or(0) == op_jmp():
+                    lid := dsts.get(s).or(0)
+                    tid := dsts.get(s + 1).or(0)
+                    if lid != tid:
+                        map_set(f_lbls, f_tgts, lid, tid)
+                s = s + 1
+            # Emit fn_begin and copy function body with unreachable stripping & jump threading
+            out_ops.add(op)
+            out_dsts.add(d)
+            out_a1s.add(a1)
+            out_a2s.add(a2)
+            i = i + 1
+            mut dead := 0
+            while i < ops.len():
+                cop := ops.get(i).or(0)
+                mut cd := dsts.get(i).or(0)
+                ca1 := a1s.get(i).or(0)
+                ca2 := a2s.get(i).or(0)
+                if cop == op_fn_end():
+                    out_ops.add(cop)
+                    out_dsts.add(cd)
+                    out_a1s.add(ca1)
+                    out_a2s.add(ca2)
+                    i = i + 1
+                    break
+                if cop == op_label():
+                    dead = 0
+                    out_ops.add(cop)
+                    out_dsts.add(cd)
+                    out_a1s.add(ca1)
+                    out_a2s.add(ca2)
+                    i = i + 1
+                    continue
+                if dead == 1:
+                    changes = changes + 1
+                    i = i + 1
+                    continue
+                if cop == op_jmp() or cop == op_br_false():
+                    mut steps := 0
+                    while steps < 8:
+                        fi := map_find(f_lbls, cd)
+                        if fi < f_lbls.len():
+                            nt := f_tgts.get(fi).or(0)
+                            if nt != cd:
+                                cd = nt
+                                changes = changes + 1
+                        else:
+                            break
+                        steps = steps + 1
+                    # Drop jmp L if next instruction is label L
+                    if cop == op_jmp() and i + 1 < ops.len() and ops.get(i + 1).or(0) == op_label() and dsts.get(i + 1).or(0) == cd:
+                        dead = 1
+                        changes = changes + 1
+                        i = i + 1
+                        continue
+                out_ops.add(cop)
+                out_dsts.add(cd)
+                out_a1s.add(ca1)
+                out_a2s.add(ca2)
+                if cop == op_jmp() or cop == op_ret():
+                    dead = 1
+                i = i + 1
+            continue
+
+        out_ops.add(op)
+        out_dsts.add(d)
+        out_a1s.add(a1)
+        out_a2s.add(a2)
+        i = i + 1
+
+    f_lbls.free()
+    f_tgts.free()
+
+    if changes > 0:
+        _r0 := reset_list(ops)
+        _r1 := reset_list(dsts)
+        _r2 := reset_list(a1s)
+        _r3 := reset_list(a2s)
+        mut k := 0
+        while k < out_ops.len():
+            ops.add(out_ops.get(k).or(0))
+            dsts.add(out_dsts.get(k).or(0))
+            a1s.add(out_a1s.get(k).or(0))
+            a2s.add(out_a2s.get(k).or(0))
+            k = k + 1
+    out_ops.free()
+    out_dsts.free()
+    out_a1s.free()
+    out_a2s.free()
+    return changes
+
+fn opt_safe_dce_fn(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>) -> u64:
+    # Conservative safe DCE with O(1) generation-stamped used_gen array:
+    # only drop pure non-trapping ops whose dst is never read in the same function.
+    mut out_ops: List<u64> := []
+    mut out_dsts: List<u64> := []
+    mut out_a1s: List<u64> := []
+    mut out_a2s: List<u64> := []
+    mut used_gen: List<u64> := []
+    mut fgen := 0
+    mut changes := 0
+
+    mut i := 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        if op == op_fn_begin():
+            mut fn_end := i + 1
+            while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
+                fn_end = fn_end + 1
+            fgen = fgen + 1
+            # Mark all vregs read in [i, fn_end) in O(N)
+            mut s := i + 1
+            while s < fn_end:
+                sop := ops.get(s).or(0)
+                fl := op_flags(sop)
+                if (fl & 8) != 0:
+                    r1 := a1s.get(s).or(0)
+                    if r1 < 4096:
+                        ensure_len(used_gen, r1 + 1)
+                        used_gen.set(r1, fgen)
+                if (fl & 16) != 0:
+                    r2 := a2s.get(s).or(0)
+                    if r2 < 4096:
+                        ensure_len(used_gen, r2 + 1)
+                        used_gen.set(r2, fgen)
+                if sop >= op_print_str():
+                    r1 := a1s.get(s).or(0)
+                    r2 := a2s.get(s).or(0)
+                    if r1 < 4096:
+                        ensure_len(used_gen, r1 + 1)
+                        used_gen.set(r1, fgen)
+                    if r2 < 4096:
+                        ensure_len(used_gen, r2 + 1)
+                        used_gen.set(r2, fgen)
+                s = s + 1
+            # Copy fn_begin
+            out_ops.add(ops.get(i).or(0))
+            out_dsts.add(dsts.get(i).or(0))
+            out_a1s.add(a1s.get(i).or(0))
+            out_a2s.add(a2s.get(i).or(0))
+            s = i + 1
+            while s < fn_end:
+                sop := ops.get(s).or(0)
+                sd := dsts.get(s).or(0)
+                mut is_used := 1
+                if sd < 4096:
+                    if sd >= used_gen.len() or used_gen.get(sd).or(0) != fgen:
+                        is_used = 0
+                if is_pure_nontrap_op(sop) == 1 and is_used == 0:
+                    changes = changes + 1
+                else:
+                    out_ops.add(sop)
+                    out_dsts.add(sd)
+                    out_a1s.add(a1s.get(s).or(0))
+                    out_a2s.add(a2s.get(s).or(0))
+                s = s + 1
+            if fn_end < ops.len():
+                out_ops.add(ops.get(fn_end).or(0))
+                out_dsts.add(dsts.get(fn_end).or(0))
+                out_a1s.add(a1s.get(fn_end).or(0))
+                out_a2s.add(a2s.get(fn_end).or(0))
+                i = fn_end + 1
+            else:
+                i = fn_end
+            continue
+        out_ops.add(op)
+        out_dsts.add(dsts.get(i).or(0))
+        out_a1s.add(a1s.get(i).or(0))
+        out_a2s.add(a2s.get(i).or(0))
+        i = i + 1
+    used_gen.free()
+
+    if changes > 0:
+        _r0 := reset_list(ops)
+        _r1 := reset_list(dsts)
+        _r2 := reset_list(a1s)
+        _r3 := reset_list(a2s)
+        mut k := 0
+        while k < out_ops.len():
+            ops.add(out_ops.get(k).or(0))
+            dsts.add(out_dsts.get(k).or(0))
+            a1s.add(out_a1s.get(k).or(0))
+            a2s.add(out_a2s.get(k).or(0))
+            k = k + 1
+    out_ops.free()
+    out_dsts.free()
+    out_a1s.free()
+    out_a2s.free()
+    return changes
+
+fn opt_inline_leaf_small(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>) -> u64:
+    # Phase 4: inline tiny pure non-recursive leaf functions (< 12 ops, 0 branches, 0 calls, 0 IO).
+    # Pattern: fn_begin id, argc; <pure arithmetic/copy/iconst>; ret rv; fn_end
+    mut f_ids: List<u64> := []
+    mut f_starts: List<u64> := []
+    mut f_ends: List<u64> := []
+    mut f_argcs: List<u64> := []
+    mut f_mxs: List<u64> := []
+
+    mut i := 0
+    while i < ops.len():
+        if ops.get(i).or(0) == op_fn_begin():
+            fid := dsts.get(i).or(0)
+            argc := a1s.get(i).or(0)
+            mut s := i + 1
+            mut ok := 1
+            mut rets := 0
+            mut fmx := argc
+            while s < ops.len() and ops.get(s).or(0) != op_fn_end():
+                sop := ops.get(s).or(0)
+                if op_writes_dst(sop) == 1 and dsts.get(s).or(0) > fmx:
+                    fmx = dsts.get(s).or(0)
+                if op_reads_a1(sop) == 1 and a1s.get(s).or(0) > fmx:
+                    fmx = a1s.get(s).or(0)
+                if op_reads_a2(sop) == 1 and a2s.get(s).or(0) > fmx:
+                    fmx = a2s.get(s).or(0)
+                if sop == op_ret():
+                    rets = rets + 1
+                elif sop == op_iconst() or sop == op_copy() or is_foldable_binop(sop) == 1:
+                    mut dummy_ok := 0
+                else:
+                    ok = 0
+                s = s + 1
+            if ok == 1 and rets == 1 and s - i <= 12 and s > i + 1 and ops.get(s - 1).or(0) == op_ret():
+                f_ids.add(fid)
+                f_starts.add(i)
+                f_ends.add(s)
+                f_argcs.add(argc)
+                f_mxs.add(fmx)
+            i = s + 1
+        else:
+            i = i + 1
+
+    if f_ids.len() == 0:
+        f_ids.free()
+        f_starts.free()
+        f_ends.free()
+        f_argcs.free()
+        f_mxs.free()
+        return 0
+
+    mut out_ops: List<u64> := []
+    mut out_dsts: List<u64> := []
+    mut out_a1s: List<u64> := []
+    mut out_a2s: List<u64> := []
+    mut pending_d: List<u64> := []
+    mut pending_p: List<u64> := []
+    mut changes := 0
+
+    mut cur_fn := 999999999
+    mut cur_base := 0
+    i = 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        d := dsts.get(i).or(0)
+        a1 := a1s.get(i).or(0)
+        a2 := a2s.get(i).or(0)
+        if op == op_fn_begin():
+            cur_fn = d
+            _rpd := reset_list(pending_d)
+            _rpp := reset_list(pending_p)
+            # Find max vreg in this function to allocate fresh non-overlapping temps
+            mut mx := a1
+            mut s := i + 1
+            while s < ops.len() and ops.get(s).or(0) != op_fn_end():
+                sop := ops.get(s).or(0)
+                if op_writes_dst(sop) == 1 and dsts.get(s).or(0) > mx:
+                    mx = dsts.get(s).or(0)
+                if op_reads_a1(sop) == 1 and a1s.get(s).or(0) > mx:
+                    mx = a1s.get(s).or(0)
+                if op_reads_a2(sop) == 1 and a2s.get(s).or(0) > mx:
+                    mx = a2s.get(s).or(0)
+                s = s + 1
+            cur_base = mx + 2
+        if op == op_param():
+            pending_d.add(d)
+            pending_p.add(a1)
+            i = i + 1
+            continue
+        if op == op_call() and a1 != cur_fn:
+            fi := map_find(f_ids, a1)
+            if fi < f_ids.len() and pending_p.len() == a2 and f_argcs.get(fi).or(0) == a2:
+                base := cur_base
+                fs := f_starts.get(fi).or(0)
+                fe := f_ends.get(fi).or(0)
+                # Copy arguments into base + 0..a2-1
+                mut ai := 0
+                while ai < a2:
+                    out_ops.add(op_copy())
+                    out_dsts.add(base + ai)
+                    out_a1s.add(pending_p.get(ai).or(0))
+                    out_a2s.add(0)
+                    ai = ai + 1
+                # Emit cloned body with vregs shifted by +base
+                mut s := fs + 1
+                while s < fe:
+                    sop := ops.get(s).or(0)
+                    sd := dsts.get(s).or(0)
+                    sa1 := a1s.get(s).or(0)
+                    sa2 := a2s.get(s).or(0)
+                    if sop == op_ret():
+                        out_ops.add(op_copy())
+                        out_dsts.add(d)
+                        out_a1s.add(base + sa1)
+                        out_a2s.add(0)
+                    elif sop == op_iconst():
+                        out_ops.add(sop)
+                        out_dsts.add(base + sd)
+                        out_a1s.add(sa1)
+                        out_a2s.add(0)
+                    elif sop == op_copy():
+                        out_ops.add(sop)
+                        out_dsts.add(base + sd)
+                        out_a1s.add(base + sa1)
+                        out_a2s.add(0)
+                    else:
+                        out_ops.add(sop)
+                        out_dsts.add(base + sd)
+                        out_a1s.add(base + sa1)
+                        out_a2s.add(base + sa2)
+                    s = s + 1
+                cur_base = base + f_mxs.get(fi).or(0) + 2
+                _rpd2 := reset_list(pending_d)
+                _rpp2 := reset_list(pending_p)
+                changes = changes + 1
+                i = i + 1
+                continue
+        if op == op_call() or op_is_bb_barrier(op) == 1:
+            mut pi := 0
+            while pi < pending_p.len():
+                out_ops.add(op_param())
+                out_dsts.add(pending_d.get(pi).or(0))
+                out_a1s.add(pending_p.get(pi).or(0))
+                out_a2s.add(0)
+                pi = pi + 1
+            _rpd3 := reset_list(pending_d)
+            _rpp3 := reset_list(pending_p)
+        out_ops.add(op)
+        out_dsts.add(d)
+        out_a1s.add(a1)
+        out_a2s.add(a2)
+        i = i + 1
+
+    f_ids.free()
+    f_starts.free()
+    f_ends.free()
+    f_argcs.free()
+    f_mxs.free()
+    pending_d.free()
+    pending_p.free()
+
+    if changes > 0:
+        _r0 := reset_list(ops)
+        _r1 := reset_list(dsts)
+        _r2 := reset_list(a1s)
+        _r3 := reset_list(a2s)
+        mut k := 0
+        while k < out_ops.len():
+            ops.add(out_ops.get(k).or(0))
+            dsts.add(out_dsts.get(k).or(0))
+            a1s.add(out_a1s.get(k).or(0))
+            a2s.add(out_a2s.get(k).or(0))
+            k = k + 1
+    out_ops.free()
+    out_dsts.free()
+    out_a1s.free()
+    out_a2s.free()
+    return changes
+
+fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>) -> u64:
+    # Phase 3b: Safe LICM for loop-invariant op_iconst inside simple single-header loops.
+    # Hoists op_iconst(d, val) before label L_hdr only if d is defined once in the loop
+    # and never read before that definition inside the loop.
+    mut out_ops: List<u64> := []
+    mut out_dsts: List<u64> := []
+    mut out_a1s: List<u64> := []
+    mut out_a2s: List<u64> := []
+    mut hoisted_idx: List<u64> := []
+    mut changes := 0
+
+    mut i := 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        if op == op_label():
+            lid := dsts.get(i).or(0)
+            # Find matching backward jmp lid within same function
+            mut back_j := 0
+            mut ext_jmp := 0
+            mut j := i + 1
+            while j < ops.len() and ops.get(j).or(0) != op_fn_end():
+                if ops.get(j).or(0) == op_jmp() and dsts.get(j).or(0) == lid:
+                    back_j = j
+                j = j + 1
+            # Ensure no jump from outside [i+1, back_j] targets lid (would bypass hoisted iconst)
+            if back_j > i + 1:
+                mut p := i
+                while p > 0 and ops.get(p).or(0) != op_fn_begin():
+                    p = p - 1
+                mut q := p
+                while q < ops.len() and ops.get(q).or(0) != op_fn_end():
+                    if q < i or q > back_j:
+                        qop := ops.get(q).or(0)
+                        if (qop == op_jmp() or qop == op_br_false()) and dsts.get(q).or(0) == lid:
+                            ext_jmp = 1
+                    q = q + 1
+            if back_j > i + 1 and ext_jmp == 0:
+                _rh := reset_list(hoisted_idx)
+                mut s := i + 1
+                while s < back_j:
+                    if ops.get(s).or(0) == op_iconst():
+                        cand_d := dsts.get(s).or(0)
+                        mut defs := 0
+                        mut read_before := 0
+                        mut k := i + 1
+                        while k < back_j:
+                            kop := ops.get(k).or(0)
+                            if op_writes_dst(kop) == 1 and dsts.get(k).or(0) == cand_d:
+                                defs = defs + 1
+                            if k < s:
+                                if (op_reads_a1(kop) == 1 and a1s.get(k).or(0) == cand_d) or (op_reads_a2(kop) == 1 and a2s.get(k).or(0) == cand_d):
+                                    read_before = 1
+                                if kop >= op_print_str() and (a1s.get(k).or(0) == cand_d or a2s.get(k).or(0) == cand_d):
+                                    read_before = 1
+                            k = k + 1
+                        # Ensure cand_d is not defined anywhere outside [i+1, back_j] in this function
+                        mut p_fn := i
+                        while p_fn > 0 and ops.get(p_fn).or(0) != op_fn_begin():
+                            p_fn = p_fn - 1
+                        mut q_fn := p_fn + 1
+                        while q_fn < ops.len() and ops.get(q_fn).or(0) != op_fn_end():
+                            if q_fn < i + 1 or q_fn >= back_j:
+                                qop := ops.get(q_fn).or(0)
+                                if op_writes_dst(qop) == 1 and dsts.get(q_fn).or(0) == cand_d:
+                                    defs = defs + 1
+                            q_fn = q_fn + 1
+                        if defs == 1 and read_before == 0:
+                            out_ops.add(op_iconst())
+                            out_dsts.add(cand_d)
+                            out_a1s.add(a1s.get(s).or(0))
+                            out_a2s.add(0)
+                            hoisted_idx.add(s)
+                            changes = changes + 1
+                    s = s + 1
+                # Emit label L_hdr
+                out_ops.add(op)
+                out_dsts.add(lid)
+                out_a1s.add(a1s.get(i).or(0))
+                out_a2s.add(a2s.get(i).or(0))
+                # Emit loop body skipping hoisted op_iconst indices
+                s = i + 1
+                while s <= back_j:
+                    if map_find(hoisted_idx, s) == hoisted_idx.len():
+                        out_ops.add(ops.get(s).or(0))
+                        out_dsts.add(dsts.get(s).or(0))
+                        out_a1s.add(a1s.get(s).or(0))
+                        out_a2s.add(a2s.get(s).or(0))
+                    s = s + 1
+                i = back_j + 1
+                continue
+        out_ops.add(op)
+        out_dsts.add(dsts.get(i).or(0))
+        out_a1s.add(a1s.get(i).or(0))
+        out_a2s.add(a2s.get(i).or(0))
+        i = i + 1
+
+    hoisted_idx.free()
+    if changes > 0:
+        _r0 := reset_list(ops)
+        _r1 := reset_list(dsts)
+        _r2 := reset_list(a1s)
+        _r3 := reset_list(a2s)
+        mut k := 0
+        while k < out_ops.len():
+            ops.add(out_ops.get(k).or(0))
+            dsts.add(out_dsts.get(k).or(0))
+            a1s.add(out_a1s.get(k).or(0))
+            a2s.add(out_a2s.get(k).or(0))
+            k = k + 1
+    out_ops.free()
+    out_dsts.free()
+    out_a1s.free()
+    out_a2s.free()
+    return changes
+
+pub fn optimize_tac(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, opt_level: u64) -> u64:
+    if opt_level == 0:
+        return 0
+    mut total := 0
+    mut iter := 0
+    mut max_iters := 1
+    if opt_level >= 3:
+        max_iters = 2
+    while iter < max_iters:
+        mut c := 0
+        if opt_level >= 3:
+            c = c + opt_inline_leaf_small(ops, dsts, a1s, a2s)
+        mut do_strength := 0
+        mut do_cse := 0
+        if opt_level >= 2:
+            do_strength = 1
+            do_cse = 1
+        c = c + opt_unified_bb_pass(ops, dsts, a1s, a2s, do_strength, do_cse)
+        c = c + opt_simplify_cfg(ops, dsts, a1s, a2s)
+        if opt_level >= 2:
+            c = c + opt_safe_dce_fn(ops, dsts, a1s, a2s)
+        if opt_level >= 3:
+            c = c + opt_licm_iconst(ops, dsts, a1s, a2s)
+        total = total + c
+        if c == 0:
+            break
+        iter = iter + 1
+    return total
+
