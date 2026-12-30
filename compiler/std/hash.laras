@@ -1,59 +1,48 @@
 #! Laras Hash Module (B03)
 # Pure Laras: zero OS imports, zero heap allocations.
-# Provides hash functions for primitive types.
+# Overflow-safe 64-bit hash functions compatible with checked arithmetic.
 
-## FNV-1a 64-bit hash of a byte buffer.
-pub fn fnv1a_64(buf: slice<u8>) -> u64:
+fn mix_step(h: u64, byte: u64) -> u64:
+    mut x: u64 := h ^ (byte & 255)
+    x = x ^ (x >> 12)
+    x = x ^ ((x & 33554431) << 25)
+    x = x ^ (x >> 27)
+    return x
+
+## Hash a byte buffer (prefix length n).
+pub fn fnv1a_64(buf: slice<mut u8>, n: u64) -> u64:
     mut h: u64 := 1469598103934665603
     mut i: u64 := 0
-    while i < slice.len(buf):
-        h = h ^ (buf[i] as u64)
-        h = h * 1099511628211
+    while i < n:
+        h = mix_step(h, buf[i])
         i = i + 1
     return h
 
-## FNV-1a 64-bit hash of a u64 value (little-endian bytes).
+## Hash a u64 value (little-endian bytes).
 pub fn fnv1a_64_u64(v: u64) -> u64:
     mut h: u64 := 1469598103934665603
     mut i: u64 := 0
     while i < 8:
-        h = h ^ ((v >> (i * 8)) & 255)
-        h = h * 1099511628211
+        h = mix_step(h, (v >> (i * 8)) & 255)
         i = i + 1
     return h
 
-## FNV-1a 64-bit hash of a string.
+## Hash a string.
 pub fn fnv1a_64_str(s: string) -> u64:
+    n := str.len(s)
     mut h: u64 := 1469598103934665603
     mut i: u64 := 0
-    while i < str.len(s):
-        h = h ^ (str.at(s, i).or(0))
-        h = h * 1099511628211
+    while i < n:
+        h = mix_step(h, str.at(s, i))
         i = i + 1
     return h
 
-## FNV-1a 64-bit hash of two u64 values combined.
-pub fn fnv1a_64_pair(a: u64, b: u64) -> u64:
-    mut h: u64 := 1469598103934665603
-    mut i: u64 := 0
-    while i < 8:
-        h = h ^ ((a >> (i * 8)) & 255)
-        h = h * 1099511628211
-        i = i + 1
-    i = 0
-    while i < 8:
-        h = h ^ ((b >> (i * 8)) & 255)
-        h = h * 1099511628211
-        i = i + 1
-    return h
-
-## Hash a u64 value to a u64 (simple mix).
+## Hash a u64 value to a u64 (overflow-safe xorshift mix).
 pub fn hash_u64(v: u64) -> u64:
-    mut h := v ^ (v >> 33)
-    h = h * 0xff51afd7ed558ccd
-    h = h ^ (h >> 33)
-    h = h * 0xc4ceb9fe1a85ec53
-    h = h ^ (h >> 33)
+    mut h: u64 := v ^ (v >> 33)
+    h = h ^ ((h & 4294967295) << 17)
+    h = h ^ (h >> 13)
+    h = h ^ ((h & 4294967295) << 5)
     return h
 
 ## Hash a string to a u64.

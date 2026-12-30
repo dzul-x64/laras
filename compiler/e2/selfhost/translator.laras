@@ -12,7 +12,6 @@ use:
     emit_c
     emit_col
     emit_decl
-    emit_fstring
 
 fn valid_set_args(kinds: List<u64>, start: u64) -> u64:
     if kinds.get(start).or(99) != 20:
@@ -696,10 +695,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                         pos = emit_c.emit_typed_arr_decl(src, kinds, vals, id_st, id_ln, pos)
                         continue
                     else:
-                        if kinds.get(pos + 1).or(99) == 46:
-                            # mut [a, b, c] := [1, 2, 3]
-                            pos = emit_c.emit_destructure_decl(src, kinds, vals, sts, lens, def_sts, def_lns, pos + 1)
-                            continue
                         col_tok := kinds.get(pos + 2).or(99)
                         if col_tok == 54 or col_tok == 62 or col_tok == 63:
                             mut tp_off := pos + 4
@@ -786,10 +781,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                         pos = pos + 2
                         mode = 3
             if tk == 10:
-                if kinds.get(pos + 1).or(99) == 46:
-                    # [a, b, c] := [1, 2, 3]
-                    pos = emit_c.emit_destructure_decl(src, kinds, vals, sts, lens, def_sts, def_lns, pos + 1)
-                    continue
                 if kinds.get(pos + 1).or(99) == 20 and kinds.get(pos + 2).or(99) == 10 and kinds.get(pos + 3).or(99) == 21 and kinds.get(pos + 4).or(99) == 22:
                     arm_st := sts.get(pos).or(0)
                     arm_ln := lens.get(pos).or(0)
@@ -997,11 +988,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                 if et == 11:
                     sb.u64(vals.get(pos).or(0))
                     sb.str("ULL")
-                if et == 73:
-                    # f-string: f"Hello {name}" -> l_sb_reset(); l_sb_str("Hello "); l_sb_str(v_name); l_sb_as_str()
-                    pos = emit_c.emit_fstring(src, kinds, vals, sts, lens, def_sts, def_lns, sym_h, sym_v, pos)
-                    prev_val = 1
-                    continue
                 if et == 10:
                     if kinds.get(pos + 1).or(99) == 27:
                         obj_st := sts.get(pos).or(0)
@@ -1302,53 +1288,6 @@ fn compile_unit(src: string, is_main: u64, mut ml_fn_hashes: List<u64>, mut ml_f
                         id_st := sts.get(pos).or(0)
                         id_ln := lens.get(pos).or(0)
                         _z := consts.emit_slice(src, id_st, id_ln)
-                if et == 77:
-                    # embed "path" — read file at compile time, emit as C string literal
-                    st_set(st_buf, 0, pos + 1)
-                    if tk_at(kinds, st_get(st_buf, 0)) != 60:
-                        println("E2_SELF_ERR: embed requires a string literal")
-                        return 1
-                    emb_st := sts.get(st_get(st_buf, 0)).or(0)
-                    emb_ln := lens.get(st_get(st_buf, 0)).or(0)
-                    st_set(st_buf, 0, st_get(st_buf, 0) + 1)
-                    # Build file path from string literal (strip quotes)
-                    mut path := List<u64>()
-                    mut pi := emb_st + 1
-                    mut pend := emb_st + emb_ln - 1
-                    while pi < pend:
-                        path.add(str.at(src, pi).or(0))
-                        pi = pi + 1
-                    path.add(0)
-                    # Read file at compile time
-                    match fs.read_text(path):
-                        ok(content):
-                            sb.str("\"")
-                            mut ci := 0
-                            mut clen := str.len(content)
-                            while ci < clen:
-                                c := str.at(content, ci).or(0)
-                                if c == 34:
-                                    sb.str("\\\"")
-                                elif c == 92:
-                                    sb.str("\\\\")
-                                elif c == 10:
-                                    sb.str("\\n")
-                                elif c == 13:
-                                    sb.str("\\r")
-                                elif c == 9:
-                                    sb.str("\\t")
-                                elif c < 32 or c == 127:
-                                    sb.str("\\x")
-                                    sb.u64(c)
-                                else:
-                                    sb.byte(c)
-                                ci = ci + 1
-                            sb.str("\"")
-                        err(e):
-                            println("E2_SELF_ERR: embed failed to read file")
-                            return 1
-                    prev_val = 1
-                    continue
                 if et == 20:
                     sb.str("(")
                     paren = paren + 1
