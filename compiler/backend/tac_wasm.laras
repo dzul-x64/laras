@@ -1,5 +1,9 @@
 #! WebAssembly v1 binary emitter from validated Laras TAC.
-#! Emits bounded memory (1 page min, 1 page max) and exports `main() -> i64`.
+#! Supports:
+#!   - Multi-function definitions and calls (op_fn_begin/op_fn_end/op_param/op_call)
+#!   - Arbitrary branches and loops (op_label/op_jmp/op_br_false) via a linear $pc loop dispatcher
+#!   - Full u64 arithmetic, bitwise, shift, and unsigned comparisons
+#!   - Explicit bounded memory (min=1, max=1 page) and exports `main` + `memory`
 #! Rejects unsupported opcodes explicitly with the offending opcode (>0).
 use:
     tac
@@ -22,7 +26,6 @@ fn put_sleb_i64(mut out: List<u64>, val: u64) -> u64:
     mut done: u64 := 0
     while done == 0:
         mut b := v & 127
-        # Logical shift then sign-extend bit 63 for signed LEB128 termination
         sign := (v >> 63) & 1
         v = v >> 7
         if sign == 1:
@@ -44,43 +47,189 @@ fn put_section(mut out: List<u64>, sec_id: u64, payload: List<u64>) -> u64:
         i = i + 1
     return 0
 
-## Compile straight-line validated TAC into a WebAssembly v1 module in `out`.
-## Bounded memory section (1 page min, 1 page max) is always declared explicitly.
-## Returns 0 on success, or the unsupported opcode (>0) on rejection.
+fn is_supported_op(op: u64) -> u64:
+    if op == tac.op_iconst() or op == tac.op_copy() or op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod():
+        return 1
+    if op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
+        return 1
+    if op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+        return 1
+    if op == tac.op_label() or op == tac.op_jmp() or op == tac.op_br_false():
+        return 1
+    if op == tac.op_param() or op == tac.op_call() or op == tac.op_ret():
+        return 1
+    if op == tac.op_fn_begin() or op == tac.op_fn_end():
+        return 1
+    return 0
+
+fn find_fn_idx(fn_ids: List<u64>, target_id: u64) -> u64:
+    mut i: u64 := 0
+    while i < fn_ids.len():
+        if fn_ids.get(i).or(0) == target_id:
+            return i
+        i = i + 1
+    return 18446744073709551615
+
+fn find_lbl_block(lbl_ids: List<u64>, lbl_blks: List<u64>, lbl: u64) -> u64:
+    mut i: u64 := 0
+    while i < lbl_ids.len():
+        if lbl_ids.get(i).or(0) == lbl:
+            return lbl_blks.get(i).or(0)
+        i = i + 1
+    return 0
+
+fn emit_simple_op(op: u64, d: u64, a1: u64, a2: u64, fn_ids: List<u64>, mut pending_args: List<u64>, mut body: List<u64>) -> u64:
+    if op == tac.op_iconst():
+        body.add(66)
+        put_sleb_i64(body, a1)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_copy():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_param():
+        pending_args.add(a1)
+    elif op == tac.op_call():
+        arg_base := pending_args.len() - a2
+        mut k: u64 := 0
+        while k < a2:
+            body.add(32)
+            put_uleb(body, pending_args.get(arg_base + k).or(0))
+            k = k + 1
+        mut _clr := 0
+        fidx := find_fn_idx(fn_ids, a1)
+        body.add(16) # call
+        put_uleb(body, fidx)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_ret():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(15) # return
+    elif op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(32)
+        put_uleb(body, a2)
+        if op == tac.op_add():
+            body.add(124)
+        elif op == tac.op_sub():
+            body.add(125)
+        elif op == tac.op_mul():
+            body.add(126)
+        elif op == tac.op_div():
+            body.add(128)
+        elif op == tac.op_mod():
+            body.add(130)
+        elif op == tac.op_bit_and():
+            body.add(131)
+        elif op == tac.op_bit_or():
+            body.add(132)
+        elif op == tac.op_bit_xor():
+            body.add(133)
+        elif op == tac.op_shl():
+            body.add(134)
+        elif op == tac.op_shr():
+            body.add(136)
+        body.add(33)
+        put_uleb(body, d)
+    elif op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+        body.add(32)
+        put_uleb(body, a1)
+        body.add(32)
+        put_uleb(body, a2)
+        if op == tac.op_cmp_eq():
+            body.add(81)
+        elif op == tac.op_cmp_ne():
+            body.add(82)
+        elif op == tac.op_cmp_lt():
+            body.add(84)
+        elif op == tac.op_cmp_gt():
+            body.add(86)
+        elif op == tac.op_cmp_le():
+            body.add(88)
+        elif op == tac.op_cmp_ge():
+            body.add(90)
+        body.add(173) # i64.extend_i32_u
+        body.add(33)
+        put_uleb(body, d)
+    return 0
+
+## Compile validated TAC (single or multi-function, with loops/branches/calls)
+## into a WebAssembly v1 binary in `out`. Returns 0 on success or unsupported opcode.
 pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, mut out: List<u64>) -> u64:
     n := ops.len()
     if n == 0:
         return 99
-    mut max_v: u64 := 0
+    mut fn_ids := List<u64>()
+    mut fn_argcs := List<u64>()
+    mut fn_starts := List<u64>()
+    mut fn_ends := List<u64>()
+    mut fn_maxv := List<u64>()
     mut i: u64 := 0
+    mut in_fn: u64 := 0
+    mut cur_st: u64 := 0
+    mut cur_mx: u64 := 0
     while i < n:
         op := ops.get(i).or(0)
         d := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
-        mut ok: u64 := 0
-        if op == tac.op_iconst() or op == tac.op_copy() or op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod():
-            ok = 1
-        elif op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
-            ok = 1
-        elif op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
-            ok = 1
-        elif op == tac.op_ret() or op == tac.op_fn_begin() or op == tac.op_fn_end():
-            ok = 1
-        if ok == 0:
+        if is_supported_op(op) == 0:
             return op
-        if op != tac.op_fn_begin() and op != tac.op_fn_end() and op != tac.op_ret():
-            if d > max_v:
-                max_v = d
-        if op != tac.op_iconst() and op != tac.op_fn_begin() and op != tac.op_fn_end():
-            if a1 > max_v:
-                max_v = a1
-        if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
-            if a2 > max_v:
-                max_v = a2
+        if op == tac.op_fn_begin():
+            in_fn = 1
+            cur_st = i + 1
+            cur_mx = a1
+            fn_ids.add(d)
+            fn_argcs.add(a1)
+            fn_starts.add(cur_st)
+        elif op == tac.op_fn_end():
+            fn_ends.add(i)
+            fn_maxv.add(cur_mx)
+            in_fn = 0
+        else:
+            if in_fn == 1:
+                if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret():
+                    if d > cur_mx:
+                        cur_mx = d
+                if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp():
+                    if a1 > cur_mx:
+                        cur_mx = a1
+                if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+                    if a2 > cur_mx:
+                        cur_mx = a2
         i = i + 1
 
-    # Header: \0asm\1\0\0\0
+    # Fallback if flat TAC had no op_fn_begin/op_fn_end wrapper
+    if fn_ids.len() == 0:
+        fn_ids.add(0)
+        fn_argcs.add(0)
+        fn_starts.add(0)
+        fn_ends.add(n)
+        mut mx0: u64 := 0
+        i = 0
+        while i < n:
+            op := ops.get(i).or(0)
+            if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret():
+                if dsts.get(i).or(0) > mx0:
+                    mx0 = dsts.get(i).or(0)
+            if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp():
+                if a1s.get(i).or(0) > mx0:
+                    mx0 = a1s.get(i).or(0)
+            i = i + 1
+        fn_maxv.add(mx0)
+
+    nfn := fn_ids.len()
+    # Export the last function as "main" (entry in laras_to_tac) unless id==0 exists
+    mut entry_idx := nfn - 1
+    mut e0 := find_fn_idx(fn_ids, 0)
+    if e0 != 18446744073709551615 and fn_argcs.get(e0).or(0) == 0:
+        entry_idx = e0
+
+    # Header
     out.add(0)
     out.add(97)
     out.add(115)
@@ -90,22 +239,33 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
     out.add(0)
     out.add(0)
 
-    # Type section (1): () -> i64
+    # Type section (1): one func type per function
     mut sec_type := List<u64>()
-    sec_type.add(1)
-    sec_type.add(96)
-    sec_type.add(0)
-    sec_type.add(1)
-    sec_type.add(126)
+    put_uleb(sec_type, nfn)
+    mut fi: u64 := 0
+    while fi < nfn:
+        argc := fn_argcs.get(fi).or(0)
+        sec_type.add(96)
+        put_uleb(sec_type, argc)
+        mut ai: u64 := 0
+        while ai < argc:
+            sec_type.add(126)
+            ai = ai + 1
+        sec_type.add(1)
+        sec_type.add(126)
+        fi = fi + 1
     put_section(out, 1, sec_type)
 
-    # Function section (3): 1 func of type 0
+    # Function section (3)
     mut sec_fn := List<u64>()
-    sec_fn.add(1)
-    sec_fn.add(0)
+    put_uleb(sec_fn, nfn)
+    fi = 0
+    while fi < nfn:
+        put_uleb(sec_fn, fi)
+        fi = fi + 1
     put_section(out, 3, sec_fn)
 
-    # Memory section (5): bounded memory (limits flag=1, min=1 page, max=1 page)
+    # Memory section (5): bounded (limits=1, min=1, max=1)
     mut sec_mem := List<u64>()
     sec_mem.add(1)
     sec_mem.add(1)
@@ -113,18 +273,16 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
     sec_mem.add(1)
     put_section(out, 5, sec_mem)
 
-    # Export section (7): export "main" (func 0) and "memory" (mem 0)
+    # Export section (7): "main" -> entry_idx, "memory" -> 0
     mut sec_exp := List<u64>()
     sec_exp.add(2)
-    # "main"
     sec_exp.add(4)
     sec_exp.add(109)
     sec_exp.add(97)
     sec_exp.add(105)
     sec_exp.add(110)
     sec_exp.add(0)
-    sec_exp.add(0)
-    # "memory"
+    put_uleb(sec_exp, entry_idx)
     sec_exp.add(6)
     sec_exp.add(109)
     sec_exp.add(101)
@@ -136,90 +294,147 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
     sec_exp.add(0)
     put_section(out, 7, sec_exp)
 
-    # Code body
-    mut body := List<u64>()
-    # 1 local group: (max_v + 1) locals of type i64 (0x7e = 126)
-    body.add(1)
-    put_uleb(body, max_v + 1)
-    body.add(126)
-    i = 0
-    while i < n:
-        op := ops.get(i).or(0)
-        d := dsts.get(i).or(0)
-        a1 := a1s.get(i).or(0)
-        a2 := a2s.get(i).or(0)
-        if op == tac.op_iconst():
-            body.add(66) # i64.const
-            put_sleb_i64(body, a1)
-            body.add(33) # local.set
-            put_uleb(body, d)
-        elif op == tac.op_copy():
-            body.add(32) # local.get
-            put_uleb(body, a1)
-            body.add(33) # local.set
-            put_uleb(body, d)
-        elif op == tac.op_ret():
-            body.add(32) # local.get
-            put_uleb(body, a1)
-            body.add(15) # return
-        elif op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
-            body.add(32)
-            put_uleb(body, a1)
-            body.add(32)
-            put_uleb(body, a2)
-            if op == tac.op_add():
-                body.add(124) # i64.add
-            elif op == tac.op_sub():
-                body.add(125) # i64.sub
-            elif op == tac.op_mul():
-                body.add(126) # i64.mul
-            elif op == tac.op_div():
-                body.add(128) # i64.div_u
-            elif op == tac.op_mod():
-                body.add(130) # i64.rem_u
-            elif op == tac.op_bit_and():
-                body.add(131) # i64.and
-            elif op == tac.op_bit_or():
-                body.add(132) # i64.or
-            elif op == tac.op_bit_xor():
-                body.add(133) # i64.xor
-            elif op == tac.op_shl():
-                body.add(134) # i64.shl
-            elif op == tac.op_shr():
-                body.add(136) # i64.shr_u
-            body.add(33)
-            put_uleb(body, d)
-        elif op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
-            body.add(32)
-            put_uleb(body, a1)
-            body.add(32)
-            put_uleb(body, a2)
-            if op == tac.op_cmp_eq():
-                body.add(81) # i64.eq
-            elif op == tac.op_cmp_ne():
-                body.add(82) # i64.ne
-            elif op == tac.op_cmp_lt():
-                body.add(84) # i64.lt_u
-            elif op == tac.op_cmp_gt():
-                body.add(86) # i64.gt_u
-            elif op == tac.op_cmp_le():
-                body.add(88) # i64.le_u
-            elif op == tac.op_cmp_ge():
-                body.add(90) # i64.ge_u
-            body.add(173) # i64.extend_i32_u
-            body.add(33)
-            put_uleb(body, d)
-        i = i + 1
-    body.add(66) # default return 0
-    body.add(0)
-    body.add(11) # end
-
+    # Code section (10)
     mut sec_code := List<u64>()
-    sec_code.add(1)
-    put_uleb(sec_code, body.len())
-    i = 0
-    while i < body.len():
-        sec_code.add(body.get(i).or(0))
-        i = i + 1
+    put_uleb(sec_code, nfn)
+    fi = 0
+    while fi < nfn:
+        argc := fn_argcs.get(fi).or(0)
+        fst := fn_starts.get(fi).or(0)
+        fend := fn_ends.get(fi).or(0)
+        mxv := fn_maxv.get(fi).or(0)
+        mut has_cfg: u64 := 0
+        i = fst
+        while i < fend:
+            op := ops.get(i).or(0)
+            if op == tac.op_label() or op == tac.op_jmp() or op == tac.op_br_false():
+                has_cfg = 1
+            i = i + 1
+
+        mut body := List<u64>()
+        # Locals: params are [0..argc-1], extra locals are [argc..mxv], plus optional $pc at mxv+1
+        mut extra_locals: u64 := 0
+        if mxv + 1 > argc:
+            extra_locals = (mxv + 1) - argc
+        if has_cfg == 1:
+            extra_locals = extra_locals + 1
+        pc_local := mxv + 1
+        if extra_locals > 0:
+            body.add(1)
+            put_uleb(body, extra_locals)
+            body.add(126)
+        else:
+            body.add(0)
+
+        mut pending_args := List<u64>()
+        mut pending_base: u64 := 0
+        if has_cfg == 0:
+            i = fst
+            while i < fend:
+                emit_simple_op(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), fn_ids, pending_args, body)
+                i = i + 1
+        else:
+            # Build basic blocks split at every op_label
+            mut blk_starts := List<u64>()
+            mut blk_ends := List<u64>()
+            mut lbl_ids := List<u64>()
+            mut lbl_blks := List<u64>()
+            mut cur_b: u64 := fst
+            i = fst
+            while i < fend:
+                if ops.get(i).or(0) == tac.op_label():
+                    if i > cur_b:
+                        blk_starts.add(cur_b)
+                        blk_ends.add(i)
+                    lbl_ids.add(dsts.get(i).or(0))
+                    lbl_blks.add(blk_starts.len())
+                    cur_b = i + 1
+                i = i + 1
+            blk_starts.add(cur_b)
+            blk_ends.add(fend)
+            nblk := blk_starts.len()
+
+            # $pc = 0
+            body.add(66)
+            body.add(0)
+            body.add(33)
+            put_uleb(body, pc_local)
+
+            # (loop $dispatch (result none) ... )
+            body.add(3) # loop
+            body.add(64) # empty blocktype
+            mut bi: u64 := 0
+            while bi < nblk:
+                bs := blk_starts.get(bi).or(0)
+                be := blk_ends.get(bi).or(0)
+                # if ($pc == bi)
+                body.add(32)
+                put_uleb(body, pc_local)
+                body.add(66)
+                put_sleb_i64(body, bi)
+                body.add(81) # i64.eq
+                body.add(4) # if
+                body.add(64) # empty blocktype
+                mut terminated: u64 := 0
+                i = bs
+                while i < be:
+                    op := ops.get(i).or(0)
+                    d := dsts.get(i).or(0)
+                    a1 := a1s.get(i).or(0)
+                    a2 := a2s.get(i).or(0)
+                    if op == tac.op_jmp():
+                        tgt := find_lbl_block(lbl_ids, lbl_blks, d)
+                        body.add(66)
+                        put_sleb_i64(body, tgt)
+                        body.add(33)
+                        put_uleb(body, pc_local)
+                        body.add(12) # br 1 (dispatch loop)
+                        body.add(1)
+                        terminated = 1
+                        break
+                    elif op == tac.op_br_false():
+                        tgt := find_lbl_block(lbl_ids, lbl_blks, d)
+                        body.add(32)
+                        put_uleb(body, a1)
+                        body.add(80) # i64.eqz
+                        body.add(4) # if
+                        body.add(64)
+                        body.add(66)
+                        put_sleb_i64(body, tgt)
+                        body.add(33)
+                        put_uleb(body, pc_local)
+                        body.add(12) # br 2 (dispatch loop)
+                        body.add(2)
+                        body.add(11) # end if
+                    elif op == tac.op_ret():
+                        body.add(32)
+                        put_uleb(body, a1)
+                        body.add(15) # return
+                        terminated = 1
+                        break
+                    else:
+                        emit_simple_op(op, d, a1, a2, fn_ids, pending_args, body)
+                    i = i + 1
+                if terminated == 0 and bi + 1 < nblk:
+                    body.add(66)
+                    put_sleb_i64(body, bi + 1)
+                    body.add(33)
+                    put_uleb(body, pc_local)
+                    body.add(12) # br 1 (dispatch loop)
+                    body.add(1)
+                body.add(11) # end if
+                bi = bi + 1
+            body.add(11) # end loop
+
+        body.add(66) # default return 0
+        body.add(0)
+        body.add(11) # end function
+
+        put_uleb(sec_code, body.len())
+        mut bj: u64 := 0
+        while bj < body.len():
+            sec_code.add(body.get(bj).or(0))
+            bj = bj + 1
+        fi = fi + 1
     put_section(out, 10, sec_code)
     return 0

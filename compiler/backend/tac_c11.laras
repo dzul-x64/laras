@@ -1,4 +1,8 @@
 #! Portable C11 emitter from validated Laras TAC (separate emission step).
+#! Supports:
+#!   - Multi-function definitions and calls (op_fn_begin/op_fn_end/op_param/op_call)
+#!   - Full u64 arithmetic, bitwise, shift, unsigned comparisons, loops, branches
+#!   - Dynamic List<u64> operations (new/add/len/get/set/sum/free) with bounds trap
 #! Rejects unsupported opcodes explicitly rather than silently dropping effects.
 use:
     tac
@@ -18,242 +22,394 @@ fn emit_u64(v: u64) -> u64:
         sb.byte(buf.get(i).or(48))
     return 0
 
-fn emit_vreg_decl(max_v: u64) -> u64:
-    mut v: u64 := 0
-    while v <= max_v:
-        sb.str("    uint64_t v")
-        emit_u64(v)
-        sb.str(" = 0;\n")
-        v = v + 1
+fn is_supported_op(op: u64) -> u64:
+    if op == tac.op_iconst() or op == tac.op_copy() or op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod():
+        return 1
+    if op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
+        return 1
+    if op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+        return 1
+    if op == tac.op_label() or op == tac.op_jmp() or op == tac.op_br_false():
+        return 1
+    if op == tac.op_param() or op == tac.op_call() or op == tac.op_ret():
+        return 1
+    if op == tac.op_fn_begin() or op == tac.op_fn_end() or op == tac.op_print_u64():
+        return 1
+    if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+        return 1
     return 0
 
-## Emit standalone C11 source into global sb from validated single-function or
-## flat TAC arrays. Returns 0 on success, or the unsupported opcode (>0).
+fn emit_fn_sig(fid: u64, argc: u64) -> u64:
+    sb.str("static uint64_t laras_fn_")
+    emit_u64(fid)
+    sb.str("(")
+    if argc == 0:
+        sb.str("void")
+    else:
+        mut p: u64 := 0
+        while p < argc:
+            if p > 0:
+                sb.str(", ")
+            sb.str("uint64_t v")
+            emit_u64(p)
+            p = p + 1
+    sb.str(")")
+    return 0
+
+## Emit standalone C11 source into global sb from validated TAC arrays.
+## Returns 0 on success, or the unsupported opcode (>0).
 pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
     n := ops.len()
     if n == 0:
         return 99
-    mut max_v: u64 := 0
     mut uses_div: u64 := 0
     mut uses_mod: u64 := 0
+    mut uses_list: u64 := 0
+    mut fn_ids := List<u64>()
+    mut fn_argcs := List<u64>()
+    mut fn_starts := List<u64>()
+    mut fn_ends := List<u64>()
+    mut fn_maxv := List<u64>()
+    mut in_fn: u64 := 0
+    mut cur_mx: u64 := 0
     mut i: u64 := 0
     while i < n:
         op := ops.get(i).or(0)
         d := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
+        if is_supported_op(op) == 0:
+            return op
         if op == tac.op_div():
             uses_div = 1
         if op == tac.op_mod():
             uses_mod = 1
-        # Validate every opcode before emitting a single byte of C.
-        mut ok: u64 := 0
-        if op == tac.op_iconst() or op == tac.op_copy() or op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod():
-            ok = 1
-        elif op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
-            ok = 1
-        elif op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
-            ok = 1
-        elif op == tac.op_label() or op == tac.op_jmp() or op == tac.op_br_false() or op == tac.op_ret() or op == tac.op_fn_begin() or op == tac.op_fn_end():
-            ok = 1
-        elif op == tac.op_print_u64():
-            ok = 1
-        if ok == 0:
-            return op
-        if op != tac.op_fn_begin() and op != tac.op_fn_end() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_ret() and op != tac.op_print_u64():
-            if d > max_v:
-                max_v = d
-        if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_fn_begin() and op != tac.op_fn_end():
-            if a1 > max_v:
-                max_v = a1
-        if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
-            if a2 > max_v:
-                max_v = a2
+        if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+            uses_list = 1
+        if op == tac.op_fn_begin():
+            in_fn = 1
+            cur_mx = a1
+            fn_ids.add(d)
+            fn_argcs.add(a1)
+            fn_starts.add(i + 1)
+        elif op == tac.op_fn_end():
+            fn_ends.add(i)
+            fn_maxv.add(cur_mx)
+            in_fn = 0
+        elif in_fn == 1:
+            if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_print_u64() and op != tac.op_list_free() and op != tac.op_list_add() and op != tac.op_list_set():
+                if d > cur_mx:
+                    cur_mx = d
+            if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_list_new():
+                if a1 > cur_mx:
+                    cur_mx = a1
+            if op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod() or op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr() or op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge() or op == tac.op_list_get() or op == tac.op_list_set():
+                if a2 > cur_mx:
+                    cur_mx = a2
         i = i + 1
+
+    # Fallback if flat TAC had no op_fn_begin/op_fn_end wrapper
+    if fn_ids.len() == 0:
+        fn_ids.add(0)
+        fn_argcs.add(0)
+        fn_starts.add(0)
+        fn_ends.add(n)
+        mut mx0: u64 := 0
+        i = 0
+        while i < n:
+            op := ops.get(i).or(0)
+            if op != tac.op_label() and op != tac.op_jmp() and op != tac.op_br_false() and op != tac.op_param() and op != tac.op_ret() and op != tac.op_print_u64() and op != tac.op_list_free() and op != tac.op_list_add() and op != tac.op_list_set():
+                if dsts.get(i).or(0) > mx0:
+                    mx0 = dsts.get(i).or(0)
+            if op != tac.op_iconst() and op != tac.op_label() and op != tac.op_jmp() and op != tac.op_list_new():
+                if a1s.get(i).or(0) > mx0:
+                    mx0 = a1s.get(i).or(0)
+            i = i + 1
+        fn_maxv.add(mx0)
+
+    nfn := fn_ids.len()
+    mut entry_id := fn_ids.get(nfn - 1).or(0)
+    if out_entry.len() > 0:
+        entry_id = out_entry.get(0).or(entry_id)
 
     sb.reset()
     sb.str("/* Generated by Laras tac_c11 (portable C11 from validated TAC) */\n")
-    sb.str("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\n")
+    sb.str("#include <inttypes.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\n")
     if uses_div == 1:
         sb.str("static uint64_t laras_div_u64(uint64_t a, uint64_t b) {\n")
-        sb.str("    if (b == 0) { exit(136); }\n")
-        sb.str("    return a / b;\n}\n")
+        sb.str("    if (b == 0) { exit(136); }\n    return a / b;\n}\n")
     if uses_mod == 1:
         sb.str("static uint64_t laras_mod_u64(uint64_t a, uint64_t b) {\n")
-        sb.str("    if (b == 0) { exit(136); }\n")
-        sb.str("    return a % b;\n}\n")
+        sb.str("    if (b == 0) { exit(136); }\n    return a % b;\n}\n")
+    if uses_list == 1:
+        sb.str("typedef struct { uint64_t *d; uint64_t n, c; } LarasList;\n")
+        sb.str("static uint64_t laras_list_new(void) { LarasList *p = calloc(1, sizeof(LarasList)); if (!p) exit(137); return (uint64_t)(uintptr_t)p; }\n")
+        sb.str("static void laras_list_add(uint64_t h, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (p->n == p->c) { uint64_t nc = p->c ? p->c * 2 : 8; p->d = realloc(p->d, nc * sizeof(uint64_t)); if (!p->d) exit(137); p->c = nc; } p->d[p->n++] = v; }\n")
+        sb.str("static uint64_t laras_list_len(uint64_t h) { return ((LarasList *)(uintptr_t)h)->n; }\n")
+        sb.str("static uint64_t laras_list_get(uint64_t h, uint64_t i) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); return p->d[i]; }\n")
+        sb.str("static void laras_list_set(uint64_t h, uint64_t i, uint64_t v) { LarasList *p = (LarasList *)(uintptr_t)h; if (i >= p->n) exit(136); p->d[i] = v; }\n")
+        sb.str("static uint64_t laras_list_sum(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; uint64_t s = 0; for (uint64_t i = 0; i < p->n; i++) s += p->d[i]; return s; }\n")
+        sb.str("static void laras_list_free(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; if (p) { free(p->d); free(p); } }\n")
     sb.str("\n")
-    sb.str("static uint64_t laras_entry(void) {\n")
-    emit_vreg_decl(max_v)
-    i = 0
-    while i < n:
-        op := ops.get(i).or(0)
-        d := dsts.get(i).or(0)
-        a1 := a1s.get(i).or(0)
-        a2 := a2s.get(i).or(0)
-        if op == tac.op_iconst():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = UINT64_C(")
-            emit_u64(a1)
-            sb.str(");\n")
-        elif op == tac.op_copy():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(";\n")
-        elif op == tac.op_add():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" + v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_sub():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" - v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_mul():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" * v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_div():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = laras_div_u64(v")
-            emit_u64(a1)
-            sb.str(", v")
-            emit_u64(a2)
-            sb.str(");\n")
-        elif op == tac.op_mod():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = laras_mod_u64(v")
-            emit_u64(a1)
-            sb.str(", v")
-            emit_u64(a2)
-            sb.str(");\n")
-        elif op == tac.op_bit_and():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" & v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_bit_or():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" | v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_bit_xor():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" ^ v")
-            emit_u64(a2)
-            sb.str(";\n")
-        elif op == tac.op_shl():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" << (v")
-            emit_u64(a2)
-            sb.str(" & 63U);\n")
-        elif op == tac.op_shr():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = v")
-            emit_u64(a1)
-            sb.str(" >> (v")
-            emit_u64(a2)
-            sb.str(" & 63U);\n")
-        elif op == tac.op_cmp_lt():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" < v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_cmp_eq():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" == v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_cmp_ne():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" != v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_cmp_le():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" <= v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_cmp_gt():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" > v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_cmp_ge():
-            sb.str("    v")
-            emit_u64(d)
-            sb.str(" = (v")
-            emit_u64(a1)
-            sb.str(" >= v")
-            emit_u64(a2)
-            sb.str(") ? 1ULL : 0ULL;\n")
-        elif op == tac.op_label():
-            sb.str("L")
-            emit_u64(d)
-            sb.str(": ;\n")
-        elif op == tac.op_jmp():
-            sb.str("    goto L")
-            emit_u64(d)
-            sb.str(";\n")
-        elif op == tac.op_br_false():
-            sb.str("    if (v")
-            emit_u64(a1)
-            sb.str(" == 0) { goto L")
-            emit_u64(d)
-            sb.str("; }\n")
-        elif op == tac.op_print_u64():
-            sb.str("    printf(\"%\" PRIu64 \"\\n\", v")
-            emit_u64(a1)
-            sb.str(");\n")
-        elif op == tac.op_ret():
-            sb.str("    return v")
-            emit_u64(a1)
-            sb.str(";\n")
-        i = i + 1
-    sb.str("    return 0;\n}\n\n")
-    sb.str("int main(void) {\n    return (int)(laras_entry() & 0xFFU);\n}\n")
+
+    # Forward declarations
+    mut fi: u64 := 0
+    while fi < nfn:
+        emit_fn_sig(fn_ids.get(fi).or(0), fn_argcs.get(fi).or(0))
+        sb.str(";\n")
+        fi = fi + 1
+    sb.str("\n")
+
+    # Function bodies
+    fi = 0
+    while fi < nfn:
+        fid := fn_ids.get(fi).or(0)
+        argc := fn_argcs.get(fi).or(0)
+        fst := fn_starts.get(fi).or(0)
+        fend := fn_ends.get(fi).or(0)
+        mxv := fn_maxv.get(fi).or(0)
+        emit_fn_sig(fid, argc)
+        sb.str(" {\n")
+        mut v: u64 := argc
+        while v <= mxv:
+            sb.str("    uint64_t v")
+            emit_u64(v)
+            sb.str(" = 0;\n")
+            v = v + 1
+        mut pending_args := List<u64>()
+        mut pending_base: u64 := 0
+        i = fst
+        while i < fend:
+            op := ops.get(i).or(0)
+            d := dsts.get(i).or(0)
+            a1 := a1s.get(i).or(0)
+            a2 := a2s.get(i).or(0)
+            if op == tac.op_iconst():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = UINT64_C(")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_copy():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(";\n")
+            elif op == tac.op_param():
+                pending_args.add(a1)
+            elif op == tac.op_call():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_fn_")
+                emit_u64(a1)
+                sb.str("(")
+                mut pi: u64 := pending_base
+                while pi < pending_args.len():
+                    if pi > pending_base:
+                        sb.str(", ")
+                    sb.str("v")
+                    emit_u64(pending_args.get(pi).or(0))
+                    pi = pi + 1
+                pending_base = pending_args.len()
+                sb.str(");\n")
+            elif op == tac.op_add():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" + v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_sub():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" - v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_mul():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" * v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_div():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_div_u64(v")
+                emit_u64(a1)
+                sb.str(", v")
+                emit_u64(a2)
+                sb.str(");\n")
+            elif op == tac.op_mod():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_mod_u64(v")
+                emit_u64(a1)
+                sb.str(", v")
+                emit_u64(a2)
+                sb.str(");\n")
+            elif op == tac.op_bit_and():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" & v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_bit_or():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" | v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_bit_xor():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" ^ v")
+                emit_u64(a2)
+                sb.str(";\n")
+            elif op == tac.op_shl():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" << (v")
+                emit_u64(a2)
+                sb.str(" & 63U);\n")
+            elif op == tac.op_shr():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = v")
+                emit_u64(a1)
+                sb.str(" >> (v")
+                emit_u64(a2)
+                sb.str(" & 63U);\n")
+            elif op == tac.op_cmp_lt():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" < v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_cmp_eq():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" == v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_cmp_ne():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" != v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_cmp_le():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" <= v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_cmp_gt():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" > v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_cmp_ge():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = (v")
+                emit_u64(a1)
+                sb.str(" >= v")
+                emit_u64(a2)
+                sb.str(") ? 1ULL : 0ULL;\n")
+            elif op == tac.op_label():
+                sb.str("L")
+                emit_u64(d)
+                sb.str(": ;\n")
+            elif op == tac.op_jmp():
+                sb.str("    goto L")
+                emit_u64(d)
+                sb.str(";\n")
+            elif op == tac.op_br_false():
+                sb.str("    if (v")
+                emit_u64(a1)
+                sb.str(" == 0) { goto L")
+                emit_u64(d)
+                sb.str("; }\n")
+            elif op == tac.op_print_u64():
+                sb.str("    printf(\"%\" PRIu64 \"\\n\", v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_list_new():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_list_new();\n")
+            elif op == tac.op_list_add():
+                sb.str("    laras_list_add(v")
+                emit_u64(d)
+                sb.str(", v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_list_len():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_list_len(v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_list_get():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_list_get(v")
+                emit_u64(a1)
+                sb.str(", v")
+                emit_u64(a2)
+                sb.str(");\n")
+            elif op == tac.op_list_set():
+                sb.str("    laras_list_set(v")
+                emit_u64(d)
+                sb.str(", v")
+                emit_u64(a1)
+                sb.str(", v")
+                emit_u64(a2)
+                sb.str(");\n")
+            elif op == tac.op_list_sum():
+                sb.str("    v")
+                emit_u64(d)
+                sb.str(" = laras_list_sum(v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_list_free():
+                sb.str("    laras_list_free(v")
+                emit_u64(a1)
+                sb.str(");\n")
+            elif op == tac.op_ret():
+                sb.str("    return v")
+                emit_u64(a1)
+                sb.str(";\n")
+            i = i + 1
+        sb.str("    return 0;\n}\n\n")
+        fi = fi + 1
+
+    sb.str("int main(void) {\n    return (int)(laras_fn_")
+    emit_u64(entry_id)
+    sb.str("() & 0xFFU);\n}\n")
     return 0
