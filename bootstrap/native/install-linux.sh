@@ -13,7 +13,7 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -- "$work/bin" "$work/src" "$work/bin/lib"
 # Public std modules; tls remains optional per docs/B08_FEATURE_STATUS.md.
-for module in archive array business char cmp collections compress conc config convert core csv data decimal dispatch encoding error ffi fmt hash http interop json lockcheck math mem ml money net num numeric observe os owned pace pace_coord path pkg plugin profile random regex security serde simd slice sql str sync taskguard tcp thread transport udp url versioning wasm
+for module in a11y archive array business char cmp collections compress conc config convert core csv data dbguard decimal deployplan dispatch distguard docnode ecogate embguard encoding error ffi fmt hash http i18n interop json lockcheck math mem mediacut ml money net num numeric observe os osguard owned pace pace_coord path pkg plugin profile proofstate random reactive regex replayhist rtguard searchguard security serde simckpt simd slice spatial sql str sync taskguard tcp thread transport udp url units versioning wasm windowguard witness workflow
 do
     cp -- "$source_tree/std/$module.laras" "$work/bin/lib/"
 done
