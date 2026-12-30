@@ -11,14 +11,14 @@ Authoritative source-to-target mapping before executing any directory move (`tes
 | `compiler/e2/selfhost/lexer.laras` | `compiler/frontend/lexer.laras` | `bootstrap/native/stage-compiler.sh` | DONE |
 | `compiler/e2/selfhost/consts.laras` | `compiler/frontend/consts.laras` | `bootstrap/native/stage-compiler.sh` | DONE |
 | `compiler/e2/selfhost/diag.laras` | `compiler/diagnostics/diag.laras` | `bootstrap/native/stage-compiler.sh` | DONE |
-| `compiler/typed_ir/rules.laras` | `compiler/semantic/rules.laras` | `stage-compiler.sh`, `proof_checker` | PLANNED (kept for sibling imports) |
-| `compiler/typed_ir/effects.laras` | `compiler/semantic/effects.laras` | `typed_ir/main.laras` | PLANNED |
-| `compiler/typed_ir/traits.laras` | `compiler/semantic/traits.laras` | `typed_ir/main.laras` | PLANNED |
-| `compiler/typed_ir/const_eval.laras` | `compiler/semantic/const_eval.laras` | `typed_ir/main.laras` | PLANNED |
-| `compiler/typed_ir/target_select.laras` | `compiler/semantic/target_select.laras` | `typed_ir/main.laras` | PLANNED |
+| `compiler/typed_ir/rules.laras` | `compiler/semantic/rules.laras` | `stage-compiler.sh`, `proof_checker` | DONE |
+| `compiler/typed_ir/effects.laras` | `compiler/semantic/effects.laras` | `typed_ir/main.laras` | DONE |
+| `compiler/typed_ir/traits.laras` | `compiler/semantic/traits.laras` | `typed_ir/main.laras` | DONE |
+| `compiler/typed_ir/const_eval.laras` | `compiler/semantic/const_eval.laras` | `typed_ir/main.laras` | DONE |
+| `compiler/typed_ir/target_select.laras` | `compiler/semantic/target_select.laras` | `typed_ir/main.laras` | DONE |
 | `compiler/typed_ir/source_graph.laras` | `compiler/semantic/source_graph.laras` | `stage-compiler.sh`, `install-linux.sh` | DONE |
 | `compiler/typed_ir/diagnostics.laras` | `compiler/diagnostics/diagnostics.laras` | `stage-compiler.sh`, `install-linux.sh` | DONE |
-| `compiler/typed_ir/tac.laras` | `compiler/ir/tac.laras` | `stage-compiler.sh`, `install-linux.sh` | PLANNED (kept for sibling imports) |
+| `compiler/typed_ir/tac.laras` | `compiler/ir/tac.laras` | `stage-compiler.sh`, `install-linux.sh` | DONE |
 | `compiler/laras_native/laras_to_tac.laras` | `compiler/ir/laras_to_tac.laras` | `stage-compiler.sh`, `install-linux.sh` | DONE |
 | `compiler/laras_native/tac_x64.laras` | `compiler/backend/tac_x64.laras` | `stage-compiler.sh` | DONE |
 | `compiler/laras_native/host_x64.laras` | `compiler/backend/host_x64.laras` | `stage-compiler.sh` | DONE |

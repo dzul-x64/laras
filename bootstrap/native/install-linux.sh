@@ -22,7 +22,7 @@ cp -- "$source_tree/laras_cli/laras.laras" "$source_tree/laras_lsp/editor.laras"
 cp -- "$source_tree/std/iter_verify.laras" "$work/src/"
 cp -- "$source_tree/laras_lsp/main.laras" "$work/src/server.laras"
 for module in std/url std/pace frontend/tokens frontend/consts diagnostics/diag \
-    frontend/lexer typed_ir/rules diagnostics/diagnostics semantic/source_graph typed_ir/tac ir/laras_to_tac
+    frontend/lexer semantic/rules diagnostics/diagnostics semantic/source_graph ir/tac ir/laras_to_tac
 do
     cp -- "$source_tree/$module.laras" "$work/src/"
 done

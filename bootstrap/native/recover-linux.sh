@@ -15,8 +15,8 @@ export CC=gcc
 bash "$base/../C/bootstrap.sh" "$work/seed"
 mkdir "$work/self" "$work/frontend"
 "$work/seed/native2" "$src/sysroot/linux" build "$src/e2/main.laras" "$work/g0"
-cp "$src"/e2/selfhost/*.laras "$src/frontend/tokens.laras" "$src/frontend/consts.laras" "$src/frontend/lexer.laras" "$src/diagnostics/diag.laras" "$src/typed_ir/rules.laras" "$work/self/"
-cp "$src/typed_ir/tac.laras" "$src/semantic/source_graph.laras" "$src/ir/laras_to_tac.laras" "$work/self/"
+cp "$src"/e2/selfhost/*.laras "$src/frontend/tokens.laras" "$src/frontend/consts.laras" "$src/frontend/lexer.laras" "$src/diagnostics/diag.laras" "$src/semantic/rules.laras" "$work/self/"
+cp "$src/ir/tac.laras" "$src/semantic/source_graph.laras" "$src/ir/laras_to_tac.laras" "$work/self/"
 gcc -O1 -c "$src/laras_cli/laras_host.c" -o "$work/host.o"
 (
     cd "$work/self"
