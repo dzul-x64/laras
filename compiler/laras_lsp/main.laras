@@ -593,6 +593,17 @@ fn extract_word_at_cursor(m: slice<mut u8>, tlen: u64, ln0: u64, col0: u64, dst:
         return 0
     return copy_mem(m, dst, TEXT_OFF + ws, we - ws)
 
+fn match_decl_kw(m: slice<u8>, ls: u64, end: u64, kw: string) -> u64:
+    n := str.len(kw)
+    if ls + n > end:
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[TEXT_OFF + ls + i] as u64) != str.at(kw, i):
+            return 0
+        i = i + 1
+    return 1
+
 fn find_fn_def_line(m: slice<mut u8>, tlen: u64, woff: u64, wlen: u64) -> u64:
     mut pos: u64 := 0
     mut ln: u64 := 0
@@ -603,10 +614,18 @@ fn find_fn_def_line(m: slice<mut u8>, tlen: u64, woff: u64, wlen: u64) -> u64:
         mut ls: u64 := pos
         while ls < end and (m[TEXT_OFF + ls] == 32 or m[TEXT_OFF + ls] == 9):
             ls = ls + 1
-        if ls + 4 <= end and m[TEXT_OFF + ls] == 112 and m[TEXT_OFF + ls + 1] == 117 and m[TEXT_OFF + ls + 2] == 98 and m[TEXT_OFF + ls + 3] == 32:
+        if match_decl_kw(m, ls, end, "pub ") == 1:
             ls = ls + 4
-        if ls + 3 <= end and m[TEXT_OFF + ls] == 102 and m[TEXT_OFF + ls + 1] == 110 and m[TEXT_OFF + ls + 2] == 32:
-            ns := ls + 3
+        mut ns: u64 := 0
+        if match_decl_kw(m, ls, end, "fn ") == 1:
+            ns = ls + 3
+        elif match_decl_kw(m, ls, end, "struct ") == 1:
+            ns = ls + 7
+        elif match_decl_kw(m, ls, end, "enum ") == 1:
+            ns = ls + 5
+        elif match_decl_kw(m, ls, end, "const ") == 1:
+            ns = ls + 6
+        if ns != 0:
             mut ne: u64 := ns
             while ne < end and is_ident_b(m[TEXT_OFF + ne] as u64) == 1:
                 ne = ne + 1
@@ -1331,7 +1350,23 @@ fn close_document(m: slice<mut u8>, length: u64) -> u64:
     meta_set(m, 3, 0)
     return emit_publish_empty(m, size, 0)
 
+fn send_cancel_resp(m: slice<mut u8>, blen: u64) -> u64:
+    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    p = p + find_id_digits(m, blen, MSG_OFF + p)
+    p = p + put_str(m, MSG_OFF + p, ",\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}")
+    return send_json_rpc(m, MSG_OFF, p)
+
+fn request_id_value(m: slice<mut u8>, blen: u64) -> u64:
+    n := find_id_digits(m, blen, VER_OFF)
+    if n == 0:
+        return 0
+    return parse_u64_at(m, VER_OFF, VER_OFF + n)
+
 fn document_request(m: slice<mut u8>, method: u64, length: u64) -> u64:
+    cancel_id := meta_get(m, 12)
+    if cancel_id != 0 and request_id_value(m, length) == cancel_id:
+        meta_set(m, 12, 0)
+        return send_cancel_resp(m, length)
     select_document(m, length)
     if is_method(m, method, length, "textDocument/hover") == 1:
         return send_hover_resp(m, length)
@@ -1377,6 +1412,9 @@ fn serve(m: slice<mut u8>) -> u64:
         elif is_method(m, method, length, "textDocument/didChange") == 1:
             update_document(m, length, 0)
             changes = changes + 1
+        elif is_method(m, method, length, "$/cancelRequest") == 1:
+            cid := request_id_value(m, length)
+            meta_set(m, 12, cid)
         elif is_method(m, method, length, "textDocument/didClose") == 1:
             close_document(m, length)
         elif is_method(m, method, length, "shutdown") == 1:

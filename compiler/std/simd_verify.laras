@@ -1,0 +1,53 @@
+#! Verify simd.laras 4-lane vector add/dot and overflow rejection.
+
+use:
+    linux
+    simd
+
+fn set_u64(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        m[off + i] = ((v >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+fn get_u64(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn run_tests(m: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    # a = [1, 2, 3, 4] at 0, b = [10, 20, 30, 40] at 32
+    set_u64(m, 0, 1)
+    set_u64(m, 8, 2)
+    set_u64(m, 16, 3)
+    set_u64(m, 24, 4)
+    set_u64(m, 32, 10)
+    set_u64(m, 40, 20)
+    set_u64(m, 48, 30)
+    set_u64(m, 56, 40)
+    if simd.vec4_add_u64(m, 0, 32, 64) == 0:
+        if get_u64(m, 64) == 11 and get_u64(m, 88) == 44:
+            p = p + 1
+    if simd.vec4_dot_u64(m, 0, 32, 96) == 0 and get_u64(m, 96) == 300:
+        p = p + 1
+    # Overflow rejected
+    set_u64(m, 0, 18446744073709551615)
+    set_u64(m, 32, 1)
+    if simd.vec4_add_u64(m, 0, 32, 64) == 1:
+        p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(128):
+        ok(h):
+            m := linux.bytes(h)
+            passed := run_tests(m)
+            match linux.free(h):
+                ok(z):
+                    if passed == 3:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

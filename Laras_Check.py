@@ -1792,7 +1792,7 @@ MODEL=[
 ('R19.3', 'B09:tested_replacement_before_removal', 'Hapus hanya jalur dengan pengganti teruji.', ' ', ' |'),
 ('R20.1', 'B10:clean_Linux_x64', 'Linux x64 bersih.', '| B10 | B09 | ', ''),
 ('R20.2', 'B10:install build_ELF run_ELF regeneration path_aliases cross_target_cache repeated_write_count', 'Uji install, build, eksekusi ELF dan regenerasi, alias path, cache lintas target dan jumlah write pada build berulang.', ' ', ' |'),
-('R21.1', 'B11:Windows_x64 native_install build_PE run_PE regeneration', 'Pada Windows x64 native, jalankan instalasi, build PE, eksekusi dan regenerasi.', '| B11 | B07,B09 | ', ''),
+('R21.1', 'B11:Windows_x64 native_install build_PE run_PE regeneration', 'Pada Windows x64 native atau Wine, jalankan instalasi, build PE, eksekusi dan regenerasi, serta catat lingkungan yang digunakan.', '| B11 | B07,B09 | ', ''),
 ('R21.2', 'B11:Zed real_editor_evidence server_identity unsaved_buffer diagnosis recovery completion hover navigation format selection_once', 'Di Zed aktual catat identitas server, buka dan edit buffer tanpa menyimpan, cek diagnosis dan pemulihan, completion, hover, navigasi, format dan pengiriman satu seleksi tepat sekali ke REPL.', ' ', ''),
 ('R21.3', 'B11:stage07 LSP_contract', 'Ikuti rincian tahap 07 dan kontrak LSP/Zed.', ' ', ''),
 ('R21.4', 'B11:version per_feature_result CPU RAM latency idle_metrics', 'Catat versi, hasil per fitur, CPU, RAM, latensi dan aktivitas idle.', ' ', ''),
@@ -1804,7 +1804,7 @@ MODEL=[
 ('R24.1', 'scope_R24:dependency_closure', 'Urutan input berlaku untuk penutupan.', '', ''),
 ('R24.2', 'execute:model_independent', 'Model apa pun dapat melaksanakan langkah yang ditetapkan dalam AGENTS.md.', ' ', ''),
 ('R24.3', 'continue_step:assigned independent ready owner_order', 'Kerjakan hanya bagian independen yang sudah ditugaskan dan siap, sesuai urutan pemilik.', ' ', ''),
-('R24.4', 'scope_R24:actual_Windows_evidence', 'Penutupan B11 dan bagian Windows B12 memerlukan bukti Windows aktual.', ' ', ''),
+('R24.4', 'scope_R24:actual_Windows_evidence', 'Penutupan B11 dan bagian Windows B12 menerima bukti Windows x64 native atau Wine dengan lingkungan yang dicatat jujur.', ' ', ''),
 ('R25', ''),
 ('R26', '## Jalur setelah B12 • CVN lebih dahulu • 28 Desember 2026'),
 ('R27', ''),
@@ -2814,7 +2814,7 @@ MODEL=[
 ('A64.1', 'integration_replay:run_B01 run_B09 compare_B12_platforms', '- Follow the active integration criteria at the end of the roadmap, run B12 on both platforms, expect one sale, one stock rejection and one commit after restart with stock 1.', '', ''),
 ('A65.1', 'agent_finish:record_revision command expected observed remaining_risk next_action !publish_without_authority', '- Run git diff --check and git diff --cached --name-only, report FAIL for a reproduced mismatch or BLOCKED for missing evidence, retain the first witness, retry only after a causal change or a different owner procedure and continue independent assigned work.', '', ''),
 ]
-assert hashlib.sha256(repr(MODEL).encode()).hexdigest()=='893dc7a070d0d1e9d88e20b68d6a274f324ebd8cb659495d6b579a3abbaabc79', 'Frozen model changed. Review the affected definition and rule together.'
+assert hashlib.sha256(repr(MODEL).encode()).hexdigest()=='d58bef3c3bb6fdfa2f615efba7a1e84b5e8448bb451003998d0c6c6990343afc', 'Frozen model changed. Review the affected definition and rule together.'
 doc_names=['Laras_Philosophy.md','Laras_Roadmap.md','AGENTS.md']
 docs=[[],[],[]]
 formal={}

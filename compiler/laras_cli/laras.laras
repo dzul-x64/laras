@@ -3765,7 +3765,34 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     c_e52 := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_52.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a: List<u64> := List()\\n    a.add(1)\\n    a.free()\\n    a.free()\\n    return 0\\n\"}}}", "52", "Double free")
     c_e53 := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_53.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a: List<u64> := List()\\n    a.add(1)\\n    a.free()\\n    return a.len()\\n\"}}}", "53", "Use after free")
     c_swap := lsp_run_diag_case(m, cmd_p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_swap.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn main() -> u64:\\n    mut a := 2\\n    mut b := 9\\n    a, b = b, a\\n    return a\\n\"}}}", "\"diagnostics\":[]", "verify_swap.laras")
-    # 3. Malformed/truncated Content-Length frame must not hang
+    # 3. Cancellation ($/cancelRequest) and public API hover (struct/const)
+    mut creq: u64 := 0
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_api.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"struct Box:\\n    val: u64\\nconst LIMIT: u64 = 10\\n\"}}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_api.laras\"},\"position\":{\"line\":0,\"character\":8}}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":8}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_api.laras\"},\"position\":{\"line\":2,\"character\":7}}}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":null}")
+    creq = lsp_append_frame(m, creq, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    crc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, creq)), creq)
+    ccap := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
+    mut c_hover_struct: u64 := 0
+    mut c_cancel: u64 := 0
+    if crc == 0:
+        mut cpos: u64 := 0
+        while cpos < ccap:
+            cfr := lsp_parse_frame(m, FMT_BUF, ccap, cpos)
+            if cfr == 0:
+                break
+            cboff := cfr >> 32
+            cblen := cfr & 4294967295
+            if lsp_has_id(m, cboff, cblen, "\"id\":7") == 1 and lsp_has_sub(m, cboff, cblen, "struct Box:") == 1:
+                c_hover_struct = 1
+            if lsp_has_id(m, cboff, cblen, "\"id\":8") == 1 and lsp_has_sub(m, cboff, cblen, "-32800") == 1:
+                c_cancel = 1
+            cpos = (cboff - FMT_BUF) + cblen
+    # 4. Malformed/truncated Content-Length frame must not hang
     mut mreq: u64 := 0
     mreq = mreq + put_str(m, WORK_BUF + mreq, "Content-Length: 99999\r\n\r\n{truncated")
     mrc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, mreq)), mreq)
@@ -3787,9 +3814,11 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     passed = passed + lsp_report_check(m, c_shutdown, "shutdown id=4 -> null result")
     passed = passed + lsp_report_check(m, c_exit0, "clean exit code 0")
     passed = passed + lsp_report_check(m, c_malformed, "malformed/truncated header does not hang")
+    passed = passed + lsp_report_check(m, c_hover_struct, "hover on struct declaration")
+    passed = passed + lsp_report_check(m, c_cancel, "$/cancelRequest -> -32800 RequestCancelled")
     write_message(m, "LSP_VERIFY: ")
-    if passed == 11:
-        write_message(m, "PASS (11/11, frames=")
+    if passed == 13:
+        write_message(m, "PASS (13/13, frames=")
     else:
         write_message(m, "FAIL (")
         fl0 := fmt_u64(m, B_MSG, passed)
@@ -3798,7 +3827,7 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
                 z2 := 0
             err(e):
                 z2 := 0
-        write_message(m, "/11, frames=")
+        write_message(m, "/13, frames=")
     nlen := fmt_u64(m, B_MSG, nframes)
     match linux.write_all(linux.stdout(), slice(m, B_MSG, nlen)):
         ok(z):
@@ -3806,7 +3835,7 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
         err(e):
             z2 := 0
     write_message(m, ")\n")
-    if passed == 11:
+    if passed == 13:
         return 0
     return 1
 
@@ -3948,6 +3977,30 @@ fn doc_item_exists(m: slice<u8>, name_starts: List<u64>, name_lens: List<u64>, v
                 return doc_lg(vis_list, i) + 1
         i = i + 1
     return 0
+
+fn doc_put_html_with_links(m: slice<mut u8>, p: u64, off: u64, n: u64, name_starts: List<u64>, name_lens: List<u64>, vis_list: List<u64>) -> u64:
+    mut cur: u64 := p
+    mut i: u64 := 0
+    while i < n and cur + 16 < FMT_CAP:
+        if i + 3 < n and m[off + i] == 91 and m[off + i + 1] == 96:
+            mut te: u64 := i + 2
+            while te + 1 < n and not (m[off + te] == 96 and m[off + te + 1] == 93):
+                te = te + 1
+            if te + 1 < n and te > i + 2:
+                found := doc_item_exists(m, name_starts, name_lens, vis_list, off + i + 2, te - (i + 2))
+                if found != 0:
+                    cur = doc_put_str(m, cur, "<a href=\"#")
+                    cur = doc_put_html_esc(m, cur, off + i + 2, te - (i + 2))
+                    cur = doc_put_str(m, cur, "\"><code>")
+                    cur = doc_put_html_esc(m, cur, off + i + 2, te - (i + 2))
+                    cur = doc_put_str(m, cur, "</code></a>")
+                    i = te + 2
+                    continue
+        cur = doc_put_html_esc(m, cur, off + i, 1)
+        i = i + 1
+    if i != n:
+        return FMT_CAP + 1
+    return cur
 
 fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u64:
     src_len := doc_read_file(m, path_off, path_len)
@@ -4163,6 +4216,8 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
         out_p = doc_number(m, out_p, broken_links)
         out_p = doc_put_str(m, out_p, ",\"private_links\":")
         out_p = doc_number(m, out_p, priv_links)
+        out_p = doc_put_str(m, out_p, ",\"missing_pub_docs\":")
+        out_p = doc_number(m, out_p, missing_pub_docs)
         out_p = doc_put_str(m, out_p, "}\n")
     if check_only == 0 and json_mode == 0:
         out_p = doc_put_str(m, out_p, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Laras Doc: ")
@@ -4204,7 +4259,7 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
             out_p = doc_put_str(m, out_p, "</code></pre>")
             if doc_lg(it_doc_l, h) > 0:
                 out_p = doc_put_str(m, out_p, "<p>")
-                out_p = doc_put_html_esc(m, out_p, doc_lg(it_doc_s, h), doc_lg(it_doc_l, h))
+                out_p = doc_put_html_with_links(m, out_p, doc_lg(it_doc_s, h), doc_lg(it_doc_l, h), it_name_s, it_name_l, it_vis)
                 out_p = doc_put_str(m, out_p, "</p>")
             out_p = doc_put_str(m, out_p, "</section>\n")
             h = h + 1
@@ -4248,6 +4303,24 @@ fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
         if m[coff + 4] == 57:
             write_str(linux.stdout(), m, 49)
             return 0
+    if matches_arg(m, coff, clen, "MANIFEST_CONFLICT") == 1:
+        write_str(linux.stdout(), m, 16)
+        return 0
+    if matches_arg(m, coff, clen, "IMMUT_ASSIGN") == 1:
+        write_str(linux.stdout(), m, 28)
+        return 0
+    if matches_arg(m, coff, clen, "BORROW_CONFLICT") == 1:
+        write_str(linux.stdout(), m, 29)
+        return 0
+    if matches_arg(m, coff, clen, "TYPE_MISMATCH") == 1:
+        write_str(linux.stdout(), m, 27)
+        return 0
+    if matches_arg(m, coff, clen, "DIV_ZERO") == 1:
+        write_str(linux.stdout(), m, 30)
+        return 0
+    if matches_arg(m, coff, clen, "OVERFLOW") == 1:
+        write_str(linux.stdout(), m, 31)
+        return 0
     write_str(linux.stdout(), m, 50)
     return 1
 
@@ -4312,9 +4385,13 @@ fn verify_library(m: slice<mut u8>) -> u64:
     if status == 0:
         status = verify_program(m, "compiler/std/array_verify.laras")
     if status == 0:
+        status = verify_program(m, "compiler/std/archive_verify.laras")
+    if status == 0:
         status = verify_program(m, "compiler/std/business_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/collections_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/compress_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/conc_verify.laras")
     if status == 0:
@@ -4333,6 +4410,8 @@ fn verify_library(m: slice<mut u8>) -> u64:
         status = verify_program(m, "compiler/std/encoding_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/error_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/ffi_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/fmt_verify.laras")
     if status == 0:
@@ -4378,15 +4457,25 @@ fn verify_library(m: slice<mut u8>) -> u64:
     if status == 0:
         status = verify_program(m, "compiler/std/pkg_verify.laras")
     if status == 0:
+        status = verify_program(m, "compiler/std/profile_verify.laras")
+    if status == 0:
         status = verify_program(m, "compiler/std/random_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/regex_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/serde_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/simd_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/sql_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/str_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/sync_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/thread_verify.laras")
+    if status == 0:
+        status = verify_program(m, "compiler/std/tls_verify.laras")
     if status == 0:
         status = verify_program(m, "compiler/std/url_verify.laras")
     if status == 0:

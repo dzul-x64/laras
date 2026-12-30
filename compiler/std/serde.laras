@@ -1,0 +1,78 @@
+#! Laras Binary Serialization Module (B08 Tier 3)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides tagged little-endian binary encoding/decoding for u64, bool, and bytes
+# with explicit truncation, bounds, and tag-mismatch rejection.
+
+const SERDE_OK: u64 = 0
+const SERDE_ERR_BOUNDS: u64 = 1
+const SERDE_ERR_TAG: u64 = 2
+const SERDE_ERR_TRUNCATED: u64 = 3
+
+const SERDE_TAG_U64: u64 = 1
+const SERDE_TAG_BOOL: u64 = 2
+const SERDE_TAG_BYTES: u64 = 3
+
+## Encode a tagged u64 (9 bytes) at off. Returns next offset or 0 on overflow.
+pub fn serde_put_u64(m: slice<mut u8>, off: u64, cap: u64, val: u64) -> u64:
+    if off > cap or cap - off < 9:
+        return 0
+    m[off] = SERDE_TAG_U64 as u8
+    mut i: u64 := 0
+    while i < 8:
+        m[off + 1 + i] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    return off + 9
+
+## Decode a tagged u64 at off into out_off (8B LE).
+pub fn serde_get_u64(m: slice<mut u8>, off: u64, limit: u64, out_off: u64) -> u64:
+    if off >= limit:
+        return SERDE_ERR_TRUNCATED
+    if (m[off] as u64) != SERDE_TAG_U64:
+        return SERDE_ERR_TAG
+    if limit - off < 9:
+        return SERDE_ERR_TRUNCATED
+    mut i: u64 := 0
+    while i < 8:
+        m[out_off + i] = m[off + 1 + i]
+        i = i + 1
+    return SERDE_OK
+
+## Encode a tagged bool (2 bytes) at off. Returns next offset or 0 on overflow.
+pub fn serde_put_bool(m: slice<mut u8>, off: u64, cap: u64, val: u64) -> u64:
+    if off > cap or cap - off < 2:
+        return 0
+    m[off] = SERDE_TAG_BOOL as u8
+    if val != 0:
+        m[off + 1] = 1
+    else:
+        m[off + 1] = 0
+    return off + 2
+
+## Decode a tagged bool at off into out_off (1 byte: 0 or 1). Rejects invalid bool bytes.
+pub fn serde_get_bool(m: slice<mut u8>, off: u64, limit: u64, out_off: u64) -> u64:
+    if off >= limit:
+        return SERDE_ERR_TRUNCATED
+    if (m[off] as u64) != SERDE_TAG_BOOL:
+        return SERDE_ERR_TAG
+    if limit - off < 2:
+        return SERDE_ERR_TRUNCATED
+    b := m[off + 1] as u64
+    if b > 1:
+        return SERDE_ERR_TAG
+    m[out_off] = b as u8
+    return SERDE_OK
+
+## Encode a tagged byte slice (5 + len bytes) at off. Returns next offset or 0 on overflow.
+pub fn serde_put_bytes(m: slice<mut u8>, off: u64, cap: u64, src_off: u64, n: u64) -> u64:
+    if n > 4294967295 or off > cap or cap - off < 5 + n:
+        return 0
+    m[off] = SERDE_TAG_BYTES as u8
+    mut i: u64 := 0
+    while i < 4:
+        m[off + 1 + i] = ((n >> (i * 8)) & 255) as u8
+        i = i + 1
+    mut j: u64 := 0
+    while j < n:
+        m[off + 5 + j] = m[src_off + j]
+        j = j + 1
+    return off + 5 + n

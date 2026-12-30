@@ -1,0 +1,54 @@
+#! Verify serde.laras tagged binary serialization roundtrip and error guards.
+
+use:
+    linux
+    serde
+
+fn get_u64(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn run_tests(m: slice<mut u8>) -> u64:
+    mut p: u64 := 0
+    # 1. Encode u64 + bool + bytes
+    mut pos: u64 := serde.serde_put_u64(m, 0, 64, 123456789)
+    if pos == 9:
+        p = p + 1
+    pos = serde.serde_put_bool(m, pos, 64, 1)
+    if pos == 11:
+        p = p + 1
+    m[80] = 65
+    m[81] = 66
+    pos = serde.serde_put_bytes(m, pos, 64, 80, 2)
+    if pos == 18:
+        p = p + 1
+    # 2. Decode u64 + bool
+    if serde.serde_get_u64(m, 0, pos, 96) == 0 and get_u64(m, 96) == 123456789:
+        p = p + 1
+    if serde.serde_get_bool(m, 9, pos, 104) == 0 and m[104] == 1:
+        p = p + 1
+    # 3. Reject tag mismatch
+    if serde.serde_get_u64(m, 9, pos, 96) == 2:
+        p = p + 1
+    # 4. Reject truncated u64
+    if serde.serde_get_u64(m, 0, 5, 96) == 3:
+        p = p + 1
+    # 5. Reject invalid bool value
+    m[10] = 9
+    if serde.serde_get_bool(m, 9, pos, 104) == 2:
+        p = p + 1
+    return p
+
+pub fn main() -> u64:
+    match linux.alloc(128):
+        ok(h):
+            m := linux.bytes(h)
+            passed := run_tests(m)
+            match linux.free(h):
+                ok(z):
+                    if passed == 8:
+                        return 0
+                    return 1
+                err(e):
+                    return 2
+        err(e):
+            return 3

@@ -1,0 +1,62 @@
+#! Laras Thread Lifecycle Contract Module (B08)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Models an explicit cooperative worker thread descriptor over caller-owned memory.
+# Layout (16 bytes at off):
+#   [0]     state: 0=idle, 1=running, 2=joined, 3=cancelled
+#   [8..15] join_code (u64 LE)
+# Note: OS-level pthread spawning is intentionally isolated to host runtime adapters.
+
+const THREAD_OK: u64 = 0
+const THREAD_ERR_STATE: u64 = 1
+
+const THREAD_IDLE: u64 = 0
+const THREAD_RUNNING: u64 = 1
+const THREAD_JOINED: u64 = 2
+const THREAD_CANCELLED: u64 = 3
+
+fn th_u64_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn th_u64_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        m[off + i] = ((v >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+## Initialize a thread descriptor to idle state.
+pub fn thread_init(m: slice<mut u8>, off: u64) -> u64:
+    m[off] = THREAD_IDLE as u8
+    th_u64_set(m, off + 8, 0)
+    return THREAD_OK
+
+## Transition an idle thread descriptor to running.
+pub fn thread_start(m: slice<mut u8>, off: u64) -> u64:
+    if (m[off] as u64) != THREAD_IDLE:
+        return THREAD_ERR_STATE
+    m[off] = THREAD_RUNNING as u8
+    return THREAD_OK
+
+## Request cancellation of a running thread descriptor.
+pub fn thread_cancel(m: slice<mut u8>, off: u64) -> u64:
+    if (m[off] as u64) != THREAD_RUNNING:
+        return THREAD_ERR_STATE
+    m[off] = THREAD_CANCELLED as u8
+    return THREAD_OK
+
+## Join a running or cancelled thread and store its exit code.
+pub fn thread_join(m: slice<mut u8>, off: u64, code: u64) -> u64:
+    st := m[off] as u64
+    if st != THREAD_RUNNING and st != THREAD_CANCELLED:
+        return THREAD_ERR_STATE
+    m[off] = THREAD_JOINED as u8
+    th_u64_set(m, off + 8, code)
+    return THREAD_OK
+
+## Read the thread descriptor state.
+pub fn thread_state(m: slice<u8>, off: u64) -> u64:
+    return m[off] as u64
+
+## Read the thread exit code recorded at join time.
+pub fn thread_exit_code(m: slice<u8>, off: u64) -> u64:
+    return th_u64_get(m, off + 8)

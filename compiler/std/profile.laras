@@ -1,0 +1,69 @@
+#! Laras Profiling Contract Module (B08 Tier 3)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Tracks phase execution counts, total elapsed nanoseconds, and max span
+# over a caller-owned 32-byte slot (4 x u64 LE: count, total_ns, max_ns, active_start).
+
+const PROF_OK: u64 = 0
+const PROF_ERR_STATE: u64 = 1
+const PROF_ERR_CLOCK: u64 = 2
+const PROF_ERR_OVERFLOW: u64 = 3
+const PROF_U64_MAX: u64 = 18446744073709551615
+
+fn prof_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24) + ((m[off + 4] as u64) << 32) + ((m[off + 5] as u64) << 40) + ((m[off + 6] as u64) << 48) + ((m[off + 7] as u64) << 56)
+
+fn prof_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        m[off + i] = ((v >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+## Reset a 32-byte profiling counter slot.
+pub fn prof_init(m: slice<mut u8>, off: u64) -> u64:
+    prof_set(m, off, 0)
+    prof_set(m, off + 8, 0)
+    prof_set(m, off + 16, 0)
+    prof_set(m, off + 24, 0)
+    return PROF_OK
+
+## Begin a span using a caller-supplied monotonic timestamp (must be > 0).
+pub fn prof_begin(m: slice<mut u8>, off: u64, start_ns: u64) -> u64:
+    if start_ns == 0:
+        return PROF_ERR_CLOCK
+    if prof_get(m, off + 24) != 0:
+        return PROF_ERR_STATE
+    prof_set(m, off + 24, start_ns)
+    return PROF_OK
+
+## End an active span and update count, total_ns, and max_ns. Rejects backwards clocks.
+pub fn prof_end(m: slice<mut u8>, off: u64, end_ns: u64) -> u64:
+    start_ns := prof_get(m, off + 24)
+    if start_ns == 0:
+        return PROF_ERR_STATE
+    if end_ns < start_ns:
+        return PROF_ERR_CLOCK
+    delta := end_ns - start_ns
+    cnt := prof_get(m, off)
+    tot := prof_get(m, off + 8)
+    mx := prof_get(m, off + 16)
+    if cnt == PROF_U64_MAX or tot > PROF_U64_MAX - delta:
+        return PROF_ERR_OVERFLOW
+    prof_set(m, off, cnt + 1)
+    prof_set(m, off + 8, tot + delta)
+    if delta > mx:
+        prof_set(m, off + 16, delta)
+    prof_set(m, off + 24, 0)
+    return PROF_OK
+
+## Return completed sample count.
+pub fn prof_count(m: slice<u8>, off: u64) -> u64:
+    return prof_get(m, off)
+
+## Return cumulative elapsed nanoseconds.
+pub fn prof_total_ns(m: slice<u8>, off: u64) -> u64:
+    return prof_get(m, off + 8)
+
+## Return maximum observed span duration in nanoseconds.
+pub fn prof_max_ns(m: slice<u8>, off: u64) -> u64:
+    return prof_get(m, off + 16)

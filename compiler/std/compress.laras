@@ -1,0 +1,99 @@
+#! Laras Compression Module (B08 Tier 3)
+# Pure Laras: zero OS imports, zero heap allocation, zero binary float.
+# Provides deterministic framed Run-Length Encoding (RLE) compression and
+# decompression with explicit header magic, original length, and fail-closed
+# bounds/corruption rejection.
+#
+# Wire format:
+#   [0..3]  magic "LRZ1" (76, 82, 90, 49)
+#   [4..7]  original length (u32 LE)
+#   [8..]   pairs of (count: u8 in 1..255, value: u8)
+
+const COMP_OK: u64 = 0
+const COMP_ERR_BOUNDS: u64 = 1
+const COMP_ERR_CORRUPT: u64 = 2
+const COMP_ERR_LEN_MISMATCH: u64 = 3
+
+fn comp_u32_get(m: slice<u8>, off: u64) -> u64:
+    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24)
+
+fn comp_u32_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    m[off] = (v & 255) as u8
+    m[off + 1] = ((v >> 8) & 255) as u8
+    m[off + 2] = ((v >> 16) & 255) as u8
+    m[off + 3] = ((v >> 24) & 255) as u8
+    return 0
+
+## Compress src[src_off..src_off+src_len] into dst[dst_off..dst_off+dst_cap] using framed RLE.
+## Stores the encoded byte count at out_len_off (8B LE) on success.
+pub fn rle_compress(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64, dst_cap: u64, out_len_off: u64) -> u64:
+    if src_len > 4294967295 or dst_cap < 8:
+        return COMP_ERR_BOUNDS
+    if src_off > slice.len(m) or src_len > slice.len(m) - src_off:
+        return COMP_ERR_BOUNDS
+    if dst_off > slice.len(m) or dst_cap > slice.len(m) - dst_off:
+        return COMP_ERR_BOUNDS
+    if out_len_off > slice.len(m) or slice.len(m) - out_len_off < 8:
+        return COMP_ERR_BOUNDS
+    m[dst_off] = 76
+    m[dst_off + 1] = 82
+    m[dst_off + 2] = 90
+    m[dst_off + 3] = 49
+    comp_u32_set(m, dst_off + 4, src_len)
+    mut o: u64 := 8
+    mut i: u64 := 0
+    while i < src_len:
+        val := m[src_off + i]
+        mut run: u64 := 1
+        while i + run < src_len and run < 255 and m[src_off + i + run] == val:
+            run = run + 1
+        if o + 2 > dst_cap:
+            return COMP_ERR_BOUNDS
+        m[dst_off + o] = run as u8
+        m[dst_off + o + 1] = val
+        o = o + 2
+        i = i + run
+    mut k: u64 := 0
+    while k < 8:
+        m[out_len_off + k] = ((o >> (k * 8)) & 255) as u8
+        k = k + 1
+    return COMP_OK
+
+## Decompress framed RLE bytes into dst[dst_off..dst_off+dst_cap].
+## Rejects bad magic, truncated pairs, zero run counts, and length mismatch.
+pub fn rle_decompress(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64, dst_cap: u64, out_len_off: u64) -> u64:
+    if src_len < 8 or ((src_len - 8) % 2) != 0:
+        return COMP_ERR_CORRUPT
+    if src_off > slice.len(m) or src_len > slice.len(m) - src_off:
+        return COMP_ERR_BOUNDS
+    if dst_off > slice.len(m) or dst_cap > slice.len(m) - dst_off:
+        return COMP_ERR_BOUNDS
+    if out_len_off > slice.len(m) or slice.len(m) - out_len_off < 8:
+        return COMP_ERR_BOUNDS
+    if m[src_off] != 76 or m[src_off + 1] != 82 or m[src_off + 2] != 90 or m[src_off + 3] != 49:
+        return COMP_ERR_CORRUPT
+    expected := comp_u32_get(m, src_off + 4)
+    if expected > dst_cap:
+        return COMP_ERR_BOUNDS
+    mut i: u64 := 8
+    mut o: u64 := 0
+    while i < src_len:
+        run := m[src_off + i] as u64
+        val := m[src_off + i + 1]
+        if run == 0:
+            return COMP_ERR_CORRUPT
+        if o + run > expected:
+            return COMP_ERR_LEN_MISMATCH
+        mut r: u64 := 0
+        while r < run:
+            m[dst_off + o + r] = val
+            r = r + 1
+        o = o + run
+        i = i + 2
+    if o != expected:
+        return COMP_ERR_LEN_MISMATCH
+    mut k: u64 := 0
+    while k < 8:
+        m[out_len_off + k] = ((o >> (k * 8)) & 255) as u8
+        k = k + 1
+    return COMP_OK
