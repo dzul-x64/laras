@@ -1,0 +1,90 @@
+#! D31 Versioning and Collaboration slice.
+#! Acceptance:
+#!   - Rename and move retain one semantic ID.
+#!   - Split produces distinct linked IDs pointing back to origin.
+#!   - Ambiguous merge remains pending (never auto-merged).
+
+const EDIT_RENAME: u64 = 1
+const EDIT_MOVE: u64 = 2
+const EDIT_SPLIT: u64 = 3
+const EDIT_CONTRACT: u64 = 4
+
+const MERGE_CLEAN: u64 = 0
+const MERGE_PENDING: u64 = 1
+
+## Derive next semantic identity for a rename/move/split edit.
+## out: [new_id, parent_id, contract_impact]
+fn apply_edit(orig_id: u64, next_fresh: u64, edit_kind: u64, mut out: List<u64>) -> u64:
+    if edit_kind == EDIT_RENAME or edit_kind == EDIT_MOVE:
+        out.set(0, orig_id)
+        out.set(1, orig_id)
+        out.set(2, 0)
+        return 0
+    if edit_kind == EDIT_SPLIT:
+        out.set(0, next_fresh)
+        out.set(1, orig_id)
+        out.set(2, 1)
+        return 0
+    if edit_kind == EDIT_CONTRACT:
+        out.set(0, orig_id)
+        out.set(1, orig_id)
+        out.set(2, 1)
+        return 0
+    return 1
+
+## Classify three-way merge of two semantic contract revisions.
+fn classify_merge(base_rev: u64, left_rev: u64, right_rev: u64) -> u64:
+    if left_rev == right_rev:
+        return MERGE_CLEAN
+    if left_rev == base_rev or right_rev == base_rev:
+        return MERGE_CLEAN
+    return MERGE_PENDING
+
+## Program entry point verifying D31 positive and adverse cases.
+pub fn main() -> u64:
+    mut out := List<u64>()
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    mut passed: u64 := 0
+
+    # Case 1: rename retains one semantic ID without contract break
+    if apply_edit(100, 200, EDIT_RENAME, out) == 0 and out.get(0).or(0) == 100 and out.get(2).or(0) == 0:
+        println("PASS case1 (rename retains ID 100)")
+        passed = passed + 1
+    else:
+        println("FAIL case1")
+
+    # Case 2: move retains one semantic ID without contract break
+    if apply_edit(100, 200, EDIT_MOVE, out) == 0 and out.get(0).or(0) == 100 and out.get(2).or(0) == 0:
+        println("PASS case2 (move retains ID 100)")
+        passed = passed + 1
+    else:
+        println("FAIL case2")
+
+    # Case 3: split produces distinct linked ID with contract impact
+    if apply_edit(100, 201, EDIT_SPLIT, out) == 0 and out.get(0).or(0) == 201 and out.get(1).or(0) == 100 and out.get(2).or(0) == 1:
+        println("PASS case3 (split creates linked ID 201 -> 100)")
+        passed = passed + 1
+    else:
+        println("FAIL case3")
+
+    # Case 4: clean non-conflicting merge
+    if classify_merge(1, 2, 1) == MERGE_CLEAN:
+        println("PASS case4 (one-sided change merges cleanly)")
+        passed = passed + 1
+    else:
+        println("FAIL case4")
+
+    # Case 5: ambiguous conflicting merge remains pending
+    if classify_merge(1, 2, 3) == MERGE_PENDING:
+        println("PASS case5 (ambiguous merge stays PENDING)")
+        passed = passed + 1
+    else:
+        println("FAIL case5")
+
+    if passed == 5:
+        println("D31_VERSIONING_VERIFY: PASS (5/5)")
+        return 0
+    println("D31_VERSIONING_VERIFY: FAIL")
+    return 1

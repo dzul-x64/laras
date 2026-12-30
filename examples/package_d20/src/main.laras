@@ -1,0 +1,60 @@
+#! D20 Package and Dependency slice.
+#! Acceptance:
+#!   - Deterministic offline rebuild from locked version and digest.
+#!   - Reject incompatible provider major version.
+#!   - Reject altered artifact digest.
+
+const PKG_OK: u64 = 0
+const PKG_ERR_VERSION: u64 = 1
+const PKG_ERR_DIGEST: u64 = 2
+const PKG_ERR_OFFLINE_MISS: u64 = 3
+
+## Verify locked dependency against cached artifact metadata.
+fn verify_locked_dep(lock_major: u64, lock_digest: u64, prov_major: u64, art_digest: u64, in_cache: u64) -> u64:
+    if in_cache == 0:
+        return PKG_ERR_OFFLINE_MISS
+    if prov_major != lock_major:
+        return PKG_ERR_VERSION
+    if art_digest != lock_digest:
+        return PKG_ERR_DIGEST
+    return PKG_OK
+
+## Program entry point verifying D20 positive and adverse cases.
+pub fn main() -> u64:
+    lock_major: u64 := 2
+    lock_digest: u64 := 987654321
+    mut passed: u64 := 0
+
+    # Case 1: matching cached locked dependency succeeds offline
+    if verify_locked_dep(lock_major, lock_digest, 2, 987654321, 1) == PKG_OK:
+        println("PASS case1 (offline locked cache hit): PKG_OK")
+        passed = passed + 1
+    else:
+        println("FAIL case1")
+
+    # Case 2: incompatible provider major version rejected
+    if verify_locked_dep(lock_major, lock_digest, 3, 987654321, 1) == PKG_ERR_VERSION:
+        println("PASS case2 (reject incompatible provider): PKG_ERR_VERSION")
+        passed = passed + 1
+    else:
+        println("FAIL case2")
+
+    # Case 3: altered artifact digest rejected
+    if verify_locked_dep(lock_major, lock_digest, 2, 111111111, 1) == PKG_ERR_DIGEST:
+        println("PASS case3 (reject altered artifact): PKG_ERR_DIGEST")
+        passed = passed + 1
+    else:
+        println("FAIL case3")
+
+    # Case 4: uncached dependency fails explicitly offline
+    if verify_locked_dep(lock_major, lock_digest, 2, 987654321, 0) == PKG_ERR_OFFLINE_MISS:
+        println("PASS case4 (reject offline cache miss): PKG_ERR_OFFLINE_MISS")
+        passed = passed + 1
+    else:
+        println("FAIL case4")
+
+    if passed == 4:
+        println("D20_PACKAGE_VERIFY: PASS (4/4)")
+        return 0
+    println("D20_PACKAGE_VERIFY: FAIL")
+    return 1

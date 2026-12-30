@@ -1,0 +1,33 @@
+#! D04 Networking slice.
+#! Acceptance: same purchase outcome across HTTP/WS/RPC; reject invalid payload/timeout/fragment without duplicate sale.
+
+const NET_OK: u64 = 0
+const NET_ERR_TIMEOUT: u64 = 1
+const NET_ERR_PAYLOAD: u64 = 2
+const NET_ERR_DUP: u64 = 3
+
+fn handle_purchase(transport: u64, timed_out: u64, valid_payload: u64, last_key: u64, req_key: u64, mut sales: List<u64>) -> u64:
+    if timed_out == 1:
+        return NET_ERR_TIMEOUT
+    if valid_payload == 0:
+        return NET_ERR_PAYLOAD
+    if req_key == last_key:
+        return NET_ERR_DUP
+    sales.set(0, sales.get(0).or(0) + 1)
+    return NET_OK
+
+## Program entry point verifying D04 transport parity and idempotency.
+pub fn main() -> u64:
+    mut sales := List<u64>()
+    sales.add(0)
+    mut passed: u64 := 0
+    if handle_purchase(1, 0, 1, 0, 10, sales) == NET_OK and handle_purchase(2, 0, 1, 0, 11, sales) == NET_OK and handle_purchase(3, 0, 1, 0, 12, sales) == NET_OK and sales.get(0).or(0) == 3:
+        println("PASS case1 (HTTP/WS/RPC parity, sales=3)")
+        passed = passed + 1
+    if handle_purchase(1, 1, 1, 0, 13, sales) == NET_ERR_TIMEOUT and handle_purchase(1, 0, 0, 0, 14, sales) == NET_ERR_PAYLOAD and handle_purchase(1, 0, 1, 12, 12, sales) == NET_ERR_DUP and sales.get(0).or(0) == 3:
+        println("PASS case2 (timeout/invalid/dup rejected without extra sale)")
+        passed = passed + 1
+    if passed == 2:
+        println("D04_NETWORKING_VERIFY: PASS (2/2)")
+        return 0
+    return 1

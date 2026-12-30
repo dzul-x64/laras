@@ -21,8 +21,8 @@ done
 cp -- "$source_tree/laras_cli/laras.laras" "$source_tree/laras_lsp/editor.laras" "$work/src/"
 cp -- "$source_tree/std/iter_verify.laras" "$work/src/"
 cp -- "$source_tree/laras_lsp/main.laras" "$work/src/server.laras"
-for module in std/url std/pace e2/selfhost/tokens e2/selfhost/consts e2/selfhost/diag \
-    e2/selfhost/lexer typed_ir/rules typed_ir/diagnostics typed_ir/source_graph typed_ir/tac laras_native/laras_to_tac
+for module in std/url std/pace frontend/tokens frontend/consts diagnostics/diag \
+    frontend/lexer typed_ir/rules diagnostics/diagnostics semantic/source_graph typed_ir/tac ir/laras_to_tac
 do
     cp -- "$source_tree/$module.laras" "$work/src/"
 done

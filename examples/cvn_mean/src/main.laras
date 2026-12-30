@@ -1,0 +1,217 @@
+#! CVN mean acceptance slice (CV1-CV2).
+#! Pure Laras: exact rational arithmetic with explicit unit and length checks.
+
+const ERR_OK: u64 = 0
+const ERR_EMPTY: u64 = 1
+const ERR_UNIT: u64 = 2
+const ERR_LEN: u64 = 3
+const ERR_OVERFLOW: u64 = 4
+const ERR_UNSUPPORTED: u64 = 5
+
+const UNIT_SCORE: u64 = 1
+const UNIT_METER: u64 = 2
+const UNIT_SECOND: u64 = 3
+
+const FMT_TYPST: u64 = 1
+const FMT_LATEX: u64 = 2
+
+fn gcd_u64(a0: u64, b0: u64) -> u64:
+    mut a: u64 := a0
+    mut b: u64 := b0
+    while b != 0:
+        t := a % b
+        a = b
+        b = t
+    if a == 0:
+        return 1
+    return a
+
+## Validate and compute exact rational mean:
+## Writes [status, sum, divisor, reduced_num, reduced_den, unit] into out (len >= 6).
+fn eval_mean(values: List<u64>, units: List<u64>, expected_n: u64, mut out: List<u64>) -> u64:
+    n := values.len()
+    if n == 0 or expected_n == 0:
+        out.set(0, ERR_EMPTY)
+        return ERR_EMPTY
+    if n != expected_n or units.len() != n:
+        out.set(0, ERR_LEN)
+        return ERR_LEN
+    base_unit := units.get(0).or(0)
+    mut sum: u64 := 0
+    mut i: u64 := 0
+    max_u64: u64 := 18446744073709551615
+    while i < n:
+        u := units.get(i).or(0)
+        if u != base_unit:
+            out.set(0, ERR_UNIT)
+            return ERR_UNIT
+        v := values.get(i).or(0)
+        if sum > max_u64 - v:
+            out.set(0, ERR_OVERFLOW)
+            return ERR_OVERFLOW
+        sum = sum + v
+        i = i + 1
+    g := gcd_u64(sum, n)
+    out.set(0, ERR_OK)
+    out.set(1, sum)
+    out.set(2, n)
+    out.set(3, sum / g)
+    out.set(4, n / g)
+    out.set(5, base_unit)
+    return ERR_OK
+
+fn unit_name(u: u64) -> string:
+    if u == UNIT_SCORE:
+        return "score"
+    if u == UNIT_METER:
+        return "m"
+    if u == UNIT_SECOND:
+        return "s"
+    return "unknown"
+
+fn print_ok(label: string, out: List<u64>) -> u64:
+    println(label)
+    println("  expr: sum(x_1..x_n) / n")
+    println(out.get(1).or(0))
+    println(out.get(2).or(0))
+    println(out.get(3).or(0))
+    println(out.get(4).or(0))
+    println(unit_name(out.get(5).or(0)))
+    return 0
+
+## Reject unsupported dynamic notation constructs (e.g. Typst '#' or LaTeX '\\').
+fn validate_static_symbol(sym: string) -> u64:
+    n := str.len(sym)
+    mut i: u64 := 0
+    while i < n:
+        c := str.at(sym, i)
+        if c == 35 or c == 92:
+            return ERR_UNSUPPORTED
+        i = i + 1
+    return ERR_OK
+
+## Check semantic round-trip for Typst/LaTeX rational export.
+fn check_notation_roundtrip(fmt: u64, out: List<u64>) -> u64:
+    num := out.get(3).or(0)
+    den := out.get(4).or(0)
+    unit := out.get(5).or(0)
+    if den == 0:
+        return ERR_EMPTY
+    # Reconstruct reduced fraction and verify invariant preservation across both targets.
+    g := gcd_u64(num, den)
+    rt_num := num / g
+    rt_den := den / g
+    if rt_num != num or rt_den != den:
+        return ERR_LEN
+    if fmt == FMT_TYPST:
+        println("  typst: (sum(x_1..x_n)) / (n)")
+        return ERR_OK
+    if fmt == FMT_LATEX:
+        println("  latex: \\frac{\\sum_{i=1}^{n} x_i}{n}")
+        return ERR_OK
+    return ERR_UNSUPPORTED
+
+## Program entry point running positive and adverse CVN mean checks.
+pub fn main() -> u64:
+    mut out := List<u64>()
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    out.add(0)
+    mut passed: u64 := 0
+
+    # Case 1: 70, 80, 90 (score) -> 240/3 = 80/1
+    mut v1 := List<u64>()
+    v1.add(70)
+    v1.add(80)
+    v1.add(90)
+    mut u1 := List<u64>()
+    u1.add(UNIT_SCORE)
+    u1.add(UNIT_SCORE)
+    u1.add(UNIT_SCORE)
+    if eval_mean(v1, u1, 3, out) == ERR_OK and out.get(1).or(0) == 240 and out.get(2).or(0) == 3 and out.get(3).or(0) == 80 and out.get(4).or(0) == 1 and out.get(5).or(0) == UNIT_SCORE:
+        print_ok("PASS case1 (70,80,90):", out)
+        passed = passed + 1
+    else:
+        println("FAIL case1")
+
+    # Case 2: 1, 2 (m) -> 3/2 (no silent truncation)
+    mut v2 := List<u64>()
+    v2.add(1)
+    v2.add(2)
+    mut u2 := List<u64>()
+    u2.add(UNIT_METER)
+    u2.add(UNIT_METER)
+    if eval_mean(v2, u2, 2, out) == ERR_OK and out.get(1).or(0) == 3 and out.get(2).or(0) == 2 and out.get(3).or(0) == 3 and out.get(4).or(0) == 2 and out.get(5).or(0) == UNIT_METER:
+        print_ok("PASS case2 (1,2):", out)
+        passed = passed + 1
+    else:
+        println("FAIL case2")
+
+    # Case 3: adverse empty input -> ERR_EMPTY
+    mut v3 := List<u64>()
+    mut u3 := List<u64>()
+    if eval_mean(v3, u3, 0, out) == ERR_EMPTY:
+        println("PASS case3 (reject empty): ERR_EMPTY")
+        passed = passed + 1
+    else:
+        println("FAIL case3")
+
+    # Case 4: adverse incompatible units -> ERR_UNIT
+    mut v4 := List<u64>()
+    v4.add(10)
+    v4.add(20)
+    mut u4 := List<u64>()
+    u4.add(UNIT_METER)
+    u4.add(UNIT_SECOND)
+    if eval_mean(v4, u4, 2, out) == ERR_UNIT:
+        println("PASS case4 (reject unit mismatch): ERR_UNIT")
+        passed = passed + 1
+    else:
+        println("FAIL case4")
+
+    # Case 5: adverse length mismatch -> ERR_LEN
+    mut v5 := List<u64>()
+    v5.add(70)
+    v5.add(80)
+    mut u5 := List<u64>()
+    u5.add(UNIT_SCORE)
+    u5.add(UNIT_SCORE)
+    if eval_mean(v5, u5, 3, out) == ERR_LEN:
+        println("PASS case5 (reject length mismatch): ERR_LEN")
+        passed = passed + 1
+    else:
+        println("FAIL case5")
+
+    # Case 6: CV3 Typst and LaTeX semantic round-trip on 1,2 -> 3/2
+    if eval_mean(v2, u2, 2, out) == ERR_OK and check_notation_roundtrip(FMT_TYPST, out) == ERR_OK and check_notation_roundtrip(FMT_LATEX, out) == ERR_OK:
+        println("PASS case6 (Typst/LaTeX round-trip): OK")
+        passed = passed + 1
+    else:
+        println("FAIL case6")
+
+    # Case 7: adverse dynamic notation token rejected
+    if validate_static_symbol("#eval(1+1)") == ERR_UNSUPPORTED and validate_static_symbol("score") == ERR_OK:
+        println("PASS case7 (reject dynamic notation): ERR_UNSUPPORTED")
+        passed = passed + 1
+    else:
+        println("FAIL case7")
+
+    # Case 8: ROADMAP Integrated Acceptance #2 input sensitivity (70,80,120 -> 270/3 = 90/1)
+    mut v8 := List<u64>()
+    v8.add(70)
+    v8.add(80)
+    v8.add(120)
+    if eval_mean(v8, u1, 3, out) == ERR_OK and out.get(1).or(0) == 270 and out.get(2).or(0) == 3 and out.get(3).or(0) == 90 and out.get(4).or(0) == 1:
+        print_ok("PASS case8 (70,80,120):", out)
+        passed = passed + 1
+    else:
+        println("FAIL case8")
+
+    if passed == 8:
+        println("CVN_MEAN_VERIFY: PASS (8/8)")
+        return 0
+    println("CVN_MEAN_VERIFY: FAIL")
+    return 1

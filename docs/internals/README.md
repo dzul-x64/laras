@@ -1,6 +1,6 @@
 # Compiler and bootstrap
 
-Follow one program from the [driver](../../compiler/laras_cli/laras.laras) through [module resolution](../../compiler/typed_ir/source_graph.laras), [lowering](../../compiler/laras_native/laras_to_tac.laras) and [x64 emission](../../compiler/laras_native/tac_x64.laras). The [architecture notes](../../Laras_Compiler_Architecture.md) describe the intended boundaries.
+Follow one program from the [driver](../../compiler/laras_cli/laras.laras) through [module resolution](../../compiler/semantic/source_graph.laras), [lowering](../../compiler/ir/laras_to_tac.laras) and [x64 emission](../../compiler/backend/tac_x64.laras). The [architecture notes](../../Laras_Compiler_Architecture.md) describe the intended boundaries.
 
 ## Linux x64
 
