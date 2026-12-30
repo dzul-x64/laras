@@ -4,6 +4,8 @@
 
 Laras is a general-purpose programming language designed to be readable by humans and efficient for machines to execute. The name comes from the Indonesian word *laras*, meaning harmony or alignment. In this context, the alignment between humans and machines.
 
+Laras is experimental. [Run your first program](docs/book/README.md) · [Read the reference](docs/reference/README.md) · [Explore the compiler](docs/internals/README.md)
+
 ## Why?
 
 Well, I have a few problems with existing programming languages.
@@ -57,6 +59,8 @@ fn main() -> u64:
     return 0
 ```
 
+This prints `Hello, World!` and exits with status 0.
+
 Here's a slightly more practical example.
 
 ```laras
@@ -75,6 +79,8 @@ fn main() -> u64:
     scores.free()
     return 0
 ```
+
+The program prints `2`. Both 80 and 90 reach the cutoff. Change 45 to 60 and the count becomes `3`. The list owns its storage and the last call releases it. See the [cookbook](docs/cookbook/README.md) for the full walkthrough.
 
 If you can figure out what the code does without having to learn Laras beforehand, then I'm heading in the right direction.
 
@@ -104,17 +110,18 @@ I don't think any particular language has figured everything out, including this
 
 ## Getting started
 
-Assuming you already have Laras installed, create a `hello.laras` file and run:
+On Linux x64, save the first Laras example above as `hello.laras` in an empty directory. With the CLI on your PATH, run the following commands.
 
 ```sh
+laras check hello.laras
 laras run hello.laras
-```
-
-Or compile it into a standalone executable:
-
-```sh
 laras build hello.laras hello
+./hello
 ```
+
+The check validates the source. The run command and the executable each print `Hello, World!`. Change the greeting and run the source again. The executable keeps its original greeting until you rebuild it.
+
+If the shell cannot find `laras`, check `command -v laras`. To build from a checkout with a trusted native seed, follow the [Linux build guide](docs/internals/README.md). For editor setup, see [Zed and the language server](docs/EDITORS.md).
 
 ## What's the plan?
 
@@ -138,11 +145,22 @@ Experimental. Things will break, APIs will change, and some of the ideas describ
 
 I'd rather find that out through actual development than spend the next ten years arguing about programming language design.
 
+| I want to… | Start here |
+|---|---|
+| Learn by changing a program | [Book](docs/book/README.md) and [cookbook](docs/cookbook/README.md) |
+| Check what a construct means | [Language reference](docs/reference/README.md) |
+| Check library coverage on Linux | [Module status and limits](docs/B08_FEATURE_STATUS.md) |
+| Follow a program through the compiler | [Internals](docs/internals/README.md) |
+| Understand a design choice | [Design notes](docs/design/README.md) |
+| Try a familiar example in Laras | [Migration guide](docs/migration/README.md) |
+
 ## Contributing
 
 If you have a better way to solve something, I'm interested. Just explain the problem, why the existing approach is insufficient, what your solution improves, and what it costs.
 
 I'm particularly fond of contributions that make the project smaller while making it more capable.
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and [the documentation style guide](docs/STYLE.md) for examples.
 
 ## License
 

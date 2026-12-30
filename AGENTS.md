@@ -65,4 +65,10 @@ When `B12 example`, require `stock case`. <br> When `stock case`, require `initi
 - When `editor idle`, require `measure CPU` and `memory` and `writes` and `children` and `latest version only` and not `orphan server`. <br> **Note** — Measure before and after edit bursts, cancellation, close and reopen, reject repeated idle work and record missing capabilities separately.
 - When `integration replay`, require `run B01` and `run B09` and `compare B12 platforms`. <br> **Note** — Follow the active integration criteria at the end of the roadmap, run B12 on both platforms, expect one sale, one stock rejection and one commit after restart with stock 1.
 - When `agent finish`, require `record revision` and `command` and `expected` and `observed` and `remaining risk` and `next action` and not `publish without authority`. <br> **Note** — Run git diff --check and git diff --cached --name-only, report FAIL for a reproduced mismatch or BLOCKED for missing evidence, retain the first witness, retry only after a causal change or a different owner procedure and continue independent assigned work.
+
+## IDDE 35 · Syntax consistency
+- When `D35 work`, require `use P994 to P1010` and `preserve history` and not `claim unverified support`. <br> **Note** — Use P994–P1010 for Domain 35. Preserve historical evidence. Report compiler support only with evidence.
+
+## Ecosystem · Frozen design
+- When `ecosystem work`, require `apply selected contracts` and `preserve history` and not `infer implementation from design` and not `expand assigned scope`. <br> **Note** — Use P1013–P1049 and P994–P1010 for assigned features. Keep examples illustrative. Do not infer compiler support or add release gates.
 <!-- Generated from Laras_Check.py MODEL. -->

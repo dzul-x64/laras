@@ -79,6 +79,11 @@ pub fn emit_mov_slot_rax(mut code: List<u64>, vreg: u64) -> u64:
     return 0
 
 pub fn emit_mov_rax_imm64(mut code: List<u64>, imm: u64) -> u64:
+    if imm <= 4294967295:
+        # B8 imm32 : mov eax, imm32 (zero-extends to rax on x86-64)
+        b_u8(code, 184)
+        b_u32(code, imm)
+        return 0
     # 48 B8 imm64 : movabs rax, imm64
     b_u8(code, 72)
     b_u8(code, 184)
@@ -321,13 +326,93 @@ pub fn emit_rel32_patch(mut code: List<u64>, mut p_pos: List<u64>, mut p_kind: L
     b_u32(code, 0)
     return 0
 
-pub fn find_key_val(keys: List<u64>, vals: List<u64>, key: u64) -> u64:
+pub fn find_key_val_or(keys: List<u64>, vals: List<u64>, key: u64, missing: u64) -> u64:
     mut i := 0
     while i < keys.len():
         if keys.get(i).or(0) == key:
             return vals.get(i).or(0)
         i = i + 1
-    return 999999
+    return missing
+
+pub fn find_key_val(keys: List<u64>, vals: List<u64>, key: u64) -> u64:
+    return find_key_val_or(keys, vals, key, 999999)
+
+fn pair_lt(k1: List<u64>, k2: List<u64>, a: u64, b: u64) -> u64:
+    a1 := k1.get(a).or(0)
+    b1 := k1.get(b).or(0)
+    if a1 < b1:
+        return 1
+    if a1 > b1:
+        return 0
+    if k2.get(a).or(0) < k2.get(b).or(0):
+        return 1
+    return 0
+
+fn build_sorted_pair_idx(k1: List<u64>, k2: List<u64>, mut idx: List<u64>) -> u64:
+    n := k1.len()
+    mut i := 0
+    while i < n:
+        idx.add(i)
+        i = i + 1
+    # Non-recursive shellsort preserves emitted definition order in k1/k2/offs.
+    mut gap := n / 2
+    while gap > 0:
+        mut j := gap
+        while j < n:
+            cur := idx.get(j).or(0)
+            mut k := j
+            while k >= gap:
+                prev := idx.get(k - gap).or(0)
+                if pair_lt(k1, k2, cur, prev) == 1:
+                    idx.set(k, prev)
+                    k = k - gap
+                else:
+                    break
+            idx.set(k, cur)
+            j = j + 1
+        gap = gap / 2
+    return 0
+
+fn has_dup_sorted_pair(k1: List<u64>, k2: List<u64>, idx: List<u64>) -> u64:
+    mut i := 1
+    while i < idx.len():
+        a := idx.get(i - 1).or(0)
+        b := idx.get(i).or(0)
+        if k1.get(a).or(0) == k1.get(b).or(0) and k2.get(a).or(0) == k2.get(b).or(0):
+            return 1
+        i = i + 1
+    return 0
+
+fn find_pair_sorted(k1: List<u64>, k2: List<u64>, vals: List<u64>, idx: List<u64>, t1: u64, t2: u64, missing: u64) -> u64:
+    mut lo := 0
+    mut hi := idx.len()
+    while lo < hi:
+        mid := lo + (hi - lo) / 2
+        row := idx.get(mid).or(0)
+        r1 := k1.get(row).or(0)
+        r2 := k2.get(row).or(0)
+        if r1 < t1 or (r1 == t1 and r2 < t2):
+            lo = mid + 1
+        elif r1 > t1 or r2 > t2:
+            hi = mid
+        else:
+            return vals.get(row).or(0)
+    return missing
+
+fn find_key_sorted(keys: List<u64>, vals: List<u64>, idx: List<u64>, key: u64, missing: u64) -> u64:
+    mut lo := 0
+    mut hi := idx.len()
+    while lo < hi:
+        mid := lo + (hi - lo) / 2
+        row := idx.get(mid).or(0)
+        rk := keys.get(row).or(0)
+        if rk < key:
+            lo = mid + 1
+        elif rk > key:
+            hi = mid
+        else:
+            return vals.get(row).or(0)
+    return missing
 
 pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, entry_fn_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
     mut empty_b: List<u64> := []
@@ -2149,8 +2234,11 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     mut p_tgt: List<u64> := []
     mut fn_keys: List<u64> := []
     mut fn_offs: List<u64> := []
-    mut lbl_keys: List<u64> := []
+    mut lbl_fns: List<u64> := []
+    mut lbl_ids: List<u64> := []
     mut lbl_offs: List<u64> := []
+    mut p_lbl_fns: List<u64> := []
+    mut p_lbl_ids: List<u64> := []
     has_str := str_lens.len()
 
     mut has_services := 0
@@ -2357,7 +2445,8 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             continue
 
         if op == tac.op_label():
-            lbl_keys.add(cur_fn * 100000 + d)
+            lbl_fns.add(cur_fn)
+            lbl_ids.add(d)
             lbl_offs.add(code.len())
             i = i + 1
             continue
@@ -2544,7 +2633,10 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
 
         if op == tac.op_jmp():
             b_u8(code, 233)
-            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 100000 + d)
+            lidx := p_lbl_fns.len()
+            p_lbl_fns.add(cur_fn)
+            p_lbl_ids.add(d)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, lidx)
             i = i + 1
             continue
 
@@ -2556,7 +2648,10 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             b_u8(code, 192)
             b_u8(code, 15)
             b_u8(code, 132)
-            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, cur_fn * 100000 + d)
+            lidx := p_lbl_fns.len()
+            p_lbl_fns.add(cur_fn)
+            p_lbl_ids.add(d)
+            emit_rel32_patch(code, p_pos, p_kind, p_tgt, 1, lidx)
             i = i + 1
             continue
 
@@ -7069,6 +7164,15 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     data_rva := rdata_rva + ((rd_sz + 4095) / 4096) * 4096
 
     # Resolve each relocation directly in the finished code buffer.
+    mut lbl_idx: List<u64> := []
+    mut fn_idx: List<u64> := []
+    build_sorted_pair_idx(lbl_fns, lbl_ids, lbl_idx)
+    build_sorted_pair_idx(fn_keys, fn_keys, fn_idx)
+    if has_dup_sorted_pair(lbl_fns, lbl_ids, lbl_idx) == 1:
+        return 72
+    if has_dup_sorted_pair(fn_keys, fn_keys, fn_idx) == 1:
+        return 72
+    missing_off := code.len() + 1
     mut pk := 0
     while pk < p_pos.len():
         pos := p_pos.get(pk).or(0)
@@ -7100,10 +7204,10 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
             else:
                 mut t_off := trap_off
                 if kind == 1:
-                    t_off = find_key_val(lbl_keys, lbl_offs, tgt)
+                    t_off = find_pair_sorted(lbl_fns, lbl_ids, lbl_offs, lbl_idx, p_lbl_fns.get(tgt).or(0), p_lbl_ids.get(tgt).or(0), missing_off)
                 if kind == 2:
-                    t_off = find_key_val(fn_keys, fn_offs, tgt)
-                if t_off == 999999:
+                    t_off = find_key_sorted(fn_keys, fn_offs, fn_idx, tgt, missing_off)
+                if t_off == missing_off:
                     return 72
                 rel = rel32_diff(t_off, pos + 4)
         if pos > code.len() or code.len() - pos < 4:
@@ -7116,8 +7220,13 @@ pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a
     p_tgt.free()
     fn_keys.free()
     fn_offs.free()
-    lbl_keys.free()
+    lbl_fns.free()
+    lbl_ids.free()
     lbl_offs.free()
+    p_lbl_fns.free()
+    p_lbl_ids.free()
+    lbl_idx.free()
+    fn_idx.free()
     pending_dst.free()
     pending_src.free()
     return 0

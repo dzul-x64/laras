@@ -1,8 +1,10 @@
 # Laras Compiler Architecture
 
-- **Baseline commit**: `97075b16ceb9bb3f6219a2873047ca15ba626c76` (`laras-independent`)
-- **Active self-hosted compiler**: `compiler/e2/selfhost/main.laras` + `tokens.laras` (`G2`)
-- **Active CLI / LSP**: `compiler/laras_cli/laras.laras` + `laras_host.c`, `compiler/laras_lsp/main.laras`
+- **Active reference revision**: `fa1e090610e631564090daa0152e3eb6d4385ae4` (`main`; note below retains historical `97075b16` migration inventory)
+- **Active native compiler pipeline**: `compiler/laras_native/native_cc.laras` → `laras_to_tac.laras` → `tac_x64.laras` → `native_image.laras` (`host_x64.laras`), staged via `bootstrap/native/stage-compiler.sh`
+- **Shared semantic modules**: `compiler/e2/selfhost/{tokens,diag,consts,lexer}.laras`, `compiler/typed_ir/{rules,diagnostics,source_graph,tac}.laras`, `compiler/std/pace.laras`
+- **Active CLI / LSP**: `compiler/laras_cli/laras.laras` + `laras_host.c`, `compiler/laras_lsp/main.laras` + `editor.laras`
+- **Historical bootstrap / C translator**: `compiler/e2/selfhost/main.laras` (`G2`/`G3` fixed point used in offline recovery `bootstrap/native/recover-linux.sh`)
 - **Active native proof checker**: `compiler/proof_checker/main.laras` (Track V, Lean-free)
 
 ---

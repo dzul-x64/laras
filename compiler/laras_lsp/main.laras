@@ -1350,23 +1350,7 @@ fn close_document(m: slice<mut u8>, length: u64) -> u64:
     meta_set(m, 3, 0)
     return emit_publish_empty(m, size, 0)
 
-fn send_cancel_resp(m: slice<mut u8>, blen: u64) -> u64:
-    mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
-    p = p + find_id_digits(m, blen, MSG_OFF + p)
-    p = p + put_str(m, MSG_OFF + p, ",\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}")
-    return send_json_rpc(m, MSG_OFF, p)
-
-fn request_id_value(m: slice<mut u8>, blen: u64) -> u64:
-    n := find_id_digits(m, blen, VER_OFF)
-    if n == 0:
-        return 0
-    return parse_u64_at(m, VER_OFF, VER_OFF + n)
-
 fn document_request(m: slice<mut u8>, method: u64, length: u64) -> u64:
-    cancel_id := meta_get(m, 12)
-    if cancel_id != 0 and request_id_value(m, length) == cancel_id:
-        meta_set(m, 12, 0)
-        return send_cancel_resp(m, length)
     select_document(m, length)
     if is_method(m, method, length, "textDocument/hover") == 1:
         return send_hover_resp(m, length)
@@ -1413,8 +1397,8 @@ fn serve(m: slice<mut u8>) -> u64:
             update_document(m, length, 0)
             changes = changes + 1
         elif is_method(m, method, length, "$/cancelRequest") == 1:
-            cid := request_id_value(m, length)
-            meta_set(m, 12, cid)
+            # Serial dispatcher has no in-flight request; discard unmatched notification.
+            continue
         elif is_method(m, method, length, "textDocument/didClose") == 1:
             close_document(m, length)
         elif is_method(m, method, length, "shutdown") == 1:

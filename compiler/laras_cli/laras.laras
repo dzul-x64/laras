@@ -3778,7 +3778,9 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     crc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, creq)), creq)
     ccap := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
     mut c_hover_struct: u64 := 0
-    mut c_cancel: u64 := 0
+    mut c_id8_count: u64 := 0
+    mut c_id8_ok: u64 := 0
+    mut c_id8_err: u64 := 0
     if crc == 0:
         mut cpos: u64 := 0
         while cpos < ccap:
@@ -3789,9 +3791,16 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
             cblen := cfr & 4294967295
             if lsp_has_id(m, cboff, cblen, "\"id\":7") == 1 and lsp_has_sub(m, cboff, cblen, "struct Box:") == 1:
                 c_hover_struct = 1
-            if lsp_has_id(m, cboff, cblen, "\"id\":8") == 1 and lsp_has_sub(m, cboff, cblen, "-32800") == 1:
-                c_cancel = 1
+            if lsp_has_id(m, cboff, cblen, "\"id\":8") == 1:
+                c_id8_count = c_id8_count + 1
+                if lsp_has_sub(m, cboff, cblen, "const LIMIT") == 1 and lsp_has_sub(m, cboff, cblen, "\"result\"") == 1:
+                    c_id8_ok = 1
+                if lsp_has_sub(m, cboff, cblen, "\"error\"") == 1:
+                    c_id8_err = 1
             cpos = (cboff - FMT_BUF) + cblen
+    mut c_cancel: u64 := 0
+    if c_id8_count == 1 and c_id8_ok == 1 and c_id8_err == 0:
+        c_cancel = 1
     # 4. Malformed/truncated Content-Length frame must not hang
     mut mreq: u64 := 0
     mreq = mreq + put_str(m, WORK_BUF + mreq, "Content-Length: 99999\r\n\r\n{truncated")
@@ -3815,7 +3824,7 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     passed = passed + lsp_report_check(m, c_exit0, "clean exit code 0")
     passed = passed + lsp_report_check(m, c_malformed, "malformed/truncated header does not hang")
     passed = passed + lsp_report_check(m, c_hover_struct, "hover on struct declaration")
-    passed = passed + lsp_report_check(m, c_cancel, "$/cancelRequest -> -32800 RequestCancelled")
+    passed = passed + lsp_report_check(m, c_cancel, "unmatched $/cancelRequest discarded -> id=8 returns LIMIT")
     write_message(m, "LSP_VERIFY: ")
     if passed == 13:
         write_message(m, "PASS (13/13, frames=")

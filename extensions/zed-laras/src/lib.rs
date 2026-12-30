@@ -12,8 +12,6 @@ impl zed::Extension for LarasExtension {
         _language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> Result<Command> {
-        // Pure host glue: locate the installed native `laras-lsp` binary.
-        // Zero compiler or language logic lives in this adapter.
         let path = worktree
             .which("laras-lsp")
             .or_else(|| worktree.which("laras-lsp.exe"))
