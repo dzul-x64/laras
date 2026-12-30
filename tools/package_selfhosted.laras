@@ -1,0 +1,173 @@
+#! Self-hosted Laras product prefix packager.
+# Replaces tools/package-selfhosted.sh with a pure Laras native binary.
+# Usage: package_selfhosted <driver-binary> <out-dir> <sysroot-linux.laras>
+
+use:
+    linux
+
+fn make_joined_path(base: string, suffix: string) -> string:
+    sb.reset()
+    sb.str(base)
+    if str.len(base) > 0 and str.at(base, str.len(base) - 1) != 47:
+        sb.byte(47)
+    sb.str(suffix)
+    return sb.as_str()
+
+fn make_dir_checked(base: string, suffix: string) -> u64:
+    p := make_joined_path(base, suffix)
+    match linux.make_dir(p):
+        ok(z):
+            return 0
+        err(e):
+            return 1
+
+fn path_exists(path: string) -> u64:
+    match linux.open_path(path):
+        ok(rf):
+            match linux.close(rf):
+                ok(z):
+                    return 1
+                err(e):
+                    return 1
+        err(e):
+            return 0
+
+fn copy_file_stream(src_path: string, dst_path: string, make_exec: u64) -> u64:
+    mut ok_copy: u64 := 0
+    match linux.open_path(src_path):
+        ok(rf):
+            match linux.create_file(dst_path):
+                ok(wf):
+                    match linux.alloc(8192):
+                        ok(h):
+                            pm := linux.bytes(h)
+                            mut done: u64 := 0
+                            ok_copy = 1
+                            while done == 0:
+                                match linux.read(rf, slice(pm, 0, 8192)):
+                                    ok(n):
+                                        if n == 0:
+                                            done = 1
+                                        else:
+                                            match linux.write_all(wf, slice(pm, 0, n)):
+                                                ok(wn):
+                                                    ok_copy = ok_copy
+                                                err(we):
+                                                    ok_copy = 0
+                                                    done = 1
+                                    err(re):
+                                        ok_copy = 0
+                                        done = 1
+                            match linux.free(h):
+                                ok(fz):
+                                    ok_copy = ok_copy
+                                err(fe):
+                                    ok_copy = 0
+                        err(ae):
+                            ok_copy = 0
+                    if ok_copy == 1 and make_exec == 1:
+                        match linux.make_executable(wf):
+                            ok(pz):
+                                ok_copy = ok_copy
+                            err(pe):
+                                ok_copy = 0
+                    match linux.close(wf):
+                        ok(cz):
+                            ok_copy = ok_copy
+                        err(ce):
+                            ok_copy = 0
+                err(we):
+                    ok_copy = 0
+            match linux.close(rf):
+                ok(rz):
+                    ok_copy = ok_copy
+                err(re):
+                    ok_copy = 0
+        err(e):
+            return 1
+    if ok_copy == 1:
+        return 0
+    return 1
+
+fn write_version_txt(out_dir: string) -> u64:
+    p := make_joined_path(out_dir, "VERSION.txt")
+    txt := "self-hosted Laras driver\nsysroot: share/laras/sysroot/linux\n"
+    n := str.len(txt)
+    mut ok_w: u64 := 0
+    match linux.create_file(p):
+        ok(wf):
+            match linux.alloc(128):
+                ok(h):
+                    pm := linux.bytes(h)
+                    mut i: u64 := 0
+                    while i < n:
+                        pm[i] = str.at(txt, i) as u8
+                        i = i + 1
+                    match linux.write_all(wf, slice(pm, 0, n)):
+                        ok(wn):
+                            ok_w = 1
+                        err(we):
+                            ok_w = 0
+                    match linux.free(h):
+                        ok(fz):
+                            ok_w = ok_w
+                        err(fe):
+                            ok_w = 0
+                err(ae):
+                    ok_w = 0
+            match linux.close(wf):
+                ok(cz):
+                    ok_w = ok_w
+                err(ce):
+                    ok_w = 0
+        err(e):
+            return 1
+    if ok_w == 1:
+        return 0
+    return 1
+
+pub fn main() -> u64:
+    if linux.argc() != 4:
+        println("usage: package_selfhosted <driver-binary> <out-dir> <sysroot-linux.laras>")
+        return 2
+    if path_exists(linux.arg(1)) == 0:
+        println("error: driver binary not found")
+        return 1
+    if path_exists(linux.arg(3)) == 0:
+        println("error: sysroot linux.laras not found")
+        return 1
+    if path_exists(linux.arg(2)) == 1:
+        println("error: output directory already exists")
+        return 1
+
+    mut out_ok: u64 := 0
+    match linux.make_dir(linux.arg(2)):
+        ok(z):
+            out_ok = 1
+        err(e):
+            println("error: failed to create out-dir")
+            return 1
+
+    if make_dir_checked(linux.arg(2), "bin") != 0:
+        return 1
+    if make_dir_checked(linux.arg(2), "share") != 0:
+        return 1
+    if make_dir_checked(linux.arg(2), "share/laras") != 0:
+        return 1
+    if make_dir_checked(linux.arg(2), "share/laras/sysroot") != 0:
+        return 1
+    if make_dir_checked(linux.arg(2), "share/laras/sysroot/linux") != 0:
+        return 1
+
+    if copy_file_stream(linux.arg(1), make_joined_path(linux.arg(2), "bin/laras"), 1) != 0:
+        println("error: failed to copy driver")
+        return 1
+    if copy_file_stream(linux.arg(3), make_joined_path(linux.arg(2), "share/laras/sysroot/linux/linux.laras"), 0) != 0:
+        println("error: failed to copy sysroot")
+        return 1
+    if write_version_txt(linux.arg(2)) != 0:
+        println("error: failed to write VERSION.txt")
+        return 1
+
+    println("PACKAGED")
+    return 0

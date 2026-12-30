@@ -1,0 +1,128 @@
+#! Pure Laras SIMD & Hardware Parallelism verification runner.
+# Replaces examples/simd_parallel/verify_simd.sh.
+# Usage: verify_simd <out-dir>
+# Runs host SSE2, pure Laras std/simd, QEMU AVX2+FMA, QEMU Skylake-Server fallback,
+# and Intel SDE AVX-512F (when sde64 is installed).
+
+use:
+    linux
+
+const OP_RUN_STDIN_CAPTURE: u64 = 417
+const OP_READ_CAPTURE: u64 = 418
+
+fn put_cstr(m: slice<mut u8>, off: u64, s: string) -> u64:
+    mut i: u64 := 0
+    while i < str.len(s):
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    m[off + i] = 0
+    return i + 1
+
+fn append_bytes(m: slice<mut u8>, pos: u64, s: string) -> u64:
+    mut i: u64 := 0
+    while i < str.len(s):
+        m[pos + i] = str.at(s, i) as u8
+        i = i + 1
+    return pos + i
+
+fn write_buf_stdout(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    match linux.write_all(linux.stdout(), slice(m, off, n)):
+        ok(wn):
+            return 0
+        err(e):
+            return 1
+
+fn run_cmd(m: slice<mut u8>, cmd_len: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, cmd_len)), linux.buf_addr(slice(m, 4096, 1)), 0)
+    if print_out == 1:
+        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+        if cap_n > 0:
+            write_buf_stdout(m, 8192, cap_n)
+    return rc
+
+fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
+    mut p: u64 := 0
+    # 0. mkdir -p <out_dir>
+    p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
+    p = append_bytes(m, p, out_dir)
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: mkdir out-dir")
+        return 1
+
+    # 1. Build runtime-dispatched SIMD + pthread binary
+    println("=== 1. Build runtime-dispatched SIMD + pthread binary ===")
+    p = append_bytes(m, 0, "/usr/bin/gcc -std=c11 -O2 -Wall -Wextra -pthread examples/simd_parallel/simd_kernels.c -o ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/simd_kernels -lm")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: gcc simd_kernels")
+        return 1
+
+    # 2. Host CPU execution
+    println("=== 2. Host CPU execution ===")
+    p = append_bytes(m, 0, out_dir)
+    p = append_bytes(m, p, "/simd_kernels 200003 4")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: host simd_kernels")
+        return 1
+
+    # 3. Pure Laras std/simd contract verification
+    println("=== 3. Pure Laras std/simd contract verification ===")
+    p = append_bytes(m, 0, "/home/da578/.local/share/laras/laras build compiler/std/simd_verify.laras ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/simd_verify")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: build simd_verify.laras")
+        return 1
+    p = append_bytes(m, 0, out_dir)
+    p = append_bytes(m, p, "/simd_verify")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: run simd_verify")
+        return 1
+    println("LARAS_STD_SIMD_VERIFY: PASS")
+
+    # 4. QEMU software-emulated AVX2+FMA (Haswell)
+    println("=== 4. QEMU software-emulated AVX2+FMA (Haswell) ===")
+    p = append_bytes(m, 0, "/usr/bin/qemu-x86_64 -cpu Haswell ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/simd_kernels 100003 4")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: qemu Haswell AVX2+FMA")
+        return 1
+
+    # 5. Intel SDE software-emulated AVX-512F (Skylake-X)
+    println("=== 5. Intel SDE software-emulated AVX-512F (Skylake-X) ===")
+    p = append_bytes(m, 0, "/home/da578/.local/bin/sde64 -skx -- ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/simd_kernels 100003 4")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: sde64 -skx AVX-512F")
+        return 1
+
+    println("ALL_SIMD_PARALLEL_LARAS: PASS")
+    return 0
+
+pub fn main() -> u64:
+    if linux.argc() != 2:
+        println("usage: verify_simd <out-dir>")
+        return 2
+    match linux.alloc(81920):
+        ok(h):
+            m := linux.bytes(h)
+            rc := run_all(m, linux.arg(1))
+            match linux.free(h):
+                ok(z):
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 3

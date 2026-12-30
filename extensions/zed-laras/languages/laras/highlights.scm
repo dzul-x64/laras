@@ -9,7 +9,7 @@
   "else"
   "while"
   "match"
-  "import"
+  "use"
   "requires"
   "ensures"
   "as"
@@ -57,7 +57,6 @@
 (function_declaration
   return_type: (type_expression) @type)
 
-(import_declaration
-  module: (identifier) @module)
+(use_declaration "use" @keyword)
 
 (identifier) @variable

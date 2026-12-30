@@ -1,6 +1,6 @@
 # Your first program
 
-With the Laras CLI installed, create a directory containing one file named `hello.laras`.
+If you have never installed Laras, [start with the Linux installation](../../README.md#first-time-here). No Laras compiler is needed for that path. Verify the installation with `laras --version`, then create a directory containing one file named `hello.laras`.
 
 ```laras
 fn main() -> u64:
@@ -20,4 +20,4 @@ The first and third commands each print `Hello, World!`. The program returns exi
 
 Change the message, save, then run the file again. The previously built binary keeps the old message until you build again. For a diagnostic, replace the quoted string with an undeclared name and run `laras check hello.laras`. Restore the string before rebuilding.
 
-If the shell cannot find Laras, locate the installed toolchain first. Maintainers with a trusted native seed can follow the [bootstrap notes](../internals/README.md). Next, try [counting scores](../cookbook/README.md).
+If the command is missing, check [PATH setup](../../README.md#put-laras-on-path). Next, try [counting scores](../cookbook/README.md).

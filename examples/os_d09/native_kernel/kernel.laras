@@ -1,0 +1,113 @@
+# Native Laras freestanding x86-64 kernel logic (D09 / PR4).
+# Compiled directly by `laras-native kernel.laras freestanding-x64 kernel.bin`.
+# No hosted runtime, no C kernel logic, no strings, no heap, no syscalls.
+
+fn check_addr_space(phys_space: u64, virt_space: u64) -> u64:
+    if phys_space == 0 or virt_space == 0:
+        return 0
+    if phys_space == virt_space:
+        return 0
+    return 1
+
+fn check_mmio_write(cap: u64, offset: u64, limit: u64) -> u64:
+    if cap == 0:
+        return 0
+    if offset >= limit:
+        return 0
+    return 1
+
+fn verify_ipc_msg(msg_id: u64, payload: u64, expected_id: u64, expected_payload: u64) -> u64:
+    if msg_id != expected_id:
+        return 0
+    if payload != expected_payload:
+        return 0
+    return 1
+
+fn storage_checksum(magic: u64, sector: u64, value: u64) -> u64:
+    return (magic ^ (sector * 131)) ^ value
+
+fn verify_storage_block(magic: u64, sector: u64, value: u64, saved_csum: u64) -> u64:
+    if magic != 1280463665:
+        return 0
+    if storage_checksum(magic, sector, value) != saved_csum:
+        return 0
+    return 1
+
+fn check_isolation(phys_space: u64, virt_space: u64, alloc_present: u64, mmio_cap: u64) -> u64:
+    if check_addr_space(phys_space, virt_space) == 0:
+        return 11
+    if alloc_present == 0:
+        return 12
+    if check_mmio_write(mmio_cap, 4, 64) == 0:
+        return 13
+    return 0
+
+fn check_subsystems(ipc_id: u64, ipc_payload: u64, blk_val: u64, blk_csum: u64) -> u64:
+    if verify_ipc_msg(ipc_id, ipc_payload, 7, 42) == 0:
+        return 14
+    if verify_storage_block(1280463665, 1, blk_val, blk_csum) == 0:
+        return 15
+    return 0
+
+fn run_mode(mode: u64) -> u64:
+    # Expected checksum for magic="LRS1" (1280463665), sector=1, value=42.
+    good_csum := storage_checksum(1280463665, 1, 42)
+
+    # Mode 0: valid freestanding boot contract.
+    if mode == 0:
+        r0 := check_isolation(1, 2, 1, 1)
+        if r0 != 0:
+            return r0
+        return check_subsystems(7, 42, 42, good_csum)
+
+    # Mode 1: direct physical/virtual address-space mixing (must reject -> 11).
+    if mode == 1:
+        r1 := check_isolation(2, 2, 1, 1)
+        if r1 != 0:
+            return r1
+        return check_subsystems(7, 42, 42, good_csum)
+
+    # Mode 2: missing allocator (must reject -> 12).
+    if mode == 2:
+        r2 := check_isolation(1, 2, 0, 1)
+        if r2 != 0:
+            return r2
+        return check_subsystems(7, 42, 42, good_csum)
+
+    # Mode 3: unauthorized MMIO write (must reject -> 13).
+    if mode == 3:
+        r3 := check_isolation(1, 2, 1, 0)
+        if r3 != 0:
+            return r3
+        return check_subsystems(7, 42, 42, good_csum)
+
+    # Mode 4: corrupt IPC message payload (must reject -> 14).
+    if mode == 4:
+        r4 := check_isolation(1, 2, 1, 1)
+        if r4 != 0:
+            return r4
+        return check_subsystems(7, 99, 42, good_csum)
+
+    # Mode 5: corrupt storage readback (must reject -> 15).
+    if mode == 5:
+        r5 := check_isolation(1, 2, 1, 1)
+        if r5 != 0:
+            return r5
+        return check_subsystems(7, 42, 99, good_csum)
+
+    return 99
+
+pub fn main() -> u64:
+    if run_mode(0) != 0:
+        return 21
+    if run_mode(1) != 11:
+        return 22
+    if run_mode(2) != 12:
+        return 23
+    if run_mode(3) != 13:
+        return 24
+    if run_mode(4) != 14:
+        return 25
+    if run_mode(5) != 15:
+        return 26
+    return 0

@@ -2,6 +2,10 @@
 
 Follow one program from the [driver](../../compiler/laras_cli/laras.laras) through [module resolution](../../compiler/semantic/source_graph.laras), [lowering](../../compiler/ir/laras_to_tac.laras) and [x64 emission](../../compiler/backend/tac_x64.laras). The [architecture notes](../../Laras_Compiler_Architecture.md) describe the intended boundaries.
 
+## First installation
+
+Use the [source installation guide](../../README.md#first-time-here) when no compiler is installed. Only the following maintainer workflow needs a separately trusted seed.
+
 ## Linux x64
 
 From the repository root, choose a trusted compatible native compiler executable and a fresh destination. Use the same revision for every source module. The shell scripts use ordinary Linux utilities. Check executable permissions on the scripts they call.

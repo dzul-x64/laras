@@ -1,16 +1,26 @@
-# Laras documentation
+# Documentation
 
-| I want to… | Start here |
-|---|---|
-| Run a program | [Your first program](book/README.md) |
-| Understand a language rule | [Language reference](reference/README.md) |
-| Count passing grades | [Cookbook](cookbook/README.md) |
-| Read the compiler | [Internals](internals/README.md) |
-| Understand the trade-offs | [Design](design/README.md) |
-| Bring an example from another language | [Migration](migration/README.md) |
-| Write public API documentation | [Documentation style](STYLE.md) |
-| Understand editor support | [Editors](EDITORS.md) |
+## Active Docs
+- [README](../README.md) — overview, build, and quick start
+- [EDITORS](EDITORS.md) — Zed extension and `laras-lsp` setup
+- [STYLE](STYLE.md) — repository and language style conventions
+- [LAYOUT_MIGRATION](LAYOUT_MIGRATION.md) — module layout restructuring map
+- [DEFERRED_FEATURES_DESIGN](DEFERRED_FEATURES_DESIGN.md) — design notes for deferred features
 
-[Project overview](../README.md) · [Contributing](../CONTRIBUTING.md) · [Security](../SECURITY.md) · [Roadmap](../Laras_Roadmap.md)
+## Guides & References
+- [Book](book/README.md)
+- [Cookbook](cookbook/README.md)
+- [Design](design/README.md)
+- [Internals](internals/README.md)
+- [Migration](migration/README.md)
+- [Reference](reference/README.md)
 
-The roadmap describes intended behavior. Use the instructions for your installed build when checking availability. Historical qualification ledgers are tied to their original revisions.
+## Root Specifications
+- [Language Specification](../Laras_Language_Specification.md)
+- [Compiler Architecture](../Laras_Compiler_Architecture.md)
+- [API Guidelines](../Laras_API_Guidelines.md)
+- [Roadmap](../Laras_Roadmap.md)
+- [Philosophy](../Laras_Philosophy.md)
+
+## Archive
+Historical milestone records and audit ledgers are stored under `docs/archive/`.

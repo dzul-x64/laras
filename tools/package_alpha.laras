@@ -1,0 +1,234 @@
+#! Pure Laras public alpha archive packager.
+# Replaces tools/package-alpha.sh.
+# Usage: package_alpha <laras-binary> <sysroot-linux-dir> <out-dir> <commit-sha>
+
+use:
+    linux
+
+const OP_RUN_STDIN_CAPTURE: u64 = 417
+const OP_READ_CAPTURE: u64 = 418
+
+fn append_bytes(m: slice<mut u8>, pos: u64, s: string) -> u64:
+    mut i: u64 := 0
+    while i < str.len(s):
+        m[pos + i] = str.at(s, i) as u8
+        i = i + 1
+    return pos + i
+
+fn write_buf_stdout(m: slice<u8>, off: u64, n: u64) -> u64:
+    if n == 0:
+        return 0
+    match linux.write_all(linux.stdout(), slice(m, off, n)):
+        ok(wn):
+            return 0
+        err(e):
+            return 1
+
+fn run_cmd(m: slice<mut u8>, cmd_len: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, cmd_len)), linux.buf_addr(slice(m, 4096, 1)), 0)
+    if print_out == 1:
+        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+        if cap_n > 0:
+            write_buf_stdout(m, 8192, cap_n)
+    return rc
+
+fn write_file_str(path: string, text: string) -> u64:
+    n := str.len(text)
+    mut ok_w: u64 := 0
+    match linux.create_file(path):
+        ok(wf):
+            match linux.alloc(2048):
+                ok(h):
+                    pm := linux.bytes(h)
+                    mut i: u64 := 0
+                    while i < n:
+                        pm[i] = str.at(text, i) as u8
+                        i = i + 1
+                    match linux.write_all(wf, slice(pm, 0, n)):
+                        ok(wn):
+                            ok_w = 1
+                        err(we):
+                            ok_w = 0
+                    match linux.free(h):
+                        ok(fz):
+                            ok_w = ok_w
+                        err(fe):
+                            ok_w = 0
+                err(ae):
+                    ok_w = 0
+            match linux.close(wf):
+                ok(cz):
+                    ok_w = ok_w
+                err(ce):
+                    ok_w = 0
+        err(e):
+            return 1
+    if ok_w == 1:
+        return 0
+    return 1
+
+fn path_exists(path: string) -> u64:
+    match linux.open_path(path):
+        ok(rf):
+            match linux.close(rf):
+                ok(z):
+                    return 1
+                err(e):
+                    return 1
+        err(e):
+            return 0
+
+fn run_all(m: slice<mut u8>, bin: string, sysroot: string, out_dir: string, commit: string) -> u64:
+    pkg := "laras-0.9.0-alpha.1-linux-x86_64"
+    mut p: u64 := 0
+
+    if path_exists(bin) == 0:
+        println("error: release laras binary not found")
+        return 1
+
+    # 1. Create output & staging directories
+    p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/bin ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/share/laras/sysroot")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: mkdir stage")
+        return 1
+
+    # 2. Install full toolchain (laras, laras-native, laras-lsp, lib/*.laras) and sysroot
+    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
+    p = append_bytes(m, p, bin)
+    p = append_bytes(m, p, " ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/bin/laras")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: install bin/laras")
+        return 1
+
+    p = append_bytes(m, 0, "/usr/bin/cp -a ")
+    p = append_bytes(m, p, sysroot)
+    p = append_bytes(m, p, " ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/share/laras/sysroot/linux")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: copy sysroot")
+        return 1
+
+    p = append_bytes(m, 0, "/usr/bin/cp -a library/std ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/bin/lib")
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: copy bin/lib")
+        return 1
+
+    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
+    p = append_bytes(m, p, bin)
+    p = append_bytes(m, p, "-native ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/bin/laras-native")
+    m[p] = 0
+    run_cmd(m, p + 1, 0)
+
+    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
+    p = append_bytes(m, p, bin)
+    p = append_bytes(m, p, "-lsp ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, "/bin/laras-lsp")
+    m[p] = 0
+    run_cmd(m, p + 1, 0)
+
+    # 3. Write VERSION.md and DISTRIBUTION-NOTICE
+    sb.reset()
+    sb.str(out_dir)
+    sb.str("/.stage_pkg/")
+    sb.str(pkg)
+    sb.str("/VERSION.md")
+    if write_file_str(sb.as_str(), "# LARAS laras-0.9.0-alpha.1-linux-x86_64\n\n- Version: `laras 0.9.0-alpha.1` (public alpha)\n- Target: Linux x86-64, baseline64, SysV ABI (profile 0.5)\n- Sysroot: `share/laras/sysroot/linux`\n") != 0:
+        println("FAIL: write VERSION.md")
+        return 1
+
+    sb.reset()
+    sb.str(out_dir)
+    sb.str("/.stage_pkg/")
+    sb.str(pkg)
+    sb.str("/DISTRIBUTION-NOTICE")
+    if write_file_str(sb.as_str(), "No license is declared in the LARAS source repository. This archive is for\nevaluation only; redistribution terms must be set by the copyright owner\nbefore any public release.\n") != 0:
+        println("FAIL: write DISTRIBUTION-NOTICE")
+        return 1
+
+    # 4. Pack tar.gz
+    p = append_bytes(m, 0, "/usr/bin/tar -C ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg -czf ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, ".tar.gz ")
+    p = append_bytes(m, p, pkg)
+    m[p] = 0
+    if run_cmd(m, p + 1, 1) != 0:
+        println("FAIL: tar -czf")
+        return 1
+
+    # 5. Remove staging directory
+    p = append_bytes(m, 0, "/usr/bin/rm -rf ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/.stage_pkg")
+    m[p] = 0
+    run_cmd(m, p + 1, 0)
+
+    # 6. Write SHA-256 checksum
+    p = append_bytes(m, 0, "/usr/bin/sha256sum ")
+    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, "/")
+    p = append_bytes(m, p, pkg)
+    p = append_bytes(m, p, ".tar.gz")
+    m[p] = 0
+    rc_sha := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, p + 1)), linux.buf_addr(slice(m, 4096, 1)), 0)
+    if rc_sha != 0:
+        println("FAIL: sha256sum")
+        return 1
+    cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+    if cap_n > 0:
+        write_buf_stdout(m, 8192, cap_n)
+
+    println("PACKAGED_ALPHA_LARAS: PASS")
+    return 0
+
+pub fn main() -> u64:
+    if linux.argc() < 4:
+        println("usage: package_alpha <laras-binary> <sysroot-linux-dir> <out-dir> [commit-sha]")
+        return 2
+    mut commit := "unknown"
+    if linux.argc() >= 5:
+        commit = linux.arg(4)
+    match linux.alloc(81920):
+        ok(h):
+            m := linux.bytes(h)
+            rc := run_all(m, linux.arg(1), linux.arg(2), linux.arg(3), commit)
+            match linux.free(h):
+                ok(z):
+                    return rc
+                err(e):
+                    return 1
+        err(e):
+            return 3

@@ -15,7 +15,7 @@ module.exports = grammar({
 
     _top_item: ($) =>
       choice(
-        $.import_declaration,
+        $.use_declaration,
         $.function_declaration,
         $.const_declaration,
         $.statement,
@@ -26,8 +26,7 @@ module.exports = grammar({
 
     comment: (_) => token(seq("#", /[^\n]*/)),
 
-    import_declaration: ($) =>
-      seq("import", field("module", $.identifier)),
+    use_declaration: ($) => seq("use", ":"),
 
     function_declaration: ($) =>
       seq(

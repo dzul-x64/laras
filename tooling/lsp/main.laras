@@ -411,9 +411,29 @@ fn emit_publish_empty(m: slice<mut u8>, uri_len: u64, ver_len: u64) -> u64:
     p = p + put_str(m, MSG_OFF + p, ",\"diagnostics\":[]}}")
     return send_json_rpc(m, MSG_OFF, p)
 
+fn diag_end_col(m: slice<u8>, tlen: u64, ln0: u64, col0: u64) -> u64:
+    mut i: u64 := 0
+    mut cur_ln: u64 := 0
+    while i < tlen and cur_ln < ln0:
+        if m[TEXT_OFF + i] == 10:
+            cur_ln = cur_ln + 1
+        i = i + 1
+    mut cur_col: u64 := 0
+    while i < tlen and cur_col < col0 and m[TEXT_OFF + i] != 10:
+        i = i + 1
+        cur_col = cur_col + 1
+    mut end_col: u64 := col0
+    while i < tlen and m[TEXT_OFF + i] != 10 and is_ident_b(m[TEXT_OFF + i] as u64) == 1:
+        i = i + 1
+        end_col = end_col + 1
+    if end_col <= col0:
+        return col0 + 1
+    return end_col
+
 fn emit_publish_diag(m: slice<mut u8>, uri_len: u64, ver_len: u64, msg_off: u64, msg_len: u64) -> u64:
     ln0 := meta_get(m, 0)
     col0 := meta_get(m, 1)
+    end_col := diag_end_col(m, meta_get(m, 3), ln0, col0)
     code_len := meta_get(m, 2)
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, URI_OFF, uri_len, 2048)
@@ -429,7 +449,7 @@ fn emit_publish_diag(m: slice<mut u8>, uri_len: u64, ver_len: u64, msg_off: u64,
     p = p + put_str(m, MSG_OFF + p, "},\"end\":{\"line\":")
     p = p + fmt_u64(m, MSG_OFF + p, ln0)
     p = p + put_str(m, MSG_OFF + p, ",\"character\":")
-    p = p + fmt_u64(m, MSG_OFF + p, col0 + 1)
+    p = p + fmt_u64(m, MSG_OFF + p, end_col)
     p = p + put_str(m, MSG_OFF + p, "}},\"severity\":1,\"source\":\"laras\",\"code\":\"")
     p = p + put_json_escaped(m, MSG_OFF + p, CODE_OFF, code_len, 64)
     p = p + put_str(m, MSG_OFF + p, "\",\"message\":\"")
@@ -695,21 +715,149 @@ fn collect_attached_doc(m: slice<mut u8>, def_line_start: u64, dst: u64, cap: u6
     lens.free()
     return out
 
+fn hex_digit_upper(d: u64) -> u64:
+    if d < 10:
+        return 48 + d
+    return 55 + d
+
+fn put_u64_base(m: slice<mut u8>, dst: u64, value: u64, base: u64, prefix: string) -> u64:
+    mut p: u64 := put_str(m, dst, prefix)
+    mut width: u64 := 1
+    mut remaining: u64 := value
+    while remaining >= base:
+        width = width + 1
+        remaining = remaining / base
+    remaining = value
+    mut pos: u64 := width
+    while pos > 0:
+        pos = pos - 1
+        m[dst + p + pos] = hex_digit_upper(remaining % base) as u8
+        remaining = remaining / base
+    return p + width
+
+fn parse_u64_literal(m: slice<mut u8>, off: u64, len: u64) -> u64:
+    if len == 0:
+        return 0
+    mut i: u64 := 0
+    mut base: u64 := 10
+    if len >= 3 and m[off] == 48:
+        b1 := m[off + 1] as u64
+        if b1 == 120 or b1 == 88:
+            base = 16
+            i = 2
+        elif b1 == 98 or b1 == 66:
+            base = 2
+            i = 2
+        elif b1 == 111 or b1 == 79:
+            base = 8
+            i = 2
+    mut val: u64 := 0
+    mut digits: u64 := 0
+    while i < len:
+        c := m[off + i] as u64
+        if c == 95:
+            if digits == 0:
+                return 0
+            i = i + 1
+            continue
+        mut d: u64 := 99
+        if c >= 48 and c <= 57:
+            d = c - 48
+        elif c >= 97 and c <= 102:
+            d = c - 87
+        elif c >= 65 and c <= 70:
+            d = c - 55
+        if d >= base:
+            return 0
+        val = val * base + d
+        digits = digits + 1
+        i = i + 1
+    if digits == 0:
+        return 0
+    meta_set(m, 12, val)
+    return 1
+
+fn extract_const_rhs_int(m: slice<mut u8>, sig_off: u64, sig_len: u64) -> u64:
+    mut s: u64 := sig_off
+    end := sig_off + sig_len
+    while s < end and (m[s] == 32 or m[s] == 9):
+        s = s + 1
+    if s + 4 <= end and m[s] == 112 and m[s + 1] == 117 and m[s + 2] == 98 and m[s + 3] == 32:
+        s = s + 4
+    if s + 6 > end:
+        return 0
+    if m[s] != 99 or m[s + 1] != 111 or m[s + 2] != 110 or m[s + 3] != 115 or m[s + 4] != 116 or m[s + 5] != 32:
+        return 0
+    mut eq: u64 := s + 6
+    while eq < end and m[eq] != 61:
+        eq = eq + 1
+    if eq >= end:
+        return 0
+    mut rs: u64 := eq + 1
+    while rs < end and (m[rs] == 32 or m[rs] == 9):
+        rs = rs + 1
+    mut re: u64 := rs
+    while re < end and is_ident_b(m[re] as u64) == 1:
+        re = re + 1
+    mut tail: u64 := re
+    while tail < end and (m[tail] == 32 or m[tail] == 9 or m[tail] == 13):
+        tail = tail + 1
+    if tail < end and m[tail] != 35:
+        return 0
+    return parse_u64_literal(m, rs, re - rs)
+
+fn append_int_bases(m: slice<mut u8>, dst: u64, value: u64) -> u64:
+    mut p: u64 := put_str(m, dst, "- Decimal: `")
+    p = p + put_u64_base(m, dst + p, value, 10, "")
+    p = p + put_str(m, dst + p, "`\\n- Binary: `")
+    p = p + put_u64_base(m, dst + p, value, 2, "0b")
+    p = p + put_str(m, dst + p, "`\\n- Hex: `")
+    p = p + put_u64_base(m, dst + p, value, 16, "0x")
+    p = p + put_str(m, dst + p, "`\\n- Octal: `")
+    p = p + put_u64_base(m, dst + p, value, 8, "0o")
+    p = p + put_str(m, dst + p, "`")
+    return p
+
 fn send_hover_resp(m: slice<mut u8>, blen: u64) -> u64:
     tlen := meta_get(m, 3)
     parse_pos_into_meta(m, blen)
     wlen := extract_word_at_cursor(m, tlen, meta_get(m, 4), meta_get(m, 5), NAME_OFF)
-    if wlen == 0 or find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
+    if wlen == 0:
+        return send_null_resp(m, blen)
+    if parse_u64_literal(m, NAME_OFF, wlen) == 1:
+        val := meta_get(m, 12)
+        mut hp: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        hp = hp + find_id_digits(m, blen, MSG_OFF + hp)
+        hp = hp + put_str(m, MSG_OFF + hp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+        hp = hp + append_int_bases(m, MSG_OFF + hp, val)
+        hp = hp + put_str(m, MSG_OFF + hp, "\"}}}")
+        return send_json_rpc(m, MSG_OFF, hp)
+    if find_fn_def_line(m, tlen, NAME_OFF, wlen) == 0:
+        mod_doc_len := editor.read_module_doc(slice(m, NAME_OFF, wlen), wlen, slice(m, FMT_BUF_OFF, 4608), slice(m, DIAG_OFF, 1024), 1024)
+        if mod_doc_len > 0:
+            mut mp: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mp = mp + find_id_digits(m, blen, MSG_OFF + mp)
+            mp = mp + put_str(m, MSG_OFF + mp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\nuse:\\n    ")
+            mp = mp + put_json_escaped(m, MSG_OFF + mp, NAME_OFF, wlen, 200)
+            mp = mp + put_str(m, MSG_OFF + mp, "\\n```\\n\\n")
+            mp = mp + put_json_escaped(m, MSG_OFF + mp, DIAG_OFF, mod_doc_len, 1024)
+            mp = mp + put_str(m, MSG_OFF + mp, "\"}}}")
+            return send_json_rpc(m, MSG_OFF, mp)
         return send_null_resp(m, blen)
     def_line_start := meta_get(m, 8)
     sig_off := TEXT_OFF + def_line_start
     sig_len := meta_get(m, 9)
     doc_len := collect_attached_doc(m, def_line_start, DIAG_OFF, 1024)
+    has_int := extract_const_rhs_int(m, sig_off, sig_len)
+    const_val := meta_get(m, 12)
     mut p: u64 := put_str(m, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(m, blen, MSG_OFF + p)
     p = p + put_str(m, MSG_OFF + p, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
     p = p + put_json_escaped(m, MSG_OFF + p, sig_off, sig_len, 256)
     p = p + put_str(m, MSG_OFF + p, "\\n```")
+    if has_int == 1:
+        p = p + put_str(m, MSG_OFF + p, "\\n\\n")
+        p = p + append_int_bases(m, MSG_OFF + p, const_val)
     if doc_len > 0:
         p = p + put_str(m, MSG_OFF + p, "\\n\\n")
         p = p + put_json_escaped(m, MSG_OFF + p, DIAG_OFF, doc_len, 1024)

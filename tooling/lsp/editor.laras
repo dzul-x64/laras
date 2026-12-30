@@ -210,3 +210,63 @@ pub fn analyze(text: slice<u8>, size: u64, uri: slice<u8>, length: u64, work: sl
     if cursor > size:
         return 9
     return (cursor << 16) | code
+
+## Read leading doc comments (`#!` / `##`) from `<exe_dir>/lib/<mod_name>.laras`.
+pub fn read_module_doc(mod_name: slice<u8>, mod_len: u64, work: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
+    if mod_len == 0 or mod_len > 200 or cap == 0:
+        return 0
+    base := library(work)
+    if base == 0:
+        return 0
+    mut i := 0
+    while i < mod_len:
+        work[base + i] = mod_name[i]
+        i = i + 1
+    while i < mod_len + 6:
+        work[base + i] = str.at(".laras", i - mod_len) as u8
+        i = i + 1
+    mut read_n := 0
+    match linux.open_path(slice(work, 0, base + i)):
+        ok(file):
+            match linux.read(file, slice(work, 512, 2048)):
+                ok(n):
+                    read_n = n
+                err(e):
+                    read_n = 0
+            match linux.close(file):
+                ok(z):
+                    read_n = read_n
+                err(close_error):
+                    read_n = 0
+        err(open_error):
+            return 0
+    if read_n == 0:
+        return 0
+    mut pos := 0
+    mut out_n := 0
+    mut keep := 1
+    while keep == 1 and pos < read_n:
+        mut end := pos
+        while end < read_n and work[512 + end] != 10:
+            end = end + 1
+        mut ls := pos
+        while ls < end and (work[512 + ls] == 32 or work[512 + ls] == 9):
+            ls = ls + 1
+        if ls + 1 < end and work[512 + ls] == 35 and (work[512 + ls + 1] == 33 or work[512 + ls + 1] == 35):
+            mut ds := ls + 2
+            if ds < end and work[512 + ds] == 32:
+                ds = ds + 1
+            if out_n > 0 and out_n < cap:
+                out[out_n] = 10
+                out_n = out_n + 1
+            while ds < end and out_n < cap:
+                if work[512 + ds] != 13:
+                    out[out_n] = work[512 + ds]
+                    out_n = out_n + 1
+                ds = ds + 1
+            pos = end + 1
+        elif ls == end:
+            pos = end + 1
+        else:
+            keep = 0
+    return out_n
