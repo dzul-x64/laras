@@ -10,6 +10,7 @@ use:
 
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
+const OP_IS_EXECUTABLE: u64 = 421
 const CACHE_BUFFER_OFFSET: u64 = 73728
 const CACHE_BUFFER_SIZE: u64 = 16384
 const HASH_READ_OFFSET: u64 = 90112
@@ -19,7 +20,11 @@ const MANIFEST_CAPACITY: u64 = 16384
 const CACHE_OUT_OFFSET: u64 = 122880
 const CACHE_OUT_CAPACITY: u64 = 8192
 const SCRATCH_PATH_OFFSET: u64 = 69632
-const TOTAL_ARENA_BYTES: u64 = 131072
+const LARAS_BIN_OFFSET: u64 = 131072
+const LARAS_BIN_CAPACITY: u64 = 1024
+const ENVIRON_OFFSET: u64 = 132096
+const ENVIRON_CAPACITY: u64 = 16384
+const TOTAL_ARENA_BYTES: u64 = 148480
 const CACHE_MAGIC_LENGTH: u64 = 11
 
 fn cache_file_path() -> string:
@@ -27,6 +32,55 @@ fn cache_file_path() -> string:
 
 fn cache_magic() -> string:
     return "LH_CACHE_V2"
+
+fn resolve_laras_binary(memory: slice<mut u8>) -> u64:
+    match linux.open_path("/proc/self/environ"):
+        ok(file_handle):
+            mut total: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and total < ENVIRON_CAPACITY:
+                match linux.read(file_handle, slice(memory, ENVIRON_OFFSET + total, ENVIRON_CAPACITY - total)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            reading = 0
+                        else:
+                            total = total + bytes_read
+                    err(read_error):
+                        reading = 0
+            match linux.close(file_handle):
+                ok(closed):
+                    _ := closed
+                err(close_error):
+                    _ := close_error
+            mut cursor: u64 := 0
+            while cursor + 5 < total:
+                if (memory[ENVIRON_OFFSET + cursor] as u64) == 80 and (memory[ENVIRON_OFFSET + cursor + 1] as u64) == 65 and (memory[ENVIRON_OFFSET + cursor + 2] as u64) == 84 and (memory[ENVIRON_OFFSET + cursor + 3] as u64) == 72 and (memory[ENVIRON_OFFSET + cursor + 4] as u64) == 61:
+                    entry_end := find_byte(memory, ENVIRON_OFFSET + cursor + 5, ENVIRON_OFFSET + total, 0)
+                    mut path_cursor := ENVIRON_OFFSET + cursor + 5
+                    while path_cursor < entry_end:
+                        segment_end := find_byte(memory, path_cursor, entry_end, 58)
+                        segment_length := segment_end - path_cursor
+                        if segment_length > 0 and segment_length + 8 < LARAS_BIN_CAPACITY:
+                            mut write_cursor := copy_range(memory, LARAS_BIN_OFFSET, path_cursor, segment_end)
+                            if (memory[write_cursor - 1] as u64) != 47:
+                                memory[write_cursor] = 47 as u8
+                                write_cursor = write_cursor + 1
+                            write_cursor = put_text(memory, write_cursor, "laras")
+                            memory[write_cursor] = 0 as u8
+                            candidate_length := write_cursor - LARAS_BIN_OFFSET
+                            if linux.host_op(OP_IS_EXECUTABLE, linux.buf_addr(slice(memory, LARAS_BIN_OFFSET, candidate_length + 1)), 0, 0) == 1:
+                                return candidate_length
+                        if segment_end >= entry_end:
+                            break
+                        path_cursor = segment_end + 1
+                    break
+                next_zero := find_byte(memory, ENVIRON_OFFSET + cursor, ENVIRON_OFFSET + total, 0)
+                if next_zero >= ENVIRON_OFFSET + total:
+                    break
+                cursor = (next_zero - ENVIRON_OFFSET) + 1
+            return 0
+        err(open_error):
+            return 0
 
 fn manifest_file_path() -> string:
     return "tools/harness/layers_manifest.tsv"
@@ -315,6 +369,13 @@ pub fn main() -> u64:
         return 1
     memory := linux.bytes(memory_handle)
 
+    laras_binary_length := resolve_laras_binary(memory)
+    if laras_binary_length == 0:
+        _ := pace.pace_drop(pace_owner, pace_ticket)
+        _ := pace.pace_close(pace_owner)
+        println("HARNESS_ERR: laras binary not found on PATH")
+        return 1
+
     manifest_length := load_manifest(memory)
     if manifest_length == 0:
         _ := pace.pace_drop(pace_owner, pace_ticket)
@@ -387,12 +448,12 @@ pub fn main() -> u64:
                         memory[write_cursor] = 10 as u8
                         write_cursor = write_cursor + 1
                     else:
-                        mut cmd_cursor := put_text(memory, 0, "/bin/sh -c \"laras run ")
-                        cmd_cursor = copy_range(memory, cmd_cursor, path_start, path_end)
-                        memory[cmd_cursor] = 34 as u8
-                        memory[cmd_cursor + 1] = 0 as u8
+                        mut command_cursor := copy_range(memory, 0, LARAS_BIN_OFFSET, LARAS_BIN_OFFSET + laras_binary_length)
+                        command_cursor = put_text(memory, command_cursor, " run ")
+                        command_cursor = copy_range(memory, command_cursor, path_start, path_end)
+                        memory[command_cursor] = 0 as u8
                         memory[4096] = 0 as u8
-                        rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, cmd_cursor + 2)), linux.buf_addr(slice(memory, 4096, 1)), 0)
+                        rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, command_cursor + 1)), linux.buf_addr(slice(memory, 4096, 1)), 0)
                         mut capture_length := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 61440)), 61440, 0)
                         if capture_length > 61440:
                             capture_length = 0
