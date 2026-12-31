@@ -12,37 +12,37 @@ const ML_OK: u64 = 0
 const ML_ERR_INVALID: u64 = 1
 
 ## Read one unsigned sample from an in-range slot.
-pub fn ml_get(m: slice<u8>, slot: u64) -> u64:
+pub fn ml_get(memory: slice<u8>, slot: u64) -> u64:
     offset := slot * 8
-    return (m[offset] as u64) + ((m[offset + 1] as u64) << 8) + ((m[offset + 2] as u64) << 16) + ((m[offset + 3] as u64) << 24) + ((m[offset + 4] as u64) << 32) + ((m[offset + 5] as u64) << 40) + ((m[offset + 6] as u64) << 48) + ((m[offset + 7] as u64) << 56)
+    return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
 ## Write an unsigned sample to an in-range slot.
-pub fn ml_set(m: slice<mut u8>, slot: u64, v: u64) -> u64:
+pub fn ml_set(memory: slice<mut u8>, slot: u64, item_value: u64) -> u64:
     offset := slot * 8
-    m[offset] = (v & 255) as u8
-    m[offset + 1] = ((v >> 8) & 255) as u8
-    m[offset + 2] = ((v >> 16) & 255) as u8
-    m[offset + 3] = ((v >> 24) & 255) as u8
-    m[offset + 4] = ((v >> 32) & 255) as u8
-    m[offset + 5] = ((v >> 40) & 255) as u8
-    m[offset + 6] = ((v >> 48) & 255) as u8
-    m[offset + 7] = ((v >> 56) & 255) as u8
+    memory[offset] = (item_value & 255) as u8
+    memory[offset + 1] = ((item_value >> 8) & 255) as u8
+    memory[offset + 2] = ((item_value >> 16) & 255) as u8
+    memory[offset + 3] = ((item_value >> 24) & 255) as u8
+    memory[offset + 4] = ((item_value >> 32) & 255) as u8
+    memory[offset + 5] = ((item_value >> 40) & 255) as u8
+    memory[offset + 6] = ((item_value >> 48) & 255) as u8
+    memory[offset + 7] = ((item_value >> 56) & 255) as u8
     return 0
 
 ## Compute the unsigned distance between two samples.
-pub fn ml_abs_diff(a: u64, b: u64) -> u64:
-    if a >= b:
-        return a - b
-    return b - a
+pub fn ml_abs_diff(left_operand: u64, byte_item: u64) -> u64:
+    if left_operand >= byte_item:
+        return left_operand - byte_item
+    return byte_item - left_operand
 
 ## Compute the integer mean scaled by 100. Keep the scaled sum within u64.
-pub fn ml_mean_x100(m: slice<u8>, start_slot: u64, count: u64) -> u64:
+pub fn ml_mean_x100(memory: slice<u8>, start_slot: u64, count: u64) -> u64:
     if count == 0:
         return 0
     mut sum: u64 := 0
     mut i: u64 := 0
     while i < count:
-        sum = sum + ml_get(m, start_slot + i)
+        sum = sum + ml_get(memory, start_slot + i)
         i = i + 1
     return (sum * 100) / count
 
@@ -51,32 +51,32 @@ pub fn ml_predict_linear_x100(intercept_x100: u64, slope_x100: u64, x: u64) -> u
     return intercept_x100 + slope_x100 * x
 
 ## Return the holdout mean absolute error in hundredths for a constant prediction.
-pub fn ml_holdout_mae_const(m: slice<u8>, hold_start: u64, hold_count: u64, pred_x100: u64) -> u64:
+pub fn ml_holdout_mae_const(memory: slice<u8>, hold_start: u64, hold_count: u64, pred_x100: u64) -> u64:
     if hold_count == 0:
         return 0
     mut error_sum: u64 := 0
     mut i: u64 := 0
     while i < hold_count:
-        actual_x100 := ml_get(m, hold_start + i) * 100
+        actual_x100 := ml_get(memory, hold_start + i) * 100
         error_sum = error_sum + ml_abs_diff(actual_x100, pred_x100)
         i = i + 1
     return error_sum / hold_count
 
 ## Write the holdout error in hundredths to out_slot using the following three slots for intercept, slope and starting index.
-pub fn ml_holdout_mae_linear(m: slice<mut u8>, out_slot: u64, hold_start: u64, hold_count: u64) -> u64:
+pub fn ml_holdout_mae_linear(memory: slice<mut u8>, out_slot: u64, hold_start: u64, hold_count: u64) -> u64:
     # Reads intercept_x100 from m[out_slot+1], slope_x100 from m[out_slot+2],
     # and hold_x_base from m[out_slot+3].
     if hold_count == 0:
         return ML_ERR_INVALID
-    intercept_x100 := ml_get(m, out_slot + 1)
-    slope_x100 := ml_get(m, out_slot + 2)
-    x_base := ml_get(m, out_slot + 3)
+    intercept_x100 := ml_get(memory, out_slot + 1)
+    slope_x100 := ml_get(memory, out_slot + 2)
+    x_base := ml_get(memory, out_slot + 3)
     mut error_sum: u64 := 0
     mut i: u64 := 0
     while i < hold_count:
-        actual_x100 := ml_get(m, hold_start + i) * 100
+        actual_x100 := ml_get(memory, hold_start + i) * 100
         pred_x100 := ml_predict_linear_x100(intercept_x100, slope_x100, x_base + i)
         error_sum = error_sum + ml_abs_diff(actual_x100, pred_x100)
         i = i + 1
-    ml_set(m, out_slot, error_sum / hold_count)
+    ml_set(memory, out_slot, error_sum / hold_count)
     return ML_OK

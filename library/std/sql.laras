@@ -16,20 +16,20 @@ const SQL_TX_COMMITTED: u64 = 2
 const SQL_TX_ROLLED_BACK: u64 = 3
 
 ## Check an ASCII identifier of 1 to 64 bytes that starts with a letter or underscore.
-pub fn sql_valid_ident(m: slice<u8>, offset: u64, n: u64) -> u64:
-    if n == 0 or n > 64:
+pub fn sql_valid_ident(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    if count == 0 or count > 64:
         return 0
     mut i: u64 := 0
-    while i < n:
-        c := m[offset + i]
+    while i < count:
+        character_code := memory[offset + i]
         mut is_ok: u64 := 0
-        if c >= 65 and c <= 90:
+        if character_code >= 65 and character_code <= 90:
             is_ok = 1
-        if c >= 97 and c <= 122:
+        if character_code >= 97 and character_code <= 122:
             is_ok = 1
-        if c == 95:
+        if character_code == 95:
             is_ok = 1
-        if i > 0 and c >= 48 and c <= 57:
+        if i > 0 and character_code >= 48 and character_code <= 57:
             is_ok = 1
         if is_ok == 0:
             return 0
@@ -38,64 +38,64 @@ pub fn sql_valid_ident(m: slice<u8>, offset: u64, n: u64) -> u64:
 
 ## Reserve eight bytes at dst_off for the little-endian length followed by the literal. NUL is invalid.
 ## Surround a byte range with single quotes and double embedded quotes. Discard partial output on error.
-pub fn sql_quote_text(m: slice<mut u8>, source_offset: u64, source_length: u64, destination_offset: u64, destination_cap: u64) -> u64:
+pub fn sql_quote_text(memory: slice<mut u8>, source_offset: u64, source_length: u64, destination_offset: u64, destination_cap: u64) -> u64:
     if destination_cap < 10:
         return SQL_ERR_OVERFLOW
     body_offset := destination_offset + 8
     body_cap := destination_cap - 8
-    mut o: u64 := 0
-    m[body_offset + o] = 39
-    o = o + 1
+    mut output_offset: u64 := 0
+    memory[body_offset + output_offset] = 39
+    output_offset = output_offset + 1
     mut i: u64 := 0
     while i < source_length:
-        c := m[source_offset + i]
-        if c == 0:
+        character_code := memory[source_offset + i]
+        if character_code == 0:
             return SQL_ERR_INVALID_BYTE
-        if c == 39:
-            if o + 2 >= body_cap:
+        if character_code == 39:
+            if output_offset + 2 >= body_cap:
                 return SQL_ERR_OVERFLOW
-            m[body_offset + o] = 39
-            m[body_offset + o + 1] = 39
-            o = o + 2
+            memory[body_offset + output_offset] = 39
+            memory[body_offset + output_offset + 1] = 39
+            output_offset = output_offset + 2
         else:
-            if o + 1 >= body_cap:
+            if output_offset + 1 >= body_cap:
                 return SQL_ERR_OVERFLOW
-            m[body_offset + o] = c
-            o = o + 1
+            memory[body_offset + output_offset] = character_code
+            output_offset = output_offset + 1
         i = i + 1
-    m[body_offset + o] = 39
-    o = o + 1
-    m[destination_offset] = (o & 255) as u8
-    m[destination_offset + 1] = ((o >> 8) & 255) as u8
-    m[destination_offset + 2] = ((o >> 16) & 255) as u8
-    m[destination_offset + 3] = ((o >> 24) & 255) as u8
-    m[destination_offset + 4] = ((o >> 32) & 255) as u8
-    m[destination_offset + 5] = ((o >> 40) & 255) as u8
-    m[destination_offset + 6] = ((o >> 48) & 255) as u8
-    m[destination_offset + 7] = ((o >> 56) & 255) as u8
+    memory[body_offset + output_offset] = 39
+    output_offset = output_offset + 1
+    memory[destination_offset] = (output_offset & 255) as u8
+    memory[destination_offset + 1] = ((output_offset >> 8) & 255) as u8
+    memory[destination_offset + 2] = ((output_offset >> 16) & 255) as u8
+    memory[destination_offset + 3] = ((output_offset >> 24) & 255) as u8
+    memory[destination_offset + 4] = ((output_offset >> 32) & 255) as u8
+    memory[destination_offset + 5] = ((output_offset >> 40) & 255) as u8
+    memory[destination_offset + 6] = ((output_offset >> 48) & 255) as u8
+    memory[destination_offset + 7] = ((output_offset >> 56) & 255) as u8
     return SQL_OK
 
 ## Enter the open state of the local transaction model.
-pub fn sql_tx_begin(m: slice<mut u8>, state_offset: u64) -> u64:
-    st := m[state_offset] as u64
+pub fn sql_tx_begin(memory: slice<mut u8>, state_offset: u64) -> u64:
+    st := memory[state_offset] as u64
     if st != SQL_TX_IDLE and st != SQL_TX_COMMITTED and st != SQL_TX_ROLLED_BACK:
         return SQL_ERR_TX_STATE
-    m[state_offset] = SQL_TX_OPEN as u8
+    memory[state_offset] = SQL_TX_OPEN as u8
     return SQL_OK
 
 ## Finish an open transaction in the local model. Propagate a simulated commit failure.
-pub fn sql_tx_commit(m: slice<mut u8>, state_offset: u64, backend_rc: u64) -> u64:
-    if (m[state_offset] as u64) != SQL_TX_OPEN:
+pub fn sql_tx_commit(memory: slice<mut u8>, state_offset: u64, backend_rc: u64) -> u64:
+    if (memory[state_offset] as u64) != SQL_TX_OPEN:
         return SQL_ERR_TX_STATE
     if backend_rc != 0:
-        m[state_offset] = SQL_TX_ROLLED_BACK as u8
+        memory[state_offset] = SQL_TX_ROLLED_BACK as u8
         return SQL_ERR_COMMIT_FAILED
-    m[state_offset] = SQL_TX_COMMITTED as u8
+    memory[state_offset] = SQL_TX_COMMITTED as u8
     return SQL_OK
 
 ## Mark an open transaction rolled back. Reject other states.
-pub fn sql_tx_rollback(m: slice<mut u8>, state_offset: u64) -> u64:
-    if (m[state_offset] as u64) != SQL_TX_OPEN:
+pub fn sql_tx_rollback(memory: slice<mut u8>, state_offset: u64) -> u64:
+    if (memory[state_offset] as u64) != SQL_TX_OPEN:
         return SQL_ERR_TX_STATE
-    m[state_offset] = SQL_TX_ROLLED_BACK as u8
+    memory[state_offset] = SQL_TX_ROLLED_BACK as u8
     return SQL_OK

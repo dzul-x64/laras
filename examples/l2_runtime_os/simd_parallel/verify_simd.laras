@@ -11,101 +11,101 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn put_cstr(m: slice<mut u8>, offset: u64, s: string) -> u64:
+fn put_cstr(memory: slice<mut u8>, offset: u64, text_value: string) -> u64:
     mut i: u64 := 0
-    while i < str.len(s):
-        m[offset + i] = str.at(s, i) as u8
+    while i < str.len(text_value):
+        memory[offset + i] = str.at(text_value, i) as u8
         i = i + 1
-    m[offset + i] = 0
+    memory[offset + i] = 0
     return i + 1
 
-fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
+fn append_bytes(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
     mut i: u64 := 0
-    while i < str.len(s):
-        m[position + i] = str.at(s, i) as u8
+    while i < str.len(text_value):
+        memory[position + i] = str.at(text_value, i) as u8
         i = i + 1
     return position + i
 
-fn write_buf_stdout(m: slice<u8>, offset: u64, n: u64) -> u64:
-    if n == 0:
+fn write_buf_stdout(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    if count == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, offset, n)):
+    match linux.write_all(linux.stdout(), slice(memory, offset, count)):
         ok(wn):
             return 0
         err(e):
             return 1
 
-fn run_cmd(m: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(memory: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, command_length)), linux.buf_addr(slice(memory, 4096, 1)), 0)
     if print_out == 1:
-        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 65535)), 0, 0)
         if cap_n > 0:
-            write_buf_stdout(m, 8192, cap_n)
+            write_buf_stdout(memory, 8192, cap_n)
     return rc
 
-fn run_all(m: slice<mut u8>, out_directory: string) -> u64:
-    mut p: u64 := 0
+fn run_all(memory: slice<mut u8>, out_directory: string) -> u64:
+    mut cursor: u64 := 0
     # 0. mkdir -p <out_dir>
-    p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, out_directory)
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/mkdir -p ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: mkdir out-dir")
         return 1
 
     # 1. Build runtime-dispatched SIMD + pthread binary
     println("=== 1. Build runtime-dispatched SIMD + pthread binary ===")
-    p = append_bytes(m, 0, "/usr/bin/gcc -std=c11 -O2 -Wall -Wextra -pthread examples/l2_runtime_os/simd_parallel/simd_kernels.c -o ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/simd_kernels -lm")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/gcc -std=c11 -O2 -Wall -Wextra -pthread examples/l2_runtime_os/simd_parallel/simd_kernels.c -o ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_kernels -lm")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: gcc simd_kernels")
         return 1
 
     # 2. Host CPU execution
     println("=== 2. Host CPU execution ===")
-    p = append_bytes(m, 0, out_directory)
-    p = append_bytes(m, p, "/simd_kernels 200003 4")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_kernels 200003 4")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: host simd_kernels")
         return 1
 
     # 3. Pure Laras std/simd contract verification
     println("=== 3. Pure Laras std/simd contract verification ===")
-    p = append_bytes(m, 0, "/home/da578/.local/share/laras/laras build compiler/std/simd_verify.laras ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/simd_verify")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/home/da578/.local/share/laras/laras build compiler/std/simd_verify.laras ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_verify")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: build simd_verify.laras")
         return 1
-    p = append_bytes(m, 0, out_directory)
-    p = append_bytes(m, p, "/simd_verify")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_verify")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: run simd_verify")
         return 1
     println("LARAS_STD_SIMD_VERIFY: PASS")
 
     # 4. QEMU software-emulated AVX2+FMA (Haswell)
     println("=== 4. QEMU software-emulated AVX2+FMA (Haswell) ===")
-    p = append_bytes(m, 0, "/usr/bin/qemu-x86_64 -cpu Haswell ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/simd_kernels 100003 4")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/qemu-x86_64 -cpu Haswell ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_kernels 100003 4")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: qemu Haswell AVX2+FMA")
         return 1
 
     # 5. Intel SDE software-emulated AVX-512F (Skylake-X)
     println("=== 5. Intel SDE software-emulated AVX-512F (Skylake-X) ===")
-    p = append_bytes(m, 0, "/home/da578/.local/bin/sde64 -skx -- ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/simd_kernels 100003 4")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/home/da578/.local/bin/sde64 -skx -- ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/simd_kernels 100003 4")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: sde64 -skx AVX-512F")
         return 1
 
@@ -128,8 +128,8 @@ pub fn main() -> u64:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 3
-    m := gpmdi.bytes(payload)
-    rc := run_all(m, linux.arg(1))
+    memory := gpmdi.bytes(payload)
+    rc := run_all(memory, linux.arg(1))
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return rc

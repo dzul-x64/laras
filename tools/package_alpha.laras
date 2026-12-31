@@ -8,32 +8,32 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
+fn append_bytes(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
     mut i: u64 := 0
-    while i < str.len(s):
-        m[position + i] = str.at(s, i) as u8
+    while i < str.len(text_value):
+        memory[position + i] = str.at(text_value, i) as u8
         i = i + 1
     return position + i
 
-fn write_buf_stdout(m: slice<u8>, offset: u64, n: u64) -> u64:
-    if n == 0:
+fn write_buf_stdout(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    if count == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, offset, n)):
+    match linux.write_all(linux.stdout(), slice(memory, offset, count)):
         ok(wn):
             return 0
         err(e):
             return 1
 
-fn run_cmd(m: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(memory: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, command_length)), linux.buf_addr(slice(memory, 4096, 1)), 0)
     if print_out == 1:
-        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 65535)), 0, 0)
         if cap_n > 0:
-            write_buf_stdout(m, 8192, cap_n)
+            write_buf_stdout(memory, 8192, cap_n)
     return rc
 
 fn write_file_str(path: string, text: string) -> u64:
-    n := str.len(text)
+    count := str.len(text)
     mut ok_w: u64 := 0
     match linux.create_file(path):
         ok(wf):
@@ -41,10 +41,10 @@ fn write_file_str(path: string, text: string) -> u64:
                 ok(h):
                     pm := linux.bytes(h)
                     mut i: u64 := 0
-                    while i < n:
+                    while i < count:
                         pm[i] = str.at(text, i) as u8
                         i = i + 1
-                    match linux.write_all(wf, slice(pm, 0, n)):
+                    match linux.write_all(wf, slice(pm, 0, count)):
                         ok(wn):
                             ok_w = 1
                         err(we):
@@ -78,83 +78,83 @@ fn path_exists(path: string) -> u64:
         err(e):
             return 0
 
-fn run_all(m: slice<mut u8>, bin: string, sysroot: string, out_directory: string, commit: string) -> u64:
+fn run_all(memory: slice<mut u8>, bin: string, sysroot: string, out_directory: string, commit: string) -> u64:
     pkg := "laras-0.9.0-alpha.1-linux-x86_64"
-    mut p: u64 := 0
+    mut cursor: u64 := 0
 
     if path_exists(bin) == 0:
         println("error: release laras binary not found")
         return 1
 
     # 1. Create output & staging directories
-    p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/bin ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/share/laras/sysroot")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/mkdir -p ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/bin ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/share/laras/sysroot")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: mkdir stage")
         return 1
 
     # 2. Install full toolchain (laras, laras-native, laras-lsp, lib/*.laras) and sysroot
-    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
-    p = append_bytes(m, p, bin)
-    p = append_bytes(m, p, " ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/bin/laras")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/install -m 0755 ")
+    cursor = append_bytes(memory, cursor, bin)
+    cursor = append_bytes(memory, cursor, " ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/bin/laras")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: install bin/laras")
         return 1
 
-    p = append_bytes(m, 0, "/usr/bin/cp -a ")
-    p = append_bytes(m, p, sysroot)
-    p = append_bytes(m, p, " ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/share/laras/sysroot/linux")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/cp -a ")
+    cursor = append_bytes(memory, cursor, sysroot)
+    cursor = append_bytes(memory, cursor, " ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/share/laras/sysroot/linux")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: copy sysroot")
         return 1
 
-    p = append_bytes(m, 0, "/usr/bin/cp -a library/std ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/bin/lib")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/cp -a library/std ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/bin/lib")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: copy bin/lib")
         return 1
 
-    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
-    p = append_bytes(m, p, bin)
-    p = append_bytes(m, p, "-native ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/bin/laras-native")
-    m[p] = 0
-    run_cmd(m, p + 1, 0)
+    cursor = append_bytes(memory, 0, "/usr/bin/install -m 0755 ")
+    cursor = append_bytes(memory, cursor, bin)
+    cursor = append_bytes(memory, cursor, "-native ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/bin/laras-native")
+    memory[cursor] = 0
+    run_cmd(memory, cursor + 1, 0)
 
-    p = append_bytes(m, 0, "/usr/bin/install -m 0755 ")
-    p = append_bytes(m, p, bin)
-    p = append_bytes(m, p, "-lsp ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, "/bin/laras-lsp")
-    m[p] = 0
-    run_cmd(m, p + 1, 0)
+    cursor = append_bytes(memory, 0, "/usr/bin/install -m 0755 ")
+    cursor = append_bytes(memory, cursor, bin)
+    cursor = append_bytes(memory, cursor, "-lsp ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, "/bin/laras-lsp")
+    memory[cursor] = 0
+    run_cmd(memory, cursor + 1, 0)
 
     # 3. Write VERSION.md and DISTRIBUTION-NOTICE
     sb.reset()
@@ -176,40 +176,40 @@ fn run_all(m: slice<mut u8>, bin: string, sysroot: string, out_directory: string
         return 1
 
     # 4. Pack tar.gz
-    p = append_bytes(m, 0, "/usr/bin/tar -C ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg -czf ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, ".tar.gz ")
-    p = append_bytes(m, p, pkg)
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/tar -C ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg -czf ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, ".tar.gz ")
+    cursor = append_bytes(memory, cursor, pkg)
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: tar -czf")
         return 1
 
     # 5. Remove staging directory
-    p = append_bytes(m, 0, "/usr/bin/rm -rf ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/.stage_pkg")
-    m[p] = 0
-    run_cmd(m, p + 1, 0)
+    cursor = append_bytes(memory, 0, "/usr/bin/rm -rf ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/.stage_pkg")
+    memory[cursor] = 0
+    run_cmd(memory, cursor + 1, 0)
 
     # 6. Write SHA-256 checksum
-    p = append_bytes(m, 0, "/usr/bin/sha256sum ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/")
-    p = append_bytes(m, p, pkg)
-    p = append_bytes(m, p, ".tar.gz")
-    m[p] = 0
-    rc_sha := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, p + 1)), linux.buf_addr(slice(m, 4096, 1)), 0)
+    cursor = append_bytes(memory, 0, "/usr/bin/sha256sum ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/")
+    cursor = append_bytes(memory, cursor, pkg)
+    cursor = append_bytes(memory, cursor, ".tar.gz")
+    memory[cursor] = 0
+    rc_sha := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, cursor + 1)), linux.buf_addr(slice(memory, 4096, 1)), 0)
     if rc_sha != 0:
         println("FAIL: sha256sum")
         return 1
-    cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+    cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 65535)), 0, 0)
     if cap_n > 0:
-        write_buf_stdout(m, 8192, cap_n)
+        write_buf_stdout(memory, 8192, cap_n)
 
     println("PACKAGED_ALPHA_LARAS: PASS")
     return 0
@@ -223,8 +223,8 @@ pub fn main() -> u64:
         commit = linux.arg(4)
     match linux.alloc(81920):
         ok(h):
-            m := linux.bytes(h)
-            rc := run_all(m, linux.arg(1), linux.arg(2), linux.arg(3), commit)
+            memory := linux.bytes(h)
+            rc := run_all(memory, linux.arg(1), linux.arg(2), linux.arg(3), commit)
             match linux.free(h):
                 ok(z):
                     return rc

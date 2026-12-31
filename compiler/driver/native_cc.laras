@@ -16,31 +16,31 @@ use:
     laras_to_tac
     native_image
 
-fn copy_bin_to_buf(bin: List<u64>, m: slice<mut u8>, offset: u64) -> u64:
+fn copy_bin_to_buf(bin: List<u64>, memory: slice<mut u8>, offset: u64) -> u64:
     mut i := 0
     while i < bin.len():
-        m[offset + i] = (bin.get(i).or(0) & 255) as u8
+        memory[offset + i] = (bin.get(i).or(0) & 255) as u8
         i = i + 1
     return bin.len()
 
-fn eq_arg(s: string, pattern: string) -> u64:
-    if str.len(s) != str.len(pattern):
+fn eq_arg(text_value: string, pattern: string) -> u64:
+    if str.len(text_value) != str.len(pattern):
         return 0
     mut i := 0
-    while i < str.len(s):
-        if str.at(s, i) != str.at(pattern, i):
+    while i < str.len(text_value):
+        if str.at(text_value, i) != str.at(pattern, i):
             return 0
         i = i + 1
     return 1
 
 # Grant execution only to a completely written ELF image. Never reopen by name.
-fn write_raw_file(path: string, m: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
+fn write_raw_file(path: string, memory: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
     if str.len(path) == 0 or str.len(path) > 1023:
         return 2
     mut status := 3
     match linux.create_file(path):
         ok(wf):
-            match linux.write_all(wf, slice(m, 0, nbytes)):
+            match linux.write_all(wf, slice(memory, 0, nbytes)):
                 ok(w):
                     if w == nbytes:
                         status = 0
@@ -136,17 +136,17 @@ fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> 
         ticket := pace.pace_acquire(owner, nbytes, 1)
         payload := pace.pace_borrow(owner, ticket)
         if payload != 0:
-            m := linux.bytes(payload)
+            memory := linux.bytes(payload)
             mut unchanged := 0
             if linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and eq_arg(linux.arg(4), "-O0") == 0 and eq_arg(linux.arg(4), "-O1") == 0 and eq_arg(linux.arg(4), "-O2") == 0 and eq_arg(linux.arg(4), "-O3") == 0:
-                unchanged = same_image(linux.arg(4), m, bin)
+                unchanged = same_image(linux.arg(4), memory, bin)
             if unchanged == 1:
                 wrc = 100
             elif str.len(out_path) == 0:
                 wrc = 2
             else:
-                copy_bin_to_buf(bin, m, 0)
-                wrc = write_raw_file(out_path, m, nbytes, is_linux)
+                copy_bin_to_buf(bin, memory, 0)
+                wrc = write_raw_file(out_path, memory, nbytes, is_linux)
             if pace.pace_drop(owner, ticket) != 0:
                 wrc = 88
         if pace.pace_close(owner) != 0:

@@ -22,110 +22,110 @@ const CONST_VAL_OFF: u64 = 274608
 const MAX_CONSTS: u64 = 32
 const SLOT_STRIDE: u64 = 64
 
-fn put_str(m: slice<mut u8>, offset: u64, s: string) -> u64:
-    n := str.len(s)
+fn put_str(memory: slice<mut u8>, offset: u64, text_value: string) -> u64:
+    count := str.len(text_value)
     mut i: u64 := 0
-    while i < n:
-        m[offset + i] = str.at(s, i) as u8
+    while i < count:
+        memory[offset + i] = str.at(text_value, i) as u8
         i = i + 1
-    return n
+    return count
 
-fn write_out(m: slice<u8>, offset: u64, n: u64) -> u64:
-    if n == 0:
+fn write_out(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    if count == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, offset, n)):
+    match linux.write_all(linux.stdout(), slice(memory, offset, count)):
         ok(w):
             return 0
         err(e):
             return 1
     return 1
 
-fn print_msg(m: slice<mut u8>, s: string) -> u64:
-    msglen := put_str(m, OUT_OFF, s)
-    return write_out(m, OUT_OFF, msglen)
+fn print_msg(memory: slice<mut u8>, text_value: string) -> u64:
+    msglen := put_str(memory, OUT_OFF, text_value)
+    return write_out(memory, OUT_OFF, msglen)
 
-fn is_space(b: u64) -> u64:
-    if b == 32 or b == 9 or b == 13:
+fn is_space(byte_item: u64) -> u64:
+    if byte_item == 32 or byte_item == 9 or byte_item == 13:
         return 1
     return 0
 
-fn is_digit(b: u64) -> u64:
-    if b >= 48 and b <= 57:
+fn is_digit(byte_item: u64) -> u64:
+    if byte_item >= 48 and byte_item <= 57:
         return 1
     return 0
 
-fn is_ident_char(b: u64) -> u64:
-    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+fn is_ident_char(byte_item: u64) -> u64:
+    if (byte_item >= 97 and byte_item <= 122) or (byte_item >= 65 and byte_item <= 90) or (byte_item >= 48 and byte_item <= 57) or byte_item == 95:
         return 1
     return 0
 
-fn eq_slice_str(m: slice<u8>, offset: u64, n: u64, s: string) -> u64:
-    if n != str.len(s):
+fn eq_slice_str(memory: slice<u8>, offset: u64, count: u64, text_value: string) -> u64:
+    if count != str.len(text_value):
         return 0
     mut i: u64 := 0
-    while i < n:
-        if (m[offset + i] as u64) != (str.at(s, i) as u64):
+    while i < count:
+        if (memory[offset + i] as u64) != (str.at(text_value, i) as u64):
             return 0
         i = i + 1
     return 1
 
-fn eq_slices(m: slice<u8>, a: u64, alen: u64, b: u64, body_length: u64) -> u64:
+fn eq_slices(memory: slice<u8>, left_operand: u64, alen: u64, byte_item: u64, body_length: u64) -> u64:
     if alen != body_length:
         return 0
     mut i: u64 := 0
     while i < alen:
-        if m[a + i] != m[b + i]:
+        if memory[left_operand + i] != memory[byte_item + i]:
             return 0
         i = i + 1
     return 1
 
-fn find_in_line(m: slice<u8>, start: u64, end: u64, s: string) -> u64:
-    string_length := str.len(s)
+fn find_in_line(memory: slice<u8>, start: u64, end: u64, text_value: string) -> u64:
+    string_length := str.len(text_value)
     if string_length == 0 or start + string_length > end:
         return end
     mut i: u64 := start
     while i + string_length <= end:
-        if eq_slice_str(m, i, string_length, s) == 1:
+        if eq_slice_str(memory, i, string_length, text_value) == 1:
             return i
         i = i + 1
     return end
 
-fn skip_ws(m: slice<u8>, p: u64, end: u64) -> u64:
-    mut i: u64 := p
-    while i < end and is_space(m[i] as u64) == 1:
+fn skip_ws(memory: slice<u8>, cursor: u64, end: u64) -> u64:
+    mut i: u64 := cursor
+    while i < end and is_space(memory[i] as u64) == 1:
         i = i + 1
     return i
 
-fn parse_u64(m: slice<u8>, p: u64, end: u64) -> u64:
-    mut i: u64 := p
-    mut v: u64 := 0
-    while i < end and is_digit(m[i] as u64) == 1:
-        v = v * 10 + ((m[i] as u64) - 48)
+fn parse_u64(memory: slice<u8>, cursor: u64, end: u64) -> u64:
+    mut i: u64 := cursor
+    mut item_value: u64 := 0
+    while i < end and is_digit(memory[i] as u64) == 1:
+        item_value = item_value * 10 + ((memory[i] as u64) - 48)
         i = i + 1
-    return v
+    return item_value
 
-fn skip_digits(m: slice<u8>, p: u64, end: u64) -> u64:
-    mut i: u64 := p
-    while i < end and is_digit(m[i] as u64) == 1:
-        i = i + 1
-    return i
-
-fn skip_ident(m: slice<u8>, p: u64, end: u64) -> u64:
-    mut i: u64 := p
-    while i < end and is_ident_char(m[i] as u64) == 1:
+fn skip_digits(memory: slice<u8>, cursor: u64, end: u64) -> u64:
+    mut i: u64 := cursor
+    while i < end and is_digit(memory[i] as u64) == 1:
         i = i + 1
     return i
 
-fn wrap_add64(a: u64, b: u64) -> u64:
+fn skip_ident(memory: slice<u8>, cursor: u64, end: u64) -> u64:
+    mut i: u64 := cursor
+    while i < end and is_ident_char(memory[i] as u64) == 1:
+        i = i + 1
+    return i
+
+fn wrap_add64(left_operand: u64, byte_item: u64) -> u64:
     max_u64: u64 := 18446744073709551615
-    if a > max_u64 - b:
-        return (b - (max_u64 - a)) - 1
-    return a + b
+    if left_operand > max_u64 - byte_item:
+        return (byte_item - (max_u64 - left_operand)) - 1
+    return left_operand + byte_item
 
-fn wrap_mul64(a: u64, b: u64) -> u64:
+fn wrap_mul64(left_operand: u64, byte_item: u64) -> u64:
     mut acc: u64 := 0
-    mut x: u64 := a
-    mut y: u64 := b
+    mut x: u64 := left_operand
+    mut y: u64 := byte_item
     while y != 0:
         if (y & 1) == 1:
             acc = wrap_add64(acc, x)
@@ -133,71 +133,71 @@ fn wrap_mul64(a: u64, b: u64) -> u64:
         y = y >> 1
     return acc
 
-fn fnv1a_64(m: slice<u8>, offset: u64, n: u64) -> u64:
-    mut h: u64 := 14695981039346656037
+fn fnv1a_64(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    mut handle: u64 := 14695981039346656037
     mut i: u64 := 0
-    while i < n:
-        h = h ^ (m[offset + i] as u64)
-        h = wrap_mul64(h, 1099511628211)
+    while i < count:
+        handle = handle ^ (memory[offset + i] as u64)
+        handle = wrap_mul64(handle, 1099511628211)
         i = i + 1
-    return h
+    return handle
 
-fn fmt_hex64(m: slice<mut u8>, offset: u64, value: u64) -> u64:
+fn fmt_hex64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
     mut i: u64 := 0
     while i < 16:
         shift := (15 - i) * 4
         nib := (value >> shift) & 15
         if nib < 10:
-            m[offset + i] = (48 + nib) as u8
+            memory[offset + i] = (48 + nib) as u8
         else:
-            m[offset + i] = (87 + nib) as u8
+            memory[offset + i] = (87 + nib) as u8
         i = i + 1
     return 16
 
-fn store_const(m: slice<mut u8>, count: u64, name_offset: u64, name_length: u64, value: u64) -> u64:
+fn store_const(memory: slice<mut u8>, count: u64, name_offset: u64, name_length: u64, value: u64) -> u64:
     if count >= MAX_CONSTS or name_length >= SLOT_STRIDE - 1:
         return count
     slot := CONST_NAME_OFF + count * SLOT_STRIDE
-    m[slot] = name_length as u8
+    memory[slot] = name_length as u8
     mut i: u64 := 0
     while i < name_length:
-        m[slot + 1 + i] = m[name_offset + i]
+        memory[slot + 1 + i] = memory[name_offset + i]
         i = i + 1
     voff := CONST_VAL_OFF + count * 8
-    mut v: u64 := value
+    mut item_value: u64 := value
     mut j: u64 := 0
     while j < 8:
-        m[voff + j] = (v & 255) as u8
-        v = v >> 8
+        memory[voff + j] = (item_value & 255) as u8
+        item_value = item_value >> 8
         j = j + 1
     return count + 1
 
-fn lookup_const_idx(m: slice<u8>, count: u64, name_offset: u64, name_length: u64) -> u64:
+fn lookup_const_idx(memory: slice<u8>, count: u64, name_offset: u64, name_length: u64) -> u64:
     mut i: u64 := 0
     while i < count:
         slot := CONST_NAME_OFF + i * SLOT_STRIDE
-        string_length := m[slot] as u64
-        if eq_slices(m, slot + 1, string_length, name_offset, name_length) == 1:
+        string_length := memory[slot] as u64
+        if eq_slices(memory, slot + 1, string_length, name_offset, name_length) == 1:
             return i
         i = i + 1
     return MAX_CONSTS
 
-fn get_const_val(m: slice<u8>, index: u64) -> u64:
+fn get_const_val(memory: slice<u8>, index: u64) -> u64:
     voff := CONST_VAL_OFF + index * 8
-    mut v: u64 := 0
+    mut item_value: u64 := 0
     mut j: u64 := 0
     while j < 8:
-        v = v | ((m[voff + j] as u64) << (j * 8))
+        item_value = item_value | ((memory[voff + j] as u64) << (j * 8))
         j = j + 1
-    return v
+    return item_value
 
-fn read_source(m: slice<mut u8>, path_length: u64) -> u64:
-    match linux.open_path(slice(m, PATH_OFF, path_length)):
+fn read_source(memory: slice<mut u8>, path_length: u64) -> u64:
+    match linux.open_path(slice(memory, PATH_OFF, path_length)):
         ok(fd):
             mut total: u64 := 0
             mut reading: u64 := 1
             while reading == 1 and total < SRC_CAP:
-                match linux.read(fd, slice(m, SRC_OFF + total, SRC_CAP - total)):
+                match linux.read(fd, slice(memory, SRC_OFF + total, SRC_CAP - total)):
                     ok(k):
                         if k == 0:
                             reading = 0
@@ -207,7 +207,7 @@ fn read_source(m: slice<mut u8>, path_length: u64) -> u64:
                         total = SRC_CAP + 1
                         reading = 0
             if total == SRC_CAP:
-                match linux.read(fd, slice(m, OUT_OFF, 1)):
+                match linux.read(fd, slice(memory, OUT_OFF, 1)):
                     ok(extra):
                         if extra > 0:
                             total = SRC_CAP + 1
@@ -224,13 +224,13 @@ fn read_source(m: slice<mut u8>, path_length: u64) -> u64:
 
 # Accept only a complete decimal token in the conservative arithmetic fragment.
 # At most 19 digits fit without overflow for every possible spelling.
-fn decimal_token(m: slice<u8>, start: u64, end: u64) -> u64:
-    stop := skip_digits(m, start, end)
-    if stop == start or stop - start > 19 or skip_ws(m, stop, end) != end:
+fn decimal_token(memory: slice<u8>, start: u64, end: u64) -> u64:
+    stop := skip_digits(memory, start, end)
+    if stop == start or stop - start > 19 or skip_ws(memory, stop, end) != end:
         return 0
     return 1
 
-fn verify_source(m: slice<mut u8>, string_length: u64) -> u64:
+fn verify_source(memory: slice<mut u8>, string_length: u64) -> u64:
     mut const_count: u64 := 0
     mut has_request: u64 := 0
     mut request_bound: u64 := 0
@@ -249,200 +249,200 @@ fn verify_source(m: slice<mut u8>, string_length: u64) -> u64:
     mut position: u64 := 0
     while position < string_length:
         mut end: u64 := position
-        while end < string_length and m[end] != 10:
+        while end < string_length and memory[end] != 10:
             end = end + 1
         # 0. Source obligation: forbid literal tab indentation
-        if position < end and m[position] == 9:
-            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (source tab indentation forbidden)\n")
+        if position < end and memory[position] == 9:
+            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (source tab indentation forbidden)\n")
             return 15
-        ls := skip_ws(m, position, end)
-        if ls < end and m[ls] != 35:
+        ls := skip_ws(memory, position, end)
+        if ls < end and memory[ls] != 35:
             # 0b. Memory/trap obligation: catch literal division or modulo by zero
-            if find_in_line(m, ls, end, " / 0") < end or find_in_line(m, ls, end, " % 0") < end:
+            if find_in_line(memory, ls, end, " / 0") < end or find_in_line(memory, ls, end, " % 0") < end:
                 # Only reject exact `/ 0` or `% 0` (not `/ 0x...` or `/ 01`)
-                dpos := find_in_line(m, ls, end, " / 0")
-                if dpos < end and (dpos + 4 >= end or is_digit(m[dpos + 4] as u64) == 0):
-                    print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (division by zero trap)\n")
+                dpos := find_in_line(memory, ls, end, " / 0")
+                if dpos < end and (dpos + 4 >= end or is_digit(memory[dpos + 4] as u64) == 0):
+                    print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (division by zero trap)\n")
                     return 16
-                mpos := find_in_line(m, ls, end, " % 0")
-                if mpos < end and (mpos + 4 >= end or is_digit(m[mpos + 4] as u64) == 0):
-                    print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (modulo by zero trap)\n")
+                mpos := find_in_line(memory, ls, end, " % 0")
+                if mpos < end and (mpos + 4 >= end or is_digit(memory[mpos + 4] as u64) == 0):
+                    print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (modulo by zero trap)\n")
                     return 16
             # 0c. Ext/Unsafe policy obligation: reject unauthorized deferred features
-            if find_in_line(m, ls, end, "avx512") < end or find_in_line(m, ls, end, "relaxedWeakMemory") < end or find_in_line(m, ls, end, "riscv64Target") < end:
-                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unauthorized deferred extension)\n")
+            if find_in_line(memory, ls, end, "avx512") < end or find_in_line(memory, ls, end, "relaxedWeakMemory") < end or find_in_line(memory, ls, end, "riscv64Target") < end:
+                print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (unauthorized deferred extension)\n")
                 return 17
             # Close each obligation before looking at another function's returns.
-            if eq_slice_str(m, ls, 3, "fn ") == 1 or eq_slice_str(m, ls, 7, "pub fn ") == 1:
+            if eq_slice_str(memory, ls, 3, "fn ") == 1 or eq_slice_str(memory, ls, 7, "pub fn ") == 1:
                 if has_ens_plus == 1 and has_ret_plus == 0:
-                    print_msg(m, "PROOF_STATUS: UNKNOWN (missing return)\n")
+                    print_msg(memory, "PROOF_STATUS: UNKNOWN (missing return)\n")
                     return 20
                 has_ens_plus = 0
                 has_ret_plus = 0
                 parameter_length = 0
-                paren := find_in_line(m, ls, end, "(")
+                paren := find_in_line(memory, ls, end, "(")
                 if paren < end:
-                    parameter = skip_ws(m, paren + 1, end)
-                    parameter_length = skip_ident(m, parameter, end) - parameter
+                    parameter = skip_ws(memory, paren + 1, end)
+                    parameter_length = skip_ident(memory, parameter, end) - parameter
             # 1. Track `fn <name>(` (non-main) for requires/ensures call-site check
-            if eq_slice_str(m, ls, 3, "fn ") == 1:
-                ns := skip_ws(m, ls + 3, end)
-                ne := skip_ident(m, ns, end)
-                if ne > ns and eq_slice_str(m, ns, ne - ns, "main") == 0:
+            if eq_slice_str(memory, ls, 3, "fn ") == 1:
+                ns := skip_ws(memory, ls + 3, end)
+                ne := skip_ident(memory, ns, end)
+                if ne > ns and eq_slice_str(memory, ns, ne - ns, "main") == 0:
                     function_name_offset = ns
                     function_name_length = ne - ns
             # 2. Check immutable binding `name := <int>`
-            ceq := find_in_line(m, ls, end, " := ")
+            ceq := find_in_line(memory, ls, end, " := ")
             if ceq < end:
-                rhs := skip_ws(m, ceq + 4, end)
-                if rhs < end and is_digit(m[rhs] as u64) == 1:
-                    rend := skip_digits(m, rhs, end)
-                    if skip_ws(m, rend, end) == end:
+                rhs := skip_ws(memory, ceq + 4, end)
+                if rhs < end and is_digit(memory[rhs] as u64) == 1:
+                    rend := skip_digits(memory, rhs, end)
+                    if skip_ws(memory, rend, end) == end:
                         # Check if typed `: u8 := <val>`
-                        u8pos := find_in_line(m, ls, ceq + 4, ": u8")
-                        value := parse_u64(m, rhs, end)
+                        u8pos := find_in_line(memory, ls, ceq + 4, ": u8")
+                        value := parse_u64(memory, rhs, end)
                         if u8pos < ceq + 4 and rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, value) != rules.code_ok():
-                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (u8 narrowing overflow)\n")
+                            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (u8 narrowing overflow)\n")
                             return 10
-                        ne2 := skip_ident(m, ls, end)
+                        ne2 := skip_ident(memory, ls, end)
                         if ne2 > ls and u8pos >= ceq + 4:
-                            const_count = store_const(m, const_count, ls, ne2 - ls, value)
+                            const_count = store_const(memory, const_count, ls, ne2 - ls, value)
                 else:
                     # Check `: u8 := <ident>` where <ident> is a tracked constant
-                    u8pos2 := find_in_line(m, ls, ceq + 4, ": u8")
-                    if u8pos2 < ceq + 4 and rhs < end and is_ident_char(m[rhs] as u64) == 1:
-                        rie := skip_ident(m, rhs, end)
-                        index := lookup_const_idx(m, const_count, rhs, rie - rhs)
+                    u8pos2 := find_in_line(memory, ls, ceq + 4, ": u8")
+                    if u8pos2 < ceq + 4 and rhs < end and is_ident_char(memory[rhs] as u64) == 1:
+                        rie := skip_ident(memory, rhs, end)
+                        index := lookup_const_idx(memory, const_count, rhs, rie - rhs)
                         if index < MAX_CONSTS:
-                            cval := get_const_val(m, index)
+                            cval := get_const_val(memory, index)
                             if rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 1, cval) != rules.code_ok():
-                                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (named u8 narrowing overflow)\n")
+                                print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (named u8 narrowing overflow)\n")
                                 return 10
                         else:
                             _nr := rules.ir_check_assign(rules.ty_u8(), rules.ty_u64(), 0, 0)
-                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (implicit u8 narrowing from non-constant expression)\n")
+                            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (implicit u8 narrowing from non-constant expression)\n")
                             return 10
 
-            if eq_slice_str(m, ls, 7, "ensures") == 1 and eq_slice_str(m, ls, 8, "ensures ") == 0:
-                print_msg(m, "PROOF_STATUS: UNKNOWN (unrecognized ensures)\n")
+            if eq_slice_str(memory, ls, 7, "ensures") == 1 and eq_slice_str(memory, ls, 8, "ensures ") == 0:
+                print_msg(memory, "PROOF_STATUS: UNKNOWN (unrecognized ensures)\n")
                 return 20
-            if eq_slice_str(m, ls, 8, "requires") == 1 and eq_slice_str(m, ls, 9, "requires ") == 0:
-                print_msg(m, "PROOF_STATUS: UNKNOWN (block requires requires typed IR lowering)\n")
+            if eq_slice_str(memory, ls, 8, "requires") == 1 and eq_slice_str(memory, ls, 9, "requires ") == 0:
+                print_msg(memory, "PROOF_STATUS: UNKNOWN (block requires requires typed IR lowering)\n")
                 return 20
-            if eq_slice_str(m, ls, 6, "forbid") == 1:
-                print_msg(m, "PROOF_STATUS: UNKNOWN (forbid clause requires effect verifier)\n")
+            if eq_slice_str(memory, ls, 6, "forbid") == 1:
+                print_msg(memory, "PROOF_STATUS: UNKNOWN (forbid clause requires effect verifier)\n")
                 return 20
-            if eq_slice_str(m, ls, 9, "invariant") == 1:
-                print_msg(m, "PROOF_STATUS: UNKNOWN (invariant clause requires typed IR lowering)\n")
+            if eq_slice_str(memory, ls, 9, "invariant") == 1:
+                print_msg(memory, "PROOF_STATUS: UNKNOWN (invariant clause requires typed IR lowering)\n")
                 return 20
-            if eq_slice_str(m, ls, 10, "invariant ") == 1 or eq_slice_str(m, ls, 10, "decreases ") == 1:
-                print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported invariant/decreases obligation)\n")
+            if eq_slice_str(memory, ls, 10, "invariant ") == 1 or eq_slice_str(memory, ls, 10, "decreases ") == 1:
+                print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported invariant/decreases obligation)\n")
                 return 20
             # 3. Check `requires <param> < <bound>`
-            if eq_slice_str(m, ls, 9, "requires ") == 1:
+            if eq_slice_str(memory, ls, 9, "requires ") == 1:
                 checked_contracts = checked_contracts + 1
-                ltp := find_in_line(m, ls + 9, end, " < ")
+                ltp := find_in_line(memory, ls + 9, end, " < ")
                 if ltp < end:
-                    bp := skip_ws(m, ltp + 3, end)
-                    if bp < end and decimal_token(m, bp, end) == 1:
+                    bp := skip_ws(memory, ltp + 3, end)
+                    if bp < end and decimal_token(memory, bp, end) == 1:
                         has_request = 1
-                        request_bound = parse_u64(m, bp, end)
+                        request_bound = parse_u64(memory, bp, end)
                     else:
-                        print_msg(m, "PROOF_STATUS: UNKNOWN (non-constant requires bound)\n")
+                        print_msg(memory, "PROOF_STATUS: UNKNOWN (non-constant requires bound)\n")
                         return 20
                 else:
-                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported requires shape)\n")
+                    print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported requires shape)\n")
                     return 20
 
             # 4. Check `ensures ...`
-            if eq_slice_str(m, ls, 8, "ensures ") == 1:
+            if eq_slice_str(memory, ls, 8, "ensures ") == 1:
                 checked_contracts = checked_contracts + 1
-                ep := skip_ws(m, ls + 8, end)
-                eqp := find_in_line(m, ep, end, " == ")
+                ep := skip_ws(memory, ls + 8, end)
+                eqp := find_in_line(memory, ep, end, " == ")
                 if eqp < end:
                     lp := ep
-                    rp := skip_ws(m, eqp + 4, end)
+                    rp := skip_ws(memory, eqp + 4, end)
                     # Literal ensures `A == B` (e.g. n14: `ensures 1 == 2`)
                     if lp >= eqp or rp >= end:
-                        print_msg(m, "PROOF_STATUS: UNKNOWN (empty operand)\n")
+                        print_msg(memory, "PROOF_STATUS: UNKNOWN (empty operand)\n")
                         return 20
-                    if is_digit(m[lp] as u64) == 1 and is_digit(m[rp] as u64) == 1:
-                        if decimal_token(m, lp, eqp) == 0 or decimal_token(m, rp, end) == 0:
-                            print_msg(m, "PROOF_STATUS: UNKNOWN (nonliteral equality)\n")
+                    if is_digit(memory[lp] as u64) == 1 and is_digit(memory[rp] as u64) == 1:
+                        if decimal_token(memory, lp, eqp) == 0 or decimal_token(memory, rp, end) == 0:
+                            print_msg(memory, "PROOF_STATUS: UNKNOWN (nonliteral equality)\n")
                             return 20
-                        lv := parse_u64(m, lp, end)
-                        rv := parse_u64(m, rp, end)
+                        lv := parse_u64(memory, lp, end)
+                        rv := parse_u64(memory, rp, end)
                         if rules.ir_verify_obligation(rules.obl_lit_eq(), lv, rv, 1) != rules.proof_verified():
-                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (unsatisfiable ensures)\n")
+                            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (unsatisfiable ensures)\n")
                             return 13
                     else:
-                        pl := find_in_line(m, rp, end, " + ")
-                        if pl < end and eq_slice_str(m, ep, 6, "result") == 1:
-                            kp := skip_ws(m, pl + 3, end)
-                            if kp < end and is_digit(m[kp] as u64) == 1:
+                        pl := find_in_line(memory, rp, end, " + ")
+                        if pl < end and eq_slice_str(memory, ep, 6, "result") == 1:
+                            kp := skip_ws(memory, pl + 3, end)
+                            if kp < end and is_digit(memory[kp] as u64) == 1:
                                 operand = rp
                                 operand_length = pl - rp
-                                if has_ens_plus == 1 or eqp != ep + 6 or parameter_length == 0 or eq_slices(m, operand, operand_length, parameter, parameter_length) == 0 or decimal_token(m, kp, end) == 0:
-                                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported postcondition)\n")
+                                if has_ens_plus == 1 or eqp != ep + 6 or parameter_length == 0 or eq_slices(memory, operand, operand_length, parameter, parameter_length) == 0 or decimal_token(memory, kp, end) == 0:
+                                    print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported postcondition)\n")
                                     return 20
                                 has_ens_plus = 1
-                                ens_plus_k = parse_u64(m, kp, end)
+                                ens_plus_k = parse_u64(memory, kp, end)
                             else:
-                                print_msg(m, "PROOF_STATUS: UNKNOWN (non-constant ensures offset)\n")
+                                print_msg(memory, "PROOF_STATUS: UNKNOWN (non-constant ensures offset)\n")
                                 return 20
                         else:
-                            print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
+                            print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
                             return 20
                 else:
-                    print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
+                    print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported ensures shape)\n")
                     return 20
 
             # 5. Track `return <param> + <k>` and call sites `<fn_name>(<arg>)`
-            if eq_slice_str(m, ls, 7, "return ") == 1:
-                rp2 := skip_ws(m, ls + 7, end)
-                pl2 := find_in_line(m, rp2, end, " + ")
+            if eq_slice_str(memory, ls, 7, "return ") == 1:
+                rp2 := skip_ws(memory, ls + 7, end)
+                pl2 := find_in_line(memory, rp2, end, " + ")
                 if has_ens_plus == 1:
-                    if pl2 >= end or eq_slices(m, rp2, pl2 - rp2, operand, operand_length) == 0:
-                        print_msg(m, "PROOF_STATUS: UNKNOWN (return operand differs from contract)\n")
+                    if pl2 >= end or eq_slices(memory, rp2, pl2 - rp2, operand, operand_length) == 0:
+                        print_msg(memory, "PROOF_STATUS: UNKNOWN (return operand differs from contract)\n")
                         return 20
-                    kp2 := skip_ws(m, pl2 + 3, end)
-                    if kp2 >= end or is_digit(m[kp2] as u64) == 0 or decimal_token(m, kp2, end) == 0:
-                        print_msg(m, "PROOF_STATUS: UNKNOWN (unsupported return expression)\n")
+                    kp2 := skip_ws(memory, pl2 + 3, end)
+                    if kp2 >= end or is_digit(memory[kp2] as u64) == 0 or decimal_token(memory, kp2, end) == 0:
+                        print_msg(memory, "PROOF_STATUS: UNKNOWN (unsupported return expression)\n")
                         return 20
-                    if kp2 < end and is_digit(m[kp2] as u64) == 1:
+                    if kp2 < end and is_digit(memory[kp2] as u64) == 1:
                         has_ret_plus = 1
-                        ret_plus_k = parse_u64(m, kp2, end)
+                        ret_plus_k = parse_u64(memory, kp2, end)
                         if rules.ir_verify_obligation(rules.obl_ensures_add(), ret_plus_k, ens_plus_k, 1) != rules.proof_verified():
-                            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
+                            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
                             return 11
                 if has_request == 1 and function_name_length > 0:
                     # Look for `<fn_name>(<const>)`
-                    lpar := find_in_line(m, rp2, end, "(")
-                    if lpar < end and eq_slices(m, rp2, lpar - rp2, function_name_offset, function_name_length) == 1:
-                        ap := skip_ws(m, lpar + 1, end)
-                        if ap < end and is_digit(m[ap] as u64) == 1:
-                            argument_value := parse_u64(m, ap, end)
+                    lpar := find_in_line(memory, rp2, end, "(")
+                    if lpar < end and eq_slices(memory, rp2, lpar - rp2, function_name_offset, function_name_length) == 1:
+                        ap := skip_ws(memory, lpar + 1, end)
+                        if ap < end and is_digit(memory[ap] as u64) == 1:
+                            argument_value := parse_u64(memory, ap, end)
                             if rules.ir_verify_obligation(rules.obl_requires_lt(), argument_value, request_bound, 1) != rules.proof_verified():
-                                print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (requires violated at call site)\n")
+                                print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (requires violated at call site)\n")
                                 return 12
 
         position = end + 1
 
     if has_ens_plus == 1:
         if has_ret_plus == 0:
-            print_msg(m, "PROOF_STATUS: UNKNOWN (missing return for ensures postcondition)\n")
+            print_msg(memory, "PROOF_STATUS: UNKNOWN (missing return for ensures postcondition)\n")
             return 20
         if ret_plus_k != ens_plus_k:
-            print_msg(m, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
+            print_msg(memory, "PROOF_STATUS: COUNTEREXAMPLE (ensures postcondition mismatch)\n")
             return 11
 
     if checked_contracts > 0:
-        print_msg(m, "PROOF_STATUS: VERIFIED (conservative single-fn source fragment)\n")
+        print_msg(memory, "PROOF_STATUS: VERIFIED (conservative single-fn source fragment)\n")
         return 0
-    print_msg(m, "PROOF_STATUS: VERIFIED (no contract violations; narrowing clean)\n")
+    print_msg(memory, "PROOF_STATUS: VERIFIED (no contract violations; narrowing clean)\n")
     return 0
 
-fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
+fn copy_arg(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
     match linux.arg(index):
         ok(d):
             alen := linux.len(d)
@@ -450,9 +450,9 @@ fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
                 return 0
             mut i: u64 := 0
             while i < alen:
-                m[destination + i] = d[i]
+                memory[destination + i] = d[i]
                 i = i + 1
-            m[destination + alen] = 0
+            memory[destination + alen] = 0
             return alen
         err(e):
             return 0
@@ -461,42 +461,42 @@ fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
 pub fn main() -> u64:
     match linux.alloc(ARENA_SIZE):
         ok(hm):
-            m := linux.bytes(hm)
-            path_length := copy_arg(m, 1, PATH_OFF, 4000)
+            memory := linux.bytes(hm)
+            path_length := copy_arg(memory, 1, PATH_OFF, 4000)
             if path_length == 0:
-                print_msg(m, "usage: laras-proof-check <file.laras> [expected_fnv1a64_hex]\n")
+                print_msg(memory, "usage: laras-proof-check <file.laras> [expected_fnv1a64_hex]\n")
                 match linux.free(hm):
                     ok(z):
                         return 2
                     err(e):
                         return 2
-            string_length := read_source(m, path_length)
+            string_length := read_source(memory, path_length)
             if string_length > SRC_CAP:
-                print_msg(m, "PROOF_STATUS: ERROR (cannot read input)\n")
+                print_msg(memory, "PROOF_STATUS: ERROR (cannot read input)\n")
                 match linux.free(hm):
                     ok(z):
                         return 3
                     err(e):
                         return 3
-            digest := fnv1a_64(m, SRC_OFF, string_length)
-            mut outp: u64 := put_str(m, OUT_OFF, "DIGEST: ")
-            outp = outp + fmt_hex64(m, OUT_OFF + outp, digest)
-            outp = outp + put_str(m, OUT_OFF + outp, "\n")
-            write_out(m, OUT_OFF, outp)
+            digest := fnv1a_64(memory, SRC_OFF, string_length)
+            mut outp: u64 := put_str(memory, OUT_OFF, "DIGEST: ")
+            outp = outp + fmt_hex64(memory, OUT_OFF + outp, digest)
+            outp = outp + put_str(memory, OUT_OFF + outp, "\n")
+            write_out(memory, OUT_OFF, outp)
 
             # Optional certificate digest verification (argv[2])
-            data_length := copy_arg(m, 2, NAME_OFF, 32)
+            data_length := copy_arg(memory, 2, NAME_OFF, 32)
             if data_length > 0:
-                fmt_hex64(m, OUT_OFF + 128, digest)
-                if eq_slices(m, OUT_OFF + 128, 16, NAME_OFF, data_length) == 0:
-                    print_msg(m, "PROOF_STATUS: CERTIFICATE_MISMATCH\n")
+                fmt_hex64(memory, OUT_OFF + 128, digest)
+                if eq_slices(memory, OUT_OFF + 128, 16, NAME_OFF, data_length) == 0:
+                    print_msg(memory, "PROOF_STATUS: CERTIFICATE_MISMATCH\n")
                     match linux.free(hm):
                         ok(z):
                             return 14
                         err(e):
                             return 14
 
-            rc := verify_source(m, string_length)
+            rc := verify_source(memory, string_length)
             match linux.free(hm):
                 ok(z):
                     return rc

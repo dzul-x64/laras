@@ -14,28 +14,28 @@ const PATH_OFF: u64 = 2048
 const WASM_OFF: u64 = 0
 const WASM_CAP: u64 = 1024
 
-fn put_byte(m: slice<mut u8>, offset: u64, b: u64) -> u64:
+fn put_byte(memory: slice<mut u8>, offset: u64, byte_item: u64) -> u64:
     if offset >= WASM_CAP:
         return 0
-    m[offset] = b as u8
+    memory[offset] = byte_item as u8
     return offset + 1
 
-fn put_bytes_str(m: slice<mut u8>, offset: u64, s: string) -> u64:
-    n := str.len(s)
-    mut p: u64 := offset
+fn put_bytes_str(memory: slice<mut u8>, offset: u64, text_value: string) -> u64:
+    count := str.len(text_value)
+    mut cursor: u64 := offset
     mut i: u64 := 0
-    while i < n:
-        p = put_byte(m, p, str.at(s, i))
-        if p == 0:
+    while i < count:
+        cursor = put_byte(memory, cursor, str.at(text_value, i))
+        if cursor == 0:
             return 0
         i = i + 1
-    return p
+    return cursor
 
-fn write_file(m: slice<u8>, path_length: u64, data_length: u64) -> u64:
-    match linux.create_file(slice(m, PATH_OFF, path_length)):
+fn write_file(memory: slice<u8>, path_length: u64, data_length: u64) -> u64:
+    match linux.create_file(slice(memory, PATH_OFF, path_length)):
         ok(fd):
             mut rc: u64 := 0
-            match linux.write_all(fd, slice(m, WASM_OFF, data_length)):
+            match linux.write_all(fd, slice(memory, WASM_OFF, data_length)):
                 ok(w):
                     rc = 0
                 err(e):
@@ -49,70 +49,70 @@ fn write_file(m: slice<u8>, path_length: u64, data_length: u64) -> u64:
             return 1
     return 1
 
-fn encode_cvn_wasm(m: slice<mut u8>) -> u64:
-    mut p: u64 := wasm.wasm_write_header(m, WASM_OFF, WASM_CAP)
-    if p == 0:
+fn encode_cvn_wasm(memory: slice<mut u8>) -> u64:
+    mut cursor: u64 := wasm.wasm_write_header(memory, WASM_OFF, WASM_CAP)
+    if cursor == 0:
         return 0
 
     # Section 1: Type (1 type: (i64, i64) -> i64)
-    p = put_byte(m, p, 1)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 7)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 1)
-    p = put_byte(m, p, 96)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 2)
-    p = put_byte(m, p, 126)
-    p = put_byte(m, p, 126)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 1)
-    p = put_byte(m, p, 126)
+    cursor = put_byte(memory, cursor, 1)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 7)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 1)
+    cursor = put_byte(memory, cursor, 96)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 2)
+    cursor = put_byte(memory, cursor, 126)
+    cursor = put_byte(memory, cursor, 126)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 1)
+    cursor = put_byte(memory, cursor, 126)
 
     # Section 3: Function (2 funcs, both type 0)
-    p = put_byte(m, p, 3)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 3)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 2)
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 0)
+    cursor = put_byte(memory, cursor, 3)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 3)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 2)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 0)
 
     # Section 7: Export ("mean_int" -> 0, "mean_rem" -> 1)
-    p = put_byte(m, p, 7)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 23)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 2)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 8)
-    p = put_bytes_str(m, p, "mean_int")
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 0)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 8)
-    p = put_bytes_str(m, p, "mean_rem")
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 1)
+    cursor = put_byte(memory, cursor, 7)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 23)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 2)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 8)
+    cursor = put_bytes_str(memory, cursor, "mean_int")
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 8)
+    cursor = put_bytes_str(memory, cursor, "mean_rem")
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 1)
 
     # Section 10: Code (2 bodies, each 8 bytes incl. size byte = 9 bytes total -> 1 + 18 = 19)
-    p = put_byte(m, p, 10)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 17)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 2)
+    cursor = put_byte(memory, cursor, 10)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 17)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 2)
 
     # Body 0: local.get 0, local.get 1, i64.div_u (0x80=128), end (0x0b=11)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 7)
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 32)
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 32)
-    p = put_byte(m, p, 1)
-    p = put_byte(m, p, 128)
-    p = put_byte(m, p, 11)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 7)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 32)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 32)
+    cursor = put_byte(memory, cursor, 1)
+    cursor = put_byte(memory, cursor, 128)
+    cursor = put_byte(memory, cursor, 11)
 
     # Body 1: local.get 0, local.get 1, i64.rem_u (0x82=130), end (0x0b=11)
-    p = wasm.wasm_write_uleb(m, p, WASM_CAP, 7)
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 32)
-    p = put_byte(m, p, 0)
-    p = put_byte(m, p, 32)
-    p = put_byte(m, p, 1)
-    p = put_byte(m, p, 130)
-    p = put_byte(m, p, 11)
+    cursor = wasm.wasm_write_uleb(memory, cursor, WASM_CAP, 7)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 32)
+    cursor = put_byte(memory, cursor, 0)
+    cursor = put_byte(memory, cursor, 32)
+    cursor = put_byte(memory, cursor, 1)
+    cursor = put_byte(memory, cursor, 130)
+    cursor = put_byte(memory, cursor, 11)
 
-    if wasm.wasm_check_header(m, WASM_OFF, p) != 1:
+    if wasm.wasm_check_header(memory, WASM_OFF, cursor) != 1:
         return 0
-    return p
+    return cursor
 
 ## Emit the CVN mean WebAssembly module to argv[1].
 pub fn main() -> u64:
@@ -128,30 +128,30 @@ pub fn main() -> u64:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 88
-    m := gpmdi.bytes(payload)
+    memory := gpmdi.bytes(payload)
     mut path_length: u64 := 0
     match linux.arg(1):
         ok(arg):
-            n := linux.len(arg)
-            if n == 0 or n >= 1000:
+            count := linux.len(arg)
+            if count == 0 or count >= 1000:
                 gpmdi.release_region(owner, ticket)
                 gpmdi.close_store(owner)
                 return 2
             mut i: u64 := 0
-            while i < n:
-                m[PATH_OFF + i] = arg[i]
+            while i < count:
+                memory[PATH_OFF + i] = arg[i]
                 i = i + 1
-            path_length = n
+            path_length = count
         err(e):
             gpmdi.release_region(owner, ticket)
             gpmdi.close_store(owner)
             return 2
-    wlen := encode_cvn_wasm(m)
+    wlen := encode_cvn_wasm(memory)
     if wlen == 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 3
-    rc := write_file(m, path_length, wlen)
+    rc := write_file(memory, path_length, wlen)
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return rc

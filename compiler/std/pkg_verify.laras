@@ -6,29 +6,29 @@ use:
     linux
     pkg
 
-fn pkg_get_local(m: slice<u8>, index: u64) -> u64:
+fn pkg_get_local(memory: slice<u8>, index: u64) -> u64:
     offset := index * 8
-    return (m[offset] as u64) + ((m[offset + 1] as u64) << 8) + ((m[offset + 2] as u64) << 16) + ((m[offset + 3] as u64) << 24) + ((m[offset + 4] as u64) << 32) + ((m[offset + 5] as u64) << 40) + ((m[offset + 6] as u64) << 48) + ((m[offset + 7] as u64) << 56)
+    return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
-fn run_pkg(m: slice<mut u8>, adj: slice<mut u8>, sc: slice<mut u8>) -> u64:
-    mut p: u64 := 0
+fn run_pkg(memory: slice<mut u8>, adj: slice<mut u8>, sc: slice<mut u8>) -> u64:
+    mut cursor: u64 := 0
 
     # 1. Lock add distinct packages (101@v1, 102@v2) -> count=2
-    if pkg.lock_add(m, 0, 4, 101, 1, 8) == 0 and pkg_get_local(m, 8) == 1:
-        if pkg.lock_add(m, 1, 4, 102, 2, 8) == 0 and pkg_get_local(m, 8) == 2:
-            p = p + 1
+    if pkg.lock_add(memory, 0, 4, 101, 1, 8) == 0 and pkg_get_local(memory, 8) == 1:
+        if pkg.lock_add(memory, 1, 4, 102, 2, 8) == 0 and pkg_get_local(memory, 8) == 2:
+            cursor = cursor + 1
 
     # 2. Exact duplicate deduplicates cleanly (count stays 2)
-    if pkg.lock_add(m, 2, 4, 101, 1, 8) == 0 and pkg_get_local(m, 8) == 2:
-        p = p + 1
+    if pkg.lock_add(memory, 2, 4, 101, 1, 8) == 0 and pkg_get_local(memory, 8) == 2:
+        cursor = cursor + 1
 
     # 3. Version conflict rejected (101@v9 != 101@v1 -> err=1)
-    if pkg.lock_add(m, 2, 4, 101, 9, 8) == 1:
-        p = p + 1
+    if pkg.lock_add(memory, 2, 4, 101, 9, 8) == 1:
+        cursor = cursor + 1
 
     # 4. Lock capacity full rejected (err=5)
-    if pkg.lock_add(m, 2, 2, 103, 1, 8) == 5:
-        p = p + 1
+    if pkg.lock_add(memory, 2, 2, 103, 1, 8) == 5:
+        cursor = cursor + 1
 
     # 5. Acyclic DAG: 0 -> 1 -> 2 passes
     mut i: u64 := 0
@@ -38,55 +38,55 @@ fn run_pkg(m: slice<mut u8>, adj: slice<mut u8>, sc: slice<mut u8>) -> u64:
     adj[0 * 3 + 1] = 1
     adj[1 * 3 + 2] = 1
     if pkg.graph_check_acyclic(adj, 3, sc) == 0:
-        p = p + 1
+        cursor = cursor + 1
 
     # 6. Cycle rejected: 0 -> 1 -> 2 -> 0 (err=2)
     adj[2 * 3 + 0] = 1
     if pkg.graph_check_acyclic(adj, 3, sc) == 2:
-        p = p + 1
+        cursor = cursor + 1
 
     # 7. Self-loop rejected: 0 -> 0 (err=2)
     adj[2 * 3 + 0] = 0
     adj[0 * 3 + 0] = 1
     if pkg.graph_check_acyclic(adj, 3, sc) == 2:
-        p = p + 1
+        cursor = cursor + 1
 
     # 8. Vendor digest integrity: match passes, 1-byte tamper rejected (err=3)
     sc[0] = 76
     sc[1] = 82
     sc[2] = 83
     sc[3] = 1
-    h := pkg.vendor_fnv64(sc, 4)
-    if h != 1839458444270422139:
+    handle := pkg.vendor_fnv64(sc, 4)
+    if handle != 1839458444270422139:
         return 0
     sc[3] = 2
-    if pkg.vendor_verify(sc, 4, h) == 3:
+    if pkg.vendor_verify(sc, 4, handle) == 3:
         sc[3] = 1
-        if pkg.vendor_verify(sc, 4, h) == 0:
-            p = p + 1
+        if pkg.vendor_verify(sc, 4, handle) == 0:
+            cursor = cursor + 1
 
     # 9. Schema migration v1 -> v2 sets canonical flag bit 1; v2 is idempotent
-    if pkg.migrate_schema(1, 4, m) == 0 and pkg_get_local(m, 0) == 2 and pkg_get_local(m, 1) == 5:
-        if pkg.migrate_schema(2, 5, m) == 0 and pkg_get_local(m, 0) == 2 and pkg_get_local(m, 1) == 5:
-            p = p + 1
+    if pkg.migrate_schema(1, 4, memory) == 0 and pkg_get_local(memory, 0) == 2 and pkg_get_local(memory, 1) == 5:
+        if pkg.migrate_schema(2, 5, memory) == 0 and pkg_get_local(memory, 0) == 2 and pkg_get_local(memory, 1) == 5:
+            cursor = cursor + 1
 
     # 10. Unsupported schema versions (0 and 99) rejected fail-closed (err=4)
-    if pkg.migrate_schema(0, 0, m) == 4 and pkg.migrate_schema(99, 0, m) == 4:
-        p = p + 1
+    if pkg.migrate_schema(0, 0, memory) == 4 and pkg.migrate_schema(99, 0, memory) == 4:
+        cursor = cursor + 1
 
-    return p
+    return cursor
 
 fn main() -> u64:
     match linux.alloc(80):
         ok(hm):
-            m := linux.bytes(hm)
+            memory := linux.bytes(hm)
             match linux.alloc(16):
                 ok(ha):
                     adj := linux.bytes(ha)
                     match linux.alloc(16):
                         ok(hs):
                             sc := linux.bytes(hs)
-                            passed := run_pkg(m, adj, sc)
+                            passed := run_pkg(memory, adj, sc)
                             match linux.free(hs):
                                 ok(z0):
                                     match linux.free(ha):

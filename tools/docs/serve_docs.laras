@@ -14,17 +14,17 @@ const HDR_CAP: u64 = 4096
 const FILE_OFF: u64 = 32768
 const FILE_CAP: u64 = 8388608
 
-fn put_bytes(m: slice<mut u8>, offset: u64, s: string) -> u64:
-    n := str.len(s)
+fn put_bytes(memory: slice<mut u8>, offset: u64, text_value: string) -> u64:
+    count := str.len(text_value)
     mut i: u64 := 0
-    while i < n:
-        m[offset + i] = str.at(s, i) as u8
+    while i < count:
+        memory[offset + i] = str.at(text_value, i) as u8
         i = i + 1
-    return n
+    return count
 
-fn fmt_u64(m: slice<mut u8>, offset: u64, value: u64) -> u64:
+fn fmt_u64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
     if value == 0:
-        m[offset] = 48 as u8
+        memory[offset] = 48 as u8
         return 1
     mut scratch: u64 := value
     mut digits: u64 := 0
@@ -35,108 +35,108 @@ fn fmt_u64(m: slice<mut u8>, offset: u64, value: u64) -> u64:
     mut index: u64 := digits
     while index > 0:
         index = index - 1
-        m[offset + index] = (48 + (remaining % 10)) as u8
+        memory[offset + index] = (48 + (remaining % 10)) as u8
         remaining = remaining / 10
     return digits
 
-fn ends_with(m: slice<u8>, offset: u64, n: u64, suf: string) -> u64:
+fn ends_with(memory: slice<u8>, offset: u64, count: u64, suf: string) -> u64:
     sn := str.len(suf)
-    if n < sn:
+    if count < sn:
         return 0
     mut i: u64 := 0
     while i < sn:
-        if (m[offset + n - sn + i] as u64) != str.at(suf, i):
+        if (memory[offset + count - sn + i] as u64) != str.at(suf, i):
             return 0
         i = i + 1
     return 1
 
-fn has_dotdot(m: slice<u8>, offset: u64, n: u64) -> u64:
+fn has_dotdot(memory: slice<u8>, offset: u64, count: u64) -> u64:
     mut i: u64 := 0
-    while i + 1 < n:
-        if m[offset + i] == 46 and m[offset + i + 1] == 46:
+    while i + 1 < count:
+        if memory[offset + i] == 46 and memory[offset + i + 1] == 46:
             return 1
         i = i + 1
     return 0
 
-fn content_type(m: slice<u8>, offset: u64, n: u64) -> string:
-    if ends_with(m, offset, n, ".html") == 1:
+fn content_type(memory: slice<u8>, offset: u64, count: u64) -> string:
+    if ends_with(memory, offset, count, ".html") == 1:
         return "text/html; charset=utf-8"
-    if ends_with(m, offset, n, ".js") == 1:
+    if ends_with(memory, offset, count, ".js") == 1:
         return "application/javascript; charset=utf-8"
-    if ends_with(m, offset, n, ".css") == 1:
+    if ends_with(memory, offset, count, ".css") == 1:
         return "text/css; charset=utf-8"
-    if ends_with(m, offset, n, ".json") == 1:
+    if ends_with(memory, offset, count, ".json") == 1:
         return "application/json; charset=utf-8"
-    if ends_with(m, offset, n, ".svg") == 1:
+    if ends_with(memory, offset, count, ".svg") == 1:
         return "image/svg+xml"
-    if ends_with(m, offset, n, ".png") == 1:
+    if ends_with(memory, offset, count, ".png") == 1:
         return "image/png"
-    if ends_with(m, offset, n, ".xml") == 1:
+    if ends_with(memory, offset, count, ".xml") == 1:
         return "application/xml; charset=utf-8"
-    if ends_with(m, offset, n, ".woff2") == 1:
+    if ends_with(memory, offset, count, ".woff2") == 1:
         return "font/woff2"
     return "application/octet-stream"
 
-fn send_status(fd: u64, m: slice<mut u8>, code: string, ctype: string, body_length: u64) -> u64:
-    mut p: u64 := HDR_OFF
-    p = p + put_bytes(m, p, "HTTP/1.1 ")
-    p = p + put_bytes(m, p, code)
-    p = p + put_bytes(m, p, "\r\nContent-Type: ")
-    p = p + put_bytes(m, p, ctype)
-    p = p + put_bytes(m, p, "\r\nContent-Length: ")
-    p = p + fmt_u64(m, p, body_length)
-    p = p + put_bytes(m, p, "\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n")
-    return net.send_bytes(fd, slice(m, HDR_OFF, p - HDR_OFF))
+fn send_status(fd: u64, memory: slice<mut u8>, code: string, ctype: string, body_length: u64) -> u64:
+    mut cursor: u64 := HDR_OFF
+    cursor = cursor + put_bytes(memory, cursor, "HTTP/1.1 ")
+    cursor = cursor + put_bytes(memory, cursor, code)
+    cursor = cursor + put_bytes(memory, cursor, "\r\nContent-Type: ")
+    cursor = cursor + put_bytes(memory, cursor, ctype)
+    cursor = cursor + put_bytes(memory, cursor, "\r\nContent-Length: ")
+    cursor = cursor + fmt_u64(memory, cursor, body_length)
+    cursor = cursor + put_bytes(memory, cursor, "\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n")
+    return net.send_bytes(fd, slice(memory, HDR_OFF, cursor - HDR_OFF))
 
-fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
-    got := net.receive_bytes(fd, slice(m, REQ_OFF, REQ_CAP))
+fn handle_client(fd: u64, memory: slice<mut u8>) -> u64:
+    got := net.receive_bytes(fd, slice(memory, REQ_OFF, REQ_CAP))
     if net.net_error(got) != 0 or got < 5:
         return 0
     # Parse only GET requests.
-    if m[REQ_OFF] != 71 or m[REQ_OFF + 1] != 69 or m[REQ_OFF + 2] != 84 or m[REQ_OFF + 3] != 32:
-        send_status(fd, m, "405 Method Not Allowed", "text/plain", 0)
+    if memory[REQ_OFF] != 71 or memory[REQ_OFF + 1] != 69 or memory[REQ_OFF + 2] != 84 or memory[REQ_OFF + 3] != 32:
+        send_status(fd, memory, "405 Method Not Allowed", "text/plain", 0)
         return 0
     mut path_end: u64 := REQ_OFF + 4
-    while path_end < REQ_OFF + got and m[path_end] != 32 and m[path_end] != 63 and m[path_end] != 13 and m[path_end] != 10:
+    while path_end < REQ_OFF + got and memory[path_end] != 32 and memory[path_end] != 63 and memory[path_end] != 13 and memory[path_end] != 10:
         path_end = path_end + 1
     mut raw_offset: u64 := REQ_OFF + 4
     mut raw_length: u64 := path_end - raw_offset
     if raw_length == 0 or raw_length > 512:
-        send_status(fd, m, "400 Bad Request", "text/plain", 0)
+        send_status(fd, memory, "400 Bad Request", "text/plain", 0)
         return 0
-    if has_dotdot(m, raw_offset, raw_length) == 1:
-        send_status(fd, m, "403 Forbidden", "text/plain", 0)
+    if has_dotdot(memory, raw_offset, raw_length) == 1:
+        send_status(fd, memory, "403 Forbidden", "text/plain", 0)
         return 0
     mut fp: u64 := PATH_OFF
-    fp = fp + put_bytes(m, fp, "site")
-    if m[raw_offset] != 47:
-        m[fp] = 47 as u8
+    fp = fp + put_bytes(memory, fp, "site")
+    if memory[raw_offset] != 47:
+        memory[fp] = 47 as u8
         fp = fp + 1
     mut i: u64 := 0
     while i < raw_length:
-        m[fp + i] = m[raw_offset + i]
+        memory[fp + i] = memory[raw_offset + i]
         i = i + 1
     fp = fp + raw_length
-    if m[fp - 1] == 47:
-        fp = fp + put_bytes(m, fp, "index.html")
-    m[fp] = 0 as u8
+    if memory[fp - 1] == 47:
+        fp = fp + put_bytes(memory, fp, "index.html")
+    memory[fp] = 0 as u8
     mut path_length: u64 := fp - PATH_OFF
     mut opened: u64 := 0
     mut file_fd: u64 := 0
-    match linux.open_path(slice(m, PATH_OFF, path_length)):
+    match linux.open_path(slice(memory, PATH_OFF, path_length)):
         ok(f):
             opened = 1
             file_fd = f
         err(e):
             opened = 0
     if opened == 0:
-        send_status(fd, m, "404 Not Found", "text/plain", 9)
-        net.send_bytes(fd, slice(m, HDR_OFF + put_bytes(m, HDR_OFF, "Not Found") - 9, 9))
+        send_status(fd, memory, "404 Not Found", "text/plain", 9)
+        net.send_bytes(fd, slice(memory, HDR_OFF + put_bytes(memory, HDR_OFF, "Not Found") - 9, 9))
         return 0
     mut total: u64 := 0
     mut reading: u64 := 1
     while reading == 1 and total < FILE_CAP:
-        match linux.read(file_fd, slice(m, FILE_OFF + total, FILE_CAP - total)):
+        match linux.read(file_fd, slice(memory, FILE_OFF + total, FILE_CAP - total)):
             ok(n):
                 if n == 0:
                     reading = 0
@@ -149,10 +149,10 @@ fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
             opened = 0
         err(e):
             opened = 0
-    ctype := content_type(m, PATH_OFF, path_length)
-    send_status(fd, m, "200 OK", ctype, total)
+    ctype := content_type(memory, PATH_OFF, path_length)
+    send_status(fd, memory, "200 OK", ctype, total)
     if total > 0:
-        net.send_bytes(fd, slice(m, FILE_OFF, total))
+        net.send_bytes(fd, slice(memory, FILE_OFF, total))
     return 1
 
 fn main() -> u64:
@@ -176,13 +176,13 @@ fn main() -> u64:
         gpmdi.close_store(owner)
         println("ERROR: failed to borrow GPMDI docs buffer")
         return 1
-    m := gpmdi.bytes(payload)
+    memory := gpmdi.bytes(payload)
     println("Laras docs server listening at http://127.0.0.1:\(port)/")
     println("API Reference (Scalar): http://127.0.0.1:\(port)/reference/api/")
     while 1 == 1:
         client := net.accept_stream(listener)
         if net.net_error(client) == 0:
-            handle_client(client, m)
+            handle_client(client, memory)
             net.close_stream(client)
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)

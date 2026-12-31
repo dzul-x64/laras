@@ -9,92 +9,92 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
+fn append_bytes(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
     mut i: u64 := 0
-    while i < str.len(s):
-        m[position + i] = str.at(s, i) as u8
+    while i < str.len(text_value):
+        memory[position + i] = str.at(text_value, i) as u8
         i = i + 1
     return position + i
 
-fn write_buf_stdout(m: slice<u8>, offset: u64, n: u64) -> u64:
-    if n == 0:
+fn write_buf_stdout(memory: slice<u8>, offset: u64, count: u64) -> u64:
+    if count == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, offset, n)):
+    match linux.write_all(linux.stdout(), slice(memory, offset, count)):
         ok(wn):
             return 0
         err(e):
             return 1
 
-fn run_cmd(m: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(memory: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, command_length)), linux.buf_addr(slice(memory, 4096, 1)), 0)
     if print_out == 1:
-        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
+        cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 65535)), 0, 0)
         if cap_n > 0:
-            write_buf_stdout(m, 8192, cap_n)
+            write_buf_stdout(memory, 8192, cap_n)
     return rc
 
-fn run_all(m: slice<mut u8>, laras_native: string, out_directory: string) -> u64:
-    mut p: u64 := 0
+fn run_all(memory: slice<mut u8>, laras_native: string, out_directory: string) -> u64:
+    mut cursor: u64 := 0
     # 0. mkdir -p <out_dir>
-    p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, out_directory)
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/mkdir -p ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: mkdir out-dir")
         return 1
 
     # 1. Compile kernel.laras -> kernel.bin (freestanding-x64)
     println("==> 1. Compile kernel.laras -> kernel.bin (freestanding-x64)")
-    p = append_bytes(m, 0, laras_native)
-    p = append_bytes(m, p, " examples/l2_runtime_os/os_kernel/native_kernel/kernel.laras freestanding-x64 ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/kernel.bin")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, laras_native)
+    cursor = append_bytes(memory, cursor, " examples/l2_runtime_os/os_kernel/native_kernel/kernel.laras freestanding-x64 ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/kernel.bin")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: compile kernel.laras")
         return 1
 
     # 2. Assemble boot64.S and link native_kernel.elf (Multiboot1 elf32-i386)
     println("==> 2. Assemble boot64.S and link native_kernel.elf")
-    p = append_bytes(m, 0, "/usr/bin/as --64 -I ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, " -o ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/boot64.o examples/l2_runtime_os/os_kernel/native_kernel/boot64.S")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/as --64 -I ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, " -o ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/boot64.o examples/l2_runtime_os/os_kernel/native_kernel/boot64.S")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: assemble boot64.S")
         return 1
 
-    p = append_bytes(m, 0, "/usr/bin/ld -m elf_x86_64 -T examples/l2_runtime_os/os_kernel/native_kernel/linker.ld -o ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/native_kernel64.elf ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/boot64.o")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/ld -m elf_x86_64 -T examples/l2_runtime_os/os_kernel/native_kernel/linker.ld -o ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/native_kernel64.elf ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/boot64.o")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: ld native_kernel64.elf")
         return 1
 
-    p = append_bytes(m, 0, "/usr/bin/objcopy -O elf32-i386 ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/native_kernel64.elf ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/native_kernel.elf")
-    m[p] = 0
-    if run_cmd(m, p + 1, 1) != 0:
+    cursor = append_bytes(memory, 0, "/usr/bin/objcopy -O elf32-i386 ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/native_kernel64.elf ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/native_kernel.elf")
+    memory[cursor] = 0
+    if run_cmd(memory, cursor + 1, 1) != 0:
         println("FAIL: objcopy elf32-i386")
         return 1
 
     # 3. Boot native_kernel.elf in QEMU headless (expect isa-debug-exit rc=1)
     println("==> 3. Boot native_kernel.elf in QEMU headless")
-    p = append_bytes(m, 0, "/usr/bin/qemu-system-x86_64 -M pc -kernel ")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/native_kernel.elf -display none -serial file:")
-    p = append_bytes(m, p, out_directory)
-    p = append_bytes(m, p, "/serial.log -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -monitor none")
-    m[p] = 0
-    qemu_rc := run_cmd(m, p + 1, 0)
+    cursor = append_bytes(memory, 0, "/usr/bin/qemu-system-x86_64 -M pc -kernel ")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/native_kernel.elf -display none -serial file:")
+    cursor = append_bytes(memory, cursor, out_directory)
+    cursor = append_bytes(memory, cursor, "/serial.log -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -monitor none")
+    memory[cursor] = 0
+    qemu_rc := run_cmd(memory, cursor + 1, 0)
     if qemu_rc != 1:
         println("FAIL: expected QEMU rc=1")
         return 1
@@ -118,8 +118,8 @@ pub fn main() -> u64:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 3
-    m := gpmdi.bytes(payload)
-    rc := run_all(m, linux.arg(1), linux.arg(2))
+    memory := gpmdi.bytes(payload)
+    rc := run_all(memory, linux.arg(1), linux.arg(2))
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return rc

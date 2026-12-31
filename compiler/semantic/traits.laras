@@ -20,44 +20,44 @@ const TR_ERR_MISSING_METHOD: u64 = 3
 const TR_ERR_EFFECT_EXCEEDED: u64 = 4
 const TR_ERR_FULL: u64 = 5
 
-fn tr_get(b: slice<u8>, index: u64, field: u64) -> u64:
+fn tr_get(byte_item: slice<u8>, index: u64, field: u64) -> u64:
     offset := (index * 5 + field) * 8
-    return (b[offset] as u64) + ((b[offset + 1] as u64) << 8) + ((b[offset + 2] as u64) << 16) + ((b[offset + 3] as u64) << 24) + ((b[offset + 4] as u64) << 32) + ((b[offset + 5] as u64) << 40) + ((b[offset + 6] as u64) << 48) + ((b[offset + 7] as u64) << 56)
+    return (byte_item[offset] as u64) + ((byte_item[offset + 1] as u64) << 8) + ((byte_item[offset + 2] as u64) << 16) + ((byte_item[offset + 3] as u64) << 24) + ((byte_item[offset + 4] as u64) << 32) + ((byte_item[offset + 5] as u64) << 40) + ((byte_item[offset + 6] as u64) << 48) + ((byte_item[offset + 7] as u64) << 56)
 
-fn tr_set(b: slice<mut u8>, index: u64, field: u64, v: u64) -> u64:
+fn tr_set(byte_item: slice<mut u8>, index: u64, field: u64, item_value: u64) -> u64:
     offset := (index * 5 + field) * 8
-    b[offset] = (v & 255) as u8
-    b[offset + 1] = ((v >> 8) & 255) as u8
-    b[offset + 2] = ((v >> 16) & 255) as u8
-    b[offset + 3] = ((v >> 24) & 255) as u8
-    b[offset + 4] = ((v >> 32) & 255) as u8
-    b[offset + 5] = ((v >> 40) & 255) as u8
-    b[offset + 6] = ((v >> 48) & 255) as u8
-    b[offset + 7] = ((v >> 56) & 255) as u8
+    byte_item[offset] = (item_value & 255) as u8
+    byte_item[offset + 1] = ((item_value >> 8) & 255) as u8
+    byte_item[offset + 2] = ((item_value >> 16) & 255) as u8
+    byte_item[offset + 3] = ((item_value >> 24) & 255) as u8
+    byte_item[offset + 4] = ((item_value >> 32) & 255) as u8
+    byte_item[offset + 5] = ((item_value >> 40) & 255) as u8
+    byte_item[offset + 6] = ((item_value >> 48) & 255) as u8
+    byte_item[offset + 7] = ((item_value >> 56) & 255) as u8
     return 0
 
 ## Registers an explicit impl row at `idx`, validating required methods and effect bounds.
-pub fn tr_register_impl(b: slice<mut u8>, index: u64, cap: u64, trait_id: u64, type_id: u64, request_methods: u64, impl_methods: u64, trait_max_eff: u64, impl_eff: u64, override_mask: u64) -> u64:
+pub fn tr_register_impl(byte_item: slice<mut u8>, index: u64, cap: u64, trait_id: u64, type_id: u64, request_methods: u64, impl_methods: u64, trait_max_eff: u64, impl_eff: u64, override_mask: u64) -> u64:
     if index >= cap:
         return TR_ERR_FULL
     if (impl_methods & request_methods) != request_methods:
         return TR_ERR_MISSING_METHOD
     if (impl_eff & trait_max_eff) != impl_eff:
         return TR_ERR_EFFECT_EXCEEDED
-    tr_set(b, index, 0, trait_id)
-    tr_set(b, index, 1, type_id)
-    tr_set(b, index, 2, impl_methods)
-    tr_set(b, index, 3, impl_eff)
-    tr_set(b, index, 4, override_mask)
+    tr_set(byte_item, index, 0, trait_id)
+    tr_set(byte_item, index, 1, type_id)
+    tr_set(byte_item, index, 2, impl_methods)
+    tr_set(byte_item, index, 3, impl_eff)
+    tr_set(byte_item, index, 4, override_mask)
     return TR_OK
 
 ## Resolves exactly one impl for (trait_id, type_id) across entries 0..count.
 ## Rejects zero matches (missing impl) and >=2 matches (overlapping impl).
-pub fn tr_resolve_impl(b: slice<u8>, count: u64, trait_id: u64, type_id: u64) -> u64:
+pub fn tr_resolve_impl(byte_item: slice<u8>, count: u64, trait_id: u64, type_id: u64) -> u64:
     mut matches: u64 := 0
     mut i: u64 := 0
     while i < count:
-        if tr_get(b, i, 0) == trait_id and tr_get(b, i, 1) == type_id:
+        if tr_get(byte_item, i, 0) == trait_id and tr_get(byte_item, i, 1) == type_id:
             matches = matches + 1
         i = i + 1
     if matches == 0:
@@ -68,17 +68,17 @@ pub fn tr_resolve_impl(b: slice<u8>, count: u64, trait_id: u64, type_id: u64) ->
 
 ## Checks `T, U: Reader, Seekable` (4 conjunctive trait obligations).
 ## Returns TR_OK if all 4 hold, or TR_ERR_MISSING_IMPL / TR_ERR_OVERLAP_IMPL.
-pub fn tr_check_pair_bounds(b: slice<u8>, count: u64, t_id: u64, u_id: u64, tr1: u64, tr2: u64) -> u64:
-    r1 := tr_resolve_impl(b, count, tr1, t_id)
+pub fn tr_check_pair_bounds(byte_item: slice<u8>, count: u64, t_id: u64, u_id: u64, tr1: u64, tr2: u64) -> u64:
+    r1 := tr_resolve_impl(byte_item, count, tr1, t_id)
     if r1 != TR_OK:
         return r1
-    r2 := tr_resolve_impl(b, count, tr2, t_id)
+    r2 := tr_resolve_impl(byte_item, count, tr2, t_id)
     if r2 != TR_OK:
         return r2
-    r3 := tr_resolve_impl(b, count, tr1, u_id)
+    r3 := tr_resolve_impl(byte_item, count, tr1, u_id)
     if r3 != TR_OK:
         return r3
-    r4 := tr_resolve_impl(b, count, tr2, u_id)
+    r4 := tr_resolve_impl(byte_item, count, tr2, u_id)
     if r4 != TR_OK:
         return r4
     return TR_OK

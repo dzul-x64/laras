@@ -12,48 +12,48 @@ use:
     tac
 
 fn put_uleb(mut out: List<u64>, value: u64) -> u64:
-    mut v := value
+    mut item_value := value
     mut done: u64 := 0
     while done == 0:
-        mut b := v & 127
-        v = v >> 7
-        if v != 0:
-            b = b | 128
+        mut byte_item := item_value & 127
+        item_value = item_value >> 7
+        if item_value != 0:
+            byte_item = byte_item | 128
         else:
             done = 1
-        out.add(b)
+        out.add(byte_item)
     return 0
 
 fn put_sleb_i64(mut out: List<u64>, value: u64) -> u64:
-    mut v := value
+    mut item_value := value
     mut done: u64 := 0
     while done == 0:
-        mut b := v & 127
-        sign := (v >> 63) & 1
-        v = v >> 7
+        mut byte_item := item_value & 127
+        sign := (item_value >> 63) & 1
+        item_value = item_value >> 7
         if sign == 1:
-            v = v | (127 << 57)
-        b_sign := (b >> 6) & 1
-        if (v == 0 and b_sign == 0) or (v == 18446744073709551615 and b_sign == 1):
+            item_value = item_value | (127 << 57)
+        b_sign := (byte_item >> 6) & 1
+        if (item_value == 0 and b_sign == 0) or (item_value == 18446744073709551615 and b_sign == 1):
             done = 1
         else:
-            b = b | 128
-        out.add(b)
+            byte_item = byte_item | 128
+        out.add(byte_item)
     return 0
 
 fn put_u64_le(mut out: List<u64>, value: u64) -> u64:
-    mut k: u64 := 0
-    while k < 8:
-        out.add((value >> (k * 8)) & 255)
-        k = k + 1
+    mut key_item: u64 := 0
+    while key_item < 8:
+        out.add((value >> (key_item * 8)) & 255)
+        key_item = key_item + 1
     return 0
 
-fn put_str_name(mut out: List<u64>, s: string) -> u64:
-    n := str.len(s)
-    put_uleb(out, n)
+fn put_str_name(mut out: List<u64>, text_value: string) -> u64:
+    count := str.len(text_value)
+    put_uleb(out, count)
     mut i: u64 := 0
-    while i < n:
-        out.add(str.at(s, i))
+    while i < count:
+        out.add(str.at(text_value, i))
         i = i + 1
     return 0
 
@@ -117,7 +117,7 @@ fn emit_i32_mem_load_str_field(mut body: List<u64>, id_local: u64, field_offset:
     body.add(0)
     return 0
 
-fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>, rt_meta: List<u64>, mut pending_arguments: List<u64>, mut body: List<u64>) -> u64:
+fn emit_simple_op(opcode: u64, digit_value: u64, a1: u64, a2: u64, function_ids: List<u64>, rt_meta: List<u64>, mut pending_arguments: List<u64>, mut body: List<u64>) -> u64:
     # rt_meta: [imp_count, imp_print_u64, imp_print_str, list_new_fidx, list_add_fidx, list_get_fidx, list_set_fidx, list_sum_fidx]
     imp_count := rt_meta.get(0).or(0)
     imp_pu64 := rt_meta.get(1).or(0)
@@ -131,26 +131,26 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(66)
         put_sleb_i64(body, a1)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_copy():
         body.add(32)
         put_uleb(body, a1)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_param():
         pending_arguments.add(a1)
     elif opcode == tac.op_call():
         argument_base := pending_arguments.len() - a2
-        mut k: u64 := 0
-        while k < a2:
+        mut key_item: u64 := 0
+        while key_item < a2:
             body.add(32)
-            put_uleb(body, pending_arguments.get(argument_base + k).or(0))
-            k = k + 1
+            put_uleb(body, pending_arguments.get(argument_base + key_item).or(0))
+            key_item = key_item + 1
         fidx := find_fn_idx(function_ids, a1)
         body.add(16) # call
         put_uleb(body, imp_count + fidx)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_ret():
         body.add(32)
         put_uleb(body, a1)
@@ -163,7 +163,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         put_sleb_i64(body, 255)
         body.add(131) # i64.and
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_print_u64():
         body.add(32)
         put_uleb(body, a1)
@@ -173,17 +173,17 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(66)
         put_sleb_i64(body, a1)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_print_str():
         # ptr = i32.wrap(i64.load(8 + sid*16)), len = i32.wrap(i64.load(8 + sid*16 + 8))
         body.add(65)
-        put_uleb(body, 8 + d * 16)
+        put_uleb(body, 8 + digit_value * 16)
         body.add(41) # i64.load
         body.add(3)
         body.add(0)
         body.add(167) # i32.wrap_i64
         body.add(65)
-        put_uleb(body, 8 + d * 16 + 8)
+        put_uleb(body, 8 + digit_value * 16 + 8)
         body.add(41)
         body.add(3)
         body.add(0)
@@ -200,7 +200,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
     elif opcode == tac.op_str_len():
         emit_i32_mem_load_str_field(body, a1, 8)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_str_at():
         # bounds check: if (idx >= len) unreachable
         body.add(32)
@@ -222,15 +222,15 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(0)
         body.add(173) # i64.extend_i32_u
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_list_new():
         body.add(16)
         put_uleb(body, list_new_fidx)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_list_add():
         body.add(32)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
         body.add(32)
         put_uleb(body, a1)
         body.add(16)
@@ -244,7 +244,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(3)
         body.add(0)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_list_get():
         body.add(32)
         put_uleb(body, a1)
@@ -253,10 +253,10 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(16)
         put_uleb(body, list_get_fidx)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_list_set():
         body.add(32)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
         body.add(32)
         put_uleb(body, a1)
         body.add(32)
@@ -270,7 +270,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         body.add(16)
         put_uleb(body, list_sum_fidx)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_list_free():
         mut _noop := 0
     elif opcode == tac.op_add() or opcode == tac.op_sub() or opcode == tac.op_mul() or opcode == tac.op_div() or opcode == tac.op_mod() or opcode == tac.op_bit_and() or opcode == tac.op_bit_or() or opcode == tac.op_bit_xor() or opcode == tac.op_shl() or opcode == tac.op_shr():
@@ -299,7 +299,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
         elif opcode == tac.op_shr():
             body.add(136)
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     elif opcode == tac.op_cmp_lt() or opcode == tac.op_cmp_eq() or opcode == tac.op_cmp_ne() or opcode == tac.op_cmp_le() or opcode == tac.op_cmp_gt() or opcode == tac.op_cmp_ge():
         body.add(32)
         put_uleb(body, a1)
@@ -319,7 +319,7 @@ fn emit_simple_op(opcode: u64, d: u64, a1: u64, a2: u64, function_ids: List<u64>
             body.add(90)
         body.add(173) # i64.extend_i32_u
         body.add(33)
-        put_uleb(body, d)
+        put_uleb(body, digit_value)
     return 0
 
 fn append_code_body(mut sec_code: List<u64>, body: List<u64>) -> u64:
@@ -733,8 +733,8 @@ pub fn emit_wasm(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>
 
 ## Compile validated TAC with interned string pool into a WebAssembly v1 binary in `out`.
 pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, mut out: List<u64>) -> u64:
-    n := ops.len()
-    if n == 0:
+    count := ops.len()
+    if count == 0:
         return 99
     mut uses_pu64: u64 := 0
     mut uses_pstr: u64 := 0
@@ -749,9 +749,9 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
     mut in_function: u64 := 0
     mut current_st: u64 := 0
     mut current_mx: u64 := 0
-    while i < n:
+    while i < count:
         opcode := ops.get(i).or(0)
-        d := dsts.get(i).or(0)
+        digit_value := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
         if is_supported_op(opcode) == 0:
@@ -769,7 +769,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
             in_function = 1
             current_st = i + 1
             current_mx = a1
-            function_ids.add(d)
+            function_ids.add(digit_value)
             function_argcs.add(a1)
             function_starts.add(current_st)
         elif opcode == tac.op_fn_end():
@@ -779,8 +779,8 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         else:
             if in_function == 1:
                 if opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_br_false() and opcode != tac.op_param() and opcode != tac.op_ret() and opcode != tac.op_print_u64() and opcode != tac.op_print_str() and opcode != tac.op_print_str_val() and opcode != tac.op_list_free() and opcode != tac.op_list_add() and opcode != tac.op_list_set():
-                    if d > current_mx:
-                        current_mx = d
+                    if digit_value > current_mx:
+                        current_mx = digit_value
                 if opcode != tac.op_iconst() and opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_print_str() and opcode != tac.op_str_lit() and opcode != tac.op_list_new():
                     if a1 > current_mx:
                         current_mx = a1
@@ -794,10 +794,10 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         function_ids.add(0)
         function_argcs.add(0)
         function_starts.add(0)
-        function_ends.add(n)
+        function_ends.add(count)
         mut mx0: u64 := 0
         i = 0
-        while i < n:
+        while i < count:
             opcode := ops.get(i).or(0)
             if opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_br_false() and opcode != tac.op_param() and opcode != tac.op_ret() and opcode != tac.op_print_u64() and opcode != tac.op_print_str() and opcode != tac.op_print_str_val() and opcode != tac.op_list_free() and opcode != tac.op_list_add() and opcode != tac.op_list_set():
                 if dsts.get(i).or(0) > mx0:
@@ -1047,11 +1047,11 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                 i = bs
                 while i < be:
                     opcode := ops.get(i).or(0)
-                    d := dsts.get(i).or(0)
+                    digit_value := dsts.get(i).or(0)
                     a1 := a1s.get(i).or(0)
                     a2 := a2s.get(i).or(0)
                     if opcode == tac.op_jmp():
-                        tgt := find_lbl_block(label_ids, label_blks, d)
+                        tgt := find_lbl_block(label_ids, label_blks, digit_value)
                         body.add(66)
                         put_sleb_i64(body, tgt)
                         body.add(33)
@@ -1061,7 +1061,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                         terminated = 1
                         break
                     elif opcode == tac.op_br_false():
-                        tgt := find_lbl_block(label_ids, label_blks, d)
+                        tgt := find_lbl_block(label_ids, label_blks, digit_value)
                         body.add(32)
                         put_uleb(body, a1)
                         body.add(80)
@@ -1081,7 +1081,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                         terminated = 1
                         break
                     else:
-                        emit_simple_op(opcode, d, a1, a2, function_ids, rt_meta, pending_arguments, body)
+                        emit_simple_op(opcode, digit_value, a1, a2, function_ids, rt_meta, pending_arguments, body)
                     i = i + 1
                 if terminated == 0 and bi + 1 < nblk:
                     body.add(66)

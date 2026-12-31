@@ -5,27 +5,27 @@ use:
     schema
 
 ## Escape HTML special characters (`<`, `>`, `&`, `"`, `'`) into `m[off..]`.
-pub fn text_escaped(arena: slice<mut u8>, offset: u64, s: string) -> u64:
-    n := str.len(s)
-    mut p: u64 := offset
+pub fn text_escaped(arena: slice<mut u8>, offset: u64, text_value: string) -> u64:
+    count := str.len(text_value)
+    mut cursor: u64 := offset
     mut i: u64 := 0
-    while i < n:
-        c := str.at(s, i)
-        if c == 60:
-            p = p + schema.put_str(arena, p, "&lt;")
-        elif c == 62:
-            p = p + schema.put_str(arena, p, "&gt;")
-        elif c == 38:
-            p = p + schema.put_str(arena, p, "&amp;")
-        elif c == 34:
-            p = p + schema.put_str(arena, p, "&quot;")
-        elif c == 39:
-            p = p + schema.put_str(arena, p, "&#39;")
+    while i < count:
+        character_code := str.at(text_value, i)
+        if character_code == 60:
+            cursor = cursor + schema.put_str(arena, cursor, "&lt;")
+        elif character_code == 62:
+            cursor = cursor + schema.put_str(arena, cursor, "&gt;")
+        elif character_code == 38:
+            cursor = cursor + schema.put_str(arena, cursor, "&amp;")
+        elif character_code == 34:
+            cursor = cursor + schema.put_str(arena, cursor, "&quot;")
+        elif character_code == 39:
+            cursor = cursor + schema.put_str(arena, cursor, "&#39;")
         else:
-            arena[p] = c as u8
-            p = p + 1
+            arena[cursor] = character_code as u8
+            cursor = cursor + 1
         i = i + 1
-    return p - offset
+    return cursor - offset
 
 ## Explicit escape hatch for trusted raw HTML/SVG. NEVER pass untrusted user input.
 pub fn raw_html(arena: slice<mut u8>, offset: u64, markup: string) -> u64:
@@ -33,79 +33,79 @@ pub fn raw_html(arena: slice<mut u8>, offset: u64, markup: string) -> u64:
 
 ## Emit HTML5 doctype + `<head>` opener with UTF-8 viewport and stylesheet link.
 pub fn doc_open(arena: slice<mut u8>, offset: u64, title: string, stylesheet_href: string) -> u64:
-    mut p: u64 := offset
-    p = p + schema.put_str(arena, p, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
-    p = p + schema.put_str(arena, p, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-    p = p + schema.put_str(arena, p, "<title>")
-    p = p + text_escaped(arena, p, title)
-    p = p + schema.put_str(arena, p, "</title><link rel=\"stylesheet\" href=\"")
-    p = p + text_escaped(arena, p, stylesheet_href)
-    p = p + schema.put_str(arena, p, "\"></head><body>\n")
-    return p - offset
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(arena, cursor, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    cursor = cursor + schema.put_str(arena, cursor, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    cursor = cursor + schema.put_str(arena, cursor, "<title>")
+    cursor = cursor + text_escaped(arena, cursor, title)
+    cursor = cursor + schema.put_str(arena, cursor, "</title><link rel=\"stylesheet\" href=\"")
+    cursor = cursor + text_escaped(arena, cursor, stylesheet_href)
+    cursor = cursor + schema.put_str(arena, cursor, "\"></head><body>\n")
+    return cursor - offset
 
 ## Close document with optional deferred JS bridge script.
 pub fn doc_close(arena: slice<mut u8>, offset: u64, bridge_source: string) -> u64:
-    mut p: u64 := offset
+    mut cursor: u64 := offset
     if str.len(bridge_source) > 0:
-        p = p + schema.put_str(arena, p, "<script src=\"")
-        p = p + text_escaped(arena, p, bridge_source)
-        p = p + schema.put_str(arena, p, "\" defer></script>\n")
-    p = p + schema.put_str(arena, p, "</body></html>\n")
-    return p - offset
+        cursor = cursor + schema.put_str(arena, cursor, "<script src=\"")
+        cursor = cursor + text_escaped(arena, cursor, bridge_source)
+        cursor = cursor + schema.put_str(arena, cursor, "\" defer></script>\n")
+    cursor = cursor + schema.put_str(arena, cursor, "</body></html>\n")
+    return cursor - offset
 
 ## Open a container tag with class attribute: `<tag class="cls">`.
 pub fn tag_open(arena: slice<mut u8>, offset: u64, tag: string, class_name: string) -> u64:
-    mut p: u64 := offset
-    p = p + schema.put_str(arena, p, "<")
-    p = p + schema.put_str(arena, p, tag)
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(arena, cursor, "<")
+    cursor = cursor + schema.put_str(arena, cursor, tag)
     if str.len(class_name) > 0:
-        p = p + schema.put_str(arena, p, " class=\"")
-        p = p + text_escaped(arena, p, class_name)
-        p = p + schema.put_str(arena, p, "\"")
-    p = p + schema.put_str(arena, p, ">")
-    return p - offset
+        cursor = cursor + schema.put_str(arena, cursor, " class=\"")
+        cursor = cursor + text_escaped(arena, cursor, class_name)
+        cursor = cursor + schema.put_str(arena, cursor, "\"")
+    cursor = cursor + schema.put_str(arena, cursor, ">")
+    return cursor - offset
 
 ## Close a container tag: `</tag>`.
 pub fn tag_close(arena: slice<mut u8>, offset: u64, tag: string) -> u64:
-    mut p: u64 := offset
-    p = p + schema.put_str(arena, p, "</")
-    p = p + schema.put_str(arena, p, tag)
-    p = p + schema.put_str(arena, p, ">\n")
-    return p - offset
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(arena, cursor, "</")
+    cursor = cursor + schema.put_str(arena, cursor, tag)
+    cursor = cursor + schema.put_str(arena, cursor, ">\n")
+    return cursor - offset
 
 ## Emit a complete text element with auto-escaped content.
 pub fn text_el(arena: slice<mut u8>, offset: u64, tag: string, class_name: string, content: string) -> u64:
-    mut p: u64 := offset
-    p = p + tag_open(arena, p, tag, class_name)
-    p = p + text_escaped(arena, p, content)
-    p = p + tag_close(arena, p, tag)
-    return p - offset
+    mut cursor: u64 := offset
+    cursor = cursor + tag_open(arena, cursor, tag, class_name)
+    cursor = cursor + text_escaped(arena, cursor, content)
+    cursor = cursor + tag_close(arena, cursor, tag)
+    return cursor - offset
 
 ## Emit a reactive counter/metric readout node with a stable `id`.
 pub fn metric_el(arena: slice<mut u8>, offset: u64, el_id: string, class_name: string, label: string, value: u64) -> u64:
-    mut p: u64 := offset
-    p = p + schema.put_str(arena, p, "<p class=\"")
-    p = p + text_escaped(arena, p, class_name)
-    p = p + schema.put_str(arena, p, "\">")
-    p = p + text_escaped(arena, p, label)
-    p = p + schema.put_str(arena, p, " <strong id=\"")
-    p = p + text_escaped(arena, p, el_id)
-    p = p + schema.put_str(arena, p, "\">")
-    p = p + schema.put_u64(arena, p, value)
-    p = p + schema.put_str(arena, p, "</strong></p>\n")
-    return p - offset
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(arena, cursor, "<p class=\"")
+    cursor = cursor + text_escaped(arena, cursor, class_name)
+    cursor = cursor + schema.put_str(arena, cursor, "\">")
+    cursor = cursor + text_escaped(arena, cursor, label)
+    cursor = cursor + schema.put_str(arena, cursor, " <strong id=\"")
+    cursor = cursor + text_escaped(arena, cursor, el_id)
+    cursor = cursor + schema.put_str(arena, cursor, "\">")
+    cursor = cursor + schema.put_u64(arena, cursor, value)
+    cursor = cursor + schema.put_str(arena, cursor, "</strong></p>\n")
+    return cursor - offset
 
 ## Emit an action button wired to the thin JS bridge via `data-action`.
 pub fn action_button(arena: slice<mut u8>, offset: u64, class_name: string, action: string, label: string) -> u64:
-    mut p: u64 := offset
-    p = p + schema.put_str(arena, p, "<button type=\"button\" class=\"")
-    p = p + text_escaped(arena, p, class_name)
-    p = p + schema.put_str(arena, p, "\" data-action=\"")
-    p = p + text_escaped(arena, p, action)
-    p = p + schema.put_str(arena, p, "\">")
-    p = p + text_escaped(arena, p, label)
-    p = p + schema.put_str(arena, p, "</button>\n")
-    return p - offset
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(arena, cursor, "<button type=\"button\" class=\"")
+    cursor = cursor + text_escaped(arena, cursor, class_name)
+    cursor = cursor + schema.put_str(arena, cursor, "\" data-action=\"")
+    cursor = cursor + text_escaped(arena, cursor, action)
+    cursor = cursor + schema.put_str(arena, cursor, "\">")
+    cursor = cursor + text_escaped(arena, cursor, label)
+    cursor = cursor + schema.put_str(arena, cursor, "</button>\n")
+    return cursor - offset
 
 # ---------------------------------------------------------------------------
 # High-level declarative UI API (uses hidden arena writer in `schema`).
@@ -119,40 +119,40 @@ pub fn finish(arena: slice<u8>) -> u64:
     return schema.w_finish(arena)
 
 pub fn document(arena: slice<mut u8>, title: string, css: string) -> u64:
-    n := doc_open(arena, schema.w_cur(arena), title, css)
-    return schema.w_advance(arena, n)
+    count := doc_open(arena, schema.w_cur(arena), title, css)
+    return schema.w_advance(arena, count)
 
 pub fn document_end(arena: slice<mut u8>, bridge: string) -> u64:
-    n := doc_close(arena, schema.w_cur(arena), bridge)
-    return schema.w_advance(arena, n)
+    count := doc_close(arena, schema.w_cur(arena), bridge)
+    return schema.w_advance(arena, count)
 
 pub fn open_tag(arena: slice<mut u8>, tag: string, class_name: string) -> u64:
-    n := tag_open(arena, schema.w_cur(arena), tag, class_name)
-    return schema.w_advance(arena, n)
+    count := tag_open(arena, schema.w_cur(arena), tag, class_name)
+    return schema.w_advance(arena, count)
 
 pub fn close_tag(arena: slice<mut u8>, tag: string) -> u64:
-    n := tag_close(arena, schema.w_cur(arena), tag)
-    return schema.w_advance(arena, n)
+    count := tag_close(arena, schema.w_cur(arena), tag)
+    return schema.w_advance(arena, count)
 
 pub fn heading(arena: slice<mut u8>, class_name: string, text: string) -> u64:
-    n := text_el(arena, schema.w_cur(arena), "h1", class_name, text)
-    return schema.w_advance(arena, n)
+    count := text_el(arena, schema.w_cur(arena), "h1", class_name, text)
+    return schema.w_advance(arena, count)
 
 pub fn paragraph(arena: slice<mut u8>, class_name: string, text: string) -> u64:
-    n := text_el(arena, schema.w_cur(arena), "p", class_name, text)
-    return schema.w_advance(arena, n)
+    count := text_el(arena, schema.w_cur(arena), "p", class_name, text)
+    return schema.w_advance(arena, count)
 
 pub fn metric(arena: slice<mut u8>, id: string, class_name: string, label: string, value: u64) -> u64:
-    n := metric_el(arena, schema.w_cur(arena), id, class_name, label, value)
-    return schema.w_advance(arena, n)
+    count := metric_el(arena, schema.w_cur(arena), id, class_name, label, value)
+    return schema.w_advance(arena, count)
 
 pub fn button(arena: slice<mut u8>, class_name: string, action: string, label: string) -> u64:
-    n := action_button(arena, schema.w_cur(arena), class_name, action, label)
-    return schema.w_advance(arena, n)
+    count := action_button(arena, schema.w_cur(arena), class_name, action, label)
+    return schema.w_advance(arena, count)
 
 pub fn raw(arena: slice<mut u8>, markup: string) -> u64:
-    n := raw_html(arena, schema.w_cur(arena), markup)
-    return schema.w_advance(arena, n)
+    count := raw_html(arena, schema.w_cur(arena), markup)
+    return schema.w_advance(arena, count)
 
 # ---------------------------------------------------------------------------
 # Phase W4: Semantic HTML5 & Accessibility (`aria-*`, labeled forms) helpers.

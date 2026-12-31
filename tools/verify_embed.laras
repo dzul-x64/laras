@@ -11,24 +11,24 @@ use:
 
 const ARENA_CAP: u64 = 4202496
 
-fn is_word_byte(c: u8) -> u64:
-    if c >= 48 and c <= 57:
+fn is_word_byte(character_code: u8) -> u64:
+    if character_code >= 48 and character_code <= 57:
         return 1
-    if c >= 65 and c <= 90:
+    if character_code >= 65 and character_code <= 90:
         return 1
-    if c >= 97 and c <= 122:
+    if character_code >= 97 and character_code <= 122:
         return 1
-    if c == 95:
+    if character_code == 95:
         return 1
     return 0
 
-fn match_word_at(buffer: slice<mut u8>, offset: u64, position: u64, n: u64, pattern: string) -> u64:
+fn match_word_at(buffer: slice<mut u8>, offset: u64, position: u64, count: u64, pattern: string) -> u64:
     path_length := str.len(pattern)
-    if position + path_length > n:
+    if position + path_length > count:
         return 0
     if position > 0 and is_word_byte(buffer[offset + position - 1]) == 1:
         return 0
-    if position + path_length < n and is_word_byte(buffer[offset + position + path_length]) == 1:
+    if position + path_length < count and is_word_byte(buffer[offset + position + path_length]) == 1:
         return 0
     mut i: u64 := 0
     while i < path_length:
@@ -38,56 +38,56 @@ fn match_word_at(buffer: slice<mut u8>, offset: u64, position: u64, n: u64, patt
         i = i + 1
     return 1
 
-fn has_float_token(buffer: slice<mut u8>, offset: u64, n: u64) -> u64:
+fn has_float_token(buffer: slice<mut u8>, offset: u64, count: u64) -> u64:
     mut i: u64 := 0
-    while i < n:
-        c := buffer[offset + i]
-        if c == 102 and match_word_at(buffer, offset, i, n, "float") == 1:
+    while i < count:
+        character_code := buffer[offset + i]
+        if character_code == 102 and match_word_at(buffer, offset, i, count, "float") == 1:
             return 1
-        if c == 100 and match_word_at(buffer, offset, i, n, "double") == 1:
+        if character_code == 100 and match_word_at(buffer, offset, i, count, "double") == 1:
             return 1
         i = i + 1
     return 0
 
-fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
+fn copy_arg(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
     match linux.arg(index):
         ok(d):
-            n := linux.len(d)
-            if n == 0 or n >= cap:
+            count := linux.len(d)
+            if count == 0 or count >= cap:
                 return 0
             mut i: u64 := 0
-            while i < n:
-                m[destination + i] = d[i]
+            while i < count:
+                memory[destination + i] = d[i]
                 i = i + 1
-            m[destination + n] = 0
-            return n
+            memory[destination + count] = 0
+            return count
         err(e):
             return 0
     return 0
 
-fn parse_u64_buf(buffer: slice<mut u8>, offset: u64, n: u64) -> u64:
-    if n == 0:
+fn parse_u64_buf(buffer: slice<mut u8>, offset: u64, count: u64) -> u64:
+    if count == 0:
         return 0
     mut acc: u64 := 0
     mut i: u64 := 0
-    while i < n:
-        c := buffer[offset + i]
-        if c < 48 or c > 57:
+    while i < count:
+        character_code := buffer[offset + i]
+        if character_code < 48 or character_code > 57:
             return 0
-        d := (c as u64) - 48
-        if acc > (18446744073709551615 - d) / 10:
+        digit_value := (character_code as u64) - 48
+        if acc > (18446744073709551615 - digit_value) / 10:
             return 0
-        acc = acc * 10 + d
+        acc = acc * 10 + digit_value
         i = i + 1
     return acc
 
-fn scan_c_for_float(m: slice<mut u8>, path_offset: u64, path_length: u64, data_offset: u64, cap: u64) -> u64:
-    match linux.open_path(slice(m, path_offset, path_length)):
+fn scan_c_for_float(memory: slice<mut u8>, path_offset: u64, path_length: u64, data_offset: u64, cap: u64) -> u64:
+    match linux.open_path(slice(memory, path_offset, path_length)):
         ok(f):
             mut got: u64 := 0
             mut done: u64 := 0
             while done == 0 and got < cap:
-                match linux.read(f, slice(m, data_offset + got, cap - got)):
+                match linux.read(f, slice(memory, data_offset + got, cap - got)):
                     ok(k):
                         if k == 0:
                             done = 1
@@ -96,7 +96,7 @@ fn scan_c_for_float(m: slice<mut u8>, path_offset: u64, path_length: u64, data_o
                     err(e):
                         done = 2
             if done == 0:
-                match linux.read(f, slice(m, data_offset, 1)):
+                match linux.read(f, slice(memory, data_offset, 1)):
                     ok(extra):
                         if extra != 0:
                             done = 2
@@ -106,7 +106,7 @@ fn scan_c_for_float(m: slice<mut u8>, path_offset: u64, path_length: u64, data_o
                 ok(z):
                     if done == 2:
                         return 3
-                    if has_float_token(m, data_offset, got) == 1:
+                    if has_float_token(memory, data_offset, got) == 1:
                         return 1
                     return 0
                 err(close_error):
@@ -115,13 +115,13 @@ fn scan_c_for_float(m: slice<mut u8>, path_offset: u64, path_length: u64, data_o
             return 3
     return 3
 
-fn measure_bin_size(m: slice<mut u8>, path_offset: u64, path_length: u64, chunk_offset: u64, chunk_cap: u64, max_bytes: u64) -> u64:
-    match linux.open_path(slice(m, path_offset, path_length)):
+fn measure_bin_size(memory: slice<mut u8>, path_offset: u64, path_length: u64, chunk_offset: u64, chunk_cap: u64, max_bytes: u64) -> u64:
+    match linux.open_path(slice(memory, path_offset, path_length)):
         ok(f):
             mut total: u64 := 0
             mut done: u64 := 0
             while done == 0:
-                match linux.read(f, slice(m, chunk_offset, chunk_cap)):
+                match linux.read(f, slice(memory, chunk_offset, chunk_cap)):
                     ok(k):
                         if k == 0:
                             done = 1
@@ -144,32 +144,32 @@ fn measure_bin_size(m: slice<mut u8>, path_offset: u64, path_length: u64, chunk_
             return 18446744073709551615
     return 18446744073709551615
 
-fn run_with_mem(m: slice<mut u8>) -> u64:
+fn run_with_mem(memory: slice<mut u8>) -> u64:
     argc := linux.argc()
     if argc < 3 or argc > 4:
         println("usage: verify_embed <emitted.c> <binary> [max_bytes]")
         return 2
-    c_length := copy_arg(m, 1, 0, 2048)
-    b_length := copy_arg(m, 2, 2048, 2048)
+    c_length := copy_arg(memory, 1, 0, 2048)
+    b_length := copy_arg(memory, 2, 2048, 2048)
     if c_length == 0 or b_length == 0:
         println("EMBED_ERR: invalid path argument")
         return 2
     mut max_bytes: u64 := 65536
     if argc == 4:
-        m_length := copy_arg(m, 3, 4096, 64)
-        parsed := parse_u64_buf(m, 4096, m_length)
+        m_length := copy_arg(memory, 3, 4096, 64)
+        parsed := parse_u64_buf(memory, 4096, m_length)
         if m_length == 0 or parsed == 0:
             println("EMBED_ERR: invalid max_bytes argument")
             return 2
         max_bytes = parsed
-    c_rc := scan_c_for_float(m, 0, c_length, 8192, 4194304)
+    c_rc := scan_c_for_float(memory, 0, c_length, 8192, 4194304)
     if c_rc == 3:
         println("EMBED_ERR: failed to read emitted C file (or >4 MiB)")
         return 3
     if c_rc == 1:
         println("EMBED_FAIL: emitted C contains float/double token")
         return 1
-    bin_size := measure_bin_size(m, 2048, b_length, 8192, 65536, max_bytes)
+    bin_size := measure_bin_size(memory, 2048, b_length, 8192, 65536, max_bytes)
     if bin_size == 18446744073709551615:
         println("EMBED_ERR: failed to read binary file")
         return 3

@@ -25,80 +25,80 @@ const OFF_HVALS: u64 = 4096
 const OFF_HUSED: u64 = 6144
 const ARENA_BYTES: u64 = 16384
 
-fn get_u64(m: slice<u8>, offset: u64) -> u64:
-    mut v: u64 := 0
+fn get_u64(memory: slice<u8>, offset: u64) -> u64:
+    mut item_value: u64 := 0
     mut i: u64 := 0
     while i < 8:
-        v = v | ((m[offset + i] as u64) << (8 * i))
+        item_value = item_value | ((memory[offset + i] as u64) << (8 * i))
         i = i + 1
-    return v
+    return item_value
 
-fn put_u64(m: slice<mut u8>, offset: u64, value: u64) -> u64:
+fn put_u64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
     mut i: u64 := 0
     while i < 8:
-        m[offset + i] = ((value >> (8 * i)) & 255) as u8
+        memory[offset + i] = ((value >> (8 * i)) & 255) as u8
         i = i + 1
     return 0
 
 fn hash_idx(key: u64) -> u64:
     return ((key ^ (key >> 7)) ^ (key >> 13)) & (HASH_CAP - 1)
 
-fn linear_find(m: slice<u8>, count: u64, key: u64) -> u64:
+fn linear_find(memory: slice<u8>, count: u64, key: u64) -> u64:
     mut i: u64 := 0
     while i < count:
-        if get_u64(m, OFF_KEYS + i * 8) == key:
-            return get_u64(m, OFF_VALS + i * 8)
+        if get_u64(memory, OFF_KEYS + i * 8) == key:
+            return get_u64(memory, OFF_VALS + i * 8)
         i = i + 1
     return 0
 
-fn hash_put(m: slice<mut u8>, key: u64, value: u64) -> u64:
+fn hash_put(memory: slice<mut u8>, key: u64, value: u64) -> u64:
     mut index := hash_idx(key)
     mut probes: u64 := 0
     while probes < HASH_CAP:
-        used := get_u64(m, OFF_HUSED + index * 8)
-        if used == 0 or get_u64(m, OFF_HKEYS + index * 8) == key:
-            put_u64(m, OFF_HUSED + index * 8, 1)
-            put_u64(m, OFF_HKEYS + index * 8, key)
-            put_u64(m, OFF_HVALS + index * 8, value)
+        used := get_u64(memory, OFF_HUSED + index * 8)
+        if used == 0 or get_u64(memory, OFF_HKEYS + index * 8) == key:
+            put_u64(memory, OFF_HUSED + index * 8, 1)
+            put_u64(memory, OFF_HKEYS + index * 8, key)
+            put_u64(memory, OFF_HVALS + index * 8, value)
             return 1
         index = (index + 1) & (HASH_CAP - 1)
         probes = probes + 1
     return 0
 
-fn hash_find(m: slice<u8>, key: u64) -> u64:
+fn hash_find(memory: slice<u8>, key: u64) -> u64:
     mut index := hash_idx(key)
     mut probes: u64 := 0
     while probes < HASH_CAP:
-        used := get_u64(m, OFF_HUSED + index * 8)
+        used := get_u64(memory, OFF_HUSED + index * 8)
         if used == 0:
             return 0
-        if get_u64(m, OFF_HKEYS + index * 8) == key:
-            return get_u64(m, OFF_HVALS + index * 8)
+        if get_u64(memory, OFF_HKEYS + index * 8) == key:
+            return get_u64(memory, OFF_HVALS + index * 8)
         index = (index + 1) & (HASH_CAP - 1)
         probes = probes + 1
     return 0
 
-fn clear_hash(m: slice<mut u8>) -> u64:
+fn clear_hash(memory: slice<mut u8>) -> u64:
     mut i: u64 := 0
     while i < HASH_CAP:
-        put_u64(m, OFF_HUSED + i * 8, 0)
+        put_u64(memory, OFF_HUSED + i * 8, 0)
         i = i + 1
     return 0
 
 ## Migrate linear -> hash inside PACE. If simulate_fail == 1, roll back cleanly
 ## without losing linear entries (preserves contracts & live borrows).
-fn migrate_to_hash(m: slice<mut u8>, count: u64, simulate_fail: u64) -> u64:
-    clear_hash(m)
+fn migrate_to_hash(memory: slice<mut u8>, count: u64, simulate_fail: u64) -> u64:
+    clear_hash(memory)
     mut i: u64 := 0
     while i < count:
         if simulate_fail == 1 and i == count / 2:
             # Roll back partially written index; linear control remains untouched.
-            clear_hash(m)
+            clear_hash(memory)
             return MODE_LINEAR
-        k := get_u64(m, OFF_KEYS + i * 8)
-        v := get_u64(m, OFF_VALS + i * 8)
-        if hash_put(m, k, v) == 0:
-            clear_hash(m)
+        key_item := get_u64(memory, OFF_KEYS + i * 8)
+        item_value := get_u64(memory, OFF_VALS + i * 8)
+        if hash_put(memory, key_item, item_value) == 0:
+            clear_hash(memory)
             return MODE_LINEAR
         i = i + 1
     return MODE_HASH
@@ -116,18 +116,18 @@ pub fn main() -> u64:
         pace.pace_drop(owner, ticket)
         pace.pace_close(owner)
         return 3
-    m := linux.bytes(payload)
+    memory := linux.bytes(payload)
 
     # Phase 1: insert 100 entries into linear control inside PACE arena
-    n: u64 := 100
+    count: u64 := 100
     mut i: u64 := 0
-    while i < n:
-        put_u64(m, OFF_KEYS + i * 8, 1000 + i * 7)
-        put_u64(m, OFF_VALS + i * 8, (i + 1) * 13)
+    while i < count:
+        put_u64(memory, OFF_KEYS + i * 8, 1000 + i * 7)
+        put_u64(memory, OFF_VALS + i * 8, (i + 1) * 13)
         i = i + 1
 
     # Phase 2: simulated allocation failure mid-migration must roll back safely
-    mode_fail := migrate_to_hash(m, n, 1)
+    mode_fail := migrate_to_hash(memory, count, 1)
     if mode_fail != MODE_LINEAR:
         println("FAIL rollback")
         pace.pace_drop(owner, ticket)
@@ -135,8 +135,8 @@ pub fn main() -> u64:
         return 4
     # Reference check after rollback: every key intact in linear control
     i = 0
-    while i < n:
-        got := linear_find(m, n, 1000 + i * 7)
+    while i < count:
+        got := linear_find(memory, count, 1000 + i * 7)
         if got != (i + 1) * 13:
             println("FAIL post-rollback integrity")
             pace.pace_drop(owner, ticket)
@@ -146,7 +146,7 @@ pub fn main() -> u64:
 
     # Phase 3: successful migration linear -> hash, verify every key vs reference
     t_mig0 := net.monotonic_ns()
-    mode_ok := migrate_to_hash(m, n, 0)
+    mode_ok := migrate_to_hash(memory, count, 0)
     t_mig1 := net.monotonic_ns()
     if mode_ok != MODE_HASH:
         println("FAIL migration")
@@ -158,24 +158,24 @@ pub fn main() -> u64:
     rounds: u64 := 200
     t_lin0 := net.monotonic_ns()
     mut sum_lin: u64 := 0
-    mut r: u64 := 0
-    while r < rounds:
+    mut result_item: u64 := 0
+    while result_item < rounds:
         i = 0
-        while i < n:
-            sum_lin = sum_lin + linear_find(m, n, 1000 + i * 7)
+        while i < count:
+            sum_lin = sum_lin + linear_find(memory, count, 1000 + i * 7)
             i = i + 1
-        r = r + 1
+        result_item = result_item + 1
     t_lin1 := net.monotonic_ns()
 
     t_hsh0 := net.monotonic_ns()
     mut sum_hsh: u64 := 0
-    r = 0
-    while r < rounds:
+    result_item = 0
+    while result_item < rounds:
         i = 0
-        while i < n:
-            sum_hsh = sum_hsh + hash_find(m, 1000 + i * 7)
+        while i < count:
+            sum_hsh = sum_hsh + hash_find(memory, 1000 + i * 7)
             i = i + 1
-        r = r + 1
+        result_item = result_item + 1
     t_hsh1 := net.monotonic_ns()
 
     # Exact reference checksum: 200 * 13 * (100 * 101 / 2) = 13130000
@@ -187,9 +187,9 @@ pub fn main() -> u64:
         return 7
 
     # Phase 5: mutate one key in both representations & verify parity
-    put_u64(m, OFF_VALS + 50 * 8, 99999)
-    hash_put(m, 1000 + 50 * 7, 99999)
-    if linear_find(m, n, 1000 + 50 * 7) != 99999 or hash_find(m, 1000 + 50 * 7) != 99999:
+    put_u64(memory, OFF_VALS + 50 * 8, 99999)
+    hash_put(memory, 1000 + 50 * 7, 99999)
+    if linear_find(memory, count, 1000 + 50 * 7) != 99999 or hash_find(memory, 1000 + 50 * 7) != 99999:
         println("FAIL mutation parity")
         pace.pace_drop(owner, ticket)
         pace.pace_close(owner)

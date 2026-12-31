@@ -12,102 +12,102 @@ const PKG_ERR_HASH_MISMATCH: u64 = 3
 const PKG_ERR_SCHEMA_UNSUPPORTED: u64 = 4
 const PKG_ERR_FULL: u64 = 5
 
-fn pkg_get(m: slice<u8>, index: u64) -> u64:
+fn pkg_get(memory: slice<u8>, index: u64) -> u64:
     offset := index * 8
-    return (m[offset] as u64) + ((m[offset + 1] as u64) << 8) + ((m[offset + 2] as u64) << 16) + ((m[offset + 3] as u64) << 24) + ((m[offset + 4] as u64) << 32) + ((m[offset + 5] as u64) << 40) + ((m[offset + 6] as u64) << 48) + ((m[offset + 7] as u64) << 56)
+    return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
-fn pkg_set(m: slice<mut u8>, index: u64, v: u64) -> u64:
+fn pkg_set(memory: slice<mut u8>, index: u64, item_value: u64) -> u64:
     offset := index * 8
-    m[offset] = (v & 255) as u8
-    m[offset + 1] = ((v >> 8) & 255) as u8
-    m[offset + 2] = ((v >> 16) & 255) as u8
-    m[offset + 3] = ((v >> 24) & 255) as u8
-    m[offset + 4] = ((v >> 32) & 255) as u8
-    m[offset + 5] = ((v >> 40) & 255) as u8
-    m[offset + 6] = ((v >> 48) & 255) as u8
-    m[offset + 7] = ((v >> 56) & 255) as u8
+    memory[offset] = (item_value & 255) as u8
+    memory[offset + 1] = ((item_value >> 8) & 255) as u8
+    memory[offset + 2] = ((item_value >> 16) & 255) as u8
+    memory[offset + 3] = ((item_value >> 24) & 255) as u8
+    memory[offset + 4] = ((item_value >> 32) & 255) as u8
+    memory[offset + 5] = ((item_value >> 40) & 255) as u8
+    memory[offset + 6] = ((item_value >> 48) & 255) as u8
+    memory[offset + 7] = ((item_value >> 56) & 255) as u8
     return 0
 
 ## Records (pkg_id, ver) at slot `count` inside `m` (2 u64 per entry).
 ## Rejects duplicate pkg_id with a different version (PKG_ERR_CONFLICT).
 ## Deduplicates exact (pkg_id, ver) matches cleanly.
-pub fn lock_add(m: slice<mut u8>, count: u64, cap: u64, pkg_id: u64, version: u64, mut_out_slot: u64) -> u64:
+pub fn lock_add(memory: slice<mut u8>, count: u64, cap: u64, pkg_id: u64, version: u64, mut_out_slot: u64) -> u64:
     mut i: u64 := 0
     while i < count:
-        eid := pkg_get(m, i * 2)
-        ever := pkg_get(m, i * 2 + 1)
+        eid := pkg_get(memory, i * 2)
+        ever := pkg_get(memory, i * 2 + 1)
         if eid == pkg_id:
             if ever == version:
-                pkg_set(m, mut_out_slot, count)
+                pkg_set(memory, mut_out_slot, count)
                 return PKG_OK
             return PKG_ERR_CONFLICT
         i = i + 1
     if count >= cap:
         return PKG_ERR_FULL
-    pkg_set(m, count * 2, pkg_id)
-    pkg_set(m, count * 2 + 1, version)
-    pkg_set(m, mut_out_slot, count + 1)
+    pkg_set(memory, count * 2, pkg_id)
+    pkg_set(memory, count * 2 + 1, version)
+    pkg_set(memory, mut_out_slot, count + 1)
     return PKG_OK
 
 ## Detects cycles in a directed dependency graph of `n` nodes (n <= 8).
 ## `adj` stores edge (u -> v) at byte offset `u * n + v` (non-zero = edge).
 ## Uses Kahn's in-degree topological elimination over scratch `indeg` (bytes at `scratch_off`).
 ## Returns PKG_OK if DAG, PKG_ERR_CYCLE if any cycle (including self-loop) exists.
-pub fn graph_check_acyclic(adj: slice<u8>, n: u64, scratch: slice<mut u8>) -> u64:
+pub fn graph_check_acyclic(adj: slice<u8>, count: u64, scratch: slice<mut u8>) -> u64:
     mut i: u64 := 0
-    while i < n:
+    while i < count:
         scratch[i] = 0
-        scratch[n + i] = 0
+        scratch[count + i] = 0
         i = i + 1
-    mut u: u64 := 0
-    while u < n:
-        mut v: u64 := 0
-        while v < n:
-            if adj[u * n + v] != 0:
-                scratch[v] = (scratch[v] + 1) as u8
-            v = v + 1
-        u = u + 1
+    mut unit_item: u64 := 0
+    while unit_item < count:
+        mut item_value: u64 := 0
+        while item_value < count:
+            if adj[unit_item * count + item_value] != 0:
+                scratch[item_value] = (scratch[item_value] + 1) as u8
+            item_value = item_value + 1
+        unit_item = unit_item + 1
     mut removed: u64 := 0
     mut step: u64 := 0
-    while step < n:
-        mut picked: u64 := n
-        mut k: u64 := 0
-        while k < n:
-            if scratch[n + k] == 0 and scratch[k] == 0:
-                picked = k
+    while step < count:
+        mut picked: u64 := count
+        mut key_item: u64 := 0
+        while key_item < count:
+            if scratch[count + key_item] == 0 and scratch[key_item] == 0:
+                picked = key_item
                 break
-            k = k + 1
-        if picked == n:
+            key_item = key_item + 1
+        if picked == count:
             return PKG_ERR_CYCLE
-        scratch[n + picked] = 1
+        scratch[count + picked] = 1
         removed = removed + 1
-        mut w: u64 := 0
-        while w < n:
-            if adj[picked * n + w] != 0:
-                scratch[w] = (scratch[w] - 1) as u8
-            w = w + 1
+        mut word_value: u64 := 0
+        while word_value < count:
+            if adj[picked * count + word_value] != 0:
+                scratch[word_value] = (scratch[word_value] - 1) as u8
+            word_value = word_value + 1
         step = step + 1
-    if removed == n:
+    if removed == count:
         return PKG_OK
     return PKG_ERR_CYCLE
 
 ## Computes FNV-1a 64-bit digest over `buf[0..n]` for offline vendor tamper detection.
-pub fn vendor_fnv64(buffer: slice<u8>, n: u64) -> u64:
-    mut h: u64 := 14695981039346656037
+pub fn vendor_fnv64(buffer: slice<u8>, count: u64) -> u64:
+    mut handle: u64 := 14695981039346656037
     # Multiply by 2^40 + 435 in two 32-bit limbs. Discard only the high carry.
     mut i: u64 := 0
-    while i < n:
-        h = h ^ (buffer[i] as u64)
-        low := h & 4294967295
+    while i < count:
+        handle = handle ^ (buffer[i] as u64)
+        low := handle & 4294967295
         product := low * 435
-        high := ((h >> 32) * 435 + (low << 8) + (product >> 32)) & 4294967295
-        h = (high << 32) | (product & 4294967295)
+        high := ((handle >> 32) * 435 + (low << 8) + (product >> 32)) & 4294967295
+        handle = (high << 32) | (product & 4294967295)
         i = i + 1
-    return h
+    return handle
 
 ## Compare the first n bytes with the expected FNV checksum. This does not authenticate a publisher.
-pub fn vendor_verify(buffer: slice<u8>, n: u64, expected: u64) -> u64:
-    if vendor_fnv64(buffer, n) == expected:
+pub fn vendor_verify(buffer: slice<u8>, count: u64, expected: u64) -> u64:
+    if vendor_fnv64(buffer, count) == expected:
         return PKG_OK
     return PKG_ERR_HASH_MISMATCH
 

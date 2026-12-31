@@ -7,132 +7,132 @@ use:
     linux
     http
 
-fn read_u64_le(m: slice<u8>, offset: u64) -> u64:
-    return (m[offset] as u64) + ((m[offset + 1] as u64) << 8) + ((m[offset + 2] as u64) << 16) + ((m[offset + 3] as u64) << 24) + ((m[offset + 4] as u64) << 32) + ((m[offset + 5] as u64) << 40) + ((m[offset + 6] as u64) << 48) + ((m[offset + 7] as u64) << 56)
+fn read_u64_le(memory: slice<u8>, offset: u64) -> u64:
+    return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
-fn run_http(m: slice<mut u8>) -> u64:
-    mut p: u64 := 0
+fn run_http(memory: slice<mut u8>) -> u64:
+    mut cursor: u64 := 0
 
     # 1. GET
-    m[0] = 71
-    m[1] = 69
-    m[2] = 84
-    if http.http_parse_method(m, 0, 3) == 1:
-        p = p + 1
+    memory[0] = 71
+    memory[1] = 69
+    memory[2] = 84
+    if http.http_parse_method(memory, 0, 3) == 1:
+        cursor = cursor + 1
 
     # 2. POST
-    m[0] = 80
-    m[1] = 79
-    m[2] = 83
-    m[3] = 84
-    if http.http_parse_method(m, 0, 4) == 2:
-        p = p + 1
+    memory[0] = 80
+    memory[1] = 79
+    memory[2] = 83
+    memory[3] = 84
+    if http.http_parse_method(memory, 0, 4) == 2:
+        cursor = cursor + 1
 
     # 3. PUT
-    m[0] = 80
-    m[1] = 85
-    m[2] = 84
-    if http.http_parse_method(m, 0, 3) == 3:
-        p = p + 1
+    memory[0] = 80
+    memory[1] = 85
+    memory[2] = 84
+    if http.http_parse_method(memory, 0, 3) == 3:
+        cursor = cursor + 1
 
     # 4. DELETE
-    m[0] = 68
-    m[1] = 69
-    m[2] = 76
-    m[3] = 69
-    m[4] = 84
-    m[5] = 69
-    if http.http_parse_method(m, 0, 6) == 4:
-        p = p + 1
+    memory[0] = 68
+    memory[1] = 69
+    memory[2] = 76
+    memory[3] = 69
+    memory[4] = 84
+    memory[5] = 69
+    if http.http_parse_method(memory, 0, 6) == 4:
+        cursor = cursor + 1
 
     # 5. Unknown method "BAD"
-    m[0] = 66
-    m[1] = 65
-    m[2] = 68
-    if http.http_parse_method(m, 0, 3) == 0:
-        p = p + 1
+    memory[0] = 66
+    memory[1] = 65
+    memory[2] = 68
+    if http.http_parse_method(memory, 0, 3) == 0:
+        cursor = cursor + 1
 
     # 6. Safe path "/health"
-    m[0] = 47
-    m[1] = 104
-    m[2] = 101
-    m[3] = 97
-    m[4] = 108
-    m[5] = 116
-    m[6] = 104
-    if http.http_safe_path(m, 0, 7) == 1:
-        p = p + 1
+    memory[0] = 47
+    memory[1] = 104
+    memory[2] = 101
+    memory[3] = 97
+    memory[4] = 108
+    memory[5] = 116
+    memory[6] = 104
+    if http.http_safe_path(memory, 0, 7) == 1:
+        cursor = cursor + 1
 
     # 7. Reject traversal "/a/../b" and backslash "/a\b"
-    m[0] = 47
-    m[1] = 97
-    m[2] = 47
-    m[3] = 46
-    m[4] = 46
-    m[5] = 47
-    m[6] = 98
+    memory[0] = 47
+    memory[1] = 97
+    memory[2] = 47
+    memory[3] = 46
+    memory[4] = 46
+    memory[5] = 47
+    memory[6] = 98
     mut bad_ok: u64 := 0
-    if http.http_safe_path(m, 0, 7) == 0:
+    if http.http_safe_path(memory, 0, 7) == 0:
         bad_ok = bad_ok + 1
-    m[2] = 92
-    m[3] = 98
-    if http.http_safe_path(m, 0, 4) == 0:
+    memory[2] = 92
+    memory[3] = 98
+    if http.http_safe_path(memory, 0, 4) == 0:
         bad_ok = bad_ok + 1
     # CRLF injection "/a\r\n"
-    m[2] = 13
-    m[3] = 10
-    if http.http_safe_path(m, 0, 4) == 0:
+    memory[2] = 13
+    memory[3] = 10
+    if http.http_safe_path(memory, 0, 4) == 0:
         bad_ok = bad_ok + 1
     # Missing leading '/'
-    m[0] = 97
-    if http.http_safe_path(m, 0, 2) == 0:
+    memory[0] = 97
+    if http.http_safe_path(memory, 0, 2) == 0:
         bad_ok = bad_ok + 1
     if bad_ok == 4:
-        p = p + 1
+        cursor = cursor + 1
 
     # 8. Valid Content-Length "128" <= 1024
-    m[0] = 49
-    m[1] = 50
-    m[2] = 56
-    if http.http_parse_content_length(m, 0, 3, 1024, 32) == 0 and read_u64_le(m, 32) == 128:
-        p = p + 1
+    memory[0] = 49
+    memory[1] = 50
+    memory[2] = 56
+    if http.http_parse_content_length(memory, 0, 3, 1024, 32) == 0 and read_u64_le(memory, 32) == 128:
+        cursor = cursor + 1
 
     # 9. Reject empty / non-digit Content-Length
-    m[0] = 49
-    m[1] = 120
-    if http.http_parse_content_length(m, 0, 0, 1024, 32) == 3 and http.http_parse_content_length(m, 0, 2, 1024, 32) == 3:
-        p = p + 1
+    memory[0] = 49
+    memory[1] = 120
+    if http.http_parse_content_length(memory, 0, 0, 1024, 32) == 3 and http.http_parse_content_length(memory, 0, 2, 1024, 32) == 3:
+        cursor = cursor + 1
 
     # 10. Reject overflow including d > max_len ("9" with max_len=5)
-    m[0] = 57
+    memory[0] = 57
     mut ovf_ok: u64 := 0
-    if http.http_parse_content_length(m, 0, 1, 5, 32) == 4:
+    if http.http_parse_content_length(memory, 0, 1, 5, 32) == 4:
         ovf_ok = ovf_ok + 1
-    m[0] = 50
-    m[1] = 48
-    m[2] = 48
-    m[3] = 48
-    if http.http_parse_content_length(m, 0, 4, 1024, 32) == 4:
+    memory[0] = 50
+    memory[1] = 48
+    memory[2] = 48
+    memory[3] = 48
+    if http.http_parse_content_length(memory, 0, 4, 1024, 32) == 4:
         ovf_ok = ovf_ok + 1
     if ovf_ok == 2:
-        p = p + 1
+        cursor = cursor + 1
 
-    m[63] = 49
-    if http.http_parse_method(m, 18446744073709551615, 3) == 0:
-        p = p + 1
-    if http.http_safe_path(m, 63, 2) == 0:
-        p = p + 1
-    if http.http_parse_content_length(m, 63, 1, 10, 57) == 3 and m[63] == 49:
-        p = p + 1
-    if http.http_parse_content_length(m, 64, 1, 10, 0) == 3:
-        p = p + 1
-    return p
+    memory[63] = 49
+    if http.http_parse_method(memory, 18446744073709551615, 3) == 0:
+        cursor = cursor + 1
+    if http.http_safe_path(memory, 63, 2) == 0:
+        cursor = cursor + 1
+    if http.http_parse_content_length(memory, 63, 1, 10, 57) == 3 and memory[63] == 49:
+        cursor = cursor + 1
+    if http.http_parse_content_length(memory, 64, 1, 10, 0) == 3:
+        cursor = cursor + 1
+    return cursor
 
 fn main() -> u64:
     match linux.alloc(64):
         ok(hb):
-            m := linux.bytes(hb)
-            passed := run_http(m)
+            memory := linux.bytes(hb)
+            passed := run_http(memory)
             match linux.free(hb):
                 ok(z0):
                     println(passed)

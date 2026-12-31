@@ -24,124 +24,124 @@ const PC_SLOT_LIVE: u64 = 1
 const PC_SLOT_RETIRED: u64 = 2
 const PC_GEN_MAX: u64 = 18446744073709551615
 
-fn pc_get(b: slice<u8>, slot: u64, field: u64) -> u64:
+fn pc_get(byte_item: slice<u8>, slot: u64, field: u64) -> u64:
     offset := (slot * 5 + field) * 8
-    return (b[offset] as u64) + ((b[offset + 1] as u64) << 8) + ((b[offset + 2] as u64) << 16) + ((b[offset + 3] as u64) << 24) + ((b[offset + 4] as u64) << 32) + ((b[offset + 5] as u64) << 40) + ((b[offset + 6] as u64) << 48) + ((b[offset + 7] as u64) << 56)
+    return (byte_item[offset] as u64) + ((byte_item[offset + 1] as u64) << 8) + ((byte_item[offset + 2] as u64) << 16) + ((byte_item[offset + 3] as u64) << 24) + ((byte_item[offset + 4] as u64) << 32) + ((byte_item[offset + 5] as u64) << 40) + ((byte_item[offset + 6] as u64) << 48) + ((byte_item[offset + 7] as u64) << 56)
 
-fn pc_set(b: slice<mut u8>, slot: u64, field: u64, v: u64) -> u64:
+fn pc_set(byte_item: slice<mut u8>, slot: u64, field: u64, item_value: u64) -> u64:
     offset := (slot * 5 + field) * 8
-    b[offset] = (v & 255) as u8
-    b[offset + 1] = ((v >> 8) & 255) as u8
-    b[offset + 2] = ((v >> 16) & 255) as u8
-    b[offset + 3] = ((v >> 24) & 255) as u8
-    b[offset + 4] = ((v >> 32) & 255) as u8
-    b[offset + 5] = ((v >> 40) & 255) as u8
-    b[offset + 6] = ((v >> 48) & 255) as u8
-    b[offset + 7] = ((v >> 56) & 255) as u8
+    byte_item[offset] = (item_value & 255) as u8
+    byte_item[offset + 1] = ((item_value >> 8) & 255) as u8
+    byte_item[offset + 2] = ((item_value >> 16) & 255) as u8
+    byte_item[offset + 3] = ((item_value >> 24) & 255) as u8
+    byte_item[offset + 4] = ((item_value >> 32) & 255) as u8
+    byte_item[offset + 5] = ((item_value >> 40) & 255) as u8
+    byte_item[offset + 6] = ((item_value >> 48) & 255) as u8
+    byte_item[offset + 7] = ((item_value >> 56) & 255) as u8
     return 0
 
 ## Activates a fresh zeroed 40-byte slot once with a nonzero owner.
 ## Serialize access to the table. Reuse live slots via pc_free_and_bump.
 ## Reinitialization must never resurrect stale handles or clear leases.
-pub fn pc_init_slot(b: slice<mut u8>, slot: u64, owner_id: u64) -> u64:
+pub fn pc_init_slot(byte_item: slice<mut u8>, slot: u64, owner_id: u64) -> u64:
     if owner_id == 0:
         return PC_ERR_WRONG_OWNER
-    state := pc_get(b, slot, 2)
+    state := pc_get(byte_item, slot, 2)
     if state == PC_SLOT_RETIRED:
         return PC_ERR_RETIRED
-    if state != PC_SLOT_FREE or pc_get(b, slot, 1) != 0:
+    if state != PC_SLOT_FREE or pc_get(byte_item, slot, 1) != 0:
         return PC_ERR_BAD_SLOT
-    pc_set(b, slot, 0, owner_id)
-    pc_set(b, slot, 1, 1)
-    pc_set(b, slot, 2, PC_SLOT_LIVE)
-    pc_set(b, slot, 3, 0)
-    pc_set(b, slot, 4, 0)
+    pc_set(byte_item, slot, 0, owner_id)
+    pc_set(byte_item, slot, 1, 1)
+    pc_set(byte_item, slot, 2, PC_SLOT_LIVE)
+    pc_set(byte_item, slot, 3, 0)
+    pc_set(byte_item, slot, 4, 0)
     return PC_OK
 
 ## Reads the current generation from an in-range slot. Zero marks an inactive generation.
-pub fn pc_slot_gen(b: slice<u8>, slot: u64) -> u64:
-    return pc_get(b, slot, 1)
+pub fn pc_slot_gen(byte_item: slice<u8>, slot: u64) -> u64:
+    return pc_get(byte_item, slot, 1)
 
 ## Validates owner + generation + live state for a handle.
-pub fn pc_validate(b: slice<u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    st := pc_get(b, slot, 2)
+pub fn pc_validate(byte_item: slice<u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    st := pc_get(byte_item, slot, 2)
     if st == PC_SLOT_RETIRED:
         return PC_ERR_RETIRED
-    if pc_get(b, slot, 0) != owner_id:
+    if pc_get(byte_item, slot, 0) != owner_id:
         return PC_ERR_WRONG_OWNER
-    if st != PC_SLOT_LIVE or pc_get(b, slot, 1) != gen:
+    if st != PC_SLOT_LIVE or pc_get(byte_item, slot, 1) != gen:
         return PC_ERR_STALE_HANDLE
     return PC_OK
 
 ## Acquires a shared reader lease; rejected if an exclusive lease is active.
-pub fn pc_acquire_shared(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    vc := pc_validate(b, slot, owner_id, gen)
+pub fn pc_acquire_shared(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    vc := pc_validate(byte_item, slot, owner_id, gen)
     if vc != PC_OK:
         return vc
-    if pc_get(b, slot, 4) != 0:
+    if pc_get(byte_item, slot, 4) != 0:
         return PC_ERR_LEASE_CONFLICT
-    readers := pc_get(b, slot, 3)
+    readers := pc_get(byte_item, slot, 3)
     if readers == PC_GEN_MAX:
         return PC_ERR_LEASE_CONFLICT
-    pc_set(b, slot, 3, readers + 1)
+    pc_set(byte_item, slot, 3, readers + 1)
     return PC_OK
 
 ## Releases one reader lease on a validated handle. Rejects an unmatched release.
-pub fn pc_release_shared(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    vc := pc_validate(b, slot, owner_id, gen)
+pub fn pc_release_shared(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    vc := pc_validate(byte_item, slot, owner_id, gen)
     if vc != PC_OK:
         return vc
-    sc := pc_get(b, slot, 3)
+    sc := pc_get(byte_item, slot, 3)
     if sc == 0:
         return PC_ERR_NO_LEASE
-    pc_set(b, slot, 3, sc - 1)
+    pc_set(byte_item, slot, 3, sc - 1)
     return PC_OK
 
 ## Acquires an exclusive writer lease; rejected if any shared or exclusive lease is held.
-pub fn pc_acquire_excl(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    vc := pc_validate(b, slot, owner_id, gen)
+pub fn pc_acquire_excl(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    vc := pc_validate(byte_item, slot, owner_id, gen)
     if vc != PC_OK:
         return vc
-    if pc_get(b, slot, 3) != 0 or pc_get(b, slot, 4) != 0:
+    if pc_get(byte_item, slot, 3) != 0 or pc_get(byte_item, slot, 4) != 0:
         return PC_ERR_LEASE_CONFLICT
-    pc_set(b, slot, 4, 1)
+    pc_set(byte_item, slot, 4, 1)
     return PC_OK
 
 ## Releases the writer lease on a validated handle. Rejects an unmatched release.
-pub fn pc_release_excl(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    vc := pc_validate(b, slot, owner_id, gen)
+pub fn pc_release_excl(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    vc := pc_validate(byte_item, slot, owner_id, gen)
     if vc != PC_OK:
         return vc
-    if pc_get(b, slot, 4) == 0:
+    if pc_get(byte_item, slot, 4) == 0:
         return PC_ERR_NO_LEASE
-    pc_set(b, slot, 4, 0)
+    pc_set(byte_item, slot, 4, 0)
     return PC_OK
 
 ## Releases and bumps generation for reuse; rejects while leased; retires on gen exhaustion.
-pub fn pc_free_and_bump(b: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
-    vc := pc_validate(b, slot, owner_id, gen)
+pub fn pc_free_and_bump(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
+    vc := pc_validate(byte_item, slot, owner_id, gen)
     if vc != PC_OK:
         return vc
-    if pc_get(b, slot, 3) != 0 or pc_get(b, slot, 4) != 0:
+    if pc_get(byte_item, slot, 3) != 0 or pc_get(byte_item, slot, 4) != 0:
         return PC_ERR_LEASE_CONFLICT
-    current_gen := pc_get(b, slot, 1)
+    current_gen := pc_get(byte_item, slot, 1)
     if current_gen >= PC_GEN_MAX:
-        pc_set(b, slot, 2, PC_SLOT_RETIRED)
-        pc_set(b, slot, 1, 0)
+        pc_set(byte_item, slot, 2, PC_SLOT_RETIRED)
+        pc_set(byte_item, slot, 1, 0)
         return PC_ERR_GEN_EXHAUSTED
-    pc_set(b, slot, 1, current_gen + 1)
-    pc_set(b, slot, 2, PC_SLOT_LIVE)
+    pc_set(byte_item, slot, 1, current_gen + 1)
+    pc_set(byte_item, slot, 2, PC_SLOT_LIVE)
     return PC_OK
 
 ## With serialized access, acquire both slots or roll back the first.
-pub fn pc_acquire_pair_excl(b: slice<mut u8>, s0: u64, o0: u64, g0: u64, s1: u64, o1: u64, g1: u64) -> u64:
+pub fn pc_acquire_pair_excl(byte_item: slice<mut u8>, s0: u64, o0: u64, g0: u64, s1: u64, o1: u64, g1: u64) -> u64:
     if s0 == s1:
         return PC_ERR_LEASE_CONFLICT
-    r0 := pc_acquire_excl(b, s0, o0, g0)
+    r0 := pc_acquire_excl(byte_item, s0, o0, g0)
     if r0 != PC_OK:
         return r0
-    r1 := pc_acquire_excl(b, s1, o1, g1)
+    r1 := pc_acquire_excl(byte_item, s1, o1, g1)
     if r1 != PC_OK:
-        _rb := pc_release_excl(b, s0, o0, g0)
+        _rb := pc_release_excl(byte_item, s0, o0, g0)
         return r1
     return PC_OK

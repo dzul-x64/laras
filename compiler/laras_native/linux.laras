@@ -70,17 +70,17 @@ pub fn arg(i: u64) -> Result<slice<u8>, u64>:
     count := machine.argc()
     if i >= count:
         return machine.err(ERR_ENOENT)
-    p := machine.argv_ptr(i)
+    cursor := machine.argv_ptr(i)
     mut n: u64 := 0
-    while machine.load_u8(p + n) != 0:
+    while machine.load_u8(cursor + n) != 0:
         n = n + 1
-    return machine.ok(machine.make_slice(p, n))
+    return machine.ok(machine.make_slice(cursor, n))
 
-pub fn read(h: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
+pub fn read(handle: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
     length := machine.slice_len(buffer)
     if length == 0:
         return machine.ok(0)
-    fd := machine.unwrap_read_fd(h)
+    fd := machine.unwrap_read_fd(handle)
     pointer := machine.slice_ptr(buffer)
     while true:
         raw := machine.syscall(SYS_READ, fd, pointer, length, 0, 0, 0)
@@ -92,11 +92,11 @@ pub fn read(h: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
         return machine.ok(raw)
     return machine.err(ERR_EIO)
 
-pub fn write_all(h: WriteHandle, buffer: slice<u8>) -> Result<u64, u64>:
+pub fn write_all(handle: WriteHandle, buffer: slice<u8>) -> Result<u64, u64>:
     total := machine.slice_len(buffer)
     if total == 0:
         return machine.ok(0)
-    fd := machine.unwrap_write_fd(h)
+    fd := machine.unwrap_write_fd(handle)
     base := machine.slice_ptr(buffer)
     mut sent: u64 := 0
     mut remaining: u64 := total
@@ -126,12 +126,12 @@ fn open_at(dirfd: u64, name: slice<u8>, allow_slash: u64) -> Result<OwnedReadFil
     mut buffer: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < len:
-        c := name[i]
-        if c == 0:
+        character_code := name[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        if allow_slash == 0 and c == 47:
+        if allow_slash == 0 and character_code == 47:
             return machine.err(ERR_EINVAL)
-        buffer[i] = c
+        buffer[i] = character_code
         i = i + 1
     buffer[length] = 0
     raw := machine.syscall(SYS_OPENAT, dirfd, machine.addr_of(buffer), O_OPEN_READ_FLAGS, 0, 0, 0)
@@ -145,8 +145,8 @@ pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
 pub fn open_path(name: slice<u8>) -> Result<OwnedReadFile, u64>:
     return open_at(AT_FDCWD, name, 1)
 
-pub fn len(s: slice<u8>) -> u64:
-    return machine.slice_len(s)
+pub fn len(text_value: slice<u8>) -> u64:
+    return machine.slice_len(text_value)
 
 fn create_at(dirfd: u64, name: slice<u8>, allow_slash: u64, mode: u64) -> Result<OwnedWriteFile, u64>:
     length := machine.slice_len(name)
@@ -159,12 +159,12 @@ fn create_at(dirfd: u64, name: slice<u8>, allow_slash: u64, mode: u64) -> Result
     mut buffer: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < len:
-        c := name[i]
-        if c == 0:
+        character_code := name[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        if allow_slash == 0 and c == 47:
+        if allow_slash == 0 and character_code == 47:
             return machine.err(ERR_EINVAL)
-        buffer[i] = c
+        buffer[i] = character_code
         i = i + 1
     buffer[length] = 0
     raw := machine.syscall(SYS_OPENAT, dirfd, machine.addr_of(buffer), O_CREATE_NEW_FLAGS, mode, 0, 0)
@@ -197,10 +197,10 @@ pub fn unlink_at(path: slice<u8>) -> Result<u64, u64>:
     mut buffer: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < path_length:
-        c := path[i]
-        if c == 0:
+        character_code := path[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        buffer[i] = c
+        buffer[i] = character_code
         i = i + 1
     buffer[path_length] = 0
     raw := machine.syscall(SYS_UNLINK, machine.addr_of(buffer), 0, 0, 0, 0, 0)
@@ -251,8 +251,8 @@ fn stat_fill(st: slice<u8>, out: slice<mut u8>) -> u64:
         i = i + 1
     return 0
 
-pub fn stat_handle(h: ReadHandle, out: slice<mut u8>) -> Result<u64, u64>:
-    fd := machine.unwrap_read_fd(h)
+pub fn stat_handle(handle: ReadHandle, out: slice<mut u8>) -> Result<u64, u64>:
+    fd := machine.unwrap_read_fd(handle)
     mut st: [u8; 144] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     raw := machine.syscall(SYS_FSTAT, fd, machine.addr_of(st), 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
@@ -267,10 +267,10 @@ pub fn stat_path(path: slice<u8>, follow: u64, out: slice<mut u8>) -> Result<u64
     mut buffer: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < path_length:
-        c := path[i]
-        if c == 0:
+        character_code := path[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        buffer[i] = c
+        buffer[i] = character_code
         i = i + 1
     buffer[path_length] = 0
     mut flags: u64 := 0
@@ -283,8 +283,8 @@ pub fn stat_path(path: slice<u8>, follow: u64, out: slice<mut u8>) -> Result<u64
     stat_fill(slice(st, 0, 144), out)
     return machine.ok(0)
 
-pub fn chmod_exec(h: ReadHandle) -> Result<u64, u64>:
-    fd := machine.unwrap_read_fd(h)
+pub fn chmod_exec(handle: ReadHandle) -> Result<u64, u64>:
+    fd := machine.unwrap_read_fd(handle)
     raw := machine.syscall(SYS_FCHMOD, fd, MODE_EXEC_0755, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
@@ -307,17 +307,17 @@ fn rename_flags(old: slice<u8>, new: slice<u8>, flags: u64) -> Result<u64, u64>:
     mut nbuf: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < olen:
-        c := old[i]
-        if c == 0:
+        character_code := old[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        obuf[i] = c
+        obuf[i] = character_code
         i = i + 1
     i = 0
     while i < nlen:
-        c := new[i]
-        if c == 0:
+        character_code := new[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        nbuf[i] = c
+        nbuf[i] = character_code
         i = i + 1
     obuf[olen] = 0
     nbuf[nlen] = 0
@@ -338,13 +338,13 @@ pub fn rename_exchange(old: slice<u8>, new: slice<u8>) -> Result<u64, u64>:
 # Create a directory. `path` must be NUL-terminated: the last byte is 0 and no
 # earlier byte is 0, so the caller's buffer is the syscall argument directly.
 pub fn make_dir(path: slice<u8>) -> Result<u64, u64>:
-    n := machine.slice_len(path)
-    if n < 2 or n > 4096:
+    count := machine.slice_len(path)
+    if count < 2 or count > 4096:
         return machine.err(ERR_EINVAL)
-    if path[n - 1] != 0:
+    if path[count - 1] != 0:
         return machine.err(ERR_EINVAL)
     mut i: u64 := 0
-    while i < n - 1:
+    while i < count - 1:
         if path[i] == 0:
             return machine.err(ERR_EINVAL)
         i = i + 1
@@ -354,18 +354,18 @@ pub fn make_dir(path: slice<u8>) -> Result<u64, u64>:
     return machine.ok(0)
 
 pub fn make_dir_path(path: slice<u8>) -> Result<u64, u64>:
-    n := machine.slice_len(path)
-    if n == 0 or n > 255:
+    count := machine.slice_len(path)
+    if count == 0 or count > 255:
         return machine.err(ERR_EINVAL)
     mut buffer: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
-    while i < n:
-        c := path[i]
-        if c == 0:
+    while i < count:
+        character_code := path[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        buffer[i] = c
+        buffer[i] = character_code
         i = i + 1
-    buffer[n] = 0
+    buffer[count] = 0
     raw := machine.syscall(SYS_MKDIRAT, AT_FDCWD, machine.addr_of(buffer), DIR_MODE_0755, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
@@ -380,17 +380,17 @@ pub fn symlink_at(target: slice<u8>, linkpath: slice<u8>) -> Result<u64, u64>:
     mut lbuf: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i: u64 := 0
     while i < text_length:
-        c := target[i]
-        if c == 0:
+        character_code := target[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        tbuf[i] = c
+        tbuf[i] = character_code
         i = i + 1
     i = 0
     while i < llen:
-        c := linkpath[i]
-        if c == 0:
+        character_code := linkpath[i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        lbuf[i] = c
+        lbuf[i] = character_code
         i = i + 1
     tbuf[text_length] = 0
     lbuf[llen] = 0
@@ -422,21 +422,21 @@ pub fn run(buffer: slice<mut u8>, path_offset: u64, path_length: u64) -> Result<
         return machine.err(ERR_EINVAL)
     mut i: u64 := 0
     while i < path_length:
-        c := buffer[path_offset + i]
-        if c == 0:
+        character_code := buffer[path_offset + i]
+        if character_code == 0:
             return machine.err(ERR_EINVAL)
-        buffer[scratch_offset + i] = c
+        buffer[scratch_offset + i] = character_code
         i = i + 1
     sp := machine.slice_ptr(buffer) + scratch_offset
     buffer[scratch_offset + path_length] = 0
-    mut k: u64 := 0
-    while k < 8:
-        buffer[scratch_offset + path_length + 8 + k] = ((sp >> (k * 8)) % 256) as u8
-        k = k + 1
-    k = 0
-    while k < 16:
-        buffer[scratch_offset + path_length + 16 + k] = 0
-        k = k + 1
+    mut key_item: u64 := 0
+    while key_item < 8:
+        buffer[scratch_offset + path_length + 8 + key_item] = ((sp >> (key_item * 8)) % 256) as u8
+        key_item = key_item + 1
+    key_item = 0
+    while key_item < 16:
+        buffer[scratch_offset + path_length + 16 + key_item] = 0
+        key_item = key_item + 1
     aa := sp + path_length + 8
     ea := sp + path_length + 24
     raw := machine.syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
@@ -491,14 +491,14 @@ pub fn run_checked(buffer: slice<mut u8>, path_offset: u64, path_length: u64, wa
                 i2 = i2 + 1
             sp := machine.slice_ptr(buffer) + scratch_offset
             buffer[scratch_offset + path_length] = 0
-            mut k: u64 := 0
-            while k < 8:
-                buffer[scratch_offset + path_length + 8 + k] = ((sp >> (k * 8)) % 256) as u8
-                k = k + 1
-            k = 0
-            while k < 16:
-                buffer[scratch_offset + path_length + 16 + k] = 0
-                k = k + 1
+            mut key_item: u64 := 0
+            while key_item < 8:
+                buffer[scratch_offset + path_length + 8 + key_item] = ((sp >> (key_item * 8)) % 256) as u8
+                key_item = key_item + 1
+            key_item = 0
+            while key_item < 16:
+                buffer[scratch_offset + path_length + 16 + key_item] = 0
+                key_item = key_item + 1
             aa := sp + path_length + 8
             ea := sp + path_length + 24
             fd := machine.unwrap_read_fd(f)
@@ -553,29 +553,29 @@ pub fn run_cmd(buffer: slice<mut u8>, command_offset: u64, command_length: u64) 
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(raw)
 
-pub fn close(f: OwnedFile) -> Result<u64, u64>:
-    fd := machine.unwrap_fd(f)
+pub fn close(file_handle: OwnedFile) -> Result<u64, u64>:
+    fd := machine.unwrap_fd(file_handle)
     raw := machine.syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(0)
 
-pub fn alloc(n: u64) -> Result<HeapOwner, u64>:
-    if n == 0:
+pub fn alloc(count: u64) -> Result<HeapOwner, u64>:
+    if count == 0:
         return machine.err(ERR_EINVAL)
-    if n > MAX_MMAP_LEN:
+    if count > MAX_MMAP_LEN:
         return machine.err(ERR_ENOMEM)
-    raw := machine.syscall(SYS_MMAP, 0, n, PROT_RW, MAP_PRIV_ANON, MMAP_FD_NONE, 0)
+    raw := machine.syscall(SYS_MMAP, 0, count, PROT_RW, MAP_PRIV_ANON, MMAP_FD_NONE, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
-    return machine.ok(machine.make_heap(raw, n))
+    return machine.ok(machine.make_heap(raw, count))
 
-pub fn bytes(h: HeapOwner) -> slice<mut u8>:
-    return machine.make_mut_slice(machine.heap_ptr(h), machine.heap_len(h))
+pub fn bytes(handle: HeapOwner) -> slice<mut u8>:
+    return machine.make_mut_slice(machine.heap_ptr(handle), machine.heap_len(handle))
 
-pub fn free(h: HeapOwner) -> Result<u64, u64>:
-    pointer := machine.heap_ptr(h)
-    length := machine.heap_len(h)
+pub fn free(handle: HeapOwner) -> Result<u64, u64>:
+    pointer := machine.heap_ptr(handle)
+    length := machine.heap_len(handle)
     raw := machine.syscall(SYS_MUNMAP, pointer, length, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))

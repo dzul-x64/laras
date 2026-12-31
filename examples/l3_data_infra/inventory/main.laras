@@ -26,33 +26,33 @@ const EVENT_BYTES: u64 = 32
 const CHAIN: u64 = 416
 const PRIOR: u64 = 424
 
-fn init_names(m: slice<mut u8>) -> u64:
-    m[PATH] = 115
-    m[PATH + 1] = 116
-    m[PATH + 2] = 111
-    m[PATH + 3] = 99
-    m[PATH + 4] = 107
+fn init_names(memory: slice<mut u8>) -> u64:
+    memory[PATH] = 115
+    memory[PATH + 1] = 116
+    memory[PATH + 2] = 111
+    memory[PATH + 3] = 99
+    memory[PATH + 4] = 107
     mut i: u64 := 0
     while i < 5:
-        m[STAGE + i] = m[PATH + i]
+        memory[STAGE + i] = memory[PATH + i]
         i = i + 1
-    m[STAGE + 5] = 46
-    m[STAGE + 6] = 116
-    m[STAGE + 7] = 109
-    m[STAGE + 8] = 112
+    memory[STAGE + 5] = 46
+    memory[STAGE + 6] = 116
+    memory[STAGE + 7] = 109
+    memory[STAGE + 8] = 112
     return 0
 
-fn parse_number(m: slice<mut u8>, index: u64, destination: u64) -> u64:
+fn parse_number(memory: slice<mut u8>, index: u64, destination: u64) -> u64:
     match linux.arg(index):
         ok(arg):
-            n := linux.len(arg)
-            if n == 0 or n > 20:
+            count := linux.len(arg)
+            if count == 0 or count > 20:
                 return USAGE
             mut i: u64 := 0
-            while i < n:
-                m[ARG + i] = arg[i]
+            while i < count:
+                memory[ARG + i] = arg[i]
                 i = i + 1
-            if data.json_parse_u64(m, ARG, n, destination) != 0:
+            if data.json_parse_u64(memory, ARG, count, destination) != 0:
                 return USAGE
             return 0
         err(e):
@@ -62,10 +62,10 @@ fn parse_number(m: slice<mut u8>, index: u64, destination: u64) -> u64:
 # The first 104 bytes keep the original snapshot layout. Each new payment
 # appends four words: sale number, request key, quantity and a replay check.
 # A short tail is a hard error. Never guess whether a payment completed.
-fn read_chunk(file: u64, m: slice<mut u8>, start: u64, size: u64) -> u64:
+fn read_chunk(file: u64, memory: slice<mut u8>, start: u64, size: u64) -> u64:
     mut used := 0
     while used < size:
-        match linux.read(file, slice(m, start + used, size - used)):
+        match linux.read(file, slice(memory, start + used, size - used)):
             ok(n):
                 if n == 0:
                     return CORRUPT
@@ -76,38 +76,38 @@ fn read_chunk(file: u64, m: slice<mut u8>, start: u64, size: u64) -> u64:
 
 # Detect accidental changes to either the event or its resulting state.
 # This checksum is not authentication.
-fn replay_check(m: slice<u8>) -> u64:
-    mut value := data.data_u64_get(m, CHAIN)
+fn replay_check(memory: slice<u8>) -> u64:
+    mut value := data.data_u64_get(memory, CHAIN)
     mut i := 0
     while i < 12:
-        value = ((value << 7) | (value >> 57)) ^ business.biz_get(m, i)
+        value = ((value << 7) | (value >> 57)) ^ business.biz_get(memory, i)
         i = i + 1
     return value
 
-fn replay(file: u64, m: slice<mut u8>, index: slice<mut u8>, events: u64) -> u64:
+fn replay(file: u64, memory: slice<mut u8>, index: slice<mut u8>, events: u64) -> u64:
     capacity := (events + 1) * 2
     if collections.map_init(index, capacity) != 0:
         return IO_ERROR
-    status := read_chunk(file, m, 0, RECORD)
+    status := read_chunk(file, memory, 0, RECORD)
     if status != 0:
         return status
-    if business.biz_get(m, 12) != TAG:
+    if business.biz_get(memory, 12) != TAG:
         return CORRUPT
-    if business.biz_get(m, 3) != business.biz_get(m, 4) or business.biz_get(m, 3) != business.biz_get(m, 5):
+    if business.biz_get(memory, 3) != business.biz_get(memory, 4) or business.biz_get(memory, 3) != business.biz_get(memory, 5):
         return CORRUPT
-    if business.biz_get(m, 2) == 0:
+    if business.biz_get(memory, 2) == 0:
         mut field := 3
         while field < 12:
-            if business.biz_get(m, field) != 0:
+            if business.biz_get(memory, field) != 0:
                 return CORRUPT
             field = field + 1
     else:
         # A legacy snapshot knows its latest key only.
-        if business.biz_get(m, 9) != 1 or business.biz_get(m, 11) == 0:
+        if business.biz_get(memory, 9) != 1 or business.biz_get(memory, 11) == 0:
             return CORRUPT
-        if collections.map_put(index, business.biz_get(m, 10), business.biz_get(m, 11)) != 0:
+        if collections.map_put(index, business.biz_get(memory, 10), business.biz_get(memory, 11)) != 0:
             return IO_ERROR
-    data.data_u64_set(m, CHAIN, TAG)
+    data.data_u64_set(memory, CHAIN, TAG)
     # The map occupies 16 + 24 * capacity bytes. Its lease also owns
     # one bounded read buffer, so replay needs no per-sale allocation.
     buffer := 16 + capacity * 24
@@ -125,24 +125,24 @@ fn replay(file: u64, m: slice<mut u8>, index: slice<mut u8>, events: u64) -> u64
         quantity := data.data_u64_get(index, offset + 16)
         if collections.map_find_slot(index, key) != capacity:
             return CORRUPT
-        if business.biz_place_and_pay(m, key, quantity, 0) != 0:
+        if business.biz_place_and_pay(memory, key, quantity, 0) != 0:
             return CORRUPT
-        if data.data_u64_get(index, offset) != business.biz_get(m, 2) or data.data_u64_get(index, offset + 24) != replay_check(m):
+        if data.data_u64_get(index, offset) != business.biz_get(memory, 2) or data.data_u64_get(index, offset + 24) != replay_check(memory):
             return CORRUPT
-        data.data_u64_set(m, CHAIN, data.data_u64_get(index, offset + 24))
+        data.data_u64_set(memory, CHAIN, data.data_u64_get(index, offset + 24))
         if collections.map_put(index, key, quantity) != 0:
             return IO_ERROR
         done = done + 1
-    requested := data.data_u64_get(m, KEY)
+    requested := data.data_u64_get(memory, KEY)
     slot := collections.map_find_slot(index, requested)
     if slot < capacity:
-        data.data_u64_set(m, PRIOR, collections.map_val_at(index, slot))
+        data.data_u64_set(memory, PRIOR, collections.map_val_at(index, slot))
     return 0
 
-fn load_index(m: slice<mut u8>, events: u64, index: slice<mut u8>) -> u64:
-    match linux.open_path(slice(m, PATH, 5)):
+fn load_index(memory: slice<mut u8>, events: u64, index: slice<mut u8>) -> u64:
+    match linux.open_path(slice(memory, PATH, 5)):
         ok(file):
-            result := replay(file, m, index, events)
+            result := replay(file, memory, index, events)
             match linux.close(file):
                 ok(closed):
                     return result
@@ -152,11 +152,11 @@ fn load_index(m: slice<mut u8>, events: u64, index: slice<mut u8>) -> u64:
             return IO_ERROR
     return IO_ERROR
 
-fn load_stock(m: slice<mut u8>) -> u64:
-    match linux.stat_path(slice(m, PATH, 5), 1, slice(m, LINE, 64)):
+fn load_stock(memory: slice<mut u8>) -> u64:
+    match linux.stat_path(slice(memory, PATH, 5), 1, slice(memory, LINE, 64)):
         ok(metadata):
-            size := data.data_u64_get(m, LINE + 48)
-            if (data.data_u64_get(m, LINE + 24) & 61440) != 32768:
+            size := data.data_u64_get(memory, LINE + 48)
+            if (data.data_u64_get(memory, LINE + 24) & 61440) != 32768:
                 return IO_ERROR
             if size < RECORD or (size - RECORD) % EVENT_BYTES != 0:
                 return CORRUPT
@@ -175,7 +175,7 @@ fn load_stock(m: slice<mut u8>) -> u64:
             handle := pace.pace_borrow(owner, lease)
             mut status := IO_ERROR
             if handle != 0:
-                status = load_index(m, events, linux.bytes(handle))
+                status = load_index(memory, events, linux.bytes(handle))
                 if pace.pace_drop(owner, lease) != 0:
                     status = IO_ERROR
             if pace.pace_close(owner) != 0:
@@ -185,31 +185,31 @@ fn load_stock(m: slice<mut u8>) -> u64:
             return IO_ERROR
     return IO_ERROR
 
-fn append_sale(m: slice<mut u8>) -> u64:
-    data.data_u64_set(m, PRIOR, 0)
-    status := load_stock(m)
+fn append_sale(memory: slice<mut u8>) -> u64:
+    data.data_u64_set(memory, PRIOR, 0)
+    status := load_stock(memory)
     if status != 0:
         return status
-    key := data.data_u64_get(m, KEY)
-    quantity := data.data_u64_get(m, QTY)
-    prior := data.data_u64_get(m, PRIOR)
+    key := data.data_u64_get(memory, KEY)
+    quantity := data.data_u64_get(memory, QTY)
+    prior := data.data_u64_get(memory, PRIOR)
     if quantity == 0:
         return 1
     if prior != 0:
         if prior == quantity:
             return 0
         return 4
-    result := business.biz_place_and_pay(m, key, quantity, 0)
+    result := business.biz_place_and_pay(memory, key, quantity, 0)
     if result != 0:
         return result
-    data.data_u64_set(m, EVENT, business.biz_get(m, 2))
-    data.data_u64_set(m, EVENT + 8, key)
-    data.data_u64_set(m, EVENT + 16, quantity)
-    data.data_u64_set(m, EVENT + 24, replay_check(m))
-    match linux.open_append(slice(m, PATH, 5)):
+    data.data_u64_set(memory, EVENT, business.biz_get(memory, 2))
+    data.data_u64_set(memory, EVENT + 8, key)
+    data.data_u64_set(memory, EVENT + 16, quantity)
+    data.data_u64_set(memory, EVENT + 24, replay_check(memory))
+    match linux.open_append(slice(memory, PATH, 5)):
         ok(journal):
             mut written := 0
-            match linux.write_all(journal, slice(m, EVENT, EVENT_BYTES)):
+            match linux.write_all(journal, slice(memory, EVENT, EVENT_BYTES)):
                 ok(n):
                     written = n
                 err(write_error):
@@ -224,14 +224,14 @@ fn append_sale(m: slice<mut u8>) -> u64:
             return IO_ERROR
     return IO_ERROR
 
-fn update_stock(m: slice<mut u8>, create: u64) -> u64:
-    match linux.create_file(slice(m, STAGE, 9)):
+fn update_stock(memory: slice<mut u8>, create: u64) -> u64:
+    match linux.create_file(slice(memory, STAGE, 9)):
         ok(file):
             mut status := IO_ERROR
             if create == 1:
-                business.biz_init(m, data.data_u64_get(m, KEY), data.data_u64_get(m, QTY))
-                business.biz_set(m, 12, TAG)
-                match linux.write_all(file, slice(m, 0, RECORD)):
+                business.biz_init(memory, data.data_u64_get(memory, KEY), data.data_u64_get(memory, QTY))
+                business.biz_set(memory, 12, TAG)
+                match linux.write_all(file, slice(memory, 0, RECORD)):
                     ok(n):
                         if n == RECORD:
                             status = 0
@@ -240,16 +240,16 @@ fn update_stock(m: slice<mut u8>, create: u64) -> u64:
             match linux.close(file):
                 ok(closed):
                     if create == 0:
-                        status = append_sale(m)
+                        status = append_sale(memory)
                     elif status == 0:
-                        match linux.rename_noreplace(slice(m, STAGE, 9), slice(m, PATH, 5)):
+                        match linux.rename_noreplace(slice(memory, STAGE, 9), slice(memory, PATH, 5)):
                             ok(published):
                                 return 0
                             err(e):
                                 status = IO_ERROR
                 err(close_error):
                     status = IO_ERROR
-            match linux.unlink_at(slice(m, STAGE, 9)):
+            match linux.unlink_at(slice(memory, STAGE, 9)):
                 ok(removed):
                     return status
                 err(cleanup_error):
@@ -260,53 +260,53 @@ fn update_stock(m: slice<mut u8>, create: u64) -> u64:
             return IO_ERROR
     return IO_ERROR
 
-fn append_number(m: slice<mut u8>, position: u64, value: u64) -> u64:
+fn append_number(memory: slice<mut u8>, position: u64, value: u64) -> u64:
     mut scale: u64 := 1
     while value / scale >= 10:
         scale = scale * 10
     mut end := position
     while scale > 0:
-        m[end] = (48 + ((value / scale) % 10)) as u8
+        memory[end] = (48 + ((value / scale) % 10)) as u8
         end = end + 1
         scale = scale / 10
     return end
 
-fn append_text(m: slice<mut u8>, position: u64, text: string) -> u64:
+fn append_text(memory: slice<mut u8>, position: u64, text: string) -> u64:
     mut i := 0
     while i < str.len(text):
-        m[position + i] = str.at(text, i) as u8
+        memory[position + i] = str.at(text, i) as u8
         i = i + 1
     return position + i
 
 # One validated snapshot supplies all output formats. Even at full u64 width
 # the longest row needs less than 128 bytes including field names.
-fn render_row(m: slice<mut u8>, format: u64) -> u64:
-    mut p := LINE
+fn render_row(memory: slice<mut u8>, format: u64) -> u64:
+    mut cursor := LINE
     if format == 1:
-        p = append_text(m, p, "{\"stock\":")
+        cursor = append_text(memory, cursor, "{\"stock\":")
     elif format == 2:
-        p = append_text(m, p, "stock,sales,revenue_idr\n")
-    p = append_number(m, p, business.biz_get(m, 0))
+        cursor = append_text(memory, cursor, "stock,sales,revenue_idr\n")
+    cursor = append_number(memory, cursor, business.biz_get(memory, 0))
     if format == 1:
-        p = append_text(m, p, ",\"sales\":")
+        cursor = append_text(memory, cursor, ",\"sales\":")
     else:
-        p = append_text(m, p, ",")
-    p = append_number(m, p, business.biz_get(m, 2))
+        cursor = append_text(memory, cursor, ",")
+    cursor = append_number(memory, cursor, business.biz_get(memory, 2))
     if format == 1:
-        p = append_text(m, p, ",\"revenue_idr\":")
+        cursor = append_text(memory, cursor, ",\"revenue_idr\":")
     else:
-        p = append_text(m, p, ",")
-    p = append_number(m, p, business.biz_get(m, 3))
+        cursor = append_text(memory, cursor, ",")
+    cursor = append_number(memory, cursor, business.biz_get(memory, 3))
     if format == 1:
-        p = append_text(m, p, "}")
-    m[p] = 10
-    return p + 1
+        cursor = append_text(memory, cursor, "}")
+    memory[cursor] = 10
+    return cursor + 1
 
-fn report(m: slice<mut u8>, format: u64) -> u64:
-    p := render_row(m, format) - 1
-    match linux.write_all(linux.stdout(), slice(m, LINE, p + 1 - LINE)):
+fn report(memory: slice<mut u8>, format: u64) -> u64:
+    cursor := render_row(memory, format) - 1
+    match linux.write_all(linux.stdout(), slice(memory, LINE, cursor + 1 - LINE)):
         ok(n):
-            if n == p + 1 - LINE:
+            if n == cursor + 1 - LINE:
                 return 0
         err(e):
             return IO_ERROR
@@ -332,7 +332,7 @@ const REQUEST: u64 = 512
 const HEADER: u64 = 2560
 const HTTP_CAP: u64 = 2816
 
-fn read_request(m: slice<mut u8>, fd: u64) -> u64:
+fn read_request(memory: slice<mut u8>, fd: u64) -> u64:
     started := net.monotonic_ns()
     mut end := REQUEST
     mut cursor := REQUEST
@@ -340,12 +340,12 @@ fn read_request(m: slice<mut u8>, fd: u64) -> u64:
         now := net.monotonic_ns()
         if started == 0 or now < started or now - started >= 3000000000:
             return 0
-        count := net.receive_bytes(fd, slice(m, end, HEADER - end))
+        count := net.receive_bytes(fd, slice(memory, end, HEADER - end))
         if count == 0 or count > HEADER - end:
             return 0
         end = end + count
         while cursor + 4 <= end:
-            if http.http_matches(m, cursor, end, "\r\n\r\n", 0) == 1:
+            if http.http_matches(memory, cursor, end, "\r\n\r\n", 0) == 1:
                 if cursor + 4 == end:
                     return end
                 return 0
@@ -353,13 +353,13 @@ fn read_request(m: slice<mut u8>, fd: u64) -> u64:
     return 0
 
 # Accept only bodyless requests to the selected loopback authority.
-fn permitted_headers(m: slice<mut u8>, start: u64, end: u64, port: u64, write: u64) -> u64:
+fn permitted_headers(memory: slice<mut u8>, start: u64, end: u64, port: u64, write: u64) -> u64:
     mut host := 0
     mut confirmed := 0
     mut length_seen := 0
     mut position := start
     while position < end:
-        stop := http.http_line_end(m, position, end)
+        stop := http.http_line_end(memory, position, end)
         if stop == end:
             return 0
         if stop == position:
@@ -367,59 +367,59 @@ fn permitted_headers(m: slice<mut u8>, start: u64, end: u64, port: u64, write: u
                 return 1
             return 0
         mut colon := position
-        while colon < stop and m[colon] != 58:
-            character := m[colon]
+        while colon < stop and memory[colon] != 58:
+            character := memory[colon]
             if character != 45 and (character < 48 or character > 57) and (character < 65 or character > 90) and (character < 97 or character > 122):
                 return 0
             colon = colon + 1
         if colon == position or colon == stop:
             return 0
         mut value := colon + 1
-        while value < stop and m[value] == 32:
+        while value < stop and memory[value] == 32:
             value = value + 1
-        if http.http_matches(m, position, colon, "host", 1) == 1 and colon - position == 4:
-            if host == 1 or http.http_matches(m, value, stop, "127.0.0.1:", 0) == 0:
+        if http.http_matches(memory, position, colon, "host", 1) == 1 and colon - position == 4:
+            if host == 1 or http.http_matches(memory, value, stop, "127.0.0.1:", 0) == 0:
                 return 0
-            if data.json_parse_u64(m, value + 10, stop - value - 10, ARG) != 0 or data.data_u64_get(m, ARG) != port:
+            if data.json_parse_u64(memory, value + 10, stop - value - 10, ARG) != 0 or data.data_u64_get(memory, ARG) != port:
                 return 0
             host = 1
-        elif colon - position == 17 and http.http_matches(m, position, colon, "transfer-encoding", 1) == 1:
+        elif colon - position == 17 and http.http_matches(memory, position, colon, "transfer-encoding", 1) == 1:
             return 0
-        elif colon - position == 14 and http.http_matches(m, position, colon, "content-length", 1) == 1:
-            if length_seen == 1 or stop != value + 1 or m[value] != 48:
+        elif colon - position == 14 and http.http_matches(memory, position, colon, "content-length", 1) == 1:
+            if length_seen == 1 or stop != value + 1 or memory[value] != 48:
                 return 0
             length_seen = 1
-        elif colon - position == 7 and http.http_matches(m, position, colon, "x-laras", 1) == 1:
-            if confirmed == 1 or stop != value + 1 or m[value] != 49:
+        elif colon - position == 7 and http.http_matches(memory, position, colon, "x-laras", 1) == 1:
+            if confirmed == 1 or stop != value + 1 or memory[value] != 49:
                 return 0
             confirmed = 1
         position = stop + 2
     return 0
 
-fn handle_request(m: slice<mut u8>, end: u64, port: u64) -> u64:
+fn handle_request(memory: slice<mut u8>, end: u64, port: u64) -> u64:
     if end <= REQUEST:
         return 400
-    line := http.http_line_end(m, REQUEST, end)
-    if line == end or line < REQUEST + 14 or http.http_matches(m, line - 9, line, " HTTP/1.1", 0) == 0:
+    line := http.http_line_end(memory, REQUEST, end)
+    if line == end or line < REQUEST + 14 or http.http_matches(memory, line - 9, line, " HTTP/1.1", 0) == 0:
         return 400
     stop := line - 9
     mut status := 0
-    if http.http_matches(m, REQUEST, stop, "GET /stock", 0) == 1 and stop == REQUEST + 10:
-        if permitted_headers(m, line + 2, end, port, 0) == 0:
+    if http.http_matches(memory, REQUEST, stop, "GET /stock", 0) == 1 and stop == REQUEST + 10:
+        if permitted_headers(memory, line + 2, end, port, 0) == 0:
             return 400
-        status = load_stock(m)
-    elif http.http_matches(m, REQUEST, stop, "POST /buy/", 0) == 1:
-        if permitted_headers(m, line + 2, end, port, 1) == 0:
+        status = load_stock(memory)
+    elif http.http_matches(memory, REQUEST, stop, "POST /buy/", 0) == 1:
+        if permitted_headers(memory, line + 2, end, port, 1) == 0:
             return 400
         start := REQUEST + 10
         mut split := start
-        while split < stop and m[split] != 47:
+        while split < stop and memory[split] != 47:
             split = split + 1
-        if split == stop or data.json_parse_u64(m, start, split - start, KEY) != 0:
+        if split == stop or data.json_parse_u64(memory, start, split - start, KEY) != 0:
             return 400
-        if data.json_parse_u64(m, split + 1, stop - split - 1, QTY) != 0:
+        if data.json_parse_u64(memory, split + 1, stop - split - 1, QTY) != 0:
             return 400
-        status = update_stock(m, 0)
+        status = update_stock(memory, 0)
     else:
         return 404
     if status == 0:
@@ -432,28 +432,28 @@ fn handle_request(m: slice<mut u8>, end: u64, port: u64) -> u64:
         return 503
     return 500
 
-fn send_response(m: slice<mut u8>, fd: u64, status: u64) -> u64:
+fn send_response(memory: slice<mut u8>, fd: u64, status: u64) -> u64:
     mut body := LINE
     if status == 200:
-        body = render_row(m, 1)
+        body = render_row(memory, 1)
     else:
-        body = append_text(m, LINE, "{\"error\":")
-        body = append_number(m, body, status)
-        body = append_text(m, body, "}\n")
-    mut cursor := append_text(m, HEADER, "HTTP/1.1 ")
-    cursor = append_number(m, cursor, status)
+        body = append_text(memory, LINE, "{\"error\":")
+        body = append_number(memory, body, status)
+        body = append_text(memory, body, "}\n")
+    mut cursor := append_text(memory, HEADER, "HTTP/1.1 ")
+    cursor = append_number(memory, cursor, status)
     if status == 200:
-        cursor = append_text(m, cursor, " OK")
+        cursor = append_text(memory, cursor, " OK")
     else:
-        cursor = append_text(m, cursor, " Error")
-    cursor = append_text(m, cursor, "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
-    cursor = append_number(m, cursor, body - LINE)
-    cursor = append_text(m, cursor, "\r\n\r\n")
-    if net.send_bytes(fd, slice(m, HEADER, cursor - HEADER)) != 0:
+        cursor = append_text(memory, cursor, " Error")
+    cursor = append_text(memory, cursor, "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
+    cursor = append_number(memory, cursor, body - LINE)
+    cursor = append_text(memory, cursor, "\r\n\r\n")
+    if net.send_bytes(fd, slice(memory, HEADER, cursor - HEADER)) != 0:
         return IO_ERROR
-    return net.send_bytes(fd, slice(m, LINE, body - LINE))
+    return net.send_bytes(fd, slice(memory, LINE, body - LINE))
 
-fn serve(m: slice<mut u8>, port: u64, limit: u64) -> u64:
+fn serve(memory: slice<mut u8>, port: u64, limit: u64) -> u64:
     if port == 0 or port > 65535 or limit == 0:
         return USAGE
     listener := net.listen_localhost(port)
@@ -466,10 +466,10 @@ fn serve(m: slice<mut u8>, port: u64, limit: u64) -> u64:
         if net.net_error(fd) != 0:
             status = IO_ERROR
             break
-        end := read_request(m, fd)
-        response := handle_request(m, end, port)
+        end := read_request(memory, fd)
+        response := handle_request(memory, end, port)
         # A disconnected client cannot roll back an already journaled sale.
-        if send_response(m, fd, response) != 0:
+        if send_response(memory, fd, response) != 0:
             status = IO_ERROR
         if net.close_stream(fd) != 0:
             status = IO_ERROR
@@ -478,12 +478,12 @@ fn serve(m: slice<mut u8>, port: u64, limit: u64) -> u64:
         return IO_ERROR
     return status
 
-fn run_inventory(m: slice<mut u8>) -> u64:
-    init_names(m)
+fn run_inventory(memory: slice<mut u8>) -> u64:
+    init_names(memory)
     mut status := USAGE
     mut format := 0
     if linux.argc() == 1:
-        status = load_stock(m)
+        status = load_stock(memory)
     elif linux.argc() == 2:
         if command_is("json") == 1:
             format = 1
@@ -491,19 +491,19 @@ fn run_inventory(m: slice<mut u8>) -> u64:
             format = 2
         else:
             return USAGE
-        status = load_stock(m)
+        status = load_stock(memory)
     elif linux.argc() == 4:
-        if parse_number(m, 2, KEY) != 0 or parse_number(m, 3, QTY) != 0:
+        if parse_number(memory, 2, KEY) != 0 or parse_number(memory, 3, QTY) != 0:
             return USAGE
         if command_is("serve") == 1:
-            return serve(m, data.data_u64_get(m, KEY), data.data_u64_get(m, QTY))
+            return serve(memory, data.data_u64_get(memory, KEY), data.data_u64_get(memory, QTY))
         if command_is("init") == 1:
-            status = update_stock(m, 1)
+            status = update_stock(memory, 1)
         elif command_is("buy") == 1:
-            status = update_stock(m, 0)
+            status = update_stock(memory, 0)
     if status != 0:
         return status
-    return report(m, format)
+    return report(memory, format)
 
 ## Print stock, sale count and total revenue as a row, named CSV or JSON.
 pub fn main() -> u64:
@@ -517,8 +517,8 @@ pub fn main() -> u64:
     payload := pace.pace_borrow(owner, ticket)
     mut status := IO_ERROR
     if payload != 0:
-        m := linux.bytes(payload)
-        status = run_inventory(m)
+        memory := linux.bytes(payload)
+        status = run_inventory(memory)
         if pace.pace_drop(owner, ticket) != 0:
             status = IO_ERROR
     if pace.pace_close(owner) != 0:
