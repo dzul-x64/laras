@@ -6,6 +6,7 @@
 
 use:
     linux
+    gpmdi
     wasm
 
 const BUF_SIZE: u64 = 4096
@@ -115,43 +116,42 @@ fn encode_cvn_wasm(m: slice<mut u8>) -> u64:
 
 ## Emit the CVN mean WebAssembly module to argv[1].
 pub fn main() -> u64:
-    match linux.alloc(BUF_SIZE):
-        ok(hm):
-            m := linux.bytes(hm)
-            mut plen: u64 := 0
-            match linux.arg(1):
-                ok(arg):
-                    n := linux.len(arg)
-                    if n == 0 or n >= 1000:
-                        match linux.free(hm):
-                            ok(z):
-                                return 2
-                            err(e):
-                                return 2
-                    mut i: u64 := 0
-                    while i < n:
-                        m[PATH_OFF + i] = arg[i]
-                        i = i + 1
-                    plen = n
-                err(e):
-                    match linux.free(hm):
-                        ok(z):
-                            return 2
-                        err(e):
-                            return 2
-            wlen := encode_cvn_wasm(m)
-            if wlen == 0:
-                match linux.free(hm):
-                    ok(z):
-                        return 3
-                    err(e):
-                        return 3
-            rc := write_file(m, plen, wlen)
-            match linux.free(hm):
-                ok(z):
-                    return rc
-                err(e):
-                    return rc
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 88
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: BUF_SIZE, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 88
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 88
+    m := gpmdi.bytes(payload)
+    mut plen: u64 := 0
+    match linux.arg(1):
+        ok(arg):
+            n := linux.len(arg)
+            if n == 0 or n >= 1000:
+                gpmdi.release_region(owner, ticket)
+                gpmdi.close_store(owner)
+                return 2
+            mut i: u64 := 0
+            while i < n:
+                m[PATH_OFF + i] = arg[i]
+                i = i + 1
+            plen = n
         err(e):
-            return 88
-    return 1
+            gpmdi.release_region(owner, ticket)
+            gpmdi.close_store(owner)
+            return 2
+    wlen := encode_cvn_wasm(m)
+    if wlen == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    rc := write_file(m, plen, wlen)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return rc

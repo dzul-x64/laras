@@ -6,6 +6,7 @@
 
 use:
     linux
+    gpmdi
 
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
@@ -115,14 +116,20 @@ pub fn main() -> u64:
     if linux.argc() != 2:
         println("usage: verify_simd <out-dir>")
         return 2
-    match linux.alloc(81920):
-        ok(h):
-            m := linux.bytes(h)
-            rc := run_all(m, linux.arg(1))
-            match linux.free(h):
-                ok(z):
-                    return rc
-                err(e):
-                    return 1
-        err(e):
-            return 3
+    owner := gpmdi.open_store(budget_bytes: 262144)
+    if owner == 0:
+        return 3
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 81920, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    m := gpmdi.bytes(payload)
+    rc := run_all(m, linux.arg(1))
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return rc

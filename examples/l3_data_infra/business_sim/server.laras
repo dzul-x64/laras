@@ -4,6 +4,7 @@
 
 use:
     linux
+    gpmdi
 
 const ARENA_CAP: u64 = 262144
 const REQ_OFF: u64 = 0
@@ -471,47 +472,56 @@ fn handle_client(m: slice<mut u8>, cfd: u64) -> u64:
     return send_err(m, cfd, 404, "not_found")
 
 pub fn main() -> u64:
-    match linux.alloc(ARENA_CAP):
-        ok(hm):
-            m := linux.bytes(hm)
-            linux.host_op(OP_INSTALL_SIG, 0, 0, 0)
-            mut dlen: u64 := 0
-            mut port: u64 := 18080
-            if linux.argc() >= 2:
-                match linux.arg(1):
-                    ok(a1):
-                        dlen = put_lit(m, DBPATH_OFF, a1, linux.len(a1))
-                    err(e):
-                        dlen = 0
-            if dlen == 0:
-                dlen = put_str(m, DBPATH_OFF, "biz.db")
-            m[DBPATH_OFF + dlen] = 0
-            if linux.argc() >= 3:
-                match linux.arg(2):
-                    ok(a2):
-                        p_len := put_lit(m, TMP_OFF, a2, linux.len(a2))
-                        port = parse_u64(m, TMP_OFF, p_len)
-                    err(e):
-                        port = 18080
-            if linux.host_op(OP_DB_OPEN, linux.buf_addr(slice(m, DBPATH_OFF, dlen + 1)), 0, 0) != 0:
-                return 2
-            init_schema(m)
-            lfd := linux.host_op(OP_TCP_LISTEN, port, 0, 0)
-            if lfd == 0:
-                linux.host_op(OP_DB_CLOSE, 0, 0, 0)
-                return 3
-            while linux.host_op(OP_STOP_REQ, 0, 0, 0) == 0:
-                cfd := linux.host_op(OP_TCP_ACCEPT, lfd, 0, 0)
-                if cfd > 0:
-                    handle_client(m, cfd)
-                    linux.host_op(OP_TCP_CLOSE, cfd, 0, 0)
-            linux.host_op(OP_TCP_CLOSE, lfd, 0, 0)
-            linux.host_op(OP_DB_CLOSE, 0, 0, 0)
-            match linux.free(hm):
-                ok(z):
-                    return 0
-                err(e):
-                    return 0
-        err(e):
-            return 88
+    owner := gpmdi.open_store(budget_bytes: ARENA_CAP * 2)
+    if owner == 0:
+        return 88
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: ARENA_CAP, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 88
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 88
+    m := gpmdi.bytes(payload)
+    linux.host_op(OP_INSTALL_SIG, 0, 0, 0)
+    mut dlen: u64 := 0
+    mut port: u64 := 18080
+    if linux.argc() >= 2:
+        match linux.arg(1):
+            ok(a1):
+                dlen = put_lit(m, DBPATH_OFF, a1, linux.len(a1))
+            err(e):
+                dlen = 0
+    if dlen == 0:
+        dlen = put_str(m, DBPATH_OFF, "biz.db")
+    m[DBPATH_OFF + dlen] = 0
+    if linux.argc() >= 3:
+        match linux.arg(2):
+            ok(a2):
+                p_len := put_lit(m, TMP_OFF, a2, linux.len(a2))
+                port = parse_u64(m, TMP_OFF, p_len)
+            err(e):
+                port = 18080
+    if linux.host_op(OP_DB_OPEN, linux.buf_addr(slice(m, DBPATH_OFF, dlen + 1)), 0, 0) != 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 2
+    init_schema(m)
+    lfd := linux.host_op(OP_TCP_LISTEN, port, 0, 0)
+    if lfd == 0:
+        linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    while linux.host_op(OP_STOP_REQ, 0, 0, 0) == 0:
+        cfd := linux.host_op(OP_TCP_ACCEPT, lfd, 0, 0)
+        if cfd > 0:
+            handle_client(m, cfd)
+            linux.host_op(OP_TCP_CLOSE, cfd, 0, 0)
+    linux.host_op(OP_TCP_CLOSE, lfd, 0, 0)
+    linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
     return 0

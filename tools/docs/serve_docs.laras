@@ -1,7 +1,7 @@
 #! Local HTTP/1.1 static server for Zensical + Scalar documentation (pure Laras).
 #! Binds to 127.0.0.1:8080 and serves files from `site/` with path-traversal guards.
 use:
-    linux
+    gpmdi
     net
 
 const DOCS_PORT: u64 = 8080
@@ -161,23 +161,29 @@ fn main() -> u64:
     if net.net_error(listener) != 0:
         println("ERROR: failed to bind 127.0.0.1:\(port)")
         return 1
-    mut rc: u64 := 0
-    match linux.alloc(FILE_OFF + FILE_CAP):
-        ok(h):
-            m := linux.bytes(h)
-            println("Laras docs server listening at http://127.0.0.1:\(port)/")
-            println("API Reference (Scalar): http://127.0.0.1:\(port)/reference/api/")
-            while 1 == 1:
-                client := net.accept_stream(listener)
-                if net.net_error(client) == 0:
-                    handle_client(client, m)
-                    net.close_stream(client)
-            match linux.free(h):
-                ok(done):
-                    rc = 0
-                err(e):
-                    rc = 1
-        err(e):
-            println("ERROR: out of memory allocating docs buffer")
-            rc = 1
-    return rc
+    owner := gpmdi.open_store(budget_bytes: (FILE_OFF + FILE_CAP) * 2)
+    if owner == 0:
+        println("ERROR: failed to open PACE-backed GPMDI store")
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: FILE_OFF + FILE_CAP, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        println("ERROR: failed to acquire GPMDI docs buffer")
+        return 1
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        println("ERROR: failed to borrow GPMDI docs buffer")
+        return 1
+    m := gpmdi.bytes(payload)
+    println("Laras docs server listening at http://127.0.0.1:\(port)/")
+    println("API Reference (Scalar): http://127.0.0.1:\(port)/reference/api/")
+    while 1 == 1:
+        client := net.accept_stream(listener)
+        if net.net_error(client) == 0:
+            handle_client(client, m)
+            net.close_stream(client)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return 0
