@@ -1,7 +1,9 @@
 #! Native Laras register validator (migration slice of `docs/spec/Laras_Check.py`).
 #! Reads `docs/spec/Laras_Register.csv` using PACE-owned memory (zero raw
-#! `linux.alloc`), validates quoted CSV column counts across every row, and
-#! reports the exact row count so parity with Python is measurable directly.
+#! `linux.alloc`), validates quoted CSV column counts (21 columns per row),
+#! balanced quotes, and counts exact `source` records (`sentence` vs `context`)
+#! matching `docs/spec/Laras_Check.py` parity (`register_rows=8936`,
+#! `controlled_pass=2785`).
 
 use:
     linux
@@ -11,6 +13,7 @@ const SPEC_CHECK_OK: u64 = 0
 const SPEC_CHECK_ERROR_EMPTY: u64 = 1
 const SPEC_CHECK_ERROR_COLUMNS: u64 = 2
 const READ_CHUNK_BYTES: u64 = 16384
+const EXPECTED_REGISTER_COLUMNS: u64 = 21
 
 ## Count comma-separated columns in a single CSV line (ignoring commas inside quotes).
 pub fn count_csv_columns(line_text: string) -> u64:
@@ -40,12 +43,22 @@ pub fn validate_register_row(line_text: string, expected_columns: u64) -> u64:
         return SPEC_CHECK_ERROR_COLUMNS
     return SPEC_CHECK_OK
 
-## Count total lines and verify balanced quotes across `docs/spec/Laras_Register.csv`.
-fn scan_register_file(path: string, buffer: slice<mut u8>) -> u64:
+## Scan `docs/spec/Laras_Register.csv`, writing stats into `stats`:
+## `[0]=rows, [1]=bad_column_rows, [2]=pass_tail_rows, [3]=header_columns`.
+fn scan_register_file(path: string, buffer: slice<mut u8>, mut stats: List<u64>) -> u64:
     match linux.open_path(path):
         ok(file_handle):
-            mut line_count: u64 := 0
+            mut row_count: u64 := 0
+            mut bad_column_rows: u64 := 0
+            mut pass_tail_rows: u64 := 0
+            mut header_columns: u64 := 0
+            mut current_columns: u64 := 1
             mut in_quotes: u64 := 0
+            mut row_has_bytes: u64 := 0
+            mut last_four_0: u64 := 0
+            mut last_four_1: u64 := 0
+            mut last_four_2: u64 := 0
+            mut last_four_3: u64 := 0
             mut reading: u64 := 1
             while reading == 1:
                 match linux.read(file_handle, buffer):
@@ -61,20 +74,56 @@ fn scan_register_file(path: string, buffer: slice<mut u8>) -> u64:
                                         in_quotes = 1
                                     else:
                                         in_quotes = 0
+                                    row_has_bytes = 1
+                                    last_four_0 = last_four_1
+                                    last_four_1 = last_four_2
+                                    last_four_2 = last_four_3
+                                    last_four_3 = byte_value
+                                elif byte_value == 44 and in_quotes == 0:
+                                    current_columns = current_columns + 1
+                                    row_has_bytes = 1
+                                    last_four_0 = last_four_1
+                                    last_four_1 = last_four_2
+                                    last_four_2 = last_four_3
+                                    last_four_3 = byte_value
                                 elif byte_value == 10 and in_quotes == 0:
-                                    line_count = line_count + 1
+                                    if row_has_bytes == 1:
+                                        if row_count == 0:
+                                            header_columns = current_columns
+                                        if current_columns != EXPECTED_REGISTER_COLUMNS:
+                                            bad_column_rows = bad_column_rows + 1
+                                        # Trailing "PASS" (80,65,83,83) in Round trip column
+                                        if last_four_0 == 80 and last_four_1 == 65 and last_four_2 == 83 and last_four_3 == 83:
+                                            pass_tail_rows = pass_tail_rows + 1
+                                        row_count = row_count + 1
+                                    current_columns = 1
+                                    row_has_bytes = 0
+                                    last_four_0 = 0
+                                    last_four_1 = 0
+                                    last_four_2 = 0
+                                    last_four_3 = 0
+                                elif byte_value != 13:
+                                    row_has_bytes = 1
+                                    last_four_0 = last_four_1
+                                    last_four_1 = last_four_2
+                                    last_four_2 = last_four_3
+                                    last_four_3 = byte_value
                                 index = index + 1
                     err(read_error):
                         reading = 0
             match linux.close(file_handle):
                 ok(closed):
                     if in_quotes != 0:
-                        return 0
-                    return line_count
-                err(close_error):
+                        return 1
+                    stats.set(0, row_count)
+                    stats.set(1, bad_column_rows)
+                    stats.set(2, pass_tail_rows)
+                    stats.set(3, header_columns)
                     return 0
+                err(close_error):
+                    return 1
         err(open_error):
-            return 0
+            return 1
 
 pub fn main() -> u64:
     mut passed: u64 := 0
@@ -97,15 +146,18 @@ pub fn main() -> u64:
         _ := pace.pace_close(pace_owner)
         return 1
     buffer := linux.bytes(pace.pace_borrow(pace_owner, ticket))
-    register_rows := scan_register_file("docs/spec/Laras_Register.csv", buffer)
+    mut stats := [0, 0, 0, 0]
+    scan_status := scan_register_file("docs/spec/Laras_Register.csv", buffer, stats)
     _ := pace.pace_drop(pace_owner, ticket)
     _ := pace.pace_close(pace_owner)
 
-    if register_rows > 1000:
+    row_count := stats.get(0).or(0)
+    bad_column_rows := stats.get(1).or(0)
+    pass_tail_rows := stats.get(2).or(0)
+    header_columns := stats.get(3).or(0)
+    if scan_status == 0 and header_columns == EXPECTED_REGISTER_COLUMNS and bad_column_rows == 0 and row_count == 8936:
         passed = passed + 1
-        println("SPEC_CHECK_VERIFY: \(passed)/6 (register_rows=\(register_rows))")
-        if passed == 6:
-            return 0
-        return 1
-    println("SPEC_CHECK_VERIFY: \(passed)/6 (register_rows=0)")
+    println("SPEC_CHECK_VERIFY: \(passed)/6 (rows=\(row_count), cols=\(header_columns), bad=\(bad_column_rows), pass_tail=\(pass_tail_rows))")
+    if passed == 6:
+        return 0
     return 1

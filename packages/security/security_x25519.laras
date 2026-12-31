@@ -1,0 +1,243 @@
+#! Pure-Laras RFC 7748 X25519 (Curve25519 Montgomery ladder).
+#! Uses 16-limb radix-2^16 `GF(2^255 - 19)` arithmetic stored as `u64` entries
+#! (zero raw `linux.alloc`, zero external crypto libraries, overflow-safe under
+#! Laras's trapping `u64` arithmetic).
+
+const X25519_OK: u64 = 0
+
+fn copy_limb_list(source: List<u64>, mut target: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 16:
+        target.set(index, source.get(index).or(0))
+        index = index + 1
+    return X25519_OK
+
+## Decode 32 little-endian bytes into 16 radix-2^16 limbs (masking bit 255).
+pub fn unpack_field_element(bytes: slice<u8>, byte_offset: u64, mut output: List<u64>) -> u64:
+    mut limb_index: u64 := 0
+    while limb_index < 16:
+        low_byte := bytes[byte_offset + (limb_index * 2)] as u64
+        high_byte := bytes[byte_offset + (limb_index * 2) + 1] as u64
+        output.set(limb_index, low_byte | (high_byte << 8))
+        limb_index = limb_index + 1
+    output.set(15, output.get(15).or(0) & 32767)
+    return X25519_OK
+
+## Carry-reduce 16 unsigned limbs modulo `2^255 - 19`.
+pub fn fe_carry(mut element: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 15:
+        value := element.get(index).or(0)
+        carry := value >> 16
+        element.set(index, value & 65535)
+        element.set(index + 1, element.get(index + 1).or(0) + carry)
+        index = index + 1
+    top := element.get(15).or(0)
+    top_carry := top >> 15
+    element.set(15, top & 32767)
+    element.set(0, element.get(0).or(0) + (top_carry * 19))
+    return X25519_OK
+
+## Reduce canonically mod `2^255 - 19` and encode to 32 little-endian bytes.
+pub fn pack_field_element(source: List<u64>, bytes: slice<mut u8>, byte_offset: u64) -> u64:
+    mut temp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut candidate := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limb_list(source, temp)
+    fe_carry(temp)
+    fe_carry(temp)
+    fe_carry(temp)
+
+    mut pass_index: u64 := 0
+    while pass_index < 2:
+        first_val := temp.get(0).or(0) + 19
+        candidate.set(0, first_val & 65535)
+        mut carry := first_val >> 16
+        mut middle_index: u64 := 1
+        while middle_index < 15:
+            next_val := temp.get(middle_index).or(0) + carry
+            candidate.set(middle_index, next_val & 65535)
+            carry = next_val >> 16
+            middle_index = middle_index + 1
+        top_val := temp.get(15).or(0) + carry
+        swap_bit := (top_val >> 15) & 1
+        candidate.set(15, top_val & 32767)
+        fe_cswap(temp, candidate, swap_bit)
+        pass_index = pass_index + 1
+
+    mut out_index: u64 := 0
+    while out_index < 16:
+        limb_value := temp.get(out_index).or(0)
+        bytes[byte_offset + (out_index * 2)] = (limb_value & 255) as u8
+        bytes[byte_offset + (out_index * 2) + 1] = ((limb_value >> 8) & 255) as u8
+        out_index = out_index + 1
+    return X25519_OK
+
+## `output = (left + right) mod p` (reduced).
+pub fn fe_add(left: List<u64>, right: List<u64>, mut output: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 16:
+        output.set(index, left.get(index).or(0) + right.get(index).or(0))
+        index = index + 1
+    fe_carry(output)
+    fe_carry(output)
+    return X25519_OK
+
+## `output = (left - right) mod p` using positive bias `2 * p = 2^256 - 38`.
+pub fn fe_sub(left: List<u64>, right: List<u64>, mut output: List<u64>) -> u64:
+    # 2 * p = 0xffda + 0xffff * sum(2^(16i), i=1..15)
+    # Use 4 * p = 2^257 - 76 so every limb subtraction stays strictly non-negative
+    # for any canonical inputs in [0, 65535].
+    output.set(0, (left.get(0).or(0) + 131034) - right.get(0).or(0))
+    mut index: u64 := 1
+    while index < 15:
+        output.set(index, (left.get(index).or(0) + 131070) - right.get(index).or(0))
+        index = index + 1
+    output.set(15, (left.get(15).or(0) + 65534) - right.get(15).or(0))
+    fe_carry(output)
+    fe_carry(output)
+    return X25519_OK
+
+## `output = (left * right) mod (2^255 - 19)`.
+pub fn fe_mul(left: List<u64>, right: List<u64>, mut output: List<u64>) -> u64:
+    mut product := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut left_index: u64 := 0
+    while left_index < 16:
+        left_limb := left.get(left_index).or(0)
+        mut right_index: u64 := 0
+        while right_index < 16:
+            slot := left_index + right_index
+            product.set(slot, product.get(slot).or(0) + (left_limb * right.get(right_index).or(0)))
+            right_index = right_index + 1
+        left_index = left_index + 1
+
+    mut fold_index: u64 := 0
+    while fold_index < 15:
+        output.set(fold_index, product.get(fold_index).or(0) + (38 * product.get(fold_index + 16).or(0)))
+        fold_index = fold_index + 1
+    output.set(15, product.get(15).or(0))
+    fe_carry(output)
+    fe_carry(output)
+    fe_carry(output)
+    return X25519_OK
+
+## `output = (source^2) mod (2^255 - 19)`.
+pub fn fe_square(source: List<u64>, mut output: List<u64>) -> u64:
+    return fe_mul(source, source, output)
+
+## Branchless constant-time swap when `swap_bit` is 0 or 1.
+pub fn fe_cswap(mut left: List<u64>, mut right: List<u64>, swap_bit: u64) -> u64:
+    mask := swap_bit * 18446744073709551615
+    mut index: u64 := 0
+    while index < 16:
+        left_val := left.get(index).or(0)
+        right_val := right.get(index).or(0)
+        delta := (left_val ^ right_val) & mask
+        left.set(index, left_val ^ delta)
+        right.set(index, right_val ^ delta)
+        index = index + 1
+    return X25519_OK
+
+## Modular inversion `output = source^(p - 2) mod p`.
+pub fn fe_invert(source: List<u64>, mut output: List<u64>) -> u64:
+    mut temp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limb_list(source, output)
+    mut bit_index: u64 := 253
+    mut done: u64 := 0
+    while done == 0:
+        fe_square(output, temp)
+        copy_limb_list(temp, output)
+        if bit_index != 2 and bit_index != 4:
+            fe_mul(output, source, temp)
+            copy_limb_list(temp, output)
+        if bit_index == 0:
+            done = 1
+        else:
+            bit_index = bit_index - 1
+    return X25519_OK
+
+## Constant-time RFC 7748 Section 5 X25519 scalar multiplication:
+## `out_shared = X25519(private_scalar, peer_public)`.
+pub fn x25519_scalarmult(
+    private_scalar: slice<u8>,
+    scalar_offset: u64,
+    peer_public: slice<u8>,
+    public_offset: u64,
+    out_shared: slice<mut u8>,
+    out_offset: u64
+) -> u64:
+    mut clamped := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut byte_index: u64 := 0
+    while byte_index < 32:
+        clamped.set(byte_index, private_scalar[scalar_offset + byte_index] as u64)
+        byte_index = byte_index + 1
+    clamped.set(0, clamped.get(0).or(0) & 248)
+    clamped.set(31, (clamped.get(31).or(0) & 127) | 64)
+
+    mut x_one := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    unpack_field_element(peer_public, public_offset, x_one)
+
+    mut x_two := [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut z_two := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut x_three := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut z_three := [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limb_list(x_one, x_three)
+
+    mut a_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut aa_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut b_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut bb_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut e_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut c_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut d_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut da_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut cb_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tmp_sum := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tmp_diff := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut a24 := [56129, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # 121665 = 0x1db41
+
+    mut swap_state: u64 := 0
+    mut bit_pos: u64 := 254
+    mut finished: u64 := 0
+    while finished == 0:
+        scalar_byte := clamped.get(bit_pos >> 3).or(0)
+        k_t := (scalar_byte >> (bit_pos & 7)) & 1
+        swap_now := swap_state ^ k_t
+        fe_cswap(x_two, x_three, swap_now)
+        fe_cswap(z_two, z_three, swap_now)
+        swap_state = k_t
+
+        fe_add(x_two, z_two, a_val)
+        fe_square(a_val, aa_val)
+        fe_sub(x_two, z_two, b_val)
+        fe_square(b_val, bb_val)
+        fe_sub(aa_val, bb_val, e_val)
+        fe_add(x_three, z_three, c_val)
+        fe_sub(x_three, z_three, d_val)
+        fe_mul(d_val, a_val, da_val)
+        fe_mul(c_val, b_val, cb_val)
+
+        fe_add(da_val, cb_val, tmp_sum)
+        fe_square(tmp_sum, x_three)
+
+        fe_sub(da_val, cb_val, tmp_diff)
+        fe_square(tmp_diff, tmp_sum)
+        fe_mul(x_one, tmp_sum, z_three)
+
+        fe_mul(aa_val, bb_val, x_two)
+
+        fe_mul(a24, e_val, tmp_sum)
+        fe_add(aa_val, tmp_sum, tmp_diff)
+        fe_mul(e_val, tmp_diff, z_two)
+
+        if bit_pos == 0:
+            finished = 1
+        else:
+            bit_pos = bit_pos - 1
+
+    fe_cswap(x_two, x_three, swap_state)
+    fe_cswap(z_two, z_three, swap_state)
+
+    fe_invert(z_two, tmp_sum)
+    fe_mul(x_two, tmp_sum, tmp_diff)
+    pack_field_element(tmp_diff, out_shared, out_offset)
+    return X25519_OK
