@@ -56,6 +56,6 @@ Never conflate these three verification tiers:
 | Tier 3: Signed APK install & launch | `aapt2` + `zipalign -P 16` + `apksigner` + Android PackageManager + Activity launch | `PHYSICAL_APK (device model + API level + signature digest)` |
 
 Current Linux host status:
-- **Tier 1 (`EMULATION (qemu-aarch64)`): PASS** — `laras build app.laras app_arm64 --target android-arm64` emitted `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header`; `qemu-aarch64 app_arm64` exited `42`.
-- **Tier 1.5 (`COMPATIBILITY_LAYER (tinydroid)`):** planned option for lightweight local `.apk` smoke checks; never substitutes for Tier 2/3 physical Android evidence.
-- **Tiers 2 & 3:** **external / unverified** (`adb devices -l` attached: none; `aapt2`, `zipalign`, `apksigner` not installed on this host).
+- **Tier 1 (`EMULATION (qemu-aarch64)`): PASS** — `laras build app.laras app_arm64 --target android-arm64` emitted `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header` (`PT_LOAD Align = 0x4000`, 16 KiB aligned); `qemu-aarch64 app_arm64` exited `42`.
+- **Tier 1.5 (`COMPATIBILITY_LAYER (tinydroid)`): PASS (packaging + `adb install` + PackageManager)** — Built `app-signed.apk` (`25021` bytes) with `aapt2 link` (`minSdk=26`, `targetSdk=35`), `zipalign -P 16`, and `apksigner` (v2+v3 verified). Booted `tinydroid` headless (8.7 MiB RSS, Home drawn in 1.19s / 0.24s warm), connected via `adb connect 127.0.0.1:15555`, ran `adb install -r app-signed.apk` (`Performing Streamed Install` → `Success`), and confirmed `package:dev.laras.smoke` via `adb shell pm list packages`. **Never substitutes for Tier 2/3 physical Android evidence.**
+- **Tiers 2 & 3 (`ADB_CLI` / `PHYSICAL_APK`):** **external / unverified** (no physical Android device attached; SDK tools `aapt2`, `zipalign`, `apksigner`, `platform-tools`, and `platforms;android-35` are installed locally).
