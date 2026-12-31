@@ -58,11 +58,15 @@ pub fn tokenize(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts:
 
 ## Tokenize with caller-owned indentation scratch. Each level stores its parent index.
 pub fn tokenize_lines(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut ind: List<u64>, report: u64) -> u64:
+    return tokenize_range(src, 0, str.len(src), kinds, vals, sts, lens, ind, report)
+
+## Tokenize a half-open byte range [start, end) without mutating global sb or copying src.
+pub fn tokenize_range(src: string, start: u64, end: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut ind: List<u64>, report: u64) -> u64:
     ind.add(0)
     mut depth := 1
     mut bol := 1
-    n := str.len(src)
-    mut i := 0
+    n := end
+    mut i := start
     while i < n:
         if bol == 1:
             mut sp := 0
@@ -204,6 +208,21 @@ pub fn tokenize_lines(src: string, mut kinds: List<u64>, mut vals: List<u64>, mu
                                 ind.add(st)
                                 return 43
                             tv = consts.parse_uint(src, st, tl)
+                    # Optional Rust-style integer type suffix: u64, i64, u8, i8
+                    if i + 3 <= n and (str.at(src, i) == 117 or str.at(src, i) == 105) and str.at(src, i + 1) == 54 and str.at(src, i + 2) == 52:
+                        if i + 3 >= n or tokens.is_ident_char(str.at(src, i + 3)) == 0:
+                            i = i + 3
+                            tl = i - st
+                    elif i + 2 <= n and (str.at(src, i) == 117 or str.at(src, i) == 105) and str.at(src, i + 1) == 56:
+                        if i + 2 >= n or tokens.is_ident_char(str.at(src, i + 2)) == 0:
+                            if str.at(src, i) == 117 and tv > 255:
+                                ind.add(st)
+                                return 43
+                            if str.at(src, i) == 105 and tv > 127:
+                                ind.add(st)
+                                return 43
+                            i = i + 2
+                            tl = i - st
                 else:
                     if tokens.is_alpha(c) == 1:
                         while i < n and tokens.is_ident_char(str.at(src, i)) == 1:
@@ -325,7 +344,28 @@ pub fn scan_imports_from(src0: string, base: u64, mut imp_st: List<u64>, mut imp
                 mut ume := ums
                 while ume < n and tokens.is_ident_char(str.at(src0, ume)) == 1:
                     ume = ume + 1
-                _grouped := record_import(src0, imp_st, imp_ln, ums, ume - ums)
+                mut up := ume
+                while up < n and str.at(src0, up) == 46:
+                    up = up + 1
+                    while up < n and tokens.is_ident_char(str.at(src0, up)) == 1:
+                        up = up + 1
+                while up < n and (str.at(src0, up) == 32 or str.at(src0, up) == 9):
+                    up = up + 1
+                if up < n and str.at(src0, up) == 58:
+                    # H13 canonical grouped import: `parent: a, b, c`
+                    up = up + 1
+                    while up < n and str.at(src0, up) != 10 and str.at(src0, up) != 13 and str.at(src0, up) != 35:
+                        while up < n and (str.at(src0, up) == 32 or str.at(src0, up) == 9 or str.at(src0, up) == 44):
+                            up = up + 1
+                        if up < n and tokens.is_ident_char(str.at(src0, up)) == 1:
+                            mut gs := up
+                            while up < n and tokens.is_ident_char(str.at(src0, up)) == 1:
+                                up = up + 1
+                            _grec := record_import(src0, imp_st, imp_ln, gs, up - gs)
+                        else:
+                            break
+                else:
+                    _grouped := record_import(src0, imp_st, imp_ln, ums, ume - ums)
         while i < n and str.at(src0, i) != 10:
             i = i + 1
         if i < n:

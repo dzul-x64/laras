@@ -1,0 +1,47 @@
+#! Concurrency example (cancel-once cleanup, parallel guard & bounded queue).
+
+const TASK_DONE: u64 = 0
+const TASK_CANCELLED: u64 = 1
+const TASK_QUEUE_FULL: u64 = 2
+
+fn run_task(cancelled: u64, mut releases: List<u64>) -> u64:
+    releases.set(0, releases.get(0).or(0) + 1)
+    if cancelled == 1:
+        return TASK_CANCELLED
+    return TASK_DONE
+
+fn allow_parallel(shared_write: u64, order_sensitive: u64) -> u64:
+    if shared_write == 1 or order_sensitive == 1:
+        return 0
+    return 1
+
+fn enqueue_bounded(job_id: u64, max_depth: u64, mut queue: List<u64>) -> u64:
+    if queue.len() >= max_depth:
+        return TASK_QUEUE_FULL
+    queue.add(job_id)
+    return TASK_DONE
+
+pub fn main() -> u64:
+    mut rel := [0]
+    mut queue := List<u64>()
+    mut passed: u64 := 0
+
+    if run_task(1, rel) == TASK_CANCELLED and rel.get(0).or(0) == 1:
+        println("PASS case1 (cancel releases once, preserves error)")
+        passed = passed + 1
+
+    if allow_parallel(1, 0) == 0 and allow_parallel(0, 1) == 0 and allow_parallel(0, 0) == 1:
+        println("PASS case2 (sequential on shared write/order-sensitive)")
+        passed = passed + 1
+
+    q1 := enqueue_bounded(1, 2, queue)
+    q2 := enqueue_bounded(2, 2, queue)
+    q3 := enqueue_bounded(3, 2, queue)
+    if q1 == TASK_DONE and q2 == TASK_DONE and q3 == TASK_QUEUE_FULL and queue.len() == 2:
+        println("PASS case3 (bounded worker queue rejects overflow, len=\(queue.len()))")
+        passed = passed + 1
+
+    if passed == 3:
+        println("D23_CONCURRENCY_VERIFY: PASS (3/3)")
+        return 0
+    return 1

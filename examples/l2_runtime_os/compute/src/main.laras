@@ -1,0 +1,67 @@
+#! Computational Infrastructure example (enterprise batch/vector job worker).
+#! Preserves D01 dispatch guard & scalar oracle while adding bounded batch
+#! scheduling, memory budget admission, and shape-mismatch rejection.
+
+const PLAN_SCALAR: u64 = 0
+const PLAN_SIMD: u64 = 1
+
+const CMP_OK: u64 = 0
+const CMP_ERR_SHAPE: u64 = 1
+const CMP_ERR_BUDGET: u64 = 2
+const CMP_ERR_EMPTY: u64 = 3
+
+fn select_plan(n: u64, aligned: u64, transfer_cost: u64, speedup: u64) -> u64:
+    if n < 64 or aligned == 0 or speedup <= transfer_cost:
+        return PLAN_SCALAR
+    return PLAN_SIMD
+
+fn dot_checked(a: List<u64>, b: List<u64>, mem_budget_bytes: u64, mut out: List<u64>) -> u64:
+    n := a.len()
+    if n == 0 or b.len() == 0:
+        return CMP_ERR_EMPTY
+    if n != b.len():
+        return CMP_ERR_SHAPE
+    needed_bytes := n * 16
+    if needed_bytes > mem_budget_bytes:
+        return CMP_ERR_BUDGET
+    mut acc: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        acc = acc + a.get(i).or(0) * b.get(i).or(0)
+        i = i + 1
+    out.set(0, acc)
+    return CMP_OK
+
+fn estimate_job_cost(n: u64, plan: u64) -> u64:
+    if plan == PLAN_SIMD:
+        return (n + 3) / 4
+    return n
+
+pub fn main() -> u64:
+    a := [2, 3]
+    b := [4, 5]
+    bad := [4]
+    empty_vec := []
+    mut out := [0]
+    mut passed: u64 := 0
+
+    if dot_checked(a, b, 64, out) == CMP_OK and out.get(0).or(0) == 23:
+        println("PASS case1 (scalar oracle dot=\(out.get(0).or(0)))")
+        passed = passed + 1
+
+    if select_plan(16, 1, 1, 10) == PLAN_SCALAR and select_plan(128, 0, 1, 10) == PLAN_SCALAR and select_plan(128, 1, 10, 5) == PLAN_SCALAR and select_plan(128, 1, 2, 10) == PLAN_SIMD:
+        println("PASS case2 (size/alignment/transfer dispatch guard)")
+        passed = passed + 1
+
+    if dot_checked(a, bad, 64, out) == CMP_ERR_SHAPE and dot_checked(empty_vec, b, 64, out) == CMP_ERR_EMPTY:
+        println("PASS case3 (shape mismatch & empty vector rejected)")
+        passed = passed + 1
+
+    if dot_checked(a, b, 16, out) == CMP_ERR_BUDGET and estimate_job_cost(128, PLAN_SIMD) == 32 and estimate_job_cost(128, PLAN_SCALAR) == 128:
+        println("PASS case4 (memory budget enforced; cost model SIMD=32 vs scalar=128)")
+        passed = passed + 1
+
+    if passed == 4:
+        println("D01_COMPUTE_VERIFY: PASS (4/4)")
+        return 0
+    return 1

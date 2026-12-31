@@ -1,0 +1,47 @@
+#! Document Infrastructure example (incremental invalidation & broken link guard).
+
+const DOC_OK: u64 = 0
+const DOC_ERR_BROKEN_LINK: u64 = 1
+
+fn needs_refresh(src_rev: u64, node_rev: u64) -> u64:
+    if src_rev != node_rev:
+        return 1
+    return 0
+
+fn validate_link(target_id: u64, known_docs: Set<u64>) -> u64:
+    if known_docs.has(target_id) == 0:
+        return DOC_ERR_BROKEN_LINK
+    return DOC_OK
+
+fn sync_node(doc_id: u64, src_rev: u64, mut node_revs: Map<u64, u64>, mut refreshed: List<u64>) -> u64:
+    cur := node_revs.get(doc_id)
+    if needs_refresh(src_rev, cur) == 1:
+        node_revs.set(doc_id, src_rev)
+        refreshed.set(0, refreshed.get(0).or(0) + 1)
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    known := {1, 2, 3}
+    mut node_revs := {1: 1, 2: 2, 3: 1}
+    mut refreshed := [0]
+    mut passed: u64 := 0
+
+    if needs_refresh(2, 1) == 1 and needs_refresh(1, 1) == 0:
+        println("PASS case1 (only affected table/plot flagged for refresh)")
+        passed = passed + 1
+
+    r1 := sync_node(1, 2, node_revs, refreshed)
+    r2 := sync_node(2, 2, node_revs, refreshed)
+    if r1 == 1 and r2 == 0 and refreshed.get(0).or(0) == 1:
+        println("PASS case2 (incremental sync rebuilt only stale node, count=\(refreshed.get(0).or(0)))")
+        passed = passed + 1
+
+    if validate_link(2, known) == DOC_OK and validate_link(99, known) == DOC_ERR_BROKEN_LINK:
+        println("PASS case3 (cross-document broken link rejected)")
+        passed = passed + 1
+
+    if passed == 3:
+        println("D17_DOCINFRA_VERIFY: PASS (3/3)")
+        return 0
+    return 1

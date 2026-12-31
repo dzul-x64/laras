@@ -1,0 +1,246 @@
+#! LSP `textDocument/semanticTokens/full` delta encoder (B06).
+# Pure byte-scanning leaf module extracted from tooling/lsp/main.laras.
+# Legend: ["string","operator","variable","function","namespace","type","keyword","number"]
+
+fn sem_set(m: slice<mut u8>, buf_off: u64, idx: u64, val: u64) -> u64:
+    base := buf_off + idx * 8
+    mut i: u64 := 0
+    mut v: u64 := val
+    while i < 8:
+        m[base + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    return val
+
+fn sem_get(m: slice<u8>, buf_off: u64, idx: u64) -> u64:
+    base := buf_off + idx * 8
+    mut i: u64 := 0
+    mut v: u64 := 0
+    while i < 8:
+        v = v | ((m[base + i] as u64) << (i * 8))
+        i = i + 1
+    return v
+
+fn fmt_dec(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    if v == 0:
+        m[off] = 48 as u8
+        return 1
+    mut tmp: u64 := v
+    mut digits: u64 := 0
+    while tmp > 0:
+        tmp = tmp / 10
+        digits = digits + 1
+    mut rem: u64 := v
+    mut idx: u64 := digits
+    while idx > 0:
+        idx = idx - 1
+        m[off + idx] = (48 + (rem % 10)) as u8
+        rem = rem / 10
+    return digits
+
+fn has_ascii(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
+    if n != str.len(pat):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn is_builtin_type(m: slice<u8>, pos: u64, n: u64) -> u64:
+    if n == 2:
+        if has_ascii(m, pos, 2, "u8") == 1 or has_ascii(m, pos, 2, "i8") == 1:
+            return 1
+    elif n == 3:
+        if has_ascii(m, pos, 3, "u64") == 1 or has_ascii(m, pos, 3, "i64") == 1 or has_ascii(m, pos, 3, "Set") == 1 or has_ascii(m, pos, 3, "Map") == 1:
+            return 1
+    elif n == 4:
+        if has_ascii(m, pos, 4, "bool") == 1 or has_ascii(m, pos, 4, "List") == 1:
+            return 1
+    elif n == 5:
+        if has_ascii(m, pos, 5, "slice") == 1:
+            return 1
+    elif n == 6:
+        if has_ascii(m, pos, 6, "string") == 1 or has_ascii(m, pos, 6, "Result") == 1 or has_ascii(m, pos, 6, "Option") == 1:
+            return 1
+    return 0
+
+fn ident_start(b: u64) -> u64:
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95:
+        return 1
+    return 0
+
+fn ident_char(b: u64) -> u64:
+    if ident_start(b) == 1 or (b >= 48 and b <= 57):
+        return 1
+    return 0
+
+fn emit_tok(m: slice<mut u8>, msg_off: u64, buf_off: u64, line: u64, col: u64, tok_len: u64, tok_ty: u64) -> u64:
+    mut p := sem_get(m, buf_off, 0)
+    if tok_len == 0 or p > 1900000:
+        return 0
+    prev_line := sem_get(m, buf_off, 1)
+    prev_col := sem_get(m, buf_off, 2)
+    count := sem_get(m, buf_off, 3)
+    if line < prev_line or (line == prev_line and col < prev_col):
+        return 0
+    dline := line - prev_line
+    mut dcol := col
+    if dline == 0:
+        dcol = col - prev_col
+    if count > 0:
+        m[msg_off + p] = 44 as u8
+        p = p + 1
+    p = p + fmt_dec(m, msg_off + p, dline)
+    m[msg_off + p] = 44 as u8
+    p = p + 1
+    p = p + fmt_dec(m, msg_off + p, dcol)
+    m[msg_off + p] = 44 as u8
+    p = p + 1
+    p = p + fmt_dec(m, msg_off + p, tok_len)
+    m[msg_off + p] = 44 as u8
+    p = p + 1
+    p = p + fmt_dec(m, msg_off + p, tok_ty)
+    m[msg_off + p] = 44 as u8
+    p = p + 1
+    m[msg_off + p] = 48 as u8
+    p = p + 1
+    sem_set(m, buf_off, 0, p)
+    sem_set(m, buf_off, 1, line)
+    sem_set(m, buf_off, 2, col)
+    sem_set(m, buf_off, 3, count + 1)
+    return 1
+
+## Scan `m[text_off .. text_off + tlen)` and append delta-encoded semantic token ints
+## into `m[msg_off + p_in ...]`. Returns updated write offset `p`.
+pub fn encode_tokens(m: slice<mut u8>, text_off: u64, tlen: u64, msg_off: u64, p_in: u64, buf_off: u64) -> u64:
+    sem_set(m, buf_off, 0, p_in)
+    sem_set(m, buf_off, 1, 0)
+    sem_set(m, buf_off, 2, 0)
+    sem_set(m, buf_off, 3, 0)
+    mut i: u64 := 0
+    mut line: u64 := 0
+    mut col: u64 := 0
+    while i < tlen:
+        b := m[text_off + i] as u64
+        if b == 35:
+            while i < tlen and (m[text_off + i] as u64) != 10:
+                i = i + 1
+        elif b == 34:
+            mut is_triple: u64 := 0
+            if i + 2 < tlen and (m[text_off + i + 1] as u64) == 34 and (m[text_off + i + 2] as u64) == 34:
+                is_triple = 1
+                i = i + 3
+                col = col + 3
+            else:
+                i = i + 1
+                col = col + 1
+            mut in_str: u64 := 1
+            while i < tlen and in_str == 1:
+                sc := m[text_off + i] as u64
+                if sc == 92 and i + 1 < tlen:
+                    ec := m[text_off + i + 1] as u64
+                    if ec == 40:
+                        emit_tok(m, msg_off, buf_off, line, col, 2, 1)
+                        i = i + 2
+                        col = col + 2
+                        mut depth: u64 := 1
+                        while i < tlen and depth > 0:
+                            ic := m[text_off + i] as u64
+                            if ic == 40:
+                                depth = depth + 1
+                                i = i + 1
+                                col = col + 1
+                            elif ic == 41:
+                                depth = depth - 1
+                                if depth == 0:
+                                    emit_tok(m, msg_off, buf_off, line, col, 1, 1)
+                                i = i + 1
+                                col = col + 1
+                            elif ident_start(ic) == 1:
+                                mut j := i + 1
+                                while j < tlen and ident_char(m[text_off + j] as u64) == 1:
+                                    j = j + 1
+                                idlen := j - i
+                                mut next_ch: u64 := 0
+                                if j < tlen:
+                                    next_ch = m[text_off + j] as u64
+                                mut ttype: u64 := 2
+                                if next_ch == 46:
+                                    ttype = 4
+                                elif next_ch == 40:
+                                    ttype = 3
+                                elif is_builtin_type(m, text_off + i, idlen) == 1:
+                                    ttype = 5
+                                emit_tok(m, msg_off, buf_off, line, col, idlen, ttype)
+                                i = j
+                                col = col + idlen
+                            elif ic == 46:
+                                emit_tok(m, msg_off, buf_off, line, col, 1, 1)
+                                i = i + 1
+                                col = col + 1
+                            elif ic == 10:
+                                line = line + 1
+                                col = 0
+                                i = i + 1
+                                if is_triple == 0:
+                                    depth = 0
+                                    in_str = 0
+                            else:
+                                if ic >= 240:
+                                    col = col + 2
+                                elif ic < 128 or ic >= 192:
+                                    col = col + 1
+                                i = i + 1
+                    elif ec == 10:
+                        line = line + 1
+                        col = 0
+                        i = i + 2
+                    else:
+                        i = i + 2
+                        col = col + 2
+                elif is_triple == 1 and sc == 34 and i + 2 < tlen and (m[text_off + i + 1] as u64) == 34 and (m[text_off + i + 2] as u64) == 34:
+                    i = i + 3
+                    col = col + 3
+                    in_str = 0
+                elif is_triple == 0 and sc == 34:
+                    i = i + 1
+                    col = col + 1
+                    in_str = 0
+                elif sc == 10:
+                    line = line + 1
+                    col = 0
+                    i = i + 1
+                    if is_triple == 0:
+                        in_str = 0
+                else:
+                    if sc >= 240:
+                        col = col + 2
+                    elif sc < 128 or sc >= 192:
+                        col = col + 1
+                    i = i + 1
+        elif b == 45 and i + 1 < tlen and (m[text_off + i + 1] as u64) == 62:
+            emit_tok(m, msg_off, buf_off, line, col, 2, 1)
+            i = i + 2
+            col = col + 2
+        elif ident_start(b) == 1:
+            mut j := i + 1
+            while j < tlen and ident_char(m[text_off + j] as u64) == 1:
+                j = j + 1
+            idlen := j - i
+            if is_builtin_type(m, text_off + i, idlen) == 1:
+                emit_tok(m, msg_off, buf_off, line, col, idlen, 5)
+            i = j
+            col = col + idlen
+        elif b == 10:
+            line = line + 1
+            col = 0
+            i = i + 1
+        else:
+            if b >= 240:
+                col = col + 2
+            elif b < 128 or b >= 192:
+                col = col + 1
+            i = i + 1
+    return sem_get(m, buf_off, 0)

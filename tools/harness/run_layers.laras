@@ -1,0 +1,135 @@
+#! Pure Laras Layer Harness Runner (L1-L5, D01-D35).
+#! Zero Python, zero Bash, zero external dependencies.
+#! Usage: laras run tools/harness/run_layers.laras
+
+use:
+    linux
+
+const OP_RUN_STDIN_CAPTURE: u64 = 417
+const OP_READ_CAPTURE: u64 = 418
+
+fn put_str(m: slice<mut u8>, pos: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[pos + i] = str.at(s, i) as u8
+        i = i + 1
+    return pos + n
+
+fn buf_contains(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
+    pn := str.len(pat)
+    if pn == 0:
+        return 1
+    if n < pn:
+        return 0
+    limit := n - pn
+    mut i: u64 := 0
+    while i <= limit:
+        mut ok_m: u64 := 1
+        mut j: u64 := 0
+        while j < pn:
+            if m[off + i + j] != (str.at(pat, j) as u8):
+                ok_m = 0
+                break
+            j = j + 1
+        if ok_m == 1:
+            return 1
+        i = i + 1
+    return 0
+
+fn run_one(m: slice<mut u8>, layer: string, id: string, path: string, marker: string, is_sim: u64, mut stats: List<u64>) -> u64:
+    mut p := put_str(m, 0, "/home/da578/.local/share/laras/laras run ")
+    p = put_str(m, p, path)
+    m[p] = 0 as u8
+    m[4096] = 0 as u8
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, p + 1)), linux.buf_addr(slice(m, 4096, 1)), 0)
+    mut cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 65535, 0)
+    if cap_n > 65535:
+        cap_n = 0
+    has_marker := buf_contains(m, 8192, cap_n, marker)
+    if rc == 0 and has_marker == 1:
+        if is_sim == 1:
+            println("[\(layer)] PASS (SIM) \(id) -> \(path)")
+            stats.set(1, stats.get(1).or(0) + 1)
+        else:
+            println("[\(layer)] PASS       \(id) -> \(path)")
+            stats.set(0, stats.get(0).or(0) + 1)
+        return 0
+    println("[\(layer)] FAIL       \(id) -> \(path) (rc=\(rc), marker_ok=\(has_marker))")
+    stats.set(2, stats.get(2).or(0) + 1)
+    return 1
+
+pub fn main() -> u64:
+    mut stats := [0, 0, 0]
+    match linux.alloc(131072):
+        ok(h):
+            m := linux.bytes(h)
+            println("=== L1: Toolchain & Dev Tooling ===")
+            _ := run_one(m, "L1", "D15", "examples/l1_toolchain/ecosystem/src/main.laras", "D15_ECOSYSTEM_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D17", "examples/l1_toolchain/docs/src/main.laras", "D17_DOCINFRA_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D19", "examples/l1_toolchain/interop/src/main.laras", "D19_INTEROP_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D20", "examples/l1_toolchain/packages/src/main.laras", "D20_PACKAGE_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D25", "examples/l1_toolchain/plugins/src/main.laras", "D25_PLUGIN_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D26", "examples/l1_toolchain/dev_intel/src/main.laras", "D26_DEVINTEL_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D31", "examples/l1_toolchain/versioning/src/main.laras", "D31_VERSIONING_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L1", "D35", "examples/l1_toolchain/syntax/src/main.laras", "D35_SYNTAX_VERIFY: PASS", 0, stats)
+
+            println("=== L2: OS, Hardware & Runtime Inti ===")
+            _ := run_one(m, "L2", "D01", "examples/l2_runtime_os/compute/src/main.laras", "D01_COMPUTE_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L2", "D07", "examples/l2_runtime_os/multimedia/src/main.laras", "D07_MULTIMEDIA_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L2", "D08", "examples/l2_runtime_os/gamedev/src/main.laras", "D08_GAMEDEV_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L2", "D09", "examples/l2_runtime_os/os_kernel/src/main.laras", "D09_OS_VERIFY: PASS", 1, stats)
+            _ := run_one(m, "L2", "D10", "examples/l2_runtime_os/embedded/src/main.laras", "D10_EMBEDDED_VERIFY: PASS", 1, stats)
+            _ := run_one(m, "L2", "D18", "examples/l2_runtime_os/realtime/src/main.laras", "D18_REALTIME_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L2", "D23", "examples/l2_runtime_os/concurrency/src/main.laras", "D23_CONCURRENCY_VERIFY: PASS", 0, stats)
+
+            println("=== L3: Data, Storage & Infrastruktur ===")
+            _ := run_one(m, "L3", "D03", "examples/l3_data_infra/database/src/main.laras", "D03_DATABASE_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D04", "examples/l3_data_infra/networking/src/main.laras", "D04_NETWORKING_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D05", "examples/l3_data_infra/distributed/src/main.laras", "D05_DISTRIBUTED_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D06", "examples/l3_data_infra/security/src/main.laras", "D06_SECURITY_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D11", "examples/l3_data_infra/cloud/src/main.laras", "D11_CLOUD_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D12", "examples/l3_data_infra/observability/src/main.laras", "D12_OBSERVABILITY_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D14", "examples/l3_data_infra/data_eng/src/main.laras", "D14_DATAENG_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D21", "examples/l3_data_infra/db_abstraction/src/main.laras", "D21_DB_ABSTRACTION_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D24", "examples/l3_data_infra/search/src/main.laras", "D24_SEARCH_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L3", "D32", "examples/l3_data_infra/serialization/src/main.laras", "D32_SERIALIZATION_VERIFY: PASS", 0, stats)
+
+            println("=== L4: Komputasi Numerik, Sains & Formal ===")
+            _ := run_one(m, "L4", "D02", "examples/l4_numeric_formal/ml/src/main.laras", "D02_ML_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L4", "D13", "examples/l4_numeric_formal/scientific/src/main.laras", "D13_SCICOMP_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L4", "D29", "examples/l4_numeric_formal/simulation/src/main.laras", "D29_SIMULATION_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L4", "D33", "examples/l4_numeric_formal/spatial/src/main.laras", "D33_SPATIAL_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L4", "D34", "examples/l4_numeric_formal/formal_math/src/main.laras", "D34_FORMAL_MATH_VERIFY: PASS", 0, stats)
+
+            println("=== L5: Aplikasi Pengguna, UX & Workflow ===")
+            _ := run_one(m, "L5", "D16", "examples/l5_app_ux/automation/src/main.laras", "D16_AUTOMATION_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L5", "D22", "examples/l5_app_ux/reactive/src/main.laras", "D22_REACTIVE_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L5", "D27", "examples/l5_app_ux/i18n/src/main.laras", "D27_I18N_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L5", "D28", "examples/l5_app_ux/accessibility/src/main.laras", "D28_ACCESSIBILITY_VERIFY: PASS", 0, stats)
+            _ := run_one(m, "L5", "D30", "examples/l5_app_ux/workflow/src/main.laras", "D30_WORKFLOW_VERIFY: PASS", 0, stats)
+
+            println("=== BLOCKED (butuh host/UI/hardware lain) ===")
+            println("[L1] BLOCKED    ZED-UI / VSIX-PKG / WINDOWS-NATIVE")
+            println("[L2] BLOCKED    BARE-METAL-BOARD (D09/D10 hardware)")
+            println("[L3] BLOCKED    WINDOWS-NTFS-B12 (inventory native NTFS)")
+            println("[L5] BLOCKED    GUI-BROWSER (examples/l5_app_ux/gui_sim/index.html)")
+
+            match linux.free(h):
+                ok(fz):
+                    mut noop: u64 := fz
+                err(fe):
+                    mut noop: u64 := fe
+        err(ae):
+            println("HARNESS_ERR: alloc failed")
+            return 1
+
+    p := stats.get(0).or(0)
+    s := stats.get(1).or(0)
+    f := stats.get(2).or(0)
+    println("=== SUMMARY: PASS=\(p) PASS_SIM=\(s) FAIL=\(f) BLOCKED=4 ===")
+    if f == 0:
+        println("LAYER_HARNESS: PASS")
+        return 0
+    println("LAYER_HARNESS: FAIL")
+    return 1

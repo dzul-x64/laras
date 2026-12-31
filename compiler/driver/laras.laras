@@ -4121,7 +4121,7 @@ fn doc_put_html_with_links(m: slice<mut u8>, p: u64, off: u64, n: u64, name_star
 fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u64:
     src_len := doc_read_file(m, path_off, path_len)
     if src_len == 9999999:
-        emit_err(m, 22)
+        println("doc: cannot open path (pass a .laras file, e.g. laras doc --check library/core/core.laras)")
         return 1
     json_mode := gg(m, G_JSON)
     mut mod_starts: List<u64> := List()
@@ -4405,7 +4405,29 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
     it_doc_l.free()
     return ret_rc
 
+fn parse_laras_code(m: slice<u8>, coff: u64, clen: u64) -> u64:
+    mut pos := 0
+    if clen > 6 and m[coff] == 76 and m[coff + 1] == 65 and m[coff + 2] == 82 and m[coff + 3] == 65 and m[coff + 4] == 83 and m[coff + 5] == 95:
+        pos = 6
+    if pos >= clen:
+        return 0
+    mut val := 0
+    mut i := pos
+    while i < clen:
+        b := m[coff + i] as u64
+        if b < 48 or b > 57:
+            return 0
+        val = val * 10 + (b - 48)
+        i = i + 1
+    return val
+
 fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
+    lcode := parse_laras_code(m, coff, clen)
+    if lcode > 0:
+        msg := diagnostics.diagnostic_explain(lcode)
+        if str.len(msg) > 0:
+            println(msg)
+            return 0
     if clen == 5 and m[coff] == 69 and m[coff + 1] == 49 and m[coff + 2] == 45 and m[coff + 3] == 52:
         if m[coff + 4] == 53:
             write_str(linux.stdout(), m, 46)
@@ -4597,16 +4619,16 @@ fn verify_library(m: slice<mut u8>) -> u64:
     if status == 0:
         status = verify_program(m, "compiler/std/with_verify.laras")
     if status == 0:
-        status = verify_program(m, "examples/business_sim/main.laras")
+        status = verify_program(m, "examples/l3_data_infra/business_sim/main.laras")
     if status == 0:
-        status = verify_program(m, "examples/embedded_blink/main.laras")
+        status = verify_program(m, "examples/l2_runtime_os/embedded_blink/main.laras")
     return status
 
 fn run_cli(m: slice<mut u8>) -> u64:
     init_host(m)
     argc := linux.argc()
     if argc <= 1:
-        write_str(linux.stdout(), m, 1)
+        println("laras 0.9.0-alpha.1 - native systems language compiler\n\nusage: laras <command> [args] [options]\n\ncommon commands:\n  new <dir>      create a new Laras project\n  check [path]   parse, typecheck, and verify\n  build [path]   build an executable\n  run [path]     build, run, and clean up temp\n  fmt <file>     format source code canonically\n  explain <code> explain a diagnostic code\n  doctor         verify native toolchain and LSP\n\nrun 'laras --help' for all commands and options.")
         return 0
     # Scan global flags (--sysroot, --target, --json) and positional args
     mut pos_cmd: u64 := 0
@@ -4675,7 +4697,7 @@ fn run_cli(m: slice<mut u8>) -> u64:
             return 1
         i = i + 1
     if pos_cmd == 0:
-        write_str(linux.stdout(), m, 1)
+        println("laras 0.9.0-alpha.1 - native systems language compiler\n\nusage: laras <command> [args] [options]\n\ncommon commands:\n  new <dir>      create a new Laras project\n  check [path]   parse, typecheck, and verify\n  build [path]   build an executable\n  run [path]     build, run, and clean up temp\n  fmt <file>     format source code canonically\n  explain <code> explain a diagnostic code\n  doctor         verify native toolchain and LSP\n\nrun 'laras --help' for all commands and options.")
         return 0
     if matches_arg(m, B_DIR, cmd_len, "doctor") == 1:
         return cmd_doctor(m)

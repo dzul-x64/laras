@@ -1,0 +1,49 @@
+#! Plugin and Extension System example (ABI check, capability & resource cap).
+
+const PLG_OK: u64 = 0
+const PLG_ERR_ABI: u64 = 1
+const PLG_ERR_CAP: u64 = 2
+const PLG_ERR_QUOTA: u64 = 3
+
+fn load_provider(expected_abi: u64, prov_abi: u64, need_cap: u64, grant_cap: u64) -> u64:
+    if prov_abi != expected_abi:
+        return PLG_ERR_ABI
+    if (grant_cap & need_cap) != need_cap:
+        return PLG_ERR_CAP
+    return PLG_OK
+
+fn load_sandboxed(
+    expected_abi: u64,
+    prov_abi: u64,
+    need_cap: u64,
+    grant_cap: u64,
+    mem_bytes: u64,
+    quota_bytes: u64,
+) -> u64:
+    if mem_bytes > quota_bytes:
+        return PLG_ERR_QUOTA
+    return load_provider(expected_abi, prov_abi, need_cap, grant_cap)
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    if load_provider(1, 1, 1, 3) == PLG_OK and load_provider(1, 1, 2, 3) == PLG_OK:
+        println("PASS case1 (swap two compatible providers)")
+        passed = passed + 1
+
+    if load_provider(1, 2, 1, 3) == PLG_ERR_ABI:
+        println("PASS case2 (deny incompatible ABI)")
+        passed = passed + 1
+
+    if load_provider(1, 1, 4, 3) == PLG_ERR_CAP:
+        println("PASS case3 (deny ungranted isolated access)")
+        passed = passed + 1
+
+    if load_sandboxed(1, 1, 1, 3, 2048, 4096) == PLG_OK and load_sandboxed(1, 1, 1, 3, 8192, 4096) == PLG_ERR_QUOTA:
+        println("PASS case4 (sandbox memory quota enforced)")
+        passed = passed + 1
+
+    if passed == 4:
+        println("D25_PLUGIN_VERIFY: PASS (4/4)")
+        return 0
+    return 1

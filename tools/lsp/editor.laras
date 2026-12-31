@@ -1,0 +1,594 @@
+use:
+    linux
+    url
+    alloc.list
+    tokens
+    consts
+    lexer
+    source_graph
+    rules
+    diagnostics
+    tac
+    laras_to_tac
+
+pub fn ready(delay: u64) -> u64:
+    return linux.stdin_ready(delay)
+
+const EXE_PATH: u64 = 402
+
+# Decode only absolute file URIs. Invalid escapes and remote authorities cannot
+# silently change the working directory used for module lookup.
+fn parent(uri: slice<u8>, length: u64, work: slice<mut u8>) -> u64:
+    if length < 9:
+        return 0
+    mut i := 0
+    while i < 8:
+        if (uri[i] as u64) != str.at("file:///", i):
+            return 0
+        i = i + 1
+    count := url.decode_path(uri, 7, length, slice(work, 0, 512))
+    if count > 512:
+        return 0
+    mut last := 0
+    for cursor in 0..count:
+        if work[cursor] == 47:
+            last = cursor + 1
+    if last > 256:
+        return 0
+    return last
+
+fn library(work: slice<mut u8>) -> u64:
+    mut n := linux.host_op(EXE_PATH, linux.buf_addr(slice(work, 0, 512)), 512, 0)
+    if n >= 512:
+        return 0
+    while n > 0 and work[n - 1] != 47:
+        n = n - 1
+    if n == 0 or n > 252:
+        return 0
+    work[n] = 108
+    work[n + 1] = 105
+    work[n + 2] = 98
+    work[n + 3] = 47
+    return n + 4
+
+fn append_file(work: slice<mut u8>, base: u64, start: u64, size: u64) -> u64:
+    if base == 0 or size > 240:
+        return 9
+    mut i := 0
+    while i < size:
+        work[base + i] = str.at(sb.as_str(), start + i) as u8
+        i = i + 1
+    while i < size + 6:
+        work[base + i] = str.at(".laras", i - size) as u8
+        i = i + 1
+    match linux.open_path(slice(work, 0, base + i)):
+        ok(file):
+            mut status := 0
+            mut more := 1
+            while more == 1:
+                match linux.read(file, slice(work, 512, 4096)):
+                    ok(n):
+                        if n == 0:
+                            more = 0
+                        elif sb.len() + n > 524286:
+                            status = 97
+                            more = 0
+                        else:
+                            mut j := 0
+                            while j < n:
+                                sb.byte(work[512 + j] as u64)
+                                j = j + 1
+                    err(e):
+                        status = 9
+                        more = 0
+            match linux.close(file):
+                ok(z):
+                    return status
+                err(close_error):
+                    return 9
+        err(open_error):
+            if open_error == 2:
+                return 2
+            return 9
+    return 9
+
+# Metadata uses bit 0 for pending work, bit 1 for an oversized document,
+# bit 2 for a module with imports, and the remaining bits for open dependencies.
+fn word(table: slice<u8>, pos: u64) -> u64:
+    mut value := 0
+    mut i := 0
+    while i < 8:
+        value = value | ((table[pos + i] as u64) << (8 * i))
+        i = i + 1
+    return value
+
+## Return the number of URI bytes through the last slash.
+pub fn directory_end(uri: slice<u8>, length: u64) -> u64:
+    mut i := length
+    while i > 0 and uri[i - 1] != 47:
+        i = i - 1
+    return i
+
+fn matches_module(table: slice<u8>, pos: u64, uri: slice<u8>, dir: u64, start: u64, size: u64) -> u64:
+    if dir == 0 or word(table, pos) != dir + size + 6:
+        return 0
+    mut i := 0
+    while i < dir:
+        if table[pos + 32 + i] != uri[i]:
+            return 0
+        i = i + 1
+    i = 0
+    while i < size:
+        if (table[pos + 32 + dir + i] as u64) != str.at(sb.as_str(), start + i):
+            return 0
+        i = i + 1
+    while i < size + 6:
+        if (table[pos + 32 + dir + i] as u64) != str.at(".laras", i - size):
+            return 0
+        i = i + 1
+    return 1
+
+fn overlay(table: slice<u8>, stride: u64, uri: slice<u8>, length: u64, start: u64, size: u64, mut deps: List<u64>) -> u64:
+    dir := directory_end(uri, length)
+    mut pos := 0
+    if stride == 0:
+        return 9
+    table_size := linux.len(table)
+    while pos + stride <= table_size:
+        if matches_module(table, pos, uri, dir, start, size) == 1:
+            deps.add(pos / stride)
+            n := word(table, pos + 16)
+            if (word(table, pos + 24) & 2) != 0 or sb.len() + n > 524286:
+                return 9
+            mut i := 0
+            while i < n:
+                sb.byte(table[pos + 2032 + i] as u64)
+                i = i + 1
+            return 0
+        pos = pos + stride
+    return 2
+
+fn resolve(uri: slice<u8>, length: u64, work: slice<mut u8>, mut modules: List<u64>, table: slice<u8>, stride: u64, mut deps: List<u64>) -> u64:
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    modules.add(0)
+    if source_graph.collect_edges(modules, 0) != 0:
+        return 97
+    mut i := 4
+    while i < modules.len():
+        start := modules.get(i).or(0)
+        size := modules.get(i + 1).or(0)
+        if source_graph.reuse(modules, i) == 0:
+            modules.set(i + 2, sb.len())
+            base := parent(uri, length, work)
+            mut status := overlay(table, stride, uri, length, start, size, deps)
+            if status == 2:
+                status = append_file(work, base, start, size)
+            if status == 2:
+                status = append_file(work, library(work), start, size)
+            if status != 0:
+                return 9
+            sb.byte(10)
+            if source_graph.collect_edges(modules, i) != 0:
+                return 97
+        i = i + 4
+    return 0
+
+## Return a byte cursor in the upper bits and a diagnostic code in the low 16 bits.
+pub fn analyze(text: slice<u8>, size: u64, uri: slice<u8>, length: u64, work: slice<mut u8>, table: slice<u8>, stride: u64, mut deps: List<u64>) -> u64:
+    sb.reset()
+    mut i := 0
+    while i < size:
+        sb.byte(text[i] as u64)
+        i = i + 1
+    sb.byte(10)
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut first: List<u64> := []
+    mut second: List<u64> := []
+    mut types: List<u64> := []
+    mut bytes: List<u64> := []
+    mut offsets: List<u64> := []
+    mut lengths: List<u64> := []
+    mut modules: List<u64> := []
+    mut code := resolve(uri, length, work, modules, table, stride, deps)
+    if modules.len() > 4:
+        deps.add(64)
+    if code == 0:
+        code = laras_to_tac.lower_unit(sb.as_str(), modules, entry, ops, dsts, first, second, types, bytes, offsets, lengths, 0)
+    bytes.free()
+    offsets.free()
+    lengths.free()
+    modules.free()
+    mut cursor := 0
+    if code != 0:
+        cursor = entry.get(0).or(0)
+    tac.clear_ir(ops, dsts, first, second, types)
+    entry.free()
+    if cursor > size:
+        return 9
+    return (cursor << 16) | code
+
+fn is_ident_byte(b: u64) -> u64:
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+        return 1
+    return 0
+
+fn match_kw_at(buf: slice<u8>, off: u64, end: u64, kw: string) -> u64:
+    n := str.len(kw)
+    if off + n > end:
+        return 0
+    mut i := 0
+    while i < n:
+        if (buf[off + i] as u64) != str.at(kw, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
+    if base == 0 or mod_len == 0 or mod_len > 200 or base + mod_len + 6 > 512:
+        return 0
+    mut i := 0
+    while i < mod_len:
+        work[base + i] = mod_name[i]
+        i = i + 1
+    while i < mod_len + 6:
+        work[base + i] = str.at(".laras", i - mod_len) as u8
+        i = i + 1
+    full_len := base + i
+    mut read_n := 0
+    mut opened := 0
+    match linux.open_path(slice(work, 0, full_len)):
+        ok(file):
+            opened = 1
+            mut total := 0
+            mut more := 1
+            while more == 1 and total < 64512:
+                mut chunk := 4096
+                if 64512 - total < chunk:
+                    chunk = 64512 - total
+                match linux.read(file, slice(work, 512 + total, chunk)):
+                    ok(n):
+                        if n == 0:
+                            more = 0
+                        else:
+                            total = total + n
+                    err(e):
+                        more = 0
+            read_n = total
+            match linux.close(file):
+                ok(z):
+                    read_n = read_n
+                err(close_error):
+                    read_n = 0
+        err(open_error):
+            return 0
+    if opened == 0 or read_n == 0:
+        return 0
+    mut k := 0
+    while k < full_len and k < 512:
+        path_out[k] = work[k]
+        k = k + 1
+    path_len_out.add(k)
+    return read_n
+
+fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
+    if doc_dir_len == 0:
+        return 0
+    # Copy doc_dir into path_out temporarily so work[0..512] stays free for candidate paths
+    mut cur := doc_dir_len
+    if cur > 240:
+        cur = 240
+    mut d := 0
+    while d < cur:
+        path_out[d] = work[d]
+        d = d + 1
+    suffix := "compiler/sysroot/linux/"
+    slen := str.len(suffix)
+    mut depth := 0
+    while depth < 6 and cur > 0:
+        if cur + slen + mod_len + 6 <= 512:
+            mut j := 0
+            while j < cur:
+                work[j] = path_out[j]
+                j = j + 1
+            mut s := 0
+            while s < slen:
+                work[cur + s] = str.at(suffix, s) as u8
+                s = s + 1
+            n := try_read_module_at(cur + slen, mod_name, mod_len, work, path_out, path_len_out)
+            if n > 0:
+                return n
+        # Walk up one directory
+        mut next := cur
+        if next > 0 and path_out[next - 1] == 47:
+            next = next - 1
+        while next > 0 and path_out[next - 1] != 47:
+            next = next - 1
+        cur = next
+        depth = depth + 1
+    return 0
+
+fn open_module_source(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
+    doc_dir := parent(uri, uri_len, work)
+    mut n := try_read_module_at(doc_dir, mod_name, mod_len, work, path_out, path_len_out)
+    if n > 0:
+        return n
+    # Try sysroot under workspace ancestors before installed lib/ so goto-def opens real source
+    if doc_dir > 0:
+        n = try_sysroot_ancestors(doc_dir, mod_name, mod_len, work, path_out, path_len_out)
+        if n > 0:
+            return n
+    n = try_read_module_at(library(work), mod_name, mod_len, work, path_out, path_len_out)
+    return n
+
+fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
+    if def_line_start == 0 or doc_cap == 0:
+        return 0
+    mut starts: List<u64> := List()
+    mut lens: List<u64> := List()
+    mut cur_end := def_line_start
+    mut keep := 1
+    while keep == 1 and cur_end > 0:
+        mut le := cur_end - 1
+        if le > 0 and buf[le - 1] == 13:
+            le = le - 1
+        mut ls := le
+        while ls > 0 and buf[ls - 1] != 10:
+            ls = ls - 1
+        mut p := ls
+        while p < le and (buf[p] == 32 or buf[p] == 9):
+            p = p + 1
+        if p + 1 < le and buf[p] == 35 and buf[p + 1] == 35:
+            mut ds := p + 2
+            if ds < le and buf[ds] == 32:
+                ds = ds + 1
+            starts.add(ds)
+            lens.add(le - ds)
+            cur_end = ls
+        else:
+            keep = 0
+    mut out := 0
+    mut i := starts.len()
+    while i > 0:
+        i = i - 1
+        st := starts.get(i).or(0)
+        ln := lens.get(i).or(0)
+        if out > 0 and out < doc_cap:
+            doc_out[out] = 10
+            out = out + 1
+        mut k := 0
+        while k < ln and out < doc_cap:
+            doc_out[out] = buf[st + k]
+            out = out + 1
+            k = k + 1
+    starts.free()
+    lens.free()
+    return out
+
+fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
+    mut pos := 0
+    mut out_n := 0
+    mut keep := 1
+    while keep == 1 and pos < read_n:
+        mut end := pos
+        while end < read_n and buf[end] != 10:
+            end = end + 1
+        mut ls := pos
+        while ls < end and (buf[ls] == 32 or buf[ls] == 9):
+            ls = ls + 1
+        if ls + 1 < end and buf[ls] == 35 and (buf[ls + 1] == 33 or buf[ls + 1] == 35):
+            mut ds := ls + 2
+            if ds < end and buf[ds] == 32:
+                ds = ds + 1
+            if out_n > 0 and out_n < doc_cap:
+                doc_out[out_n] = 10
+                out_n = out_n + 1
+            while ds < end and out_n < doc_cap:
+                if buf[ds] != 13:
+                    doc_out[out_n] = buf[ds]
+                    out_n = out_n + 1
+                ds = ds + 1
+            pos = end + 1
+        elif ls == end:
+            pos = end + 1
+        else:
+            keep = 0
+    return out_n
+
+## Resolve a module or `module.member` declaration across sibling, sysroot, and installed lib files.
+## Populates `info` with [found, line, col, sig_len, doc_len, path_len].
+pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, member_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut sig_out: slice<mut u8>, mut doc_out: slice<mut u8>, mut path_out: slice<mut u8>, mut info: List<u64>) -> u64:
+    if mod_len == 0 or mod_len > 200:
+        return 0
+    mut path_len_box: List<u64> := List()
+    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_out, path_len_box)
+    if read_n == 0:
+        path_len_box.free()
+        return 0
+    path_len := path_len_box.get(0).or(0)
+    path_len_box.free()
+    src := slice(work, 512, read_n)
+    if member_len == 0:
+        doc_len := collect_leading_doc(src, read_n, doc_out, 1024)
+        info.add(1)
+        info.add(0)
+        info.add(0)
+        info.add(0)
+        info.add(doc_len)
+        info.add(path_len)
+        return 1
+    mut pos := 0
+    mut ln := 0
+    while pos < read_n:
+        mut end := pos
+        while end < read_n and src[end] != 10:
+            end = end + 1
+        mut line_end := end
+        if line_end > pos and src[line_end - 1] == 13:
+            line_end = line_end - 1
+        mut ls := pos
+        while ls < line_end and (src[ls] == 32 or src[ls] == 9):
+            ls = ls + 1
+        mut ks := ls
+        if match_kw_at(src, ks, line_end, "pub ") == 1:
+            ks = ks + 4
+        mut ns := 0
+        if match_kw_at(src, ks, line_end, "fn ") == 1:
+            ns = ks + 3
+        elif match_kw_at(src, ks, line_end, "struct ") == 1:
+            ns = ks + 7
+        elif match_kw_at(src, ks, line_end, "enum ") == 1:
+            ns = ks + 5
+        elif match_kw_at(src, ks, line_end, "const ") == 1:
+            ns = ks + 6
+        if ns != 0:
+            mut ne := ns
+            while ne < line_end and is_ident_byte(src[ne] as u64) == 1:
+                ne = ne + 1
+            if (ne - ns) == member_len:
+                mut matched := 1
+                mut k := 0
+                while k < member_len:
+                    if src[ns + k] != member[k]:
+                        matched = 0
+                        k = member_len
+                    else:
+                        k = k + 1
+                if matched == 1:
+                    mut sl := line_end - ls
+                    if sl > 256:
+                        sl = 256
+                    mut s := 0
+                    while s < sl:
+                        sig_out[s] = src[ls + s]
+                        s = s + 1
+                    doc_len := collect_doc_above(src, pos, doc_out, 1024)
+                    info.add(1)
+                    info.add(ln)
+                    info.add(ns - pos)
+                    info.add(sl)
+                    info.add(doc_len)
+                    info.add(path_len)
+                    return 1
+        ln = ln + 1
+        pos = end + 1
+    return 0
+
+## Write JSON completion item entries for public declarations in a resolved module.
+pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_tmp: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
+    if mod_len == 0 or mod_len > 200 or cap < 64:
+        return 0
+    mut path_len_box: List<u64> := List()
+    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_tmp, path_len_box)
+    path_len_box.free()
+    if read_n == 0:
+        return 0
+    src := slice(work, 512, read_n)
+    mut pos := 0
+    mut out_n := 0
+    mut count := 0
+    while pos < read_n and count < 64 and out_n + 128 < cap:
+        mut end := pos
+        while end < read_n and src[end] != 10:
+            end = end + 1
+        mut line_end := end
+        if line_end > pos and src[line_end - 1] == 13:
+            line_end = line_end - 1
+        mut ls := pos
+        while ls < line_end and (src[ls] == 32 or src[ls] == 9):
+            ls = ls + 1
+        if match_kw_at(src, ls, line_end, "pub ") == 1:
+            ks := ls + 4
+            mut ns := 0
+            mut kind := 0
+            if match_kw_at(src, ks, line_end, "fn ") == 1:
+                ns = ks + 3
+                kind = 51
+            elif match_kw_at(src, ks, line_end, "struct ") == 1:
+                ns = ks + 7
+                kind = 22
+            elif match_kw_at(src, ks, line_end, "enum ") == 1:
+                ns = ks + 5
+                kind = 22
+            elif match_kw_at(src, ks, line_end, "const ") == 1:
+                ns = ks + 6
+                kind = 21
+            if ns != 0:
+                mut ne := ns
+                while ne < line_end and is_ident_byte(src[ne] as u64) == 1:
+                    ne = ne + 1
+                if ne > ns and ne - ns < 64:
+                    if count > 0:
+                        out[out_n] = 44
+                        out_n = out_n + 1
+                    pfx := "{\"label\":\""
+                    mut a := 0
+                    while a < str.len(pfx):
+                        out[out_n] = str.at(pfx, a) as u8
+                        out_n = out_n + 1
+                        a = a + 1
+                    mut k := ns
+                    while k < ne:
+                        out[out_n] = src[k]
+                        out_n = out_n + 1
+                        k = k + 1
+                    if kind == 51:
+                        sfx := "\",\"kind\":3}"
+                        mut b := 0
+                        while b < str.len(sfx):
+                            out[out_n] = str.at(sfx, b) as u8
+                            out_n = out_n + 1
+                            b = b + 1
+                    elif kind == 22:
+                        sfx2 := "\",\"kind\":22}"
+                        mut b := 0
+                        while b < str.len(sfx2):
+                            out[out_n] = str.at(sfx2, b) as u8
+                            out_n = out_n + 1
+                            b = b + 1
+                    else:
+                        sfx3 := "\",\"kind\":21}"
+                        mut b := 0
+                        while b < str.len(sfx3):
+                            out[out_n] = str.at(sfx3, b) as u8
+                            out_n = out_n + 1
+                            b = b + 1
+                    count = count + 1
+        pos = end + 1
+    return out_n
+
+## Read leading doc comments (`#!` / `##`) from `<exe_dir>/lib/<mod_name>.laras`.
+pub fn read_module_doc(mod_name: slice<u8>, mod_len: u64, work: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
+    if mod_len == 0 or mod_len > 200 or cap == 0:
+        return 0
+    base := library(work)
+    if base == 0:
+        return 0
+    mut i := 0
+    while i < mod_len:
+        work[base + i] = mod_name[i]
+        i = i + 1
+    while i < mod_len + 6:
+        work[base + i] = str.at(".laras", i - mod_len) as u8
+        i = i + 1
+    mut read_n := 0
+    match linux.open_path(slice(work, 0, base + i)):
+        ok(file):
+            match linux.read(file, slice(work, 512, 2048)):
+                ok(n):
+                    read_n = n
+                err(e):
+                    read_n = 0
+            match linux.close(file):
+                ok(z):
+                    read_n = read_n
+                err(close_error):
+                    read_n = 0
+        err(open_error):
+            return 0
+    if read_n == 0:
+        return 0
+    return collect_leading_doc(slice(work, 512, read_n), read_n, out, cap)

@@ -1,0 +1,42 @@
+#! Workflow and Business Engine example consuming compiler/std/workflow.laras.
+use:
+    workflow
+
+const WF_DONE: u64 = 0
+const WF_RECONCILE: u64 = 1
+const WF_REJECTED: u64 = 2
+
+fn allow_transition(from_state: u64, to_state: u64) -> u64:
+    # 0=DRAFT, 1=PENDING, 2=APPROVED, 3=REJECTED
+    if from_state == 0 and to_state == 1:
+        return 1
+    if from_state == 1 and (to_state == 2 or to_state == 3):
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    mut settled: List<u64> := []
+    mut released: List<u64> := []
+    mut passed: u64 := 0
+
+    r1 := workflow.reconcile_op(0, 1, settled, released)
+    if r1 == WF_RECONCILE and released.len() == 0:
+        println("PASS case1 (lost reply triggers reconcile)")
+        passed = passed + 1
+
+    r2 := workflow.reconcile_op(2, 1, settled, released)
+    r3 := workflow.reconcile_op(2, 1, settled, released)
+    if r2 == WF_REJECTED and r3 == WF_REJECTED and released.len() == 1:
+        println("PASS case2 (definitive reject releases stock once)")
+        passed = passed + 1
+
+    if allow_transition(0, 1) == 1 and allow_transition(1, 2) == 1 and allow_transition(0, 2) == 0 and allow_transition(2, 3) == 0:
+        println("PASS case3 (approval FSM forbids skipping or reversing finalized state)")
+        passed = passed + 1
+
+    settled.free()
+    released.free()
+    if passed == 3:
+        println("D30_WORKFLOW_VERIFY: PASS (3/3)")
+        return 0
+    return 1

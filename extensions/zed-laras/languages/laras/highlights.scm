@@ -1,4 +1,5 @@
 ; Dedicated Tree-sitter highlight queries for Laras (.laras)
+; Styled after Zed's Rust/Zig highlight captures.
 [
   "fn"
   "pub"
@@ -17,6 +18,42 @@
   "or"
   "not"
 ] @keyword
+
+[
+  "->"
+  ":="
+  "="
+  "=="
+  "!="
+  "<"
+  "<="
+  ">"
+  ">="
+  "|"
+  "^"
+  "&"
+  "<<"
+  ">>"
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+] @operator
+
+[
+  "("
+  ")"
+  "["
+  "]"
+] @punctuation.bracket
+
+[
+  ","
+  ":"
+  "."
+  ";"
+] @punctuation.delimiter
 
 (boolean) @boolean
 (comment) @comment
@@ -56,6 +93,15 @@
 
 (function_declaration
   return_type: (type_expression) @type)
+
+((identifier) @type.builtin
+  (#match? @type.builtin "^(u64|u8|i64|i8|bool|string|List|Set|Map|Result|Option|slice)$"))
+
+((identifier) @constant
+  (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+
+((identifier) @type
+  (#match? @type "^[A-Z][A-Za-z0-9_]*$"))
 
 (use_declaration "use" @keyword)
 

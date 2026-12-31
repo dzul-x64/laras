@@ -1,0 +1,58 @@
+#! Embedded and IoT slice (simulation only; not physical board evidence).
+#! Reference freestanding loop: examples/l2_runtime_os/embedded_blink.
+
+const EMB_OK: u64 = 0
+const EMB_ERR_OWNED: u64 = 1
+const EMB_ERR_DMA_BUSY: u64 = 2
+const EMB_ERR_WATCHDOG: u64 = 3
+const EMB_ERR_RING_FULL: u64 = 4
+
+fn acquire_pin(already_owned: u64) -> u64:
+    if already_owned == 1:
+        return EMB_ERR_OWNED
+    return EMB_OK
+
+fn reuse_dma(in_flight: u64) -> u64:
+    if in_flight == 1:
+        return EMB_ERR_DMA_BUSY
+    return EMB_OK
+
+fn watchdog_check(elapsed_ms: u64, deadline_ms: u64) -> u64:
+    if elapsed_ms > deadline_ms:
+        return EMB_ERR_WATCHDOG
+    return EMB_OK
+
+fn ring_push(mut count: List<u64>, cap: u64) -> u64:
+    cur := count.get(0).or(0)
+    if cur >= cap:
+        return EMB_ERR_RING_FULL
+    count.set(0, cur + 1)
+    return EMB_OK
+
+pub fn main() -> u64:
+    mut ring_count := [0]
+    mut passed: u64 := 0
+
+    if acquire_pin(0) == EMB_OK and acquire_pin(1) == EMB_ERR_OWNED:
+        println("PASS case1 (second owner rejected)")
+        passed = passed + 1
+
+    if reuse_dma(1) == EMB_ERR_DMA_BUSY and reuse_dma(0) == EMB_OK:
+        println("PASS case2 (DMA reuse during transfer rejected)")
+        passed = passed + 1
+
+    if watchdog_check(40, 50) == EMB_OK and watchdog_check(51, 50) == EMB_ERR_WATCHDOG:
+        println("PASS case3 (watchdog deadline trip detected)")
+        passed = passed + 1
+
+    p1 := ring_push(ring_count, 2)
+    p2 := ring_push(ring_count, 2)
+    p3 := ring_push(ring_count, 2)
+    if p1 == EMB_OK and p2 == EMB_OK and p3 == EMB_ERR_RING_FULL and ring_count.get(0).or(0) == 2:
+        println("PASS case4 (zero-heap ring buffer full guard, count=\(ring_count.get(0).or(0)))")
+        passed = passed + 1
+
+    if passed == 4:
+        println("D10_EMBEDDED_VERIFY: PASS (4/4)")
+        return 0
+    return 1

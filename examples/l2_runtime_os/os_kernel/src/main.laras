@@ -1,0 +1,53 @@
+#! Operating Systems slice (simulation only; not bare-metal boot evidence).
+#! See examples/l2_runtime_os/os_kernel/native_kernel/ for the separate freestanding kernel slice.
+
+const OS_OK: u64 = 0
+const OS_ERR_ADDR_SPACE: u64 = 1
+const OS_ERR_MMIO_CAP: u64 = 2
+const OS_ERR_ALIGN: u64 = 3
+const OS_ERR_OVERLAP: u64 = 4
+
+const PAGE_SIZE: u64 = 4096
+
+fn check_map(phys_space: u64, virt_space: u64, has_mmio_cap: u64) -> u64:
+    if phys_space == virt_space:
+        return OS_ERR_ADDR_SPACE
+    if has_mmio_cap == 0:
+        return OS_ERR_MMIO_CAP
+    return OS_OK
+
+fn map_page_checked(phys_space: u64, virt_space: u64, has_mmio_cap: u64, vaddr: u64, already_mapped: u64) -> u64:
+    base := check_map(phys_space, virt_space, has_mmio_cap)
+    if base != OS_OK:
+        return base
+    if (vaddr % PAGE_SIZE) != 0:
+        return OS_ERR_ALIGN
+    if already_mapped == 1:
+        return OS_ERR_OVERLAP
+    return OS_OK
+
+pub fn main() -> u64:
+    mut mapped := Set<u64>()
+    mut passed: u64 := 0
+
+    if check_map(1, 2, 1) == OS_OK:
+        println("PASS case1 (typed phys/virt mapping permitted)")
+        passed = passed + 1
+
+    if check_map(1, 1, 1) == OS_ERR_ADDR_SPACE and check_map(1, 2, 0) == OS_ERR_MMIO_CAP:
+        println("PASS case2 (mixing & unauthorized MMIO rejected)")
+        passed = passed + 1
+
+    r_ok := map_page_checked(1, 2, 1, 8192, mapped.has(8192))
+    if r_ok == OS_OK:
+        mapped.add(8192)
+    r_al := map_page_checked(1, 2, 1, 8193, mapped.has(8193))
+    r_ov := map_page_checked(1, 2, 1, 8192, mapped.has(8192))
+    if r_ok == OS_OK and r_al == OS_ERR_ALIGN and r_ov == OS_ERR_OVERLAP and mapped.len() == 1:
+        println("PASS case3 (page alignment & duplicate mapping guard, pages=\(mapped.len()))")
+        passed = passed + 1
+
+    if passed == 3:
+        println("D09_OS_VERIFY: PASS (3/3)")
+        return 0
+    return 1

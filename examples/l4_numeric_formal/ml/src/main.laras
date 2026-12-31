@@ -1,0 +1,67 @@
+#! Machine Learning example (deterministic linear inference & validation).
+#! Acceptance (ROADMAP apple example): loss 20, gradient -20 -> weight 2, loss 0, pred 10 for 5 kg.
+#! Extended with multi-sample MSE, shape validation, and bounded prediction guard.
+
+const ML_OK: u64 = 0
+const ML_ERR_SHAPE: u64 = 1
+const ML_ERR_EMPTY: u64 = 2
+const ML_ERR_RANGE: u64 = 3
+
+fn abs_diff(a: u64, b: u64) -> u64:
+    if a >= b:
+        return a - b
+    return b - a
+
+fn eval_sse(w: u64, xs: List<u64>, ys: List<u64>, mut out_loss: List<u64>) -> u64:
+    n := xs.len()
+    if n == 0 or ys.len() == 0:
+        return ML_ERR_EMPTY
+    if n != ys.len():
+        return ML_ERR_SHAPE
+    mut total: u64 := 0
+    mut i: u64 := 0
+    while i < n:
+        err := abs_diff(w * xs.get(i).or(0), ys.get(i).or(0))
+        total = total + err * err
+        i = i + 1
+    out_loss.set(0, total)
+    return ML_OK
+
+fn infer_checked(w: u64, x: u64, max_input: u64, mut out_pred: List<u64>) -> u64:
+    if x > max_input:
+        return ML_ERR_RANGE
+    out_pred.set(0, w * x)
+    return ML_OK
+
+pub fn main() -> u64:
+    xs := [1, 2]
+    ys := [2, 4]
+    bad_ys := [2]
+    empty_xs := []
+    mut loss := [0]
+    mut pred := [0]
+    mut passed: u64 := 0
+
+    st0 := eval_sse(0, xs, ys, loss)
+    loss0 := loss.get(0).or(0)
+    st1 := eval_sse(2, xs, ys, loss)
+    loss1 := loss.get(0).or(0)
+    st_p := infer_checked(2, 5, 1000, pred)
+    pred5 := pred.get(0).or(0)
+
+    if st0 == ML_OK and st1 == ML_OK and st_p == ML_OK and loss0 == 20 and loss1 == 0 and pred5 == 10:
+        println("PASS case1 (loss0=\(loss0) -> w=2, loss1=\(loss1), pred(5kg)=\(pred5))")
+        passed = passed + 1
+
+    if eval_sse(2, xs, bad_ys, loss) == ML_ERR_SHAPE and eval_sse(2, empty_xs, ys, loss) == ML_ERR_EMPTY:
+        println("PASS case2 (shape mismatch & empty batch rejected)")
+        passed = passed + 1
+
+    if infer_checked(2, 5000, 1000, pred) == ML_ERR_RANGE and pred.get(0).or(0) == 10:
+        println("PASS case3 (out-of-range input rejected without overwriting output)")
+        passed = passed + 1
+
+    if passed == 3:
+        println("D02_ML_VERIFY: PASS (3/3)")
+        return 0
+    return 1

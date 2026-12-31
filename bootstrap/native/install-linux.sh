@@ -21,11 +21,11 @@ do
     cp -- "$repo_root/library/std/$module.laras" "$work/bin/lib/"
 done
 "$base/regenerate.sh" "$1" "$work/bin/laras-native"
-cp -- "$source_tree/driver/laras.laras" "$repo_root/tooling/lsp/editor.laras" "$work/src/"
+cp -- "$source_tree/driver/laras.laras" "$repo_root/tools/lsp/editor.laras" "$repo_root/tools/lsp/lsp_lint.laras" "$repo_root/tools/lsp/lsp_semantic.laras" "$work/src/"
 cp -- "$source_tree/std/iter_verify.laras" "$work/src/"
-cp -- "$repo_root/tooling/lsp/main.laras" "$work/src/server.laras"
+cp -- "$repo_root/tools/lsp/main.laras" "$work/src/server.laras"
 for module in ../library/std/url ../library/alloc/pace frontend/tokens frontend/consts diagnostics/diag \
-    frontend/lexer semantic/rules diagnostics/diagnostics semantic/source_graph ir/tac ir/laras_to_tac \
+    frontend/lexer semantic/rules diagnostics/diagnostics semantic/source_graph ir/tac ir/tac_state ir/tac_collections ir/laras_to_tac \
     backend/tac_c11 backend/tac_wasm
 do
     cp -- "$source_tree/$module.laras" "$work/src/"

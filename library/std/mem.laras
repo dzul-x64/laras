@@ -1,5 +1,8 @@
 #! Laras Memory Module
-# Provides memory operations on byte buffers.
+# Unified H16 memory facade:
+#   - `core` (`library/core/core.laras`): checked arithmetic & LE word bounds ops
+#   - `alloc: pace` (`library/alloc/pace.laras`): arena budget counters (U + C + R + A = L)
+#   - `std: mem` (this module): bounded byte ops, alignment, stats helpers & `mem.addr_of(x)` intrinsic
 
 ## Copy n bytes from src to dst. Returns 0 on success, 1 if out of bounds.
 pub fn mem_copy(dst: slice<mut u8>, doff: u64, src: slice<mut u8>, soff: u64, n: u64) -> u64:
@@ -58,3 +61,48 @@ pub fn mem_find(buf: slice<mut u8>, off: u64, b: u64) -> u64:
 ## Returns 0 on success, 1 if out of bounds.
 pub fn mem_zero(buf: slice<mut u8>, off: u64, n: u64) -> u64:
     return mem_fill(buf, off, n, 0)
+
+## Returns 1 if addr is aligned to align (power of two, > 0), 0 otherwise.
+pub fn mem_is_aligned(addr: u64, align: u64) -> u64:
+    if align == 0:
+        return 0
+    if (align & (align - 1)) != 0:
+        return 0
+    if (addr & (align - 1)) == 0:
+        return 1
+    return 0
+
+## Rounds size up to the next multiple of align (power of two, > 0).
+## Returns size unchanged when align is 0 or not a power of two, or when rounding would overflow.
+pub fn mem_align_up(size: u64, align: u64) -> u64:
+    if align == 0:
+        return size
+    mask := align - 1
+    if (align & mask) != 0:
+        return size
+    if size > 18446744073709551615 - mask:
+        return size
+    return (size + mask) & (18446744073709551615 ^ mask)
+
+## Returns the checked sum of live PACE bytes (U + C + R), or U64_MAX on overflow.
+pub fn mem_stats_live(u: u64, c: u64, r: u64) -> u64:
+    max_u := 18446744073709551615
+    if u > max_u - c:
+        return max_u
+    uc := u + c
+    if uc > max_u - r:
+        return max_u
+    return uc + r
+
+## Checks the H16/PACE budget invariant U + C + R + A == limit without overflow.
+## Returns 1 when balanced, 0 otherwise.
+pub fn mem_budget_invariant(u: u64, c: u64, r: u64, a: u64, limit: u64) -> u64:
+    max_u := 18446744073709551615
+    live := mem_stats_live(u, c, r)
+    if live == max_u and (u > max_u - c or (u + c) > max_u - r):
+        return 0
+    if live > max_u - a:
+        return 0
+    if live + a == limit:
+        return 1
+    return 0

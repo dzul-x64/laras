@@ -1,0 +1,205 @@
+#! LSP H13 canonical-syntax lint hint scanners (B06).
+# Pure byte-scanning leaf module extracted from tooling/lsp/main.laras.
+
+fn put_ascii(m: slice<mut u8>, off: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+fn fmt_dec(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    if v == 0:
+        m[off] = 48 as u8
+        return 1
+    mut tmp: u64 := v
+    mut digits: u64 := 0
+    while tmp > 0:
+        tmp = tmp / 10
+        digits = digits + 1
+    mut rem: u64 := v
+    mut idx: u64 := digits
+    while idx > 0:
+        idx = idx - 1
+        m[off + idx] = (48 + (rem % 10)) as u8
+        rem = rem / 10
+    return digits
+
+fn has_ascii(m: slice<u8>, off: u64, n: u64, pat: string) -> u64:
+    if n != str.len(pat):
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn has_prefix_ascii(m: slice<u8>, off: u64, pat: string) -> u64:
+    n := str.len(pat)
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+pub fn is_ident_ch(c: u64) -> u64:
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95:
+        return 1
+    return 0
+
+fn write_state(m: slice<mut u8>, state_off: u64, p: u64, count: u64) -> u64:
+    mut v := p
+    mut i: u64 := 0
+    while i < 8:
+        m[state_off + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    v = count
+    i = 0
+    while i < 8:
+        m[state_off + 8 + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    return 0
+
+## Emit Hint (severity 4) diagnostics for flat legacy imports inside `use:`.
+## Writes updated `(p, count)` into `state_off` (16 bytes).
+pub fn emit_legacy_use_group(m: slice<mut u8>, text_off: u64, tlen: u64, msg_off: u64, p_in: u64, count_in: u64, state_off: u64) -> u64:
+    mut p := p_in
+    mut out_c := count_in
+    mut upos: u64 := 0
+    mut uln: u64 := 0
+    mut in_use: u64 := 0
+    while upos < tlen and out_c < 16:
+        mut uend: u64 := upos
+        while uend < tlen and m[text_off + uend] != 10:
+            uend = uend + 1
+        mut uls: u64 := upos
+        while uls < uend and (m[text_off + uls] == 32 or m[text_off + uls] == 9):
+            uls = uls + 1
+        mut ule: u64 := uend
+        while ule > uls and (m[text_off + ule - 1] == 32 or m[text_off + ule - 1] == 9 or m[text_off + ule - 1] == 13):
+            ule = ule - 1
+        if ule > uls:
+            ulen := ule - uls
+            if uls == upos and has_ascii(m, text_off + uls, ulen, "use:") == 1:
+                in_use = 1
+            elif in_use == 1:
+                if uls == upos:
+                    in_use = 0
+                else:
+                    mut is_alloc: u64 := 0
+                    mut is_std: u64 := 0
+                    if has_ascii(m, text_off + uls, ulen, "pace") == 1 or has_ascii(m, text_off + uls, ulen, "owned") == 1:
+                        is_alloc = 1
+                    elif has_ascii(m, text_off + uls, ulen, "mem") == 1 or has_ascii(m, text_off + uls, ulen, "url") == 1 or has_ascii(m, text_off + uls, ulen, "str") == 1 or has_ascii(m, text_off + uls, ulen, "net") == 1 or has_ascii(m, text_off + uls, ulen, "math") == 1 or has_ascii(m, text_off + uls, ulen, "json") == 1 or has_ascii(m, text_off + uls, ulen, "http") == 1 or has_ascii(m, text_off + uls, ulen, "path") == 1 or has_ascii(m, text_off + uls, ulen, "os") == 1 or has_ascii(m, text_off + uls, ulen, "collections") == 1:
+                        is_std = 1
+                    if is_alloc == 1 or is_std == 1:
+                        if out_c > 0:
+                            p = p + put_ascii(m, msg_off + p, ",")
+                        p = p + put_ascii(m, msg_off + p, "{\"range\":{\"start\":{\"line\":")
+                        p = p + fmt_dec(m, msg_off + p, uln)
+                        p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                        p = p + fmt_dec(m, msg_off + p, uls - upos)
+                        p = p + put_ascii(m, msg_off + p, "},\"end\":{\"line\":")
+                        p = p + fmt_dec(m, msg_off + p, uln)
+                        p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                        p = p + fmt_dec(m, msg_off + p, ule - upos)
+                        if is_alloc == 1:
+                            p = p + put_ascii(m, msg_off + p, "}},\"severity\":4,\"source\":\"laras-lint\",\"code\":\"legacy_use_group\",\"message\":\"H13 canonical form uses 'alloc: <mod>' grouping inside use:.\"}")
+                        else:
+                            p = p + put_ascii(m, msg_off + p, "}},\"severity\":4,\"source\":\"laras-lint\",\"code\":\"legacy_use_group\",\"message\":\"H13 canonical form uses 'std: <mod>' grouping inside use:.\"}")
+                        out_c = out_c + 1
+        uln = uln + 1
+        upos = uend + 1
+    write_state(m, state_off, p, out_c)
+    return out_c
+
+## Emit Hint (severity 4) diagnostics for legacy `f"..."` and `List()`/`Set()`/`Map()`.
+## Writes updated `(p, count)` into `state_off` (16 bytes).
+pub fn emit_legacy_syntax(m: slice<mut u8>, text_off: u64, tlen: u64, msg_off: u64, p_in: u64, count_in: u64, state_off: u64) -> u64:
+    mut p := p_in
+    mut out_c := count_in
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    mut col: u64 := 0
+    while pos < tlen and out_c < 16:
+        b := m[text_off + pos] as u64
+        if b == 35:
+            while pos < tlen and (m[text_off + pos] as u64) != 10:
+                pos = pos + 1
+        elif b == 34:
+            pos = pos + 1
+            col = col + 1
+            while pos < tlen and (m[text_off + pos] as u64) != 34 and (m[text_off + pos] as u64) != 10:
+                if (m[text_off + pos] as u64) == 92 and pos + 1 < tlen:
+                    pos = pos + 2
+                    col = col + 2
+                else:
+                    pos = pos + 1
+                    col = col + 1
+            if pos < tlen and (m[text_off + pos] as u64) == 34:
+                pos = pos + 1
+                col = col + 1
+        elif b == 102 and pos + 1 < tlen and (m[text_off + pos + 1] as u64) == 34:
+            mut prev_ok: u64 := 1
+            if pos > 0 and is_ident_ch(m[text_off + pos - 1] as u64) == 1:
+                prev_ok = 0
+            if prev_ok == 1:
+                if out_c > 0:
+                    p = p + put_ascii(m, msg_off + p, ",")
+                p = p + put_ascii(m, msg_off + p, "{\"range\":{\"start\":{\"line\":")
+                p = p + fmt_dec(m, msg_off + p, ln)
+                p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                p = p + fmt_dec(m, msg_off + p, col)
+                p = p + put_ascii(m, msg_off + p, "},\"end\":{\"line\":")
+                p = p + fmt_dec(m, msg_off + p, ln)
+                p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                p = p + fmt_dec(m, msg_off + p, col + 2)
+                p = p + put_ascii(m, msg_off + p, "}},\"severity\":4,\"source\":\"laras-lint\",\"code\":\"legacy_fstring\",\"message\":\"H13 canonical interpolation uses '\\\\(expr)' inside normal strings instead of f\\\"...\\\".\"}")
+                out_c = out_c + 1
+            pos = pos + 2
+            col = col + 2
+        elif (b == 76 or b == 83 or b == 77) and pos + 4 < tlen:
+            mut prev_ok: u64 := 1
+            if pos > 0 and is_ident_ch(m[text_off + pos - 1] as u64) == 1:
+                prev_ok = 0
+            mut hit_len: u64 := 0
+            if prev_ok == 1:
+                if pos + 5 <= tlen and has_prefix_ascii(m, text_off + pos, "List(") == 1:
+                    hit_len = 4
+                elif has_prefix_ascii(m, text_off + pos, "Set(") == 1 or has_prefix_ascii(m, text_off + pos, "Map(") == 1:
+                    hit_len = 3
+            if hit_len > 0:
+                if out_c > 0:
+                    p = p + put_ascii(m, msg_off + p, ",")
+                p = p + put_ascii(m, msg_off + p, "{\"range\":{\"start\":{\"line\":")
+                p = p + fmt_dec(m, msg_off + p, ln)
+                p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                p = p + fmt_dec(m, msg_off + p, col)
+                p = p + put_ascii(m, msg_off + p, "},\"end\":{\"line\":")
+                p = p + fmt_dec(m, msg_off + p, ln)
+                p = p + put_ascii(m, msg_off + p, ",\"character\":")
+                p = p + fmt_dec(m, msg_off + p, col + hit_len)
+                if hit_len == 4:
+                    p = p + put_ascii(m, msg_off + p, "}},\"severity\":4,\"source\":\"laras-lint\",\"code\":\"legacy_collection_ctor\",\"message\":\"H13 canonical form uses '[...]' literal instead of List().\"}")
+                else:
+                    p = p + put_ascii(m, msg_off + p, "}},\"severity\":4,\"source\":\"laras-lint\",\"code\":\"legacy_collection_ctor\",\"message\":\"H13 canonical form uses '{...}' / '{k: v}' literal instead of Set()/Map().\"}")
+                out_c = out_c + 1
+                pos = pos + hit_len
+                col = col + hit_len
+            else:
+                pos = pos + 1
+                col = col + 1
+        elif b == 10:
+            ln = ln + 1
+            col = 0
+            pos = pos + 1
+        else:
+            pos = pos + 1
+            col = col + 1
+    write_state(m, state_off, p, out_c)
+    return out_c
