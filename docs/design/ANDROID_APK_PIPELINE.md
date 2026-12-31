@@ -54,4 +54,6 @@ Never conflate these three verification tiers:
 | Tier 2: `adb shell` CLI | Real Bionic loader, SELinux context, and hardware execution on Android device/AVD | `ADB_CLI (device/AVD model + API level)` |
 | Tier 3: Signed APK install & launch | `aapt2` + `zipalign -P 16` + `apksigner` + Android PackageManager + Activity launch | `PHYSICAL_APK (device model + API level + signature digest)` |
 
-Current Linux host status: Tier 1 only when `qemu-aarch64` is present. Tiers 2 and 3 remain **external / unverified** until run on real Android ARM64 hardware.
+Current Linux host status:
+- **Tier 1 (`EMULATION (qemu-aarch64)`): PASS** — `laras build app.laras app_arm64 --target android-arm64` emitted `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header`; `qemu-aarch64 app_arm64` exited `42`.
+- **Tiers 2 & 3:** **external / unverified** (`adb devices -l` attached: none; `aapt2`, `zipalign`, `apksigner` not installed on this host).
