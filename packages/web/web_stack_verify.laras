@@ -1,0 +1,83 @@
+#! Contract verification for `packages/web/` W1-W4 additions:
+#!   - schema.json_find_string (with escape handling) & json_find_bool
+#!   - router.form_find_u64 (`application/x-www-form-urlencoded`)
+#!   - router.cookie_find_u64 (`Cookie:` header block)
+#!   - ui.hidden_input, ui.submit_button, ui.hydrated_metric (`data-signal-id`)
+#!   - css.disabled_rule, css.dark_theme_open / dark_theme_close
+
+use:
+    gpmdi
+    schema
+    router
+    ui
+    css
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. JSON string parsing with escapes
+    json_bytes := schema.put_string(arena, 0, "{\"name\":\"laras\\\"v7\",\"ok\":true}")
+    if schema.json_find_string(arena, 0, json_bytes, "name", 512, 64, 600) == 1 and schema.get_u64_le(arena, 600) == 8:
+        passed = passed + 1
+    if schema.json_find_string(arena, 0, json_bytes, "missing", 512, 64, 600) == 0:
+        passed = passed + 1
+    if schema.json_find_bool(arena, 0, json_bytes, "ok", 608) == 1 and schema.get_u64_le(arena, 608) == 1:
+        passed = passed + 1
+
+    # 2. Form-urlencoded body parsing
+    form_length := schema.put_string(arena, 1024, "csrf=98765&request_key=101&quantity=4")
+    if router.form_find_u64(arena, 1024, 1024 + form_length, "csrf", 616) == 1 and schema.get_u64_le(arena, 616) == 98765:
+        passed = passed + 1
+    if router.form_find_u64(arena, 1024, 1024 + form_length, "quantity", 624) == 1 and schema.get_u64_le(arena, 624) == 4:
+        passed = passed + 1
+    if router.form_find_u64(arena, 1024, 1024 + form_length, "absent", 632) == 0:
+        passed = passed + 1
+
+    # 3. Cookie header parsing
+    cookie_length := schema.put_string(arena, 2048, "GET / HTTP/1.1\r\nCookie: laras_role=1; laras_csrf=98765\r\n\r\n")
+    if router.cookie_find_u64(arena, 2048, 2048 + cookie_length, "laras_role", 640) == 1 and schema.get_u64_le(arena, 640) == 1:
+        passed = passed + 1
+    if router.cookie_find_u64(arena, 2048, 2048 + cookie_length, "laras_csrf", 648) == 1 and schema.get_u64_le(arena, 648) == 98765:
+        passed = passed + 1
+
+    # 4. UI form + hydration markup
+    _ := ui.begin(arena, 3072)
+    _ := ui.hidden_input(arena, "csrf", 98765)
+    _ := ui.hydrated_metric(arena, 7, "metric", "Stok", 5)
+    _ := ui.submit_button(arena, "btn", "Beli")
+    html_length := ui.finish(arena)
+    if html_length > 100:
+        passed = passed + 1
+
+    # 5. CSS disabled + dark theme rules
+    _ := css.begin(arena, 4096)
+    _ := css.disabled_rule(arena, ".btn")
+    _ := css.set(arena, "opacity", "0.5")
+    _ := css.end(arena)
+    _ := css.dark_theme_open(arena)
+    _ := css.token(arena, "bg", "#0f172a")
+    _ := css.dark_theme_close(arena)
+    css_length := css.finish(arena)
+    if css_length > 70:
+        passed = passed + 1
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+
+    println("WEB_STACK_VERIFY: \(passed)/10")
+    if passed == 10:
+        return 0
+    return 1

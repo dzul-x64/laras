@@ -275,3 +275,54 @@ pub fn emit_validation_error(buffer: slice<mut u8>, offset: u64, field: string, 
     cursor = cursor + put_string(buffer, cursor, message)
     cursor = cursor + put_string(buffer, cursor, "\"}}")
     return cursor - offset
+
+## Parse a string JSON field `"<key>": "..."` inside `buffer[body_start..body_start+body_length)`.
+## Unescapes `\"`, `\\`, `\n`, `\r`, `\t` into `destination_offset[0..destination_capacity)`.
+## Writes the decoded byte length to `output_length_offset` (8-byte LE) and returns `1` if found.
+pub fn json_find_string(buffer: slice<mut u8>, body_start: u64, body_length: u64, key: string, destination_offset: u64, destination_capacity: u64, output_length_offset: u64) -> u64:
+    key_length := str.len(key)
+    limit := body_start + body_length
+    mut scan: u64 := body_start
+    while scan + key_length + 2 < limit:
+        if buffer[scan] == 34:
+            mut matched: u64 := 1
+            mut index: u64 := 0
+            while index < key_length:
+                if (buffer[scan + 1 + index] as u64) != str.at(key, index):
+                    matched = 0
+                    break
+                index = index + 1
+            if matched == 1 and buffer[scan + 1 + key_length] == 34:
+                mut position: u64 := scan + 2 + key_length
+                while position < limit and (buffer[position] == 32 or buffer[position] == 9 or buffer[position] == 10 or buffer[position] == 13):
+                    position = position + 1
+                if position < limit and buffer[position] == 58:
+                    position = position + 1
+                    while position < limit and (buffer[position] == 32 or buffer[position] == 9 or buffer[position] == 10 or buffer[position] == 13):
+                        position = position + 1
+                    if position < limit and buffer[position] == 34:
+                        position = position + 1
+                        mut written: u64 := 0
+                        while position < limit and buffer[position] != 34:
+                            if written >= destination_capacity:
+                                return 0
+                            mut current_byte: u64 := buffer[position] as u64
+                            if current_byte == 92 and position + 1 < limit:
+                                position = position + 1
+                                escape_byte := buffer[position] as u64
+                                if escape_byte == 110:
+                                    current_byte = 10
+                                elif escape_byte == 114:
+                                    current_byte = 13
+                                elif escape_byte == 116:
+                                    current_byte = 9
+                                else:
+                                    current_byte = escape_byte
+                            buffer[destination_offset + written] = current_byte as u8
+                            written = written + 1
+                            position = position + 1
+                        if position < limit and buffer[position] == 34:
+                            set_u64_le(buffer, output_length_offset, written)
+                            return 1
+        scan = scan + 1
+    return 0

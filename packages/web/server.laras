@@ -135,3 +135,33 @@ pub fn ok_css(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
 
 pub fn ok_json(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
     return send_response(fd, arena, "200 OK", "application/json; charset=utf-8", BODY_OFFSET, body_length)
+
+## Send an HTTP 303 See Other redirect (PRG pattern for progressive-enhancement forms).
+pub fn send_redirect(fd: u64, arena: slice<mut u8>, location: string) -> u64:
+    mut cursor: u64 := HEADER_OFFSET
+    cursor = cursor + schema.put_string(arena, cursor, "HTTP/1.1 303 See Other\r\nLocation: ")
+    cursor = cursor + schema.put_string(arena, cursor, location)
+    cursor = cursor + schema.put_string(arena, cursor, "\r\nContent-Length: 0\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n")
+    return net.send_bytes(fd, slice(arena, HEADER_OFFSET, cursor - HEADER_OFFSET))
+
+## Send an HTTP 200 OK HTML response with an explicit `Set-Cookie` header (`HttpOnly; SameSite=Lax`).
+pub fn send_html_with_cookie(fd: u64, arena: slice<mut u8>, body_length: u64, cookie_name: string, cookie_value: u64) -> u64:
+    mut cursor: u64 := HEADER_OFFSET
+    cursor = cursor + schema.put_string(arena, cursor, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: ")
+    cursor = cursor + schema.put_string(arena, cursor, cookie_name)
+    cursor = cursor + schema.put_string(arena, cursor, "=")
+    cursor = cursor + schema.put_u64(arena, cursor, cookie_value)
+    cursor = cursor + schema.put_string(arena, cursor, "; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: ")
+    cursor = cursor + schema.put_u64(arena, cursor, body_length)
+    cursor = cursor + schema.put_string(arena, cursor, "\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n")
+    send_error_code := net.send_bytes(fd, slice(arena, HEADER_OFFSET, cursor - HEADER_OFFSET))
+    if send_error_code != 0:
+        return send_error_code
+    if body_length > 0:
+        return net.send_bytes(fd, slice(arena, BODY_OFFSET, body_length))
+    return 0
+
+## Send a structured HTTP 422 Unprocessable Entity validation error.
+pub fn send_unprocessable_entity(fd: u64, arena: slice<mut u8>, field: string, rule: string, message: string) -> u64:
+    count := schema.emit_validation_error(arena, BODY_OFFSET, field, rule, message)
+    return send_response(fd, arena, "422 Unprocessable Entity", "application/json; charset=utf-8", BODY_OFFSET, count)

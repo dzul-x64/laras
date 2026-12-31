@@ -110,3 +110,69 @@ pub fn emit_security_headers(buffer: slice<mut u8>, offset: u64) -> u64:
     cursor = cursor + schema.put_string(buffer, cursor, "X-Frame-Options: DENY\r\n")
     cursor = cursor + schema.put_string(buffer, cursor, "Referrer-Policy: no-referrer\r\n")
     return cursor - offset
+
+## Parse an unsigned integer field from `application/x-www-form-urlencoded` body
+## (`key=123&other=456`) inside `buffer[body_start..body_end)`.
+## Writes the parsed value to `output_offset` (8-byte LE) and returns `1` if found.
+pub fn form_find_u64(buffer: slice<mut u8>, body_start: u64, body_end: u64, key: string, output_offset: u64) -> u64:
+    key_length := str.len(key)
+    mut scan: u64 := body_start
+    while scan < body_end:
+        mut matched: u64 := 1
+        mut index: u64 := 0
+        while index < key_length:
+            if scan + index >= body_end or (buffer[scan + index] as u64) != str.at(key, index):
+                matched = 0
+                break
+            index = index + 1
+        if matched == 1 and scan + key_length < body_end and buffer[scan + key_length] == 61:
+            mut digit_position: u64 := scan + key_length + 1
+            mut parsed: u64 := 0
+            mut digits: u64 := 0
+            while digit_position < body_end and buffer[digit_position] >= 48 and buffer[digit_position] <= 57:
+                if digits > 18:
+                    return 0
+                parsed = parsed * 10 + ((buffer[digit_position] as u64) - 48)
+                digits = digits + 1
+                digit_position = digit_position + 1
+            if digits > 0 and (digit_position == body_end or buffer[digit_position] == 38 or buffer[digit_position] == 13 or buffer[digit_position] == 10):
+                schema.set_u64_le(buffer, output_offset, parsed)
+                return 1
+        while scan < body_end and buffer[scan] != 38:
+            scan = scan + 1
+        scan = scan + 1
+    return 0
+
+## Parse an unsigned integer cookie value from an HTTP `Cookie:` header block
+## inside `buffer[header_start..header_end)`.
+## Writes the parsed value to `output_offset` (8-byte LE) and returns `1` if found.
+pub fn cookie_find_u64(buffer: slice<mut u8>, header_start: u64, header_end: u64, cookie_name: string, output_offset: u64) -> u64:
+    name_length := str.len(cookie_name)
+    mut scan: u64 := header_start
+    while scan + name_length + 1 < header_end:
+        if buffer[scan] == 32 or buffer[scan] == 59 or buffer[scan] == 10:
+            mut candidate: u64 := scan + 1
+            while candidate < header_end and buffer[candidate] == 32:
+                candidate = candidate + 1
+            mut matched: u64 := 1
+            mut index: u64 := 0
+            while index < name_length:
+                if candidate + index >= header_end or (buffer[candidate + index] as u64) != str.at(cookie_name, index):
+                    matched = 0
+                    break
+                index = index + 1
+            if matched == 1 and candidate + name_length < header_end and buffer[candidate + name_length] == 61:
+                mut digit_position: u64 := candidate + name_length + 1
+                mut parsed: u64 := 0
+                mut digits: u64 := 0
+                while digit_position < header_end and buffer[digit_position] >= 48 and buffer[digit_position] <= 57:
+                    if digits > 18:
+                        return 0
+                    parsed = parsed * 10 + ((buffer[digit_position] as u64) - 48)
+                    digits = digits + 1
+                    digit_position = digit_position + 1
+                if digits > 0 and (digit_position == header_end or buffer[digit_position] == 59 or buffer[digit_position] == 13 or buffer[digit_position] == 10 or buffer[digit_position] == 32):
+                    schema.set_u64_le(buffer, output_offset, parsed)
+                    return 1
+        scan = scan + 1
+    return 0

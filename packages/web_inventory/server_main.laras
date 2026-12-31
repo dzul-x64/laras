@@ -1,0 +1,201 @@
+#! Live native HTTP/1.1 browser server combining:
+#!   - `packages/web/` (`server`, `router`, `schema`, `ui`, `css`)
+#!   - `packages/web_inventory/` (`domain_inventory`, `storage_adapter`, `ledger_adapter`, `outbox_adapter`, `controller_ssr`)
+#!   - `packages/cms/` (`cms_model`, `cms_delivery`)
+#!   - `packages/security/` (`security_headers`)
+#! Zero JS required (PRG `303 See Other` form flow), zero raw `linux.alloc(` (GPMDI/PACE).
+
+use:
+    gpmdi
+    std: net
+    schema
+    router
+    ui
+    css
+    server
+    domain_inventory
+    storage_adapter
+    ledger_adapter
+    outbox_adapter
+    controller_ssr
+    cms_model
+    cms_delivery
+
+const PORT_NUMBER: u64 = 8091
+const CSRF_TOKEN_VALUE: u64 = 98765
+
+const HTTP_METHOD_GET: u64 = 1
+const HTTP_METHOD_POST: u64 = 2
+const REQUEST_OFFSET: u64 = 0
+const REQUEST_CAPACITY: u64 = 16384
+const BODY_OFFSET: u64 = 32768
+
+const STORE_OFFSET: u64 = 102400
+const LEDGER_OFFSET: u64 = 104448
+const OUTBOX_OFFSET: u64 = 106496
+const OUTBOX_SCRATCH_OFFSET: u64 = 108544
+const CMS_OFFSET: u64 = 110592
+const PARSE_SCRATCH_OFFSET: u64 = 112640
+
+fn emit_inventory_page(arena: slice<mut u8>) -> u64:
+    stock := storage_adapter.store_stock(arena, STORE_OFFSET)
+    sales := storage_adapter.store_sales_count(arena, STORE_OFFSET)
+    revenue := storage_adapter.store_revenue_idr(arena, STORE_OFFSET)
+    _ := ui.begin(arena, BODY_OFFSET)
+    _ := ui.document(arena, "Laras Web Inventori", "/styles.css")
+    _ := ui.open_tag(arena, "main", "card")
+    _ := ui.heading(arena, "title", "Laras Web Inventori")
+    _ := ui.hydrated_metric(arena, 1, "metric", "Stok", stock)
+    _ := ui.hydrated_metric(arena, 2, "metric", "Penjualan", sales)
+    _ := ui.hydrated_metric(arena, 3, "metric", "Pendapatan (Rp)", revenue)
+    _ := ui.form_open(arena, "buy-form", "/buy", "post")
+    _ := ui.hidden_input(arena, "csrf", CSRF_TOKEN_VALUE)
+    _ := ui.labeled_input(arena, "request_key", "number", "ID Transaksi", "request_key")
+    _ := ui.labeled_input(arena, "quantity", "number", "Jumlah", "quantity")
+    _ := ui.submit_button(arena, "btn", "Beli Sekarang")
+    _ := ui.close_tag(arena, "form")
+    _ := ui.close_tag(arena, "main")
+    _ := ui.document_end(arena, "")
+    return ui.finish(arena)
+
+fn emit_stylesheet(arena: slice<mut u8>) -> u64:
+    _ := css.begin(arena, BODY_OFFSET)
+    _ := css.tokens_open(arena)
+    _ := css.token(arena, "bg", "#f8fafc")
+    _ := css.token(arena, "fg", "#0f172a")
+    _ := css.token(arena, "accent", "#2563eb")
+    _ := css.end(arena)
+    _ := css.dark_theme_open(arena)
+    _ := css.token(arena, "bg", "#0f172a")
+    _ := css.token(arena, "fg", "#f8fafc")
+    _ := css.dark_theme_close(arena)
+    _ := css.rule(arena, "body")
+    _ := css.set_var(arena, "background", "bg")
+    _ := css.set_var(arena, "color", "fg")
+    _ := css.set(arena, "font-family", "system-ui, sans-serif")
+    _ := css.end(arena)
+    _ := css.rule(arena, ".card")
+    _ := css.set_px(arena, "max-width", 480)
+    _ := css.set(arena, "margin", "2rem auto")
+    _ := css.set_root_em(arena, "padding", 1)
+    _ := css.end(arena)
+    _ := css.hover_rule(arena, ".btn")
+    _ := css.set(arena, "opacity", "0.9")
+    _ := css.end(arena)
+    _ := css.focus_visible_rule(arena, ".btn")
+    _ := css.set(arena, "outline", "2px solid var(--accent)")
+    _ := css.end(arena)
+    _ := css.disabled_rule(arena, ".btn")
+    _ := css.set(arena, "opacity", "0.5")
+    _ := css.end(arena)
+    return css.finish(arena)
+
+fn handle_client(client_fd: u64, arena: slice<mut u8>) -> u64:
+    received := server.receive_request(client_fd, arena, REQUEST_OFFSET, REQUEST_CAPACITY)
+    if received < 5:
+        return 0
+    method := router.parse_method(arena, received)
+    path_start := router.path_start_for_method(method)
+    path_end := server.parse_path_end(arena, path_start, received)
+    path_length := path_end - path_start
+    if server.has_traversal(arena, path_start, path_length) == 1:
+        return server.send_error(client_fd, arena, 400, "400 Bad Request", "invalid_path", "path traversal rejected")
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/") == 1:
+        body_length := emit_inventory_page(arena)
+        return server.send_html_with_cookie(client_fd, arena, body_length, "laras_csrf", CSRF_TOKEN_VALUE)
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/styles.css") == 1:
+        return server.ok_css(client_fd, arena, emit_stylesheet(arena))
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/health") == 1:
+        return server.ok_json(client_fd, arena, schema.put_string(arena, BODY_OFFSET, "{\"ok\":true}"))
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/stock") == 1:
+        json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
+        return server.ok_json(client_fd, arena, schema.put_string(arena, BODY_OFFSET, json_text))
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/cms/page") == 1:
+        page_html := cms_delivery.render_entry_html(arena, CMS_OFFSET, 1, cms_model.locale_id(), 0)
+        return server.ok_html(client_fd, arena, schema.put_string(arena, BODY_OFFSET, page_html))
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/cms/preview") == 1:
+        mut role_value: u64 := cms_delivery.role_public()
+        if router.cookie_find_u64(arena, 0, received, "laras_role", PARSE_SCRATCH_OFFSET) == 1:
+            role_value = schema.get_u64_le(arena, PARSE_SCRATCH_OFFSET)
+        status_code := cms_delivery.authorize_delivery(arena, CMS_OFFSET, 1, cms_model.locale_id(), role_value, 1)
+        if status_code != cms_delivery.http_ok():
+            return server.send_error(client_fd, arena, 403, "403 Forbidden", "forbidden", "editor role required for draft preview")
+        preview_html := cms_delivery.render_entry_html(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1)
+        return server.ok_html(client_fd, arena, schema.put_string(arena, BODY_OFFSET, preview_html))
+
+    if method == HTTP_METHOD_POST and server.eq_string(arena, path_start, path_length, "/buy") == 1:
+        body_start := server.find_body_start(arena, REQUEST_OFFSET, received)
+        if router.form_find_u64(arena, body_start, received, "csrf", PARSE_SCRATCH_OFFSET) != 1:
+            return server.send_error(client_fd, arena, 403, "403 Forbidden", "csrf_missing", "missing csrf token")
+        supplied_csrf := schema.get_u64_le(arena, PARSE_SCRATCH_OFFSET)
+        if router.form_find_u64(arena, body_start, received, "request_key", PARSE_SCRATCH_OFFSET + 8) != 1:
+            return server.send_unprocessable_entity(client_fd, arena, "request_key", "required_u64", "request_key must be a positive integer")
+        request_key := schema.get_u64_le(arena, PARSE_SCRATCH_OFFSET + 8)
+        if router.form_find_u64(arena, body_start, received, "quantity", PARSE_SCRATCH_OFFSET + 16) != 1:
+            return server.send_unprocessable_entity(client_fd, arena, "quantity", "required_u64", "quantity must be a positive integer")
+        quantity := schema.get_u64_le(arena, PARSE_SCRATCH_OFFSET + 16)
+        http_status := controller_ssr.handle_buy_request(arena, STORE_OFFSET, 1, CSRF_TOKEN_VALUE, supplied_csrf, request_key, quantity)
+        if http_status == controller_ssr.http_ok():
+            charge := domain_inventory.compute_purchase_charge(quantity, 15000)
+            _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
+            _ := outbox_adapter.outbox_publish_sale(arena, OUTBOX_OFFSET, OUTBOX_SCRATCH_OFFSET, request_key, quantity, 1000)
+            return server.send_redirect(client_fd, arena, "/")
+        if http_status == controller_ssr.http_forbidden():
+            return server.send_error(client_fd, arena, 403, "403 Forbidden", "csrf_invalid", "invalid csrf token")
+        if http_status == controller_ssr.http_conflict():
+            return server.send_error(client_fd, arena, 409, "409 Conflict", "conflict", "insufficient stock or conflicting request_key")
+        return server.send_unprocessable_entity(client_fd, arena, "quantity", "invalid", "invalid purchase request")
+
+    return server.send_error(client_fd, arena, 404, "404 Not Found", "not_found", "route not found")
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 524288)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 131072, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+
+    _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
+    _ := ledger_adapter.ledger_init(arena, LEDGER_OFFSET)
+    _ := outbox_adapter.outbox_init(arena, OUTBOX_OFFSET, 8, 2, 100)
+    _ := cms_model.cms_init(arena, CMS_OFFSET)
+    _ := cms_model.cms_create_draft(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1001)
+    _ := cms_model.cms_submit_review(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_approve(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_publish(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_update_draft(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1002)
+
+    listen_fd := net.listen_localhost(PORT_NUMBER)
+    if net.net_error(listen_fd) != 0:
+        gpmdi.release_region(owner: owner, ticket: ticket)
+        gpmdi.close_store(owner)
+        return 4
+
+    println("WEB_INVENTORY_SERVER: listening on http://127.0.0.1:8091")
+    mut running: u64 := 1
+    while running == 1:
+        client_fd := net.accept_stream(listen_fd)
+        if net.net_error(client_fd) == 0:
+            _ := handle_client(client_fd, arena)
+            net.close_stream(client_fd)
+        else:
+            running = 0
+
+    net.close_stream(listen_fd)
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    return 0
