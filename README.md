@@ -63,7 +63,7 @@ laras build hello hello/hello
 - [Language Specification](Laras_Language_Specification.md)
 - [Compiler Architecture](Laras_Compiler_Architecture.md)
 - [API Guidelines](Laras_API_Guidelines.md)
-- [Editors (Zed / LSP)](docs/EDITORS.md)
+- [Editors (Zed / LSP)](docs/reference/EDITORS.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License

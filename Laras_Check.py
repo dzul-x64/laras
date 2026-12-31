@@ -237,8 +237,8 @@ MODEL=[
 ('P106', ''),
 ('P107.1', 'scope_P107:Laras_collection_contract', 'Laras memiliki kontrak koleksi.', '', ''),
 ('P107.2', 'managed_heap:PACE alignment lease allocation_reuse budget_policy rollback_support', 'PACE mengelola heap internal sesuai H16, termasuk anggaran, alignment, lease, reuse dan rollback.', ' ', ''),
-('P107.3', 'scope_P107:GPMDI_experimental', 'GPMDI (General-Purpose Morphable Data Infrastructure) adalah eksperimen pemilihan representasi data di atas layanan tersebut.', ' ', ''),
-('P107.4', 'scope_P107:!mandatory_GPMDI', 'Tidak ada kewajiban GPMDI pada core, List standar, compiler atau CVN.', ' ', ''),
+('P107.3', 'scope_P107:GPMDI_backed_by_PACE', 'GPMDI (General-Purpose Morphable Data Infrastructure) wajib dipakai sebagai lapisan struktur data di atas layanan PACE (amendemen pemilik 2026-12-31).', ' ', ''),
+('P107.4', 'raw_linux_alloc:explicit_consent', 'Alokasi memori langsung lewat `linux` dilarang tanpa persetujuan eksplisit (`allow: raw_alloc`).', ' ', ''),
 ('P108', ''),
 ('P109.1', 'migration:integrity_first', 'Integritas mendahului efisiensi.', '', ''),
 ('P109.2', 'migration:preserve_access preserve_order preserve_identity preserve_complexity preserve_borrows preserve_iterators', 'Pilih hanya representasi yang memenuhi kontrak akses, urutan, identitas, kompleksitas yang dijanjikan serta validitas borrow dan iterator.', ' ', ''),
@@ -2681,7 +2681,7 @@ MODEL=[
 ('A18.2', 'backend_claim:target ABI actual_host', 'Record the target, ABI and actual host.', ' ', ''),
 ('A18.3', 'backend_claim:!parity_from_emission_only !parity_from_fixed_point_only !parity_from_agreement_only', 'Never infer backend parity from successful emission, fixed points or agreement alone.', ' ', ''),
 ('A19.1', 'managed_heap:PACE', '- Use PACE under H16 for managed heap allocation.', '', ''),
-('A19.2', 'GPMDI:experimental opt_in', 'Keep GPMDI experimental and opt-in.', ' ', ''),
+('A19.2', 'GPMDI:backed_by_PACE mandatory_for_data_structures/raw_linux_alloc:explicit_consent', 'Owner amendment 2026-12-31 promotes GPMDI to mandatory data-structure layer backed by PACE; direct `linux.alloc` is forbidden without explicit consent (`allow: raw_alloc`).', ' ', ''),
 ('A19.3', 'migration:preserve_contracts preserve_borrows measure_peak reference_rollback', 'Preserve collection contracts and live borrows, count migration peaks and prove rollback against an independent reference.', ' ', ''),
 ('A19.4', 'GPMDI:!implicit_disk !default_from_microbenchmark', 'Never enable implicit disk I/O or change defaults based on a microbenchmark.', ' ', ''),
 ('A20.1', 'CVN:preserve_source preserve_identity preserve_assumptions preserve_units preserve_uncertainty across_all_outputs', '- Preserve CVN source, symbol identity, domain assumptions, units and uncertainty across explanations, visual output, Typst/LaTeX interchange and executable Laras.', '', ''),
@@ -3530,7 +3530,7 @@ MODEL=[
 ('A70', '## Ecosystem · Frozen design'),
 ('A71.1', 'ecosystem_work:apply_selected_contracts preserve_history !infer_implementation_from_design !expand_assigned_scope', 'Use P1013–P1049 and P994–P1010 for assigned features. Keep examples illustrative. Do not infer compiler support or add release gates.', '- ', ''),
 ]
-assert hashlib.sha256(repr(MODEL).encode()).hexdigest()=='07f969fa5ad961540aa37d4ea2a7fc63fe26ca74896dfda628bcc59d4c84ea18', 'Frozen model changed. Review the affected definition and rule together.'
+assert hashlib.sha256(repr(MODEL).encode()).hexdigest()=='d05e6be5264ceeadcf6eb1d27ef391dcddcbde487505cb8c90b0fc89851daad3', 'Frozen model changed. Review the affected definition and rule together.'
 doc_names=['Laras_Philosophy.md','Laras_Roadmap.md','AGENTS.md']
 docs=[[],[],[]]
 formal={}

@@ -1,0 +1,149 @@
+#! Declarative CSS builder for `packages/web/`.
+#! Depends only on `schema` (one-way boundary).
+#! Supports typed units, colors, rules, pseudo-states, media queries, and explicit `raw(...)`.
+use:
+    schema
+
+## Emit `:root { ... }` custom properties block opener.
+pub fn root_open(m: slice<mut u8>, off: u64) -> u64:
+    return schema.put_str(m, off, ":root {\n")
+
+## Emit a CSS custom property definition: `--name: value;`.
+pub fn token_hex(m: slice<mut u8>, off: u64, name: string, hex_color: string) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  --")
+    p = p + schema.put_str(m, p, name)
+    p = p + schema.put_str(m, p, ": ")
+    p = p + schema.put_str(m, p, hex_color)
+    p = p + schema.put_str(m, p, ";\n")
+    return p - off
+
+## Close any CSS rule or media block.
+pub fn block_close(m: slice<mut u8>, off: u64) -> u64:
+    return schema.put_str(m, off, "}\n\n")
+
+## Open a selector rule block: `selector {`.
+pub fn rule_open(m: slice<mut u8>, off: u64, selector: string) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, selector)
+    p = p + schema.put_str(m, p, " {\n")
+    return p - off
+
+## Emit a typed property with a plain keyword/expression value.
+pub fn prop(m: slice<mut u8>, off: u64, name: string, value: string) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  ")
+    p = p + schema.put_str(m, p, name)
+    p = p + schema.put_str(m, p, ": ")
+    p = p + schema.put_str(m, p, value)
+    p = p + schema.put_str(m, p, ";\n")
+    return p - off
+
+## Emit a typed length property in `px`.
+pub fn prop_px(m: slice<mut u8>, off: u64, name: string, val: u64) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  ")
+    p = p + schema.put_str(m, p, name)
+    p = p + schema.put_str(m, p, ": ")
+    p = p + schema.put_u64(m, p, val)
+    p = p + schema.put_str(m, p, "px;\n")
+    return p - off
+
+## Emit a typed length property in `rem`.
+pub fn prop_rem(m: slice<mut u8>, off: u64, name: string, val: u64) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  ")
+    p = p + schema.put_str(m, p, name)
+    p = p + schema.put_str(m, p, ": ")
+    p = p + schema.put_u64(m, p, val)
+    p = p + schema.put_str(m, p, "rem;\n")
+    return p - off
+
+## Emit a property referencing a CSS custom property token `var(--token)`.
+pub fn prop_var(m: slice<mut u8>, off: u64, name: string, token: string) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  ")
+    p = p + schema.put_str(m, p, name)
+    p = p + schema.put_str(m, p, ": var(--")
+    p = p + schema.put_str(m, p, token)
+    p = p + schema.put_str(m, p, ");\n")
+    return p - off
+
+## Open an `@media (min-width: <px>px) {` responsive block.
+pub fn media_min_width_open(m: slice<mut u8>, off: u64, width_px: u64) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "@media (min-width: ")
+    p = p + schema.put_u64(m, p, width_px)
+    p = p + schema.put_str(m, p, "px) {\n")
+    return p - off
+
+## Explicit escape hatch for raw CSS declarations (unvalidated, easy to audit via `css.raw`).
+pub fn raw(m: slice<mut u8>, off: u64, decl: string) -> u64:
+    mut p: u64 := off
+    p = p + schema.put_str(m, p, "  ")
+    p = p + schema.put_str(m, p, decl)
+    p = p + schema.put_str(m, p, "\n")
+    return p - off
+
+# ---------------------------------------------------------------------------
+# High-level declarative CSS API (uses hidden arena writer in `schema`).
+# ---------------------------------------------------------------------------
+
+pub fn begin(m: slice<mut u8>, off: u64) -> u64:
+    return schema.w_begin(m, off)
+
+pub fn finish(m: slice<u8>) -> u64:
+    return schema.w_finish(m)
+
+pub fn tokens_open(m: slice<mut u8>) -> u64:
+    return schema.w_advance(m, root_open(m, schema.w_cur(m)))
+
+pub fn token(m: slice<mut u8>, name: string, color: string) -> u64:
+    return schema.w_advance(m, token_hex(m, schema.w_cur(m), name, color))
+
+pub fn rule(m: slice<mut u8>, selector: string) -> u64:
+    return schema.w_advance(m, rule_open(m, schema.w_cur(m), selector))
+
+pub fn set(m: slice<mut u8>, name: string, value: string) -> u64:
+    return schema.w_advance(m, prop(m, schema.w_cur(m), name, value))
+
+pub fn set_px(m: slice<mut u8>, name: string, val: u64) -> u64:
+    return schema.w_advance(m, prop_px(m, schema.w_cur(m), name, val))
+
+pub fn set_rem(m: slice<mut u8>, name: string, val: u64) -> u64:
+    return schema.w_advance(m, prop_rem(m, schema.w_cur(m), name, val))
+
+pub fn set_var(m: slice<mut u8>, name: string, token_name: string) -> u64:
+    return schema.w_advance(m, prop_var(m, schema.w_cur(m), name, token_name))
+
+pub fn media_min(m: slice<mut u8>, width_px: u64) -> u64:
+    return schema.w_advance(m, media_min_width_open(m, schema.w_cur(m), width_px))
+
+pub fn raw_decl(m: slice<mut u8>, decl: string) -> u64:
+    return schema.w_advance(m, raw(m, schema.w_cur(m), decl))
+
+pub fn end(m: slice<mut u8>) -> u64:
+    return schema.w_advance(m, block_close(m, schema.w_cur(m)))
+
+# ---------------------------------------------------------------------------
+# Phase W4: Interactive pseudo-classes (`:hover`, `:focus-visible`) & animation.
+# ---------------------------------------------------------------------------
+
+pub fn hover_rule(buffer: slice<mut u8>, selector: string) -> u64:
+    cursor := schema.w_cur(buffer)
+    mut written: u64 := schema.put_str(buffer, cursor, selector)
+    written = written + schema.put_str(buffer, cursor + written, ":hover {\n")
+    return schema.w_advance(buffer, written)
+
+pub fn focus_visible_rule(buffer: slice<mut u8>, selector: string) -> u64:
+    cursor := schema.w_cur(buffer)
+    mut written: u64 := schema.put_str(buffer, cursor, selector)
+    written = written + schema.put_str(buffer, cursor + written, ":focus-visible {\n")
+    return schema.w_advance(buffer, written)
+
+pub fn keyframes_fade_in(buffer: slice<mut u8>, name: string) -> u64:
+    cursor := schema.w_cur(buffer)
+    mut written: u64 := schema.put_str(buffer, cursor, "@keyframes ")
+    written = written + schema.put_str(buffer, cursor + written, name)
+    written = written + schema.put_str(buffer, cursor + written, " { from { opacity: 0; } to { opacity: 1; } }\n\n")
+    return schema.w_advance(buffer, written)

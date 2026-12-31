@@ -14,7 +14,7 @@ Sebelum mengadopsi optimasi apa pun dari GCC, LLVM/Clang, atau compiler lain, se
 1. **Optimalkan hanya jika terukur** ([Laras_Roadmap.md](../Laras_Roadmap.md)): ukur baseline, perubahan, dan dampak nyata (kecepatan, ukuran biner, compile time, memori). Pass tanpa manfaat terukur atau yang memperburuk compile time tanpa ROI jelas tidak diaktifkan secara default.
 2. **Jaga semantik, trap, dan cleanup**:
    - Jangan menghapus atau mem-fold operasi *checked arithmetic* yang bisa menghasilkan flag/overflow/trap tanpa bukti keamanan.
-   - Jangan mengubah urutan efek (*side effects*), cleanup deterministik, atau batas *memory ordering* atomik (lihat [DEFERRED_FEATURES_DESIGN.md](DEFERRED_FEATURES_DESIGN.md) untuk `relaxedWeakMemory`).
+   - Jangan mengubah urutan efek (*side effects*), cleanup deterministik, atau batas *memory ordering* atomik (lihat [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md) untuk `relaxedWeakMemory`).
 3. **Mandiri tanpa C/LLVM di native build**: optimasi ditulis langsung di Laras untuk pipeline TAC → x64 (`linux-x64`, `windows-x64`, `freestanding-x64`).
 4. **Paritas & verifikasi nyata**: setiap pass harus dibandingkan hasil nilai, efek, trap, dan cleanup-nya terhadap baseline unoptimized dan oracle independen pada artifact nyata.
 
@@ -28,7 +28,7 @@ Dari inspeksi langsung kode saat ini:
   - **All-stack-slot model**: virtual register disimpan di stack slot (`[rbp - offset]`) dan dimuat ke scratch register (`emit_mov_rax_slot`, `emit_mov_rcx_slot`) lalu ditulis kembali (`emit_mov_slot_rax`).
   - **Frame size**: mengalokasikan `(((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16` byte tanpa *slot reuse* atau *register allocation*.
   - **Belum ada pass optimasi klasik aktif** (register allocation, peephole, CSE/GVN, LICM, DCE, inlining).
-- Catatan historis [M19_BENCHMARKS.md](archive/M19_BENCHMARKS.md) (era HOVA/Rust+Lean yang sudah *retired*): `fold_const` dan `prop_copy` pernah diuji opt-in, sementara **DCE**, **SCCP/range check removal**, dan **coalescing/spill reduction** di-defer.
+- Catatan historis [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md) (era HOVA/Rust+Lean yang sudah *retired*): `fold_const` dan `prop_copy` pernah diuji opt-in, sementara **DCE**, **SCCP/range check removal**, dan **coalescing/spill reduction** di-defer.
 
 ---
 
@@ -338,4 +338,4 @@ Di atas `laras-opt6`, diterapkan serangkaian optimasi lanjutan bebas-regresi & a
 - LLVM Project — *New PassManager*, `SROA`, `SimplifyCFG`, `InstCombine`, `GVN`, `LICM`, `DCE`/`ADCE`, `IPSCCP`, `BOLT`.
 - Cranelift / Bytecode Alliance — *Acyclic E-Graphs (`Ægraphs`)*, *ISLE*, dan *`regalloc2`*.
 - Rust (`MIR` + LLVM/Cranelift), Go (`cmd/compile` SSA), V8 (`TurboFan`), GraalVM (`Truffle`/partial evaluation), Swift (`SIL` ARC/COW), Zig (`comptime`).
-- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](DEFERRED_FEATURES_DESIGN.md), [M19_BENCHMARKS.md](archive/M19_BENCHMARKS.md).
+- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../../Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md), [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md).

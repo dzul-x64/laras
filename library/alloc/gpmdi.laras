@@ -1,0 +1,366 @@
+#! GPMDI (General-Purpose Managed Data Infrastructure) core library backed by PACE.
+#! All backing storage is acquired and released exclusively through `pace` —
+#! this module never calls `linux.alloc` directly and performs zero implicit disk I/O.
+#! Naming follows `docs/design/NAMING_PACE_GPMDI_PLAN.md` (full words, zero truncation).
+use:
+    linux
+    pace
+
+pub const MODE_LINEAR: u64 = 0
+pub const MODE_HASH: u64 = 1
+pub const MODE_SORTED_GAP: u64 = 2
+pub const MODE_ART: u64 = 3
+
+pub const STATUS_OK: u64 = 0
+pub const STATUS_CAPACITY: u64 = 1
+pub const STATUS_ROLLED_BACK: u64 = 2
+
+# Header layout inside a GPMDI index region (64 bytes):
+#   byte  0: mode (MODE_LINEAR | MODE_HASH | MODE_SORTED_GAP)
+#   byte  8: entry_count
+#   byte 16: peak_bytes
+#   byte 24: migration_count
+#   byte 32: lookup_count
+#   byte 40: range_scan_count
+#   byte 48: promote_threshold (hysteresis upper bound)
+#   byte 56: demote_threshold  (hysteresis lower bound)
+# Payload layout (default capacities: 128 linear/sorted, 256 hash = 8256 bytes total):
+#   [64 .. 1088)    linear keys   (128 * 8 bytes)
+#   [1088 .. 2112)  linear values (128 * 8 bytes)
+#   [2112 .. 4160)  hash keys     (256 * 8 bytes)
+#   [4160 .. 6208)  hash values   (256 * 8 bytes)
+#   [6208 .. 8256)  hash occupied (256 * 8 bytes)
+const HEADER_BYTES: u64 = 64
+const LINEAR_CAPACITY: u64 = 128
+const HASH_CAPACITY: u64 = 256
+const INDEX_REGION_BYTES: u64 = 8256
+
+const LINEAR_KEYS_START: u64 = 64
+const LINEAR_VALUES_START: u64 = 1088
+const HASH_KEYS_START: u64 = 2112
+const HASH_VALUES_START: u64 = 4160
+const HASH_OCCUPIED_START: u64 = 6208
+
+const DEFAULT_PROMOTE_THRESHOLD: u64 = 32
+const DEFAULT_DEMOTE_THRESHOLD: u64 = 12
+
+## Open a PACE-backed GPMDI store with an explicit byte budget.
+pub fn open_store(budget_bytes: u64) -> u64:
+    return pace.pace_open(budget_bytes)
+
+## Close a GPMDI store and release its PACE owner deterministically.
+pub fn close_store(owner: u64) -> u64:
+    return pace.pace_close(owner)
+
+## Acquire an aligned region from the store's PACE owner.
+pub fn acquire_region(owner: u64, size_bytes: u64, alignment: u64) -> u64:
+    return pace.pace_acquire(owner, size_bytes, alignment)
+
+## Acquire the default 8256-byte GPMDI adaptive index region from PACE.
+pub fn acquire_index_region(owner: u64) -> u64:
+    return pace.pace_acquire(owner, INDEX_REGION_BYTES, 8)
+
+## Borrow the raw payload handle for a live PACE ticket.
+pub fn borrow_region(owner: u64, ticket: u64) -> u64:
+    return pace.pace_borrow(owner, ticket)
+
+## Convert a borrowed PACE payload handle into a mutable byte slice so callers need not import `linux`.
+pub fn bytes(payload: u64) -> slice<mut u8>:
+    return linux.bytes(payload)
+
+## Release a region ticket back to the store's PACE owner.
+pub fn release_region(owner: u64, ticket: u64) -> u64:
+    return pace.pace_drop(owner, ticket)
+
+## Read an 8-byte little-endian unsigned integer from a GPMDI region.
+pub fn read_u64(region: slice<u8>, byte_position: u64) -> u64:
+    mut result: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        result = result | ((region[byte_position + i] as u64) << (8 * i))
+        i = i + 1
+    return result
+
+## Write an 8-byte little-endian unsigned integer into a GPMDI region.
+pub fn write_u64(region: slice<mut u8>, byte_position: u64, value: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        region[byte_position + i] = ((value >> (8 * i)) & 255) as u8
+        i = i + 1
+    return value
+
+fn hash_slot(key: u64) -> u64:
+    return ((key ^ (key >> 7)) ^ (key >> 13)) & (HASH_CAPACITY - 1)
+
+fn clear_hash_table(region: slice<mut u8>) -> u64:
+    mut i: u64 := 0
+    while i < HASH_CAPACITY:
+        write_u64(region, HASH_OCCUPIED_START + i * 8, 0)
+        i = i + 1
+    return 0
+
+fn hash_insert(region: slice<mut u8>, key: u64, value: u64) -> u64:
+    mut slot := hash_slot(key)
+    mut probes: u64 := 0
+    while probes < HASH_CAPACITY:
+        occupied := read_u64(region, HASH_OCCUPIED_START + slot * 8)
+        if occupied == 0 or read_u64(region, HASH_KEYS_START + slot * 8) == key:
+            write_u64(region, HASH_OCCUPIED_START + slot * 8, 1)
+            write_u64(region, HASH_KEYS_START + slot * 8, key)
+            write_u64(region, HASH_VALUES_START + slot * 8, value)
+            return 1
+        slot = (slot + 1) & (HASH_CAPACITY - 1)
+        probes = probes + 1
+    return 0
+
+fn hash_lookup(region: slice<u8>, key: u64) -> u64:
+    mut slot := hash_slot(key)
+    mut probes: u64 := 0
+    while probes < HASH_CAPACITY:
+        occupied := read_u64(region, HASH_OCCUPIED_START + slot * 8)
+        if occupied == 0:
+            return 0
+        if read_u64(region, HASH_KEYS_START + slot * 8) == key:
+            return read_u64(region, HASH_VALUES_START + slot * 8)
+        slot = (slot + 1) & (HASH_CAPACITY - 1)
+        probes = probes + 1
+    return 0
+
+fn linear_lookup(region: slice<u8>, entry_count: u64, key: u64) -> u64:
+    mut i: u64 := 0
+    while i < entry_count:
+        if read_u64(region, LINEAR_KEYS_START + i * 8) == key:
+            return read_u64(region, LINEAR_VALUES_START + i * 8)
+        i = i + 1
+    return 0
+
+fn record_peak(region: slice<mut u8>, bytes_used: u64) -> u64:
+    previous := read_u64(region, 16)
+    if bytes_used > previous:
+        write_u64(region, 16, bytes_used)
+    return 0
+
+# Copy linear entries into the shadow area (HASH_KEYS_START/HASH_VALUES_START) sorted ascending by key.
+fn build_sorted_shadow(region: slice<mut u8>, entry_count: u64) -> u64:
+    mut i: u64 := 0
+    while i < entry_count:
+        key := read_u64(region, LINEAR_KEYS_START + i * 8)
+        value := read_u64(region, LINEAR_VALUES_START + i * 8)
+        mut position: u64 := i
+        while position > 0 and read_u64(region, HASH_KEYS_START + (position - 1) * 8) > key:
+            prev_key := read_u64(region, HASH_KEYS_START + (position - 1) * 8)
+            prev_value := read_u64(region, HASH_VALUES_START + (position - 1) * 8)
+            write_u64(region, HASH_KEYS_START + position * 8, prev_key)
+            write_u64(region, HASH_VALUES_START + position * 8, prev_value)
+            position = position - 1
+        write_u64(region, HASH_KEYS_START + position * 8, key)
+        write_u64(region, HASH_VALUES_START + position * 8, value)
+        i = i + 1
+    return 0
+
+fn sorted_lookup(region: slice<u8>, entry_count: u64, key: u64) -> u64:
+    mut low: u64 := 0
+    mut high: u64 := entry_count
+    while low < high:
+        middle := low + (high - low) / 2
+        candidate := read_u64(region, HASH_KEYS_START + middle * 8)
+        if candidate == key:
+            return read_u64(region, HASH_VALUES_START + middle * 8)
+        elif candidate < key:
+            low = middle + 1
+        else:
+            high = middle
+    return 0
+
+## Initialize an empty GPMDI adaptive index inside a PACE-borrowed region.
+pub fn index_init(region: slice<mut u8>) -> u64:
+    write_u64(region, 0, MODE_LINEAR)
+    write_u64(region, 8, 0)
+    write_u64(region, 16, HEADER_BYTES)
+    write_u64(region, 24, 0)
+    write_u64(region, 32, 0)
+    write_u64(region, 40, 0)
+    write_u64(region, 48, DEFAULT_PROMOTE_THRESHOLD)
+    write_u64(region, 56, DEFAULT_DEMOTE_THRESHOLD)
+    clear_hash_table(region)
+    return STATUS_OK
+
+pub fn index_mode(region: slice<u8>) -> u64:
+    return read_u64(region, 0)
+
+pub fn index_count(region: slice<u8>) -> u64:
+    return read_u64(region, 8)
+
+pub fn index_peak_bytes(region: slice<u8>) -> u64:
+    return read_u64(region, 16)
+
+pub fn index_migrations(region: slice<u8>) -> u64:
+    return read_u64(region, 24)
+
+pub fn index_lookup_count(region: slice<u8>) -> u64:
+    return read_u64(region, 32)
+
+pub fn index_range_scan_count(region: slice<u8>) -> u64:
+    return read_u64(region, 40)
+
+## Configure hysteresis thresholds (`promote_threshold > demote_threshold`).
+pub fn index_set_thresholds(region: slice<mut u8>, promote_threshold: u64, demote_threshold: u64) -> u64:
+    if promote_threshold <= demote_threshold:
+        return STATUS_ROLLED_BACK
+    write_u64(region, 48, promote_threshold)
+    write_u64(region, 56, demote_threshold)
+    return STATUS_OK
+
+## Insert or update `(key, value)` inside the GPMDI index.
+pub fn index_put(region: slice<mut u8>, key: u64, value: u64) -> u64:
+    count := read_u64(region, 8)
+    mut i: u64 := 0
+    while i < count:
+        if read_u64(region, LINEAR_KEYS_START + i * 8) == key:
+            write_u64(region, LINEAR_VALUES_START + i * 8, value)
+            mode := read_u64(region, 0)
+            if mode == MODE_HASH:
+                hash_insert(region, key, value)
+            elif mode == MODE_SORTED_GAP:
+                build_sorted_shadow(region, count)
+            return STATUS_OK
+        i = i + 1
+    if count >= LINEAR_CAPACITY:
+        return STATUS_CAPACITY
+    write_u64(region, LINEAR_KEYS_START + count * 8, key)
+    write_u64(region, LINEAR_VALUES_START + count * 8, value)
+    next_count := count + 1
+    write_u64(region, 8, next_count)
+    record_peak(region, HEADER_BYTES + next_count * 16)
+    mode := read_u64(region, 0)
+    if mode == MODE_HASH:
+        if hash_insert(region, key, value) == 0:
+            clear_hash_table(region)
+            write_u64(region, 0, MODE_LINEAR)
+            return STATUS_ROLLED_BACK
+    elif mode == MODE_SORTED_GAP:
+        build_sorted_shadow(region, next_count)
+    return STATUS_OK
+
+## Lookup `key` using the active GPMDI representation (linear, hash, sorted, or ART).
+pub fn index_get(region: slice<mut u8>, key: u64) -> u64:
+    lookups := read_u64(region, 32)
+    write_u64(region, 32, lookups + 1)
+    mode := read_u64(region, 0)
+    if mode == MODE_HASH:
+        return hash_lookup(region, key)
+    if mode == MODE_SORTED_GAP:
+        return sorted_lookup(region, read_u64(region, 8), key)
+    if mode == MODE_ART:
+        bucket := art_radix_key(key)
+        if read_u64(region, HASH_OCCUPIED_START + bucket * 8) == 0:
+            return 0
+        return linear_lookup(region, read_u64(region, 8), key)
+    return linear_lookup(region, read_u64(region, 8), key)
+
+## Sum values for all keys in `[min_key, max_key]` (tracks `range_scan_count`).
+pub fn index_range_sum(region: slice<mut u8>, min_key: u64, max_key: u64) -> u64:
+    scans := read_u64(region, 40)
+    write_u64(region, 40, scans + 1)
+    count := read_u64(region, 8)
+    mut total: u64 := 0
+    if read_u64(region, 0) == MODE_SORTED_GAP:
+        mut i: u64 := 0
+        while i < count:
+            key := read_u64(region, HASH_KEYS_START + i * 8)
+            if key > max_key:
+                break
+            if key >= min_key:
+                total = total + read_u64(region, HASH_VALUES_START + i * 8)
+            i = i + 1
+        return total
+    mut i: u64 := 0
+    while i < count:
+        key := read_u64(region, LINEAR_KEYS_START + i * 8)
+        if key >= min_key and key <= max_key:
+            total = total + read_u64(region, LINEAR_VALUES_START + i * 8)
+        i = i + 1
+    return total
+
+## Migrate linear storage -> open-addressing hash index inside PACE.
+## Rolls back cleanly to `MODE_LINEAR` when `simulate_failure == 1` or table fills.
+pub fn index_migrate_to_hash(region: slice<mut u8>, simulate_failure: u64) -> u64:
+    count := read_u64(region, 8)
+    clear_hash_table(region)
+    record_peak(region, INDEX_REGION_BYTES)
+    mut i: u64 := 0
+    while i < count:
+        if simulate_failure == 1 and i == count / 2:
+            clear_hash_table(region)
+            write_u64(region, 0, MODE_LINEAR)
+            return STATUS_ROLLED_BACK
+        key := read_u64(region, LINEAR_KEYS_START + i * 8)
+        value := read_u64(region, LINEAR_VALUES_START + i * 8)
+        if hash_insert(region, key, value) == 0:
+            clear_hash_table(region)
+            write_u64(region, 0, MODE_LINEAR)
+            return STATUS_ROLLED_BACK
+        i = i + 1
+    write_u64(region, 0, MODE_HASH)
+    migrations := read_u64(region, 24)
+    write_u64(region, 24, migrations + 1)
+    return STATUS_OK
+
+## Migrate linear storage -> sorted shadow layout (ALEX-inspired range scan mode).
+pub fn index_migrate_to_sorted(region: slice<mut u8>) -> u64:
+    count := read_u64(region, 8)
+    record_peak(region, INDEX_REGION_BYTES)
+    build_sorted_shadow(region, count)
+    write_u64(region, 0, MODE_SORTED_GAP)
+    migrations := read_u64(region, 24)
+    write_u64(region, 24, migrations + 1)
+    return STATUS_OK
+
+# Compact ART-style byte-radix lookup over the sorted shadow layout (skips non-matching radix groups).
+fn art_radix_key(key: u64) -> u64:
+    return key & 255
+
+fn build_art_shadow(region: slice<mut u8>, entry_count: u64) -> u64:
+    clear_hash_table(region)
+    mut i: u64 := 0
+    while i < entry_count:
+        key := read_u64(region, LINEAR_KEYS_START + i * 8)
+        value := read_u64(region, LINEAR_VALUES_START + i * 8)
+        bucket := art_radix_key(key)
+        write_u64(region, HASH_OCCUPIED_START + bucket * 8, 1)
+        write_u64(region, HASH_KEYS_START + i * 8, key)
+        write_u64(region, HASH_VALUES_START + i * 8, value)
+        i = i + 1
+    return 0
+
+## Migrate linear storage -> Adaptive Radix Tree (ART) byte-radix filter mode.
+pub fn index_migrate_to_art(region: slice<mut u8>) -> u64:
+    count := read_u64(region, 8)
+    record_peak(region, INDEX_REGION_BYTES)
+    build_art_shadow(region, count)
+    write_u64(region, 0, MODE_ART)
+    migrations := read_u64(region, 24)
+    write_u64(region, 24, migrations + 1)
+    return STATUS_OK
+
+## Step 1–2 adaptive gate with hysteresis:
+## - Promotes `MODE_LINEAR` -> `MODE_SORTED_GAP` if `range_scan_count >= 4`.
+## - Promotes `MODE_LINEAR` -> `MODE_HASH` if `entry_count >= promote_threshold`.
+## - Demotes  `MODE_HASH`   -> `MODE_LINEAR` if `entry_count <= demote_threshold`.
+pub fn index_auto_adapt(region: slice<mut u8>) -> u64:
+    mode := read_u64(region, 0)
+    count := read_u64(region, 8)
+    scans := read_u64(region, 40)
+    promote := read_u64(region, 48)
+    demote := read_u64(region, 56)
+    if mode == MODE_LINEAR and scans >= 4:
+        return index_migrate_to_sorted(region)
+    if mode == MODE_LINEAR and count >= promote:
+        return index_migrate_to_hash(region, 0)
+    if mode == MODE_HASH and count <= demote:
+        clear_hash_table(region)
+        write_u64(region, 0, MODE_LINEAR)
+        migrations := read_u64(region, 24)
+        write_u64(region, 24, migrations + 1)
+        return STATUS_OK
+    return STATUS_OK

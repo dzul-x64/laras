@@ -23,7 +23,7 @@ fn put_str(dst: slice<mut u8>, doff: u64, s: string) -> u64:
 
 fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 1:
-        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  lint <file>                check source and report trailing whitespace\n  fix <file>                 trim trailing whitespace in checked source\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  bench [file|dir]            time five successful runs after one build\n  clean [file|dir]            remove only an exact default build match\n  doctor                     test native execution and installed LSP\n  verify std                 run library and example programs from the source root\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64 or windows-x64\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
+        return put_str(dst, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64|wasm)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  lint <file>                check source and report trailing whitespace\n  fix <file>                 trim trailing whitespace in checked source\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  bench [file|dir]            time five successful runs after one build\n  clean [file|dir]            remove only an exact default build match\n  doctor                     test native execution and installed LSP\n  verify std                 run library and example programs from the source root\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64, windows-x64, or wasm\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
     if sid == 2:
         return put_str(dst, doff, "laras 0.9.0-alpha.1\n")
     if sid == 3:
@@ -61,7 +61,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 19:
         return put_str(dst, doff, "CLI_ERROR: invalid command or missing arguments (run laras --help)\n")
     if sid == 20:
-        return put_str(dst, doff, "TARGET_ERROR: unsupported target (expected linux-x64 or windows-x64)\n")
+        return put_str(dst, doff, "TARGET_ERROR: unsupported target (expected linux-x64, windows-x64, or wasm)\n")
     if sid == 21:
         return put_str(dst, doff, "MANIFEST_ERROR: invalid or incomplete manifest\n")
     if sid == 22:
@@ -117,7 +117,7 @@ fn str_blob_put(dst: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 47:
         return put_str(dst, doff, "E1 46: invalid CLI argument count or path length limit exceeded.\n")
     if sid == 48:
-        return put_str(dst, doff, "E1 47: unsupported --target value. Valid targets: linux-x64, windows-x64.\n")
+        return put_str(dst, doff, "E1 47: unsupported --target value. Valid targets: linux-x64, windows-x64, wasm.\n")
     if sid == 49:
         return put_str(dst, doff, "E1 49: output-safety refusal (alias of source/sysroot/exe or existing non-artifact file).\n")
     if sid == 50:
@@ -1584,13 +1584,13 @@ fn repl_set_sym(m: slice<mut u8>, noff: u64, nlen: u64, ty_fl: u64, val: u64) ->
         gs(m, G_REPL_LOC_BASE, lb + 1)
         return 0
     existing := repl_find_sym(m, noff, nl)
-    mut idx := existing
+    mut index := existing
     if existing == 99999:
-        idx = gg(m, G_REPL_NSYM)
-        if idx >= SYM_MAX:
+        index = gg(m, G_REPL_NSYM)
+        if index >= SYM_MAX:
             return 1
-        gs(m, G_REPL_NSYM, idx + 1)
-    eoff := SYM_BASE + idx * SYM_STRIDE
+        gs(m, G_REPL_NSYM, index + 1)
+    eoff := SYM_BASE + index * SYM_STRIDE
     copy_bytes(m, eoff, noff, nl)
     u64_set(m, eoff + 32, nl)
     u64_set(m, eoff + 40, ty)
@@ -1815,17 +1815,17 @@ fn repl_eval_primary(m: slice<mut u8>) -> u64:
         if nl == 0:
             gs(m, G_REPL_E_ERR, RE_SYNTAX)
             return 0
-        idx := repl_find_sym(m, ns, nl)
-        if idx == 99999:
+        index := repl_find_sym(m, ns, nl)
+        if index == 99999:
             gs(m, G_REPL_E_ERR, RE_UNDEF)
             return 0
-        sa := repl_sym_addr(idx)
+        sa := repl_sym_addr(index)
         fl := u64_get(m, sa + 48)
         u64_set(m, sa + 48, fl | 4)
         gs(m, G_REPL_EXPR_POS, p)
         gs(m, G_REPL_LAST_TY, TY_REF)
-        gs(m, G_REPL_LAST_VAL, idx)
-        return idx
+        gs(m, G_REPL_LAST_VAL, index)
+        return index
     # Identifier / boolean / function call
     if is_alpha(c) == 1:
         ns := p
@@ -1997,11 +1997,11 @@ fn repl_eval_primary(m: slice<mut u8>) -> u64:
             gs(m, G_REPL_LAST_VAL, rv_final)
             return rv_final
         # Variable lookup
-        idx := repl_find_sym(m, ns, nl)
-        if idx == 99999:
+        index := repl_find_sym(m, ns, nl)
+        if index == 99999:
             gs(m, G_REPL_E_ERR, RE_UNDEF)
             return 0
-        sa := repl_sym_addr(idx)
+        sa := repl_sym_addr(index)
         gs(m, G_REPL_LAST_TY, u64_get(m, sa + 40))
         gs(m, G_REPL_LAST_VAL, u64_get(m, sa + 56))
         return gg(m, G_REPL_LAST_VAL)
@@ -2015,9 +2015,9 @@ fn repl_eval_unary(m: slice<mut u8>) -> u64:
         gs(m, G_REPL_EXPR_POS, p + 1)
         v := repl_eval_unary(m)
         gs(m, G_REPL_LAST_TY, TY_I64)
-        res := (v ^ 18446744073709551615) + 1
-        gs(m, G_REPL_LAST_VAL, res)
-        return res
+        result := (v ^ 18446744073709551615) + 1
+        gs(m, G_REPL_LAST_VAL, result)
+        return result
     if p < e and m[p] == 43:
         gs(m, G_REPL_EXPR_POS, p + 1)
         return repl_eval_unary(m)
@@ -2101,18 +2101,18 @@ fn repl_eval_cmp(m: slice<mut u8>) -> u64:
         if lt != rt and (lt == TY_STR or rt == TY_STR or lt == TY_BOOL or rt == TY_BOOL):
             gs(m, G_REPL_E_ERR, RE_TYPE)
             return 0
-        mut res: u64 := 0
+        mut result: u64 := 0
         if c0 == 61 and l == r:
-            res = 1
+            result = 1
         if c0 == 33 and l != r:
-            res = 1
+            result = 1
         if c0 == 60 and l <= r:
-            res = 1
+            result = 1
         if c0 == 62 and l >= r:
-            res = 1
+            result = 1
         gs(m, G_REPL_LAST_TY, TY_BOOL)
-        gs(m, G_REPL_LAST_VAL, res)
-        return res
+        gs(m, G_REPL_LAST_VAL, result)
+        return result
     if p < e and (m[p] == 60 or m[p] == 62):
         c0 := m[p]
         gs(m, G_REPL_EXPR_POS, p + 1)
@@ -2121,14 +2121,14 @@ fn repl_eval_cmp(m: slice<mut u8>) -> u64:
         if lt != rt and (lt == TY_STR or rt == TY_STR or lt == TY_BOOL or rt == TY_BOOL):
             gs(m, G_REPL_E_ERR, RE_TYPE)
             return 0
-        mut res: u64 := 0
+        mut result: u64 := 0
         if c0 == 60 and l < r:
-            res = 1
+            result = 1
         if c0 == 62 and l > r:
-            res = 1
+            result = 1
         gs(m, G_REPL_LAST_TY, TY_BOOL)
-        gs(m, G_REPL_LAST_VAL, res)
-        return res
+        gs(m, G_REPL_LAST_VAL, result)
+        return result
     return l
 
 fn repl_eval_and(m: slice<mut u8>) -> u64:
@@ -2146,10 +2146,10 @@ fn repl_eval_and(m: slice<mut u8>) -> u64:
             gs(m, G_REPL_NO_EXEC, old_ne)
             if gg(m, G_REPL_E_ERR) != 0:
                 return 0
-            mut res: u64 := 0
+            mut result: u64 := 0
             if l != 0 and r != 0:
-                res = 1
-            l = res
+                result = 1
+            l = result
             gs(m, G_REPL_LAST_TY, TY_BOOL)
             gs(m, G_REPL_LAST_VAL, l)
         else:
@@ -2171,10 +2171,10 @@ fn repl_eval_or(m: slice<mut u8>) -> u64:
             gs(m, G_REPL_NO_EXEC, old_ne)
             if gg(m, G_REPL_E_ERR) != 0:
                 return 0
-            mut res: u64 := 0
+            mut result: u64 := 0
             if l != 0 or r != 0:
-                res = 1
-            l = res
+                result = 1
+            l = result
             gs(m, G_REPL_LAST_TY, TY_BOOL)
             gs(m, G_REPL_LAST_VAL, l)
         else:
@@ -2287,7 +2287,7 @@ fn repl_cmd_vars(m: slice<mut u8>) -> u64:
         if (fl & 2) != 0:
             nl := u64_get(m, eoff + 32)
             ty := u64_get(m, eoff + 40)
-            val := u64_get(m, eoff + 56)
+            value := u64_get(m, eoff + 56)
             write_bytes(linux.stdout(), m, eoff, nl)
             m[B_MSG] = 58
             m[B_MSG + 1] = 32
@@ -2315,7 +2315,7 @@ fn repl_cmd_vars(m: slice<mut u8>) -> u64:
             m[B_MSG + 1] = 61
             m[B_MSG + 2] = 32
             write_bytes(linux.stdout(), m, B_MSG, 3)
-            repl_print_val(m, ty, val)
+            repl_print_val(m, ty, value)
         i = i + 1
     i = 0
     nf := gg(m, G_REPL_NFN)
@@ -2411,7 +2411,7 @@ fn repl_cmd_save(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
         ty := u64_get(m, eoff + 40)
         if (fl & 2) != 0 and (ty == TY_U64 or ty == TY_BOOL or ty == TY_I64):
             nl := u64_get(m, eoff + 32)
-            val := u64_get(m, eoff + 56)
+            value := u64_get(m, eoff + 56)
             if pos + nl + 64 >= WORK_CAP:
                 repl_err_report(m, RE_SYNTAX)
                 return 1
@@ -2461,7 +2461,7 @@ fn repl_cmd_save(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
                 m[WORK_BUF + pos + 3] = 32
                 pos = pos + 4
             if ty == TY_BOOL:
-                if val != 0:
+                if value != 0:
                     m[WORK_BUF + pos] = 116
                     m[WORK_BUF + pos + 1] = 114
                     m[WORK_BUF + pos + 2] = 117
@@ -2475,7 +2475,7 @@ fn repl_cmd_save(m: slice<mut u8>, poff: u64, plen: u64) -> u64:
                     m[WORK_BUF + pos + 4] = 101
                     pos = pos + 5
             else:
-                dn := fmt_u64(m, WORK_BUF + pos, val)
+                dn := fmt_u64(m, WORK_BUF + pos, value)
                 pos = pos + dn
             m[WORK_BUF + pos] = 10
             pos = pos + 1
@@ -2727,10 +2727,10 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
                 pc = pc + 1
             return repl_cmd_complete(m, pc, e - pc)
         if ln >= 6 and m[s + 1] == 115 and m[s + 2] == 97 and m[s + 3] == 118 and m[s + 4] == 101 and is_ws(m[s + 5]) == 1:
-            mut ps := s + 6
-            while ps < e and is_ws(m[ps]) == 1:
-                ps = ps + 1
-            return repl_cmd_save(m, ps, e - ps)
+            mut path_start := s + 6
+            while path_start < e and is_ws(m[path_start]) == 1:
+                path_start = path_start + 1
+            return repl_cmd_save(m, path_start, e - path_start)
         if ln >= 6 and m[s + 1] == 108 and m[s + 2] == 111 and m[s + 3] == 97 and m[s + 4] == 100 and is_ws(m[s + 5]) == 1:
             mut pl := s + 6
             while pl < e and is_ws(m[pl]) == 1:
@@ -2774,21 +2774,21 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
         if nl == 0 or p >= e or m[p] != 40:
             repl_err_report(m, RE_SYNTAX)
             return 1
-        ps := p + 1
+        path_start := p + 1
         while p < e and m[p] != 41:
             p = p + 1
         if p >= e:
             repl_err_report(m, RE_SYNTAX)
             return 1
-        pe := p
+        path_end := p
         # Count params
         mut nparams: u64 := 0
-        mut pp := ps
-        while pp < pe and is_ws(m[pp]) == 1:
+        mut pp := path_start
+        while pp < path_end and is_ws(m[pp]) == 1:
             pp = pp + 1
-        if pp < pe:
+        if pp < path_end:
             nparams = 1
-            while pp < pe:
+            while pp < path_end:
                 if m[pp] == 44:
                     nparams = nparams + 1
                 pp = pp + 1
@@ -2801,12 +2801,12 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
         while bs < e and (m[bs] == 32 or m[bs] == 9 or m[bs] == 10 or m[bs] == 13):
             bs = bs + 1
         blen := e - bs
-        plen := pe - ps
+        plen := path_end - path_start
         fpos := gg(m, G_REPL_FNPOS)
         if fpos + plen + blen + 4 >= FN_STORE_CAP:
             repl_err_report(m, RE_OVF)
             return 1
-        copy_bytes(m, FN_STORE + fpos, ps, plen)
+        copy_bytes(m, FN_STORE + fpos, path_start, plen)
         copy_bytes(m, FN_STORE + fpos + plen, bs, blen)
         mut fidx := repl_find_fn(m, ns, nl)
         if fidx == 99999:
@@ -2920,11 +2920,11 @@ fn repl_exec_unit(m: slice<mut u8>, ulen: u64) -> u64:
                 return 0
             if repl_e2_check_stmt(m, s, e) != 0:
                 return 1
-            idx := repl_find_sym(m, ns, nl)
-            if idx == 99999:
+            index := repl_find_sym(m, ns, nl)
+            if index == 99999:
                 repl_err_report(m, RE_UNDEF)
                 return 1
-            sa := repl_sym_addr(idx)
+            sa := repl_sym_addr(index)
             fl := u64_get(m, sa + 48)
             if (fl & 1) == 0:
                 repl_err_report(m, RE_IMMUT)
@@ -3207,8 +3207,8 @@ fn replaceable_image(m: slice<mut u8>, path: u64, size: u64) -> u64:
                         if m[B_LINE + 4] == 2 and m[B_LINE + 5] == 1 and m[B_LINE + 18] == 62 and m[B_LINE + 19] == 0:
                             valid = 1
                     elif count >= 64 and matches_arg(m, B_LINE, 2, "MZ") == 1:
-                        pe := u64_get(m, B_LINE + 60) & 4294967295
-                        if pe + 6 <= count and matches_arg(m, B_LINE + pe, 2, "PE") == 1 and m[B_LINE + pe + 2] == 0 and m[B_LINE + pe + 3] == 0 and m[B_LINE + pe + 4] == 100 and m[B_LINE + pe + 5] == 134:
+                        path_end := u64_get(m, B_LINE + 60) & 4294967295
+                        if path_end + 6 <= count and matches_arg(m, B_LINE + path_end, 2, "PE") == 1 and m[B_LINE + path_end + 2] == 0 and m[B_LINE + path_end + 3] == 0 and m[B_LINE + path_end + 4] == 100 and m[B_LINE + path_end + 5] == 134:
                             valid = 1
                 err(read_error):
                     valid = 0
@@ -3791,13 +3791,13 @@ fn lsp_has_id(m: slice<mut u8>, boff: u64, blen: u64, pat: string) -> u64:
     return 0
 
 fn lsp_run_diag_case(m: slice<mut u8>, cmd_p: u64, did_open_json: string, expect1: string, expect2: string) -> u64:
-    mut req: u64 := 0
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
-    req = lsp_append_frame(m, req, did_open_json)
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, req)), req)
+    mut request: u64 := 0
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    request = lsp_append_frame(m, request, did_open_json)
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, request)), request)
     if rc != 0:
         return 0
     cap_len := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
@@ -3819,18 +3819,18 @@ fn cmd_verify_lsp(m: slice<mut u8>, bin_off: u64, bin_len: u64) -> u64:
     mut cmd_p: u64 := cmd_append(m, 0, bin_off, bin_len, 1)
     m[CMD_BUF + cmd_p] = 0
     # 1. Main lifecycle session: init -> didOpen valid -> formatting x2 -> didClose -> reopen -> shutdown -> exit
-    mut req: u64 := 0
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"version\":2},\"contentChanges\":[{\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}]}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn clean() -> u64:\\n    return 0\\n\"}}}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}")
-    req = lsp_append_frame(m, req, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, req)), req)
+    mut request: u64 := 0
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"version\":2},\"contentChanges\":[{\"text\":\"pub fn ok_fn(a: u64) -> u64:\\n    return a + 1\\n\"}]}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\"}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///verify_w13.laras\",\"languageId\":\"laras\",\"version\":1,\"text\":\"pub fn clean() -> u64:\\n    return 0\\n\"}}}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}")
+    request = lsp_append_frame(m, request, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, CMD_BUF, cmd_p + 1)), linux.buf_addr(slice(m, WORK_BUF, request)), request)
     cap_len := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, FMT_BUF, 65536)), 65536, 0)
     mut c_init: u64 := 0
     mut c_reopen: u64 := 0
@@ -3963,62 +3963,62 @@ fn doc_put_byte(m: slice<mut u8>, p: u64, b: u8) -> u64:
 
 fn doc_put_str(m: slice<mut u8>, p: u64, s: string) -> u64:
     n := str.len(s)
-    mut cur: u64 := p
+    mut cursor: u64 := p
     mut i: u64 := 0
-    while i < n and cur < FMT_CAP:
-        m[FMT_BUF + cur] = str.at(s, i) as u8
-        cur = cur + 1
+    while i < n and cursor < FMT_CAP:
+        m[FMT_BUF + cursor] = str.at(s, i) as u8
+        cursor = cursor + 1
         i = i + 1
     if i != n:
         return FMT_CAP + 1
-    return cur
+    return cursor
 
 fn doc_put_html_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
     # Escape HTML special chars to neutralize XSS payloads in doc comments and signatures.
-    mut cur: u64 := p
+    mut cursor: u64 := p
     mut i: u64 := 0
-    while i < n and cur + 8 < FMT_CAP:
+    while i < n and cursor + 8 < FMT_CAP:
         b := m[off + i]
         if b == 60:
-            cur = doc_put_str(m, cur, "&lt;")
+            cursor = doc_put_str(m, cursor, "&lt;")
         else:
             if b == 62:
-                cur = doc_put_str(m, cur, "&gt;")
+                cursor = doc_put_str(m, cursor, "&gt;")
             else:
                 if b == 38:
-                    cur = doc_put_str(m, cur, "&amp;")
+                    cursor = doc_put_str(m, cursor, "&amp;")
                 else:
                     if b == 34:
-                        cur = doc_put_str(m, cur, "&quot;")
+                        cursor = doc_put_str(m, cursor, "&quot;")
                     else:
                         if b == 39:
-                            cur = doc_put_str(m, cur, "&#39;")
+                            cursor = doc_put_str(m, cursor, "&#39;")
                         else:
-                            m[FMT_BUF + cur] = b
-                            cur = cur + 1
+                            m[FMT_BUF + cursor] = b
+                            cursor = cursor + 1
         i = i + 1
     if i != n:
         return FMT_CAP + 1
-    return cur
+    return cursor
 
 fn doc_put_json_esc(m: slice<mut u8>, p: u64, off: u64, n: u64) -> u64:
-    mut cur: u64 := p
+    mut cursor: u64 := p
     mut i: u64 := 0
-    while i < n and cur < FMT_CAP:
+    while i < n and cursor < FMT_CAP:
         b := m[off + i]
         if b == 34 or b == 92:
-            cur = doc_put_byte(m, cur, 92)
-            cur = doc_put_byte(m, cur, b)
+            cursor = doc_put_byte(m, cursor, 92)
+            cursor = doc_put_byte(m, cursor, b)
         elif b < 32:
-            cur = doc_put_str(m, cur, "\\u00")
-            cur = doc_put_byte(m, cur, str.at("0123456789abcdef", (b as u64) / 16) as u8)
-            cur = doc_put_byte(m, cur, str.at("0123456789abcdef", (b as u64) % 16) as u8)
+            cursor = doc_put_str(m, cursor, "\\u00")
+            cursor = doc_put_byte(m, cursor, str.at("0123456789abcdef", (b as u64) / 16) as u8)
+            cursor = doc_put_byte(m, cursor, str.at("0123456789abcdef", (b as u64) % 16) as u8)
         else:
-            cur = doc_put_byte(m, cur, b)
+            cursor = doc_put_byte(m, cursor, b)
         i = i + 1
     if i != n:
         return FMT_CAP + 1
-    return cur
+    return cursor
 
 fn doc_number(m: slice<mut u8>, cursor: u64, number: u64) -> u64:
     if cursor + 20 > FMT_CAP:
@@ -4095,9 +4095,9 @@ fn doc_item_exists(m: slice<u8>, name_starts: List<u64>, name_lens: List<u64>, v
     return 0
 
 fn doc_put_html_with_links(m: slice<mut u8>, p: u64, off: u64, n: u64, name_starts: List<u64>, name_lens: List<u64>, vis_list: List<u64>) -> u64:
-    mut cur: u64 := p
+    mut cursor: u64 := p
     mut i: u64 := 0
-    while i < n and cur + 16 < FMT_CAP:
+    while i < n and cursor + 16 < FMT_CAP:
         if i + 3 < n and m[off + i] == 91 and m[off + i + 1] == 96:
             mut te: u64 := i + 2
             while te + 1 < n and not (m[off + te] == 96 and m[off + te + 1] == 93):
@@ -4105,18 +4105,18 @@ fn doc_put_html_with_links(m: slice<mut u8>, p: u64, off: u64, n: u64, name_star
             if te + 1 < n and te > i + 2:
                 found := doc_item_exists(m, name_starts, name_lens, vis_list, off + i + 2, te - (i + 2))
                 if found != 0:
-                    cur = doc_put_str(m, cur, "<a href=\"#")
-                    cur = doc_put_html_esc(m, cur, off + i + 2, te - (i + 2))
-                    cur = doc_put_str(m, cur, "\"><code>")
-                    cur = doc_put_html_esc(m, cur, off + i + 2, te - (i + 2))
-                    cur = doc_put_str(m, cur, "</code></a>")
+                    cursor = doc_put_str(m, cursor, "<a href=\"#")
+                    cursor = doc_put_html_esc(m, cursor, off + i + 2, te - (i + 2))
+                    cursor = doc_put_str(m, cursor, "\"><code>")
+                    cursor = doc_put_html_esc(m, cursor, off + i + 2, te - (i + 2))
+                    cursor = doc_put_str(m, cursor, "</code></a>")
                     i = te + 2
                     continue
-        cur = doc_put_html_esc(m, cur, off + i, 1)
+        cursor = doc_put_html_esc(m, cursor, off + i, 1)
         i = i + 1
     if i != n:
         return FMT_CAP + 1
-    return cur
+    return cursor
 
 fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u64:
     src_len := doc_read_file(m, path_off, path_len)
@@ -4214,11 +4214,11 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
                                         if dpool_l > 0 and doc_pool_p + dpool_l < STR_POOL_CAP:
                                             m[dpool_s + dpool_l] = 10
                                             dpool_l = dpool_l + 1
-                                        ps := doc_lg(pend_starts, pi)
+                                        path_start := doc_lg(pend_starts, pi)
                                         pl := doc_lg(pend_lens, pi)
                                         mut pk: u64 := 0
                                         while pk < pl and doc_pool_p + dpool_l < STR_POOL_CAP:
-                                            m[dpool_s + dpool_l] = m[ps + pk]
+                                            m[dpool_s + dpool_l] = m[path_start + pk]
                                             dpool_l = dpool_l + 1
                                             pk = pk + 1
                                         pi = pi + 1
@@ -4243,12 +4243,12 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
     mut broken_links: u64 := 0
     mut priv_links: u64 := 0
     mut missing_pub_docs: u64 := 0
-    mut idx: u64 := 0
-    while idx < it_kind.len():
-        if doc_lg(it_vis, idx) == 1 and doc_lg(it_doc_l, idx) == 0:
+    mut index: u64 := 0
+    while index < it_kind.len():
+        if doc_lg(it_vis, index) == 1 and doc_lg(it_doc_l, index) == 0:
             missing_pub_docs = missing_pub_docs + 1
-        ds := doc_lg(it_doc_s, idx)
-        dl := doc_lg(it_doc_l, idx)
+        ds := doc_lg(it_doc_s, index)
+        dl := doc_lg(it_doc_l, index)
         mut k: u64 := 0
         while k + 3 < dl:
             if m[ds + k] == 91 and m[ds + k + 1] == 96:
@@ -4260,12 +4260,12 @@ fn cmd_doc(m: slice<mut u8>, path_off: u64, path_len: u64, check_only: u64) -> u
                     if found == 0:
                         broken_links = broken_links + 1
                     else:
-                        if doc_lg(it_vis, idx) == 1 and found == 1:
+                        if doc_lg(it_vis, index) == 1 and found == 1:
                             priv_links = priv_links + 1
                 k = te + 2
             else:
                 k = k + 1
-        idx = idx + 1
+        index = index + 1
     mut out_p: u64 := 0
     mut ret_rc: u64 := 0
     if check_only == 1:
@@ -4411,15 +4411,15 @@ fn parse_laras_code(m: slice<u8>, coff: u64, clen: u64) -> u64:
         pos = 6
     if pos >= clen:
         return 0
-    mut val := 0
+    mut value := 0
     mut i := pos
     while i < clen:
         b := m[coff + i] as u64
         if b < 48 or b > 57:
             return 0
-        val = val * 10 + (b - 48)
+        value = value * 10 + (b - 48)
         i = i + 1
-    return val
+    return value
 
 fn cmd_explain(m: slice<mut u8>, coff: u64, clen: u64) -> u64:
     lcode := parse_laras_code(m, coff, clen)

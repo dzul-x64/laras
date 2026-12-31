@@ -1,0 +1,171 @@
+#! LSP D22 Reactive Programming static checks & IDE cost hints.
+# Pure byte-scanning leaf module matching `tools/lsp/lsp_lint.laras`.
+# Checks:
+#   - Warning (severity 2, D22_CYCLE): instant self-cycle `signals.connect(..., x, x)`
+#   - Hint    (severity 4, D22_COST):  explicit reactive boundary & arena cost visibility
+
+fn put_ascii(m: slice<mut u8>, off: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+fn fmt_dec(m: slice<mut u8>, off: u64, v: u64) -> u64:
+    if v == 0:
+        m[off] = 48 as u8
+        return 1
+    mut scratch: u64 := v
+    mut digits: u64 := 0
+    while scratch > 0:
+        scratch = scratch / 10
+        digits = digits + 1
+    mut remaining: u64 := v
+    mut index: u64 := digits
+    while index > 0:
+        index = index - 1
+        m[off + index] = (48 + (remaining % 10)) as u8
+        remaining = remaining / 10
+    return digits
+
+fn has_prefix_ascii(m: slice<u8>, off: u64, lim: u64, pat: string) -> u64:
+    n := str.len(pat)
+    if off + n > lim:
+        return 0
+    mut i: u64 := 0
+    while i < n:
+        if (m[off + i] as u64) != str.at(pat, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn is_ident_ch(c: u64) -> u64:
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95:
+        return 1
+    return 0
+
+fn write_state(m: slice<mut u8>, state_off: u64, p: u64, count: u64) -> u64:
+    mut v := p
+    mut i: u64 := 0
+    while i < 8:
+        m[state_off + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    v = count
+    i = 0
+    while i < 8:
+        m[state_off + 8 + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    return 0
+
+fn emit_diag(m: slice<mut u8>, msg_off: u64, p_in: u64, count_in: u64, ln: u64, sc: u64, ec: u64, sev: u64, code: string, msg: string) -> u64:
+    mut p := p_in
+    if count_in > 0:
+        m[msg_off + p] = 44 as u8
+        p = p + 1
+    p = p + put_ascii(m, msg_off + p, "{\"range\":{\"start\":{\"line\":")
+    p = p + fmt_dec(m, msg_off + p, ln)
+    p = p + put_ascii(m, msg_off + p, ",\"character\":")
+    p = p + fmt_dec(m, msg_off + p, sc)
+    p = p + put_ascii(m, msg_off + p, "},\"end\":{\"line\":")
+    p = p + fmt_dec(m, msg_off + p, ln)
+    p = p + put_ascii(m, msg_off + p, ",\"character\":")
+    p = p + fmt_dec(m, msg_off + p, ec)
+    p = p + put_ascii(m, msg_off + p, "}},\"severity\":")
+    p = p + fmt_dec(m, msg_off + p, sev)
+    p = p + put_ascii(m, msg_off + p, ",\"source\":\"laras\",\"code\":\"")
+    p = p + put_ascii(m, msg_off + p, code)
+    p = p + put_ascii(m, msg_off + p, "\",\"message\":\"")
+    p = p + put_ascii(m, msg_off + p, msg)
+    p = p + put_ascii(m, msg_off + p, "\"}")
+    return p
+
+# Compare the last two comma-separated arguments inside `(...)`, ignoring whitespace and optional `name: `.
+fn has_self_cycle_args(m: slice<u8>, arg_start: u64, arg_end: u64) -> u64:
+    mut c1: u64 := arg_end
+    mut found_last: u64 := 0
+    mut i: u64 := arg_end
+    while i > arg_start:
+        i = i - 1
+        if m[i] == 44:
+            if found_last == 0:
+                c1 = i
+                found_last = 1
+            else:
+                mut a_s: u64 := i + 1
+                mut a_e: u64 := c1
+                mut b_s: u64 := c1 + 1
+                mut b_e: u64 := arg_end
+                # Trim whitespace and optional `param:` prefix on both args
+                while a_s < a_e and (m[a_s] == 32 or m[a_s] == 9):
+                    a_s = a_s + 1
+                while a_e > a_s and (m[a_e - 1] == 32 or m[a_e - 1] == 9):
+                    a_e = a_e - 1
+                mut k: u64 := a_s
+                while k < a_e:
+                    if m[k] == 58:
+                        a_s = k + 1
+                        while a_s < a_e and (m[a_s] == 32 or m[a_s] == 9):
+                            a_s = a_s + 1
+                    k = k + 1
+                while b_s < b_e and (m[b_s] == 32 or m[b_s] == 9):
+                    b_s = b_s + 1
+                while b_e > b_s and (m[b_e - 1] == 32 or m[b_e - 1] == 9):
+                    b_e = b_e - 1
+                k = b_s
+                while k < b_e:
+                    if m[k] == 58:
+                        b_s = k + 1
+                        while b_s < b_e and (m[b_s] == 32 or m[b_s] == 9):
+                            b_s = b_s + 1
+                    k = k + 1
+                al := a_e - a_s
+                bl := b_e - b_s
+                if al == 0 or al != bl:
+                    return 0
+                mut j: u64 := 0
+                while j < al:
+                    if m[a_s + j] != m[b_s + j]:
+                        return 0
+                    j = j + 1
+                return 1
+    return 0
+
+## Emit D22 reactive cycle warnings and cost hints.
+## Writes updated `(p, count)` into `state_off` (16 bytes).
+pub fn emit_d22_diagnostics(m: slice<mut u8>, text_off: u64, tlen: u64, msg_off: u64, p_in: u64, count_in: u64, state_off: u64) -> u64:
+    mut p := p_in
+    mut out_c := count_in
+    mut pos: u64 := 0
+    mut ln: u64 := 0
+    while pos < tlen and out_c < 16:
+        mut le: u64 := pos
+        while le < tlen and m[text_off + le] != 10:
+            le = le + 1
+        mut ls: u64 := pos
+        while ls < le and (m[text_off + ls] == 32 or m[text_off + ls] == 9):
+            ls = ls + 1
+        if ls < le and m[text_off + ls] != 35:
+            mut j: u64 := ls
+            while j < le and out_c < 16:
+                if has_prefix_ascii(m, text_off + j, text_off + le, "signals.connect(") == 1:
+                    arg_s := text_off + j + 16
+                    mut arg_e: u64 := arg_s
+                    while arg_e < text_off + le and m[arg_e] != 41:
+                        arg_e = arg_e + 1
+                    if arg_e < text_off + le and has_self_cycle_args(m, arg_s, arg_e) == 1:
+                        p = emit_diag(m, msg_off, p, out_c, ln, j - pos, (j - pos) + 15, 2, "D22_CYCLE", "D22: instant self-cycle detected in signals.connect; feedback requires explicit step or delay.")
+                        out_c = out_c + 1
+                elif has_prefix_ascii(m, text_off + j, text_off + le, "signals.update_derived(") == 1:
+                    p = emit_diag(m, msg_off, p, out_c, ln, j - pos, (j - pos) + 22, 4, "D22_COST", "D22 cost hint: explicit derived update (static arena, stop-on-equal, tracked via eval_count; zero ordinary-code cost).")
+                    out_c = out_c + 1
+                elif has_prefix_ascii(m, text_off + j, text_off + le, "signals.set_source(") == 1:
+                    p = emit_diag(m, msg_off, p, out_c, ln, j - pos, (j - pos) + 18, 4, "D22_COST", "D22 cost hint: explicit mutable source write (rejects derived nodes at runtime; zero ordinary-code cost).")
+                    out_c = out_c + 1
+                j = j + 1
+        pos = le + 1
+        ln = ln + 1
+    write_state(m, state_off, p, out_c)
+    return out_c

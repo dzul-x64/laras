@@ -130,10 +130,10 @@ pub fn last_def_idx(ops: List<u64>, dsts: List<u64>, vreg: u64) -> u64:
     return 999999
 
 pub fn last_def_ty(ops: List<u64>, dsts: List<u64>, tys: List<u64>, vreg: u64) -> u64:
-    idx := last_def_idx(ops, dsts, vreg)
-    if idx == 999999:
+    index := last_def_idx(ops, dsts, vreg)
+    if index == 999999:
         return rules.ty_u64()
-    return tys.get(idx).or(rules.ty_u64())
+    return tys.get(index).or(rules.ty_u64())
 
 pub fn tok_word_eq(src: string, sts: List<u64>, lens: List<u64>, p: u64, pat: string) -> u64:
     st := sts.get(p).or(0)
@@ -295,7 +295,22 @@ fn scan_signature(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
         ret_end = ret_end + 1
     if ret_end >= kinds.len() or tk_at(kinds, ret_end) != 22:
         return 93
-    result := resolve_ty_annotation(src, kinds, sts, lens, cursor + 2)
+    mut result := resolve_ty_annotation(src, kinds, sts, lens, cursor + 2)
+    if tok_word_eq(src, sts, lens, cursor + 2, "slice") == 1 and tk_at(kinds, cursor + 3) == 42:
+        mut rpos := cursor + 4
+        result = rules.ty_bytes()
+        if tk_at(kinds, rpos) == 5:
+            rpos = rpos + 1
+            result = rules.ty_mut_bytes()
+        if tk_at(kinds, rpos) == 4:
+            if result == rules.ty_mut_bytes():
+                result = rules.ty_mut_words()
+            else:
+                result = rules.ty_words()
+        elif tk_at(kinds, rpos) != 55:
+            return 93
+        if tk_at(kinds, rpos + 1) != 44:
+            return 93
     if result == 999:
         return 93
     state.set(base, ret_end + 1)
@@ -304,25 +319,25 @@ fn scan_signature(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
     return 0
 
 fn register_type(state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64) -> u64:
-    idx := last_def_idx(ops, dsts, reg)
-    if idx != 999999:
-        return tys.get(idx).or(999)
+    index := last_def_idx(ops, dsts, reg)
+    if index != 999999:
+        return tys.get(index).or(999)
     base := st_get(state, 5)
     if reg >= st_get(state, base + 2):
         return 999
     return st_get(state, base + 4 + reg * 2)
 
 fn check_value(state: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>, reg: u64, expected: u64) -> u64:
-    idx := last_def_idx(ops, dsts, reg)
-    if idx == 999999:
+    index := last_def_idx(ops, dsts, reg)
+    if index == 999999:
         base := st_get(state, 5)
         if reg >= st_get(state, base + 2):
             return 93
         return rules.ir_check_assign(expected, st_get(state, base + 4 + reg * 2), 0, 0)
     mut literal := 0
-    if ops.get(idx).or(0) == tac.op_iconst():
+    if ops.get(index).or(0) == tac.op_iconst():
         literal = 1
-    return rules.ir_check_assign(expected, tys.get(idx).or(999), literal, a1s.get(idx).or(0))
+    return rules.ir_check_assign(expected, tys.get(index).or(999), literal, a1s.get(index).or(0))
 
 # Validate intrinsic arguments before their representation is dereferenced.
 fn require_intrinsic(mut state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64, expected: u64) -> u64:
@@ -337,10 +352,10 @@ fn require_intrinsic(mut state: List<u64>, ops: List<u64>, dsts: List<u64>, tys:
 fn require_condition(mut state: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>, reg: u64) -> u64:
     if st_get(state, 3) != 0:
         return st_get(state, 3)
-    err := check_value(state, ops, dsts, a1s, tys, reg, rules.ty_bool())
-    if err != 0:
-        st_set(state, 3, err)
-    return err
+    error_code := check_value(state, ops, dsts, a1s, tys, reg, rules.ty_bool())
+    if error_code != 0:
+        st_set(state, 3, error_code)
+    return error_code
 
 ## Locate the source containing the given byte offset in the joined buffer.
 pub fn source_start(modules: List<u64>, offset: u64) -> u64:
@@ -2276,9 +2291,9 @@ fn parse_parallel(src: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>
             expected = register_type(st_buf, ops, dsts, tys, value)
         if expected >= rules.ty_bytes() and expected != rules.ty_string():
             return 40
-        err := check_value(st_buf, ops, dsts, a1s, tys, value, expected)
-        if err != 0:
-            return err
+        error_code := check_value(st_buf, ops, dsts, a1s, tys, value, expected)
+        if error_code != 0:
+            return error_code
         frozen := fresh_vreg(st_buf)
         tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), frozen, value, 0, expected)
         pending.set(slot + 1, expected)
@@ -3892,9 +3907,9 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
     mut in_a0: List<u64> := []
     mut ia_tok: List<u64> := []
 
-    mut err := 0
+    mut error_code := 0
     mut p := 0
-    while p < kinds.len() and err == 0:
+    while p < kinds.len() and error_code == 0:
         tk := tk_at(kinds, p)
         if tk == 99:
             break
@@ -3904,7 +3919,7 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
         if tk == 68:
             # trait Name:
             if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 22 or tk_at(kinds, p + 3) != 90 or tk_at(kinds, p + 4) != 91:
-                err = 92
+                error_code = 92
                 break
             tid := tr_st.len()
             tr_st.add(sts.get(p + 1).or(0))
@@ -3912,7 +3927,7 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
             tend := block_end_tok(kinds, p + 4)
             mut mp := p + 5
             mut mcount := 0
-            while mp < tend and err == 0:
+            while mp < tend and error_code == 0:
                 mtk := tk_at(kinds, mp)
                 if mtk == 90 or mtk == 92:
                     mp = mp + 1
@@ -3932,10 +3947,10 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                         mp = scan + 1
                     mcount = mcount + 1
                 else:
-                    err = 92
+                    error_code = 92
                     break
-            if mcount == 0 and err == 0:
-                err = 92
+            if mcount == 0 and error_code == 0:
+                error_code = 92
                 break
             rm_st.add(sts.get(p).or(0))
             rm_en.add(next_real_byte_start(kinds, sts, tend, orig_len))
@@ -3945,7 +3960,7 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
         if tk == 69:
             # impl Trait for Type:
             if tk_at(kinds, p + 1) != 10 or tk_at(kinds, p + 2) != 18 or tk_at(kinds, p + 4) != 22 or tk_at(kinds, p + 5) != 90 or tk_at(kinds, p + 6) != 91:
-                err = 92
+                error_code = 92
                 break
             t_s := sts.get(p + 1).or(0)
             t_l := lens.get(p + 1).or(0)
@@ -3957,13 +3972,13 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                     break
                 ti = ti + 1
             if tid == 999999:
-                err = 92
+                error_code = 92
                 break
             tend := block_end_tok(kinds, p + 6)
             mut found_m_st: List<u64> := []
             mut found_m_ln: List<u64> := []
             mut mp := p + 7
-            while mp < tend and err == 0:
+            while mp < tend and error_code == 0:
                 mtk := tk_at(kinds, mp)
                 if mtk == 90 or mtk == 92:
                     mp = mp + 1
@@ -3977,14 +3992,14 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                     if tk_at(kinds, scan) == 90 and tk_at(kinds, scan + 1) == 91:
                         mp = block_end_tok(kinds, scan + 1)
                     else:
-                        err = 92
+                        error_code = 92
                         break
                 else:
-                    err = 92
+                    error_code = 92
                     break
             # Check every required method of this trait is implemented.
             mut ri := 0
-            while ri < req_tr.len() and err == 0:
+            while ri < req_tr.len() and error_code == 0:
                 if req_tr.get(ri).or(0) == tid:
                     mut has_m := 0
                     mut fi := 0
@@ -3994,12 +4009,12 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                             break
                         fi = fi + 1
                     if has_m == 0:
-                        err = 40
+                        error_code = 40
                         break
                 ri = ri + 1
             found_m_st.free()
             found_m_ln.free()
-            if err != 0:
+            if error_code != 0:
                 break
             imp_tr.add(tid)
             imp_st.add(sts.get(p + 3).or(0))
@@ -4020,15 +4035,15 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
             tp0 := tp_tok.len()
             mut cur_t := fn_t + 3
             mut gt_t := 0
-            while cur_t < kinds.len() and err == 0:
+            while cur_t < kinds.len() and error_code == 0:
                 if tk_at(kinds, cur_t) != 10:
-                    err = 92
+                    error_code = 92
                     break
                 mut bd_t := 0
                 mut nx_t := cur_t + 1
                 if tk_at(kinds, nx_t) == 22:
                     if tk_at(kinds, nx_t + 1) != 10:
-                        err = 92
+                        error_code = 92
                         break
                     bd_t = nx_t + 1
                     nx_t = nx_t + 2
@@ -4040,17 +4055,17 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                 if tk_at(kinds, nx_t) == 44:
                     gt_t = nx_t
                     break
-                err = 92
+                error_code = 92
                 break
-            if err != 0 or gt_t == 0 or tp_tok.len() == tp0:
-                if err == 0:
-                    err = 92
+            if error_code != 0 or gt_t == 0 or tp_tok.len() == tp0:
+                if error_code == 0:
+                    error_code = 92
                 break
             mut scan := gt_t + 1
             while scan < kinds.len() and tk_at(kinds, scan) != 90 and tk_at(kinds, scan) != 99:
                 scan = scan + 1
             if tk_at(kinds, scan) != 90 or tk_at(kinds, scan + 1) != 91:
-                err = 92
+                error_code = 92
                 break
             fend := block_end_tok(kinds, scan + 1)
             gi := g_dst.len()
@@ -4077,9 +4092,9 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
         p = p + 1
 
     # Second pass: find generic call/struct sites `Name<ConcreteType, ...>` outside removed ranges.
-    if err == 0 and g_dst.len() > 0:
+    if error_code == 0 and g_dst.len() > 0:
         mut q := 0
-        while q < kinds.len() and err == 0:
+        while q < kinds.len() and error_code == 0:
             qtk := tk_at(kinds, q)
             if qtk == 99:
                 break
@@ -4105,9 +4120,9 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                         mut args_t: List<u64> := []
                         mut at := q + 2
                         mut close_gt := 0
-                        while at < kinds.len() and err == 0:
+                        while at < kinds.len() and error_code == 0:
                             if is_ty_arg_tok(tk_at(kinds, at)) == 0:
-                                err = 92
+                                error_code = 92
                                 break
                             args_t.add(at)
                             if tk_at(kinds, at + 1) == 26:
@@ -4116,19 +4131,19 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                             if tk_at(kinds, at + 1) == 44:
                                 close_gt = at + 1
                                 break
-                            err = 92
+                            error_code = 92
                             break
-                        if err == 0 and close_gt == 0:
-                            err = 92
+                        if error_code == 0 and close_gt == 0:
+                            error_code = 92
                         tp0 := g_tp0.get(match_g).or(0)
                         tpn := g_tpn.get(match_g).or(0)
-                        if err == 0 and args_t.len() != tpn:
-                            err = 40
-                        if err == 0 and g_ist.get(match_g).or(0) == 0 and tk_at(kinds, close_gt + 1) != 20:
-                            err = 92
+                        if error_code == 0 and args_t.len() != tpn:
+                            error_code = 40
+                        if error_code == 0 and g_ist.get(match_g).or(0) == 0 and tk_at(kinds, close_gt + 1) != 20:
+                            error_code = 92
                         # Check trait bounds for every type parameter.
                         mut pk := 0
-                        while pk < tpn and err == 0:
+                        while pk < tpn and error_code == 0:
                             bd_t := tp_bd.get(tp0 + pk).or(0)
                             if bd_t != 0:
                                 ty_t := args_t.get(pk).or(0)
@@ -4144,7 +4159,7 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                                         break
                                     ti = ti + 1
                                 if tid == 999999:
-                                    err = 92
+                                    error_code = 92
                                     break
                                 mut has_imp := 0
                                 mut ii := 0
@@ -4154,10 +4169,10 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                                         break
                                     ii = ii + 1
                                 if has_imp == 0:
-                                    err = 40
+                                    error_code = 40
                                     break
                             pk = pk + 1
-                        if err == 0:
+                        if error_code == 0:
                             # Deduplicate instantiation (match_g, args_t[0..tpn]).
                             mut inst_id := 999999
                             mut ii2 := 0
@@ -4189,14 +4204,14 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
                             cw_en.add(sts.get(close_gt).or(0) + lens.get(close_gt).or(0))
                             cw_id.add(inst_id)
                         args_t.free()
-                        if err != 0:
+                        if error_code != 0:
                             break
                         q = close_gt + 1
                         continue
             q = q + 1
 
     # Emit expanded concrete source into sb.
-    if err == 0:
+    if error_code == 0:
         sb.reset()
         mut pos := 0
         mut ri := 0
@@ -4302,7 +4317,7 @@ fn expand_generic_and_traits(src: string, kinds: List<u64>, sts: List<u64>, lens
     in_gi.free()
     in_a0.free()
     ia_tok.free()
-    out_rc.add(err)
+    out_rc.add(error_code)
     return 0
 
 pub fn lower_unit(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, require_main: u64) -> u64:
@@ -4312,8 +4327,8 @@ pub fn lower_unit(src: string, modules: List<u64>, mut out_entry: List<u64>, mut
     mut lens: List<u64> := []
     mut st_buf: List<u64> := []
     mut fn_names: List<u64> := []
-    mut err := lower_tokens(src, modules, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, require_main, kinds, vals, sts, lens, st_buf, fn_names)
-    if err != 0 and out_entry.len() == 0:
+    mut error_code := lower_tokens(src, modules, out_entry, ops, dsts, a1s, a2s, tys, str_bytes, str_offs, str_lens, require_main, kinds, vals, sts, lens, st_buf, fn_names)
+    if error_code != 0 and out_entry.len() == 0:
         out_entry.add(sts.get(st_get(st_buf, 0)).or(str.len(src)))
     st_buf.free()
     fn_names.free()
@@ -4321,7 +4336,7 @@ pub fn lower_unit(src: string, modules: List<u64>, mut out_entry: List<u64>, mut
     vals.free()
     sts.free()
     lens.free()
-    return err
+    return error_code
 
 
 fn has_lambda(kinds: List<u64>) -> u64:
@@ -4373,11 +4388,11 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
     mut cw_en: List<u64> := []
     mut cw_id: List<u64> := []
 
-    mut err := 0
+    mut error_code := 0
     mut p := 0
     mut cur_fn_end := 0
     mut cur_fn_lam0 := 0
-    while p < kinds.len() and err == 0:
+    while p < kinds.len() and error_code == 0:
         tk := tk_at(kinds, p)
         if tk == 99:
             break
@@ -4394,11 +4409,11 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
             p = scan + 1
             continue
         if tk == 5 and tk_at(kinds, p + 1) == 10 and tk_at(kinds, p + 2) == 24 and tk_at(kinds, p + 3) == 38:
-            err = 40
+            error_code = 40
             break
         if tk == 10 and tk_at(kinds, p + 1) == 24 and tk_at(kinds, p + 2) == 38:
             if cur_fn_end == 0:
-                err = 92
+                error_code = 92
                 break
             n_st := sts.get(p).or(0)
             n_ln := lens.get(p).or(0)
@@ -4406,10 +4421,10 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
             mut di := cur_fn_lam0
             while di < l_nst.len():
                 if buf_span_eq(orig, l_nst.get(di).or(0), l_nln.get(di).or(0), n_st, n_ln) == 1:
-                    err = 49
+                    error_code = 49
                     break
                 di = di + 1
-            if err != 0:
+            if error_code != 0:
                 break
             p_open := p + 2
             mut p_close := 0
@@ -4423,17 +4438,17 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
                         break
                     pt = pt + 1
             if p_close == 0:
-                err = 81
+                error_code = 81
                 break
             if tk_at(kinds, p_close + 1) != 23 or is_ty_arg_tok(tk_at(kinds, p_close + 2)) == 0 or tk_at(kinds, p_close + 3) != 22:
-                err = 81
+                error_code = 81
                 break
             bt0 := p_close + 4
             mut bt1 := bt0
             while bt1 < kinds.len() and tk_at(kinds, bt1) != 90 and tk_at(kinds, bt1) != 99:
                 bt1 = bt1 + 1
             if bt1 == bt0:
-                err = 81
+                error_code = 81
                 break
             l_nst.add(n_st)
             l_nln.add(n_ln)
@@ -4468,14 +4483,14 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
                 if matched != 999999:
                     if tk_at(kinds, p + 1) != 20:
                         # Non-call use of lambda binding (cannot pass as untyped value).
-                        err = 40
+                        error_code = 40
                         break
                     cw_st.add(qbs)
                     cw_en.add(qbs + qln)
                     cw_id.add(matched)
         p = p + 1
 
-    if err == 0:
+    if error_code == 0:
         sb.reset()
         mut pos := 0
         mut ri := 0
@@ -4557,7 +4572,7 @@ fn expand_lambdas(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>
     cw_st.free()
     cw_en.free()
     cw_id.free()
-    out_rc.add(err)
+    out_rc.add(error_code)
     return 0
 
 fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut str_bytes: List<u64>, mut str_offs: List<u64>, mut str_lens: List<u64>, require_main: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut st_buf: List<u64>, mut fn_names: List<u64>) -> u64:
@@ -4734,8 +4749,8 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
         sym_h.free()
         sym_v.free()
 
-    err := st_get(st_buf, 3)
-    if err == 0:
+    error_code := st_get(st_buf, 3)
+    if error_code == 0:
         # Resolve verifier failures while function names and offsets are live.
         mut issue: List<u64> := []
         verified := tac.verify_with_location(ops, dsts, a1s, a2s, tys, issue)
@@ -4752,4 +4767,4 @@ fn lower_tokens(src: string, modules: List<u64>, mut out_entry: List<u64>, mut o
         while cursor > 0 and (tk_at(kinds, cursor) == 90 or tk_at(kinds, cursor) == 91 or tk_at(kinds, cursor) == 92 or tk_at(kinds, cursor) == 99):
             cursor = cursor - 1
         out_entry.add(sts.get(cursor).or(str.len(src)))
-    return err
+    return error_code

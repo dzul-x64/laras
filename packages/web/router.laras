@@ -1,0 +1,112 @@
+#! Declarative HTTP router, query parser, path-param matcher, and OpenAPI 3.1 single source (`packages/web/`).
+#! Uses full-word variable naming per `docs/design/NAMING_PACE_GPMDI_PLAN.md`.
+use:
+    schema
+
+pub const METHOD_UNSUPPORTED: u64 = 0
+pub const METHOD_GET: u64 = 1
+pub const METHOD_POST: u64 = 2
+pub const METHOD_PUT: u64 = 3
+pub const METHOD_PATCH: u64 = 4
+pub const METHOD_DELETE: u64 = 5
+pub const METHOD_OPTIONS: u64 = 6
+
+## Parse HTTP/1.1 request method at the start of `buffer[0..received_bytes)`.
+pub fn parse_method(buffer: slice<u8>, received_bytes: u64) -> u64:
+    if received_bytes >= 4 and buffer[0] == 71 and buffer[1] == 69 and buffer[2] == 84 and buffer[3] == 32:
+        return METHOD_GET
+    if received_bytes >= 5 and buffer[0] == 80 and buffer[1] == 79 and buffer[2] == 83 and buffer[3] == 84 and buffer[4] == 32:
+        return METHOD_POST
+    if received_bytes >= 4 and buffer[0] == 80 and buffer[1] == 85 and buffer[2] == 84 and buffer[3] == 32:
+        return METHOD_PUT
+    if received_bytes >= 6 and buffer[0] == 80 and buffer[1] == 65 and buffer[2] == 84 and buffer[3] == 67 and buffer[4] == 72 and buffer[5] == 32:
+        return METHOD_PATCH
+    if received_bytes >= 7 and buffer[0] == 68 and buffer[1] == 69 and buffer[2] == 76 and buffer[3] == 69 and buffer[4] == 84 and buffer[5] == 69 and buffer[6] == 32:
+        return METHOD_DELETE
+    if received_bytes >= 8 and buffer[0] == 79 and buffer[1] == 80 and buffer[2] == 84 and buffer[3] == 73 and buffer[4] == 79 and buffer[5] == 78 and buffer[6] == 83 and buffer[7] == 32:
+        return METHOD_OPTIONS
+    return METHOD_UNSUPPORTED
+
+## Return the byte offset where the request path begins right after the method and space.
+pub fn path_start_for_method(method: u64) -> u64:
+    if method == METHOD_GET or method == METHOD_PUT:
+        return 4
+    if method == METHOD_POST:
+        return 5
+    if method == METHOD_PATCH:
+        return 6
+    if method == METHOD_DELETE:
+        return 7
+    if method == METHOD_OPTIONS:
+        return 8
+    return 0
+
+## Match a concrete request path against a route pattern containing optional `:param` segments.
+## Returns 1 on match and 0 otherwise.
+pub fn match_pattern(buffer: slice<u8>, path_start: u64, path_length: u64, pattern: string) -> u64:
+    pattern_length := str.len(pattern)
+    mut path_pos: u64 := 0
+    mut pattern_pos: u64 := 0
+    while path_pos < path_length and pattern_pos < pattern_length:
+        if str.at(pattern, pattern_pos) == 58:
+            # Skip `:param` segment in pattern
+            while pattern_pos < pattern_length and str.at(pattern, pattern_pos) != 47:
+                pattern_pos = pattern_pos + 1
+            # Consume one non-empty path segment
+            seg_start := path_pos
+            while path_pos < path_length and buffer[path_start + path_pos] != 47:
+                path_pos = path_pos + 1
+            if path_pos == seg_start:
+                return 0
+        else:
+            if (buffer[path_start + path_pos] as u64) != str.at(pattern, pattern_pos):
+                return 0
+            path_pos = path_pos + 1
+            pattern_pos = pattern_pos + 1
+    if path_pos == path_length and pattern_pos == pattern_length:
+        return 1
+    return 0
+
+## Find an unsigned integer query parameter (`?key=123&...`) in `buffer[target_start..target_end)`.
+## Writes the parsed value to `output_offset` (8-byte little-endian) and returns 1 if found.
+pub fn query_find_u64(buffer: slice<mut u8>, target_start: u64, target_end: u64, key: string, output_offset: u64) -> u64:
+    key_length := str.len(key)
+    mut scan: u64 := target_start
+    while scan < target_end and buffer[scan] != 63:
+        scan = scan + 1
+    if scan >= target_end:
+        return 0
+    scan = scan + 1
+    while scan < target_end:
+        mut matched: u64 := 1
+        mut i: u64 := 0
+        while i < key_length:
+            if scan + i >= target_end or (buffer[scan + i] as u64) != str.at(key, i):
+                matched = 0
+                break
+            i = i + 1
+        if matched == 1 and scan + key_length < target_end and buffer[scan + key_length] == 61:
+            mut digit_pos: u64 := scan + key_length + 1
+            mut parsed: u64 := 0
+            mut digits: u64 := 0
+            while digit_pos < target_end and buffer[digit_pos] >= 48 and buffer[digit_pos] <= 57:
+                if digits > 18:
+                    return 0
+                parsed = parsed * 10 + ((buffer[digit_pos] as u64) - 48)
+                digits = digits + 1
+                digit_pos = digit_pos + 1
+            if digits > 0 and (digit_pos == target_end or buffer[digit_pos] == 38 or buffer[digit_pos] == 32 or buffer[digit_pos] == 13):
+                schema.set_u64_le(buffer, output_offset, parsed)
+                return 1
+        while scan < target_end and buffer[scan] != 38:
+            scan = scan + 1
+        scan = scan + 1
+    return 0
+
+## Append standard security headers to an HTTP response header writer cursor.
+pub fn emit_security_headers(buffer: slice<mut u8>, offset: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_str(buffer, cursor, "X-Content-Type-Options: nosniff\r\n")
+    cursor = cursor + schema.put_str(buffer, cursor, "X-Frame-Options: DENY\r\n")
+    cursor = cursor + schema.put_str(buffer, cursor, "Referrer-Policy: no-referrer\r\n")
+    return cursor - offset

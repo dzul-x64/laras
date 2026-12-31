@@ -16,13 +16,13 @@ Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../exa
 
 | Lapisan | Nama | Folder Lapisan | Software Utuh Acuan | Dokumen |
 |---|---|---|---|---|
-| **L1** | Bahasa, Compiler & Dev Tooling | `examples/l1_toolchain/` | `laras` CLI + `laras-lsp` + `tools/editor_spec` + `terse_cli` | [L1_TOOLCHAIN.md](layers/L1_TOOLCHAIN.md) |
-| **L2** | OS, Hardware & Runtime Inti | `examples/l2_runtime_os/` | `os_kernel/native_kernel/`, `embedded_blink/`, `simd_parallel/` | [L2_RUNTIME_OS.md](layers/L2_RUNTIME_OS.md) |
-| **L3** | Data, Storage & Infrastruktur | `examples/l3_data_infra/` | `inventory/` + `business_sim/` (Order & Inventory Service) | [L3_DATA_INFRA.md](layers/L3_DATA_INFRA.md) |
-| **L4** | Komputasi, Sains, Spasial & Formal | `examples/l4_numeric_formal/` | `cvn_mean/` (Numeric & Formal Verification Engine) | [L4_NUMERIC_FORMAL.md](layers/L4_NUMERIC_FORMAL.md) |
-| **L5** | Aplikasi Pengguna, UX & Workflow | `examples/l5_app_ux/` | `gui_sim/` + Workflow Approval & i18n/A11y Console | [L5_APP_UX.md](layers/L5_APP_UX.md) |
+| **L1** | Bahasa, Compiler & Dev Tooling | `examples/l1_toolchain/` | `laras` CLI + `laras-lsp` + `tools/editor_spec` + `terse_cli` | [L1_TOOLCHAIN.md](L1_TOOLCHAIN.md) |
+| **L2** | OS, Hardware & Runtime Inti | `examples/l2_runtime_os/` | `os_kernel/native_kernel/`, `embedded_blink/`, `simd_parallel/` | [L2_RUNTIME_OS.md](L2_RUNTIME_OS.md) |
+| **L3** | Data, Storage & Infrastruktur | `examples/l3_data_infra/` | `inventory/` + `business_sim/` (Order & Inventory Service) | [L3_DATA_INFRA.md](L3_DATA_INFRA.md) |
+| **L4** | Komputasi, Sains, Spasial & Formal | `examples/l4_numeric_formal/` | `cvn_mean/` (Numeric & Formal Verification Engine) | [L4_NUMERIC_FORMAL.md](L4_NUMERIC_FORMAL.md) |
+| **L5** | Aplikasi Pengguna, UX & Workflow | `examples/l5_app_ux/` | `gui_sim/` + Workflow Approval & i18n/A11y Console | [L5_APP_UX.md](L5_APP_UX.md) |
 
-- Indeks lapisan: [docs/layers/README.md](layers/README.md)
+- Indeks lapisan: [docs/layers/README.md](README.md)
 - Harness orkestrasi (pure Laras): [`tools/harness/run_layers.laras`](../tools/harness/run_layers.laras)
 
 ---

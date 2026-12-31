@@ -1,0 +1,183 @@
+#! Local HTTP/1.1 static server for Zensical + Scalar documentation (pure Laras).
+#! Binds to 127.0.0.1:8080 and serves files from `site/` with path-traversal guards.
+use:
+    linux
+    net
+
+const DOCS_PORT: u64 = 8080
+const REQ_OFF: u64 = 0
+const REQ_CAP: u64 = 8192
+const PATH_OFF: u64 = 8192
+const PATH_CAP: u64 = 1024
+const HDR_OFF: u64 = 16384
+const HDR_CAP: u64 = 4096
+const FILE_OFF: u64 = 32768
+const FILE_CAP: u64 = 8388608
+
+fn put_bytes(m: slice<mut u8>, off: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+fn fmt_u64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    if val == 0:
+        m[off] = 48 as u8
+        return 1
+    mut scratch: u64 := val
+    mut digits: u64 := 0
+    while scratch > 0:
+        scratch = scratch / 10
+        digits = digits + 1
+    mut remaining: u64 := val
+    mut index: u64 := digits
+    while index > 0:
+        index = index - 1
+        m[off + index] = (48 + (remaining % 10)) as u8
+        remaining = remaining / 10
+    return digits
+
+fn ends_with(m: slice<u8>, off: u64, n: u64, suf: string) -> u64:
+    sn := str.len(suf)
+    if n < sn:
+        return 0
+    mut i: u64 := 0
+    while i < sn:
+        if (m[off + n - sn + i] as u64) != str.at(suf, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn has_dotdot(m: slice<u8>, off: u64, n: u64) -> u64:
+    mut i: u64 := 0
+    while i + 1 < n:
+        if m[off + i] == 46 and m[off + i + 1] == 46:
+            return 1
+        i = i + 1
+    return 0
+
+fn content_type(m: slice<u8>, off: u64, n: u64) -> string:
+    if ends_with(m, off, n, ".html") == 1:
+        return "text/html; charset=utf-8"
+    if ends_with(m, off, n, ".js") == 1:
+        return "application/javascript; charset=utf-8"
+    if ends_with(m, off, n, ".css") == 1:
+        return "text/css; charset=utf-8"
+    if ends_with(m, off, n, ".json") == 1:
+        return "application/json; charset=utf-8"
+    if ends_with(m, off, n, ".svg") == 1:
+        return "image/svg+xml"
+    if ends_with(m, off, n, ".png") == 1:
+        return "image/png"
+    if ends_with(m, off, n, ".xml") == 1:
+        return "application/xml; charset=utf-8"
+    if ends_with(m, off, n, ".woff2") == 1:
+        return "font/woff2"
+    return "application/octet-stream"
+
+fn send_status(fd: u64, m: slice<mut u8>, code: string, ctype: string, body_len: u64) -> u64:
+    mut p: u64 := HDR_OFF
+    p = p + put_bytes(m, p, "HTTP/1.1 ")
+    p = p + put_bytes(m, p, code)
+    p = p + put_bytes(m, p, "\r\nContent-Type: ")
+    p = p + put_bytes(m, p, ctype)
+    p = p + put_bytes(m, p, "\r\nContent-Length: ")
+    p = p + fmt_u64(m, p, body_len)
+    p = p + put_bytes(m, p, "\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n")
+    return net.send_bytes(fd, slice(m, HDR_OFF, p - HDR_OFF))
+
+fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
+    got := net.receive_bytes(fd, slice(m, REQ_OFF, REQ_CAP))
+    if net.net_error(got) != 0 or got < 5:
+        return 0
+    # Parse only GET requests.
+    if m[REQ_OFF] != 71 or m[REQ_OFF + 1] != 69 or m[REQ_OFF + 2] != 84 or m[REQ_OFF + 3] != 32:
+        send_status(fd, m, "405 Method Not Allowed", "text/plain", 0)
+        return 0
+    mut path_end: u64 := REQ_OFF + 4
+    while path_end < REQ_OFF + got and m[path_end] != 32 and m[path_end] != 63 and m[path_end] != 13 and m[path_end] != 10:
+        path_end = path_end + 1
+    mut raw_off: u64 := REQ_OFF + 4
+    mut raw_len: u64 := path_end - raw_off
+    if raw_len == 0 or raw_len > 512:
+        send_status(fd, m, "400 Bad Request", "text/plain", 0)
+        return 0
+    if has_dotdot(m, raw_off, raw_len) == 1:
+        send_status(fd, m, "403 Forbidden", "text/plain", 0)
+        return 0
+    mut fp: u64 := PATH_OFF
+    fp = fp + put_bytes(m, fp, "site")
+    if m[raw_off] != 47:
+        m[fp] = 47 as u8
+        fp = fp + 1
+    mut i: u64 := 0
+    while i < raw_len:
+        m[fp + i] = m[raw_off + i]
+        i = i + 1
+    fp = fp + raw_len
+    if m[fp - 1] == 47:
+        fp = fp + put_bytes(m, fp, "index.html")
+    m[fp] = 0 as u8
+    mut plen: u64 := fp - PATH_OFF
+    mut opened: u64 := 0
+    mut file_fd: u64 := 0
+    match linux.open_path(slice(m, PATH_OFF, plen)):
+        ok(f):
+            opened = 1
+            file_fd = f
+        err(e):
+            opened = 0
+    if opened == 0:
+        send_status(fd, m, "404 Not Found", "text/plain", 9)
+        net.send_bytes(fd, slice(m, HDR_OFF + put_bytes(m, HDR_OFF, "Not Found") - 9, 9))
+        return 0
+    mut total: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total < FILE_CAP:
+        match linux.read(file_fd, slice(m, FILE_OFF + total, FILE_CAP - total)):
+            ok(n):
+                if n == 0:
+                    reading = 0
+                else:
+                    total = total + n
+            err(e):
+                reading = 0
+    match linux.close(file_fd):
+        ok(done):
+            opened = 0
+        err(e):
+            opened = 0
+    ctype := content_type(m, PATH_OFF, plen)
+    send_status(fd, m, "200 OK", ctype, total)
+    if total > 0:
+        net.send_bytes(fd, slice(m, FILE_OFF, total))
+    return 1
+
+fn main() -> u64:
+    port := DOCS_PORT
+    listener := net.listen_localhost(port)
+    if net.net_error(listener) != 0:
+        println("ERROR: failed to bind 127.0.0.1:\(port)")
+        return 1
+    mut rc: u64 := 0
+    match linux.alloc(FILE_OFF + FILE_CAP):
+        ok(h):
+            m := linux.bytes(h)
+            println("Laras docs server listening at http://127.0.0.1:\(port)/")
+            println("API Reference (Scalar): http://127.0.0.1:\(port)/reference/api/")
+            while 1 == 1:
+                client := net.accept_stream(listener)
+                if net.net_error(client) == 0:
+                    handle_client(client, m)
+                    net.close_stream(client)
+            match linux.free(h):
+                ok(done):
+                    rc = 0
+                err(e):
+                    rc = 1
+        err(e):
+            println("ERROR: out of memory allocating docs buffer")
+            rc = 1
+    return rc

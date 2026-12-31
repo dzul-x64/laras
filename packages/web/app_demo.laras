@@ -1,0 +1,257 @@
+#! Full-stack Laras web demo (`packages/web/`).
+#! Declarative UI & CSS (no manual `p = p + ...` cursor plumbing),
+#! named arguments, D22 `signals`, live OpenAPI 3.1, and offline Scalar docs.
+use:
+    net
+    gpmdi
+    schema
+    signals
+    css
+    ui
+    server
+
+const APP_PORT: u64 = 8090
+const METHOD_GET: u64 = 1
+const METHOD_POST: u64 = 2
+const BODY_OFF: u64 = 32768
+const REQ_OFF: u64 = 0
+const REQ_CAP: u64 = 16384
+const SIGNALS_OFF: u64 = 120000
+const STOCK_OFF: u64 = 128000
+const QTY_SCRATCH_OFF: u64 = 128008
+const MAX_BODY_BYTES: u64 = 8192
+const FILE_OFF: u64 = 131072
+const FILE_CAP: u64 = 8388608
+const ARENA_SIZE: u64 = 8519680
+const STORE_BUDGET_BYTES: u64 = 16777216
+
+const SIG_COUNT: u64 = 0
+const SIG_DOUBLED: u64 = 1
+
+# Declarative HTML UI tree.
+fn home_page(m: slice<mut u8>, counter: u64, doubled: u64, stock: u64) -> u64:
+    ui.begin(m, BODY_OFF)
+    ui.document(m, title: "Laras Full-Stack App", css: "/styles.css")
+    ui.open_tag(m, tag: "main", cls: "shell")
+    ui.open_tag(m, tag: "section", cls: "card")
+    ui.heading(m, cls: "title", text: "Laras Full-Stack Demo")
+    ui.paragraph(m, cls: "muted", text: "Declarative UI + named args + D22 signals + typed CSS + live OpenAPI 3.1")
+    ui.paragraph(m, cls: "escape-check", text: "Escaped preview: <script>alert(1)</script>")
+    ui.metric(m, id: "counter-val", cls: "metric", label: "Reactive counter:", value: counter)
+    ui.metric(m, id: "doubled-val", cls: "metric", label: "Derived (count * 2):", value: doubled)
+    ui.metric(m, id: "stock-val", cls: "metric", label: "Available stock:", value: stock)
+    ui.open_tag(m, tag: "div", cls: "actions")
+    ui.button(m, cls: "btn", action: "inc", label: "Increment Counter")
+    ui.button(m, cls: "btn btn-alt", action: "buy-4", label: "Buy 4 Units")
+    ui.close_tag(m, tag: "div")
+    ui.paragraph(m, cls: "status", text: "Ready")
+    ui.raw(m, markup: "<p class=\"links\"><a href=\"/api-docs/\">API Docs (Scalar)</a> · <a href=\"/openapi.json\">openapi.json</a></p>\n")
+    ui.close_tag(m, tag: "section")
+    ui.close_tag(m, tag: "main")
+    ui.document_end(m, bridge: "/bridge.js")
+    return ui.finish(m)
+
+# Declarative CSS stylesheet with design tokens and responsive rule.
+fn app_styles(m: slice<mut u8>) -> u64:
+    css.begin(m, BODY_OFF)
+    css.tokens_open(m)
+    css.token(m, name: "bg", color: "#0b1020")
+    css.token(m, name: "surface", color: "#131a2e")
+    css.token(m, name: "fg", color: "#e6edf3")
+    css.token(m, name: "accent", color: "#6366f1")
+    css.end(m)
+
+    css.rule(m, selector: "body")
+    css.set(m, name: "margin", value: "0")
+    css.set(m, name: "font-family", value: "system-ui, -apple-system, sans-serif")
+    css.set_var(m, name: "background", token_name: "bg")
+    css.set_var(m, name: "color", token_name: "fg")
+    css.end(m)
+
+    css.rule(m, selector: ".shell")
+    css.set(m, name: "min-height", value: "100vh")
+    css.set(m, name: "display", value: "grid")
+    css.set(m, name: "place-items", value: "center")
+    css.set_rem(m, name: "padding", val: 1)
+    css.end(m)
+
+    css.rule(m, selector: ".card")
+    css.set_var(m, name: "background", token_name: "surface")
+    css.set(m, name: "display", value: "grid")
+    css.set_rem(m, name: "gap", val: 1)
+    css.set_rem(m, name: "padding", val: 2)
+    css.set_px(m, name: "border-radius", val: 12)
+    css.set(m, name: "border", value: "1px solid #26304b")
+    css.raw_decl(m, decl: "backdrop-filter: blur(8px);")
+    css.end(m)
+
+    css.rule(m, selector: ".actions")
+    css.set(m, name: "display", value: "flex")
+    css.set_rem(m, name: "gap", val: 1)
+    css.end(m)
+
+    css.rule(m, selector: ".btn")
+    css.set_var(m, name: "background", token_name: "accent")
+    css.set_var(m, name: "color", token_name: "fg")
+    css.set(m, name: "border", value: "none")
+    css.set_px(m, name: "border-radius", val: 8)
+    css.set(m, name: "padding", value: "0.65rem 1rem")
+    css.set(m, name: "cursor", value: "pointer")
+    css.end(m)
+
+    css.media_min(m, width_px: 768)
+    css.rule(m, selector: ".card")
+    css.set_px(m, name: "max-width", val: 640)
+    css.end(m)
+    css.end(m)
+    return css.finish(m)
+
+fn api_spec(m: slice<mut u8>) -> u64:
+    schema.w_begin(m, BODY_OFF)
+    schema.w_advance(m, schema.openapi_begin(m: m, off: schema.w_cur(m), title: "Laras Full-Stack Demo API", version: "0.3.0", port: APP_PORT))
+    schema.w_advance(m, schema.openapi_route(m: m, off: schema.w_cur(m), comma: 0, method: METHOD_GET, path: "/", tag: "UI", summary: "Serve declarative HTML landing page", content_type: "text/html"))
+    schema.w_advance(m, schema.openapi_route(m: m, off: schema.w_cur(m), comma: 1, method: METHOD_GET, path: "/health", tag: "System", summary: "Service health check", content_type: "application/json"))
+    schema.w_advance(m, schema.openapi_route(m: m, off: schema.w_cur(m), comma: 1, method: METHOD_GET, path: "/api/state", tag: "State", summary: "Read D22 reactive counter, derived value, and stock", content_type: "application/json"))
+    schema.w_advance(m, schema.openapi_route(m: m, off: schema.w_cur(m), comma: 1, method: METHOD_POST, path: "/api/inc", tag: "State", summary: "Increment reactive counter and recompute derived node", content_type: "application/json"))
+    schema.w_advance(m, schema.openapi_sales_route(m: m, off: schema.w_cur(m), comma: 1))
+    schema.w_advance(m, schema.openapi_end(m: m, off: schema.w_cur(m)))
+    return schema.w_finish(m)
+
+fn scalar_page(m: slice<mut u8>) -> u64:
+    schema.w_begin(m, BODY_OFF)
+    schema.w_str(m, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    schema.w_str(m, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    schema.w_str(m, "<title>Laras API Docs (Scalar)</title></head><body style=\"margin:0\">")
+    schema.w_str(m, "<script id=\"api-reference\" data-url=\"/openapi.json\" data-configuration='{\"theme\":\"default\",\"layout\":\"modern\",\"darkMode\":true}'></script>")
+    schema.w_str(m, "<script src=\"/scalar.js\"></script></body></html>\n")
+    return schema.w_finish(m)
+
+fn state_json(m: slice<mut u8>, counter: u64, doubled: u64, stock: u64, evals: u64) -> u64:
+    schema.w_begin(m, BODY_OFF)
+    schema.w_str(m, "{\"count\":")
+    schema.w_u64(m, counter)
+    schema.w_str(m, ",\"doubled\":")
+    schema.w_u64(m, doubled)
+    schema.w_str(m, ",\"stock\":")
+    schema.w_u64(m, stock)
+    schema.w_str(m, ",\"evals\":")
+    schema.w_u64(m, evals)
+    schema.w_str(m, "}")
+    return schema.w_finish(m)
+
+fn sale_json(m: slice<mut u8>, qty: u64, rem: u64) -> u64:
+    schema.w_begin(m, BODY_OFF)
+    schema.w_str(m, "{\"status\":\"committed\",\"qty\":")
+    schema.w_u64(m, qty)
+    schema.w_str(m, ",\"remaining_stock\":")
+    schema.w_u64(m, rem)
+    schema.w_str(m, "}")
+    return schema.w_finish(m)
+
+fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
+    req_len := server.receive_request(fd: fd, m: m, req_off: REQ_OFF, req_cap: REQ_CAP)
+    if req_len == 0:
+        return 0
+    method := server.parse_method(m: m, got: req_len)
+    if method == 0:
+        return server.send_error(fd: fd, m: m, status: 405, status_line: "405 Method Not Allowed", code: "method_not_allowed", msg: "only GET and POST are supported")
+    mut path_start: u64 := 4
+    if method == METHOD_POST:
+        path_start = 5
+    plen := server.parse_path_end(m: m, start: path_start, got: req_len) - path_start
+    if plen == 0 or plen > 256:
+        return server.send_error(fd: fd, m: m, status: 400, status_line: "400 Bad Request", code: "bad_path", msg: "invalid request path")
+    if server.has_traversal(m: m, off: path_start, n: plen) == 1:
+        return server.send_error(fd: fd, m: m, status: 403, status_line: "403 Forbidden", code: "forbidden", msg: "path traversal rejected")
+
+    counter := signals.get_value(m, SIGNALS_OFF, SIG_COUNT)
+    doubled := signals.get_value(m, SIGNALS_OFF, SIG_DOUBLED)
+    evals := signals.get_eval_count(m, SIGNALS_OFF)
+    stock := schema.get_u64_le(m, STOCK_OFF)
+
+    if method == METHOD_GET:
+        if server.eq_str(m, path_start, plen, "/") == 1:
+            return server.ok_html(fd, m, home_page(m, counter, doubled, stock))
+        if server.eq_str(m, path_start, plen, "/styles.css") == 1:
+            return server.ok_css(fd, m, app_styles(m))
+        if server.eq_str(m, path_start, plen, "/bridge.js") == 1:
+            return server.serve_file(fd: fd, m: m, rel_path: "packages/web/bridge.js", content_type: "application/javascript; charset=utf-8", file_off: FILE_OFF, file_cap: FILE_CAP)
+        if server.eq_str(m, path_start, plen, "/openapi.json") == 1:
+            return server.ok_json(fd, m, api_spec(m))
+        if server.eq_str(m, path_start, plen, "/api-docs/") == 1 or server.eq_str(m, path_start, plen, "/api-docs") == 1:
+            return server.ok_html(fd, m, scalar_page(m))
+        if server.eq_str(m, path_start, plen, "/scalar.js") == 1:
+            return server.serve_file(fd: fd, m: m, rel_path: "docs/reference/api/vendor/scalar-api-reference.js", content_type: "application/javascript; charset=utf-8", file_off: FILE_OFF, file_cap: FILE_CAP)
+        if server.eq_str(m, path_start, plen, "/health") == 1:
+            schema.w_begin(m, BODY_OFF)
+            schema.w_str(m, "{\"status\":\"ok\"}")
+            return server.ok_json(fd, m, schema.w_finish(m))
+        if server.eq_str(m, path_start, plen, "/api/state") == 1:
+            return server.ok_json(fd, m, state_json(m, counter, doubled, stock, evals))
+        return server.send_error(fd: fd, m: m, status: 404, status_line: "404 Not Found", code: "not_found", msg: "route not found")
+
+    bstart := server.find_body_start(m, REQ_OFF, req_len)
+    mut blen: u64 := 0
+    if req_len > bstart:
+        blen = req_len - bstart
+    if blen > MAX_BODY_BYTES:
+        return server.send_error(fd: fd, m: m, status: 413, status_line: "413 Payload Too Large", code: "payload_too_large", msg: "request body exceeds limit")
+
+    if server.eq_str(m, path_start, plen, "/api/inc") == 1:
+        next_count := counter + 1
+        signals.set_source(m, SIGNALS_OFF, SIG_COUNT, next_count)
+        signals.update_derived(m, SIGNALS_OFF, SIG_DOUBLED, next_count * 2)
+        return server.ok_json(fd, m, state_json(m, next_count, signals.get_value(m, SIGNALS_OFF, SIG_DOUBLED), stock, signals.get_eval_count(m, SIGNALS_OFF)))
+
+    if server.eq_str(m, path_start, plen, "/api/sales") == 1:
+        ok_qty := schema.json_find_u64(m: m, body_off: REQ_OFF + bstart, body_len: blen, key: "qty", out_off: QTY_SCRATCH_OFF)
+        qty := schema.get_u64_le(m, QTY_SCRATCH_OFF)
+        if ok_qty == 0 or qty == 0:
+            return server.send_error(fd: fd, m: m, status: 400, status_line: "400 Bad Request", code: "invalid_qty", msg: "qty must be a positive integer")
+        if qty > stock:
+            return server.send_error(fd: fd, m: m, status: 409, status_line: "409 Conflict", code: "insufficient_stock", msg: "requested qty exceeds available stock")
+        remaining_stock := stock - qty
+        schema.set_u64_le(m, STOCK_OFF, remaining_stock)
+        return server.ok_json(fd, m, sale_json(m, qty, remaining_stock))
+
+    return server.send_error(fd: fd, m: m, status: 404, status_line: "404 Not Found", code: "not_found", msg: "route not found")
+
+fn main() -> u64:
+    port := APP_PORT
+    listener := net.listen_localhost(port)
+    if net.net_error(listener) != 0:
+        println("ERROR: failed to bind 127.0.0.1:\(port)")
+        return 1
+    owner := gpmdi.open_store(budget_bytes: STORE_BUDGET_BYTES)
+    if owner == 0:
+        println("ERROR: failed to open PACE-backed GPMDI store")
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: ARENA_SIZE, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        println("ERROR: failed to acquire GPMDI server region")
+        return 1
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        println("ERROR: failed to borrow GPMDI server region")
+        return 1
+    arena := gpmdi.bytes(payload)
+    signals.init(arena, SIGNALS_OFF)
+    counter_node_id := signals.create_node(arena, SIGNALS_OFF, 0, 0)
+    derived_node_id := signals.create_node(arena, SIGNALS_OFF, 1, 0)
+    signals.connect(arena, SIGNALS_OFF, counter_node_id, derived_node_id)
+    schema.set_u64_le(arena, STOCK_OFF, 5)
+    schema.set_u64_le(arena, QTY_SCRATCH_OFF, 0)
+    println("Laras full-stack demo listening at http://127.0.0.1:\(port)/")
+    println("API Docs (Scalar offline): http://127.0.0.1:\(port)/api-docs/")
+    println("OpenAPI 3.1 JSON: http://127.0.0.1:\(port)/openapi.json")
+    while 1 == 1:
+        client := net.accept_stream(listener)
+        if net.net_error(client) == 0:
+            handle_client(client, arena)
+            net.close_stream(client)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return 0

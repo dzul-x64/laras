@@ -1,0 +1,172 @@
+#! LSP static checks for PACE/GPMDI allocation discipline and full-word naming rules.
+# Pure byte-scanning leaf module matching `tools/lsp/lsp_lint.laras` & `tools/lsp/lsp_d22.laras`.
+# Emits:
+#   - Warning (severity 2, ALLOC_RAW): direct `linux.alloc(` outside allocator internals
+#   - Hint    (severity 4, NAME_ABBR): forbidden truncated local variable names (`ctx`, `idx`, `len`, `rem`, `val`, `tmp`, `res`, `cfg`, `mgr`, `ver`, `cur`)
+
+fn put_ascii(bytes: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut i: u64 := 0
+    while i < length:
+        bytes[offset + i] = str.at(text, i) as u8
+        i = i + 1
+    return length
+
+fn format_decimal(bytes: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        bytes[offset] = 48 as u8
+        return 1
+    mut scratch: u64 := value
+    mut digits: u64 := 0
+    while scratch > 0:
+        scratch = scratch / 10
+        digits = digits + 1
+    mut remaining: u64 := value
+    mut position: u64 := digits
+    while position > 0:
+        position = position - 1
+        bytes[offset + position] = (48 + (remaining % 10)) as u8
+        remaining = remaining / 10
+    return digits
+
+fn has_prefix_ascii(bytes: slice<u8>, offset: u64, limit: u64, pattern: string) -> u64:
+    length := str.len(pattern)
+    if offset + length > limit:
+        return 0
+    mut i: u64 := 0
+    while i < length:
+        if (bytes[offset + i] as u64) != str.at(pattern, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn equals_ascii(bytes: slice<u8>, offset: u64, length: u64, pattern: string) -> u64:
+    if length != str.len(pattern):
+        return 0
+    mut i: u64 := 0
+    while i < length:
+        if (bytes[offset + i] as u64) != str.at(pattern, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn is_ident_char(ch: u64) -> u64:
+    if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 95:
+        return 1
+    return 0
+
+fn write_state(bytes: slice<mut u8>, state_offset: u64, cursor: u64, count: u64) -> u64:
+    mut value := cursor
+    mut i: u64 := 0
+    while i < 8:
+        bytes[state_offset + i] = (value & 255) as u8
+        value = value >> 8
+        i = i + 1
+    value = count
+    i = 0
+    while i < 8:
+        bytes[state_offset + 8 + i] = (value & 255) as u8
+        value = value >> 8
+        i = i + 1
+    return 0
+
+fn emit_diagnostic(bytes: slice<mut u8>, message_offset: u64, cursor_in: u64, count_in: u64, line_num: u64, start_col: u64, end_col: u64, severity: u64, code: string, message: string) -> u64:
+    mut cursor := cursor_in
+    if count_in > 0:
+        bytes[message_offset + cursor] = 44 as u8
+        cursor = cursor + 1
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, "{\"range\":{\"start\":{\"line\":")
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_num)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"character\":")
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, start_col)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, "},\"end\":{\"line\":")
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_num)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"character\":")
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, end_col)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, "}},\"severity\":")
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, severity)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"source\":\"laras\",\"code\":\"")
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, code)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, "\",\"message\":\"")
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, message)
+    cursor = cursor + put_ascii(bytes, message_offset + cursor, "\"}")
+    return cursor
+
+fn is_forbidden_abbrev(bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    if equals_ascii(bytes, offset, length, "ctx") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "idx") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "len") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "rem") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "val") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "tmp") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "res") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "cfg") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "mgr") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "ver") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "cur") == 1:
+        return 1
+    return 0
+
+fn line_contains_consent(bytes: slice<u8>, start: u64, limit: u64) -> u64:
+    mut j: u64 := start
+    while j < limit:
+        if has_prefix_ascii(bytes, j, limit, "allow: raw_alloc") == 1:
+            return 1
+        j = j + 1
+    return 0
+
+## Emit ALLOC_RAW warnings and NAME_ABBR hints.
+## Direct `linux.alloc(` is allowed only when the file/line explicitly declares `allow: raw_alloc`.
+## Writes updated `(cursor, count)` into `state_offset` (16 bytes).
+pub fn emit_alloc_and_naming(bytes: slice<mut u8>, text_offset: u64, text_length: u64, message_offset: u64, cursor_in: u64, count_in: u64, state_offset: u64) -> u64:
+    has_file_consent := line_contains_consent(bytes, text_offset, text_offset + text_length)
+    mut cursor := cursor_in
+    mut emitted := count_in
+    mut pos: u64 := 0
+    mut line_num: u64 := 0
+    while pos < text_length and emitted < 16:
+        mut line_end: u64 := pos
+        while line_end < text_length and bytes[text_offset + line_end] != 10:
+            line_end = line_end + 1
+        mut line_start: u64 := pos
+        while line_start < line_end and (bytes[text_offset + line_start] == 32 or bytes[text_offset + line_start] == 9):
+            line_start = line_start + 1
+        if line_start < line_end and bytes[text_offset + line_start] != 35:
+            # 1. Check for direct `linux.alloc(` call (unless explicit consent present)
+            if has_file_consent == 0:
+                mut j: u64 := line_start
+                while j < line_end and emitted < 16:
+                    if has_prefix_ascii(bytes, text_offset + j, text_offset + line_end, "linux.alloc(") == 1:
+                        cursor = emit_diagnostic(bytes, message_offset, cursor, emitted, line_num, j - pos, (j - pos) + 11, 2, "ALLOC_RAW", "Direct linux.alloc is forbidden without explicit consent (allow: raw_alloc). Use gpmdi backed by pace.")
+                        emitted = emitted + 1
+                        break
+                    j = j + 1
+            # 2. Check local binding name (`[mut ]<name> :=`) against forbidden abbreviations
+            if emitted < 16:
+                mut name_start: u64 := line_start
+                if has_prefix_ascii(bytes, text_offset + name_start, text_offset + line_end, "mut ") == 1:
+                    name_start = name_start + 4
+                mut name_end: u64 := name_start
+                while name_end < line_end and is_ident_char(bytes[text_offset + name_end] as u64) == 1:
+                    name_end = name_end + 1
+                mut after: u64 := name_end
+                while after < line_end and (bytes[text_offset + after] == 32 or bytes[text_offset + after] == 9):
+                    after = after + 1
+                if name_end > name_start and has_prefix_ascii(bytes, text_offset + after, text_offset + line_end, ":=") == 1:
+                    if is_forbidden_abbrev(bytes, text_offset + name_start, name_end - name_start) == 1:
+                        cursor = emit_diagnostic(bytes, message_offset, cursor, emitted, line_num, name_start - pos, name_end - pos, 4, "NAME_ABBR", "Avoid truncated English variable names (ctx/idx/len/rem/val/tmp/res/cfg/mgr/ver/cur). Use full words per NAMING_PACE_GPMDI_PLAN.md.")
+                        emitted = emitted + 1
+        pos = line_end + 1
+        line_num = line_num + 1
+    write_state(bytes, state_offset, cursor, emitted)
+    return emitted

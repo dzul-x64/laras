@@ -1,0 +1,277 @@
+#! Shared web contract & OpenAPI 3.1 builder for `packages/web/`.
+#! One-way core module: `ui`, `css`, and `server` may depend on `schema`, never vice versa.
+
+pub const ERR_OK: u64 = 0
+pub const ERR_BAD_REQUEST: u64 = 400
+pub const ERR_NOT_FOUND: u64 = 404
+pub const ERR_METHOD_NOT_ALLOWED: u64 = 405
+pub const ERR_CONFLICT: u64 = 409
+pub const ERR_PAYLOAD_TOO_LARGE: u64 = 413
+
+pub const METHOD_GET: u64 = 1
+pub const METHOD_POST: u64 = 2
+
+## Copy ASCII string bytes into `m[off..]` and return bytes written.
+pub fn put_str(m: slice<mut u8>, off: u64, s: string) -> u64:
+    n := str.len(s)
+    mut i: u64 := 0
+    while i < n:
+        m[off + i] = str.at(s, i) as u8
+        i = i + 1
+    return n
+
+## Format unsigned integer as decimal ASCII into `m[off..]`.
+pub fn put_u64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    if val == 0:
+        m[off] = 48 as u8
+        return 1
+    mut scratch: u64 := val
+    mut digits: u64 := 0
+    while scratch > 0:
+        scratch = scratch / 10
+        digits = digits + 1
+    mut remaining: u64 := val
+    mut position: u64 := digits
+    while position > 0:
+        position = position - 1
+        m[off + position] = (48 + (remaining % 10)) as u8
+        remaining = remaining / 10
+    return digits
+
+## Write JSON-escaped string bytes from `src[src_off .. src_off + src_len)` into `dst[dst_off..]`.
+pub fn put_json_escaped(m: slice<mut u8>, dst_off: u64, src_off: u64, src_len: u64) -> u64:
+    mut p: u64 := dst_off
+    mut i: u64 := 0
+    while i < src_len:
+        b := m[src_off + i] as u64
+        if b == 34:
+            m[p] = 92 as u8
+            m[p + 1] = 34 as u8
+            p = p + 2
+        elif b == 92:
+            m[p] = 92 as u8
+            m[p + 1] = 92 as u8
+            p = p + 2
+        elif b == 10:
+            m[p] = 92 as u8
+            m[p + 1] = 110 as u8
+            p = p + 2
+        elif b == 13:
+            m[p] = 92 as u8
+            m[p + 1] = 114 as u8
+            p = p + 2
+        elif b == 9:
+            m[p] = 92 as u8
+            m[p + 1] = 116 as u8
+            p = p + 2
+        else:
+            m[p] = b as u8
+            p = p + 1
+        i = i + 1
+    return p - dst_off
+
+## Write an 8-byte little-endian `u64` into `m[off..off+8]`.
+pub fn set_u64_le(m: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut v: u64 := val
+    mut i: u64 := 0
+    while i < 8:
+        m[off + i] = (v & 255) as u8
+        v = v >> 8
+        i = i + 1
+    return val
+
+## Read an 8-byte little-endian `u64` from `m[off..off+8]`.
+pub fn get_u64_le(m: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((m[off + i] as u64) << (i * 8))
+        i = i + 1
+    return v
+
+## Parse an unsigned integer field value `"<key>": <num>` from a JSON body slice.
+## Returns 1 if found and valid, writing parsed value to `m[out_off..out_off+8]`.
+pub fn json_find_u64(m: slice<mut u8>, body_off: u64, body_len: u64, key: string, out_off: u64) -> u64:
+    klen := str.len(key)
+    end := body_off + body_len
+    mut i: u64 := body_off
+    while i + klen + 2 < end:
+        if m[i] == 34:
+            mut matched: u64 := 1
+            mut j: u64 := 0
+            while j < klen:
+                if (m[i + 1 + j] as u64) != str.at(key, j):
+                    matched = 0
+                    break
+                j = j + 1
+            if matched == 1 and m[i + 1 + klen] == 34:
+                mut p: u64 := i + 2 + klen
+                while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 10 or m[p] == 13):
+                    p = p + 1
+                if p < end and m[p] == 58:
+                    p = p + 1
+                    while p < end and (m[p] == 32 or m[p] == 9 or m[p] == 10 or m[p] == 13):
+                        p = p + 1
+                    mut parsed: u64 := 0
+                    mut digits: u64 := 0
+                    while p < end and m[p] >= 48 and m[p] <= 57:
+                        if digits > 18:
+                            return 0
+                        parsed = parsed * 10 + ((m[p] as u64) - 48)
+                        digits = digits + 1
+                        p = p + 1
+                    if digits > 0:
+                        set_u64_le(m, out_off, parsed)
+                        return 1
+        i = i + 1
+    return 0
+
+## Write a structured JSON error payload into `m[off..]`.
+pub fn emit_api_error(m: slice<mut u8>, off: u64, status: u64, code: string, msg: string) -> u64:
+    mut p: u64 := off
+    p = p + put_str(m, p, "{\"error\":{\"status\":")
+    p = p + put_u64(m, p, status)
+    p = p + put_str(m, p, ",\"code\":\"")
+    p = p + put_str(m, p, code)
+    p = p + put_str(m, p, "\",\"message\":\"")
+    p = p + put_str(m, p, msg)
+    p = p + put_str(m, p, "\"}}")
+    return p - off
+
+## Begin an OpenAPI 3.1.0 document in `m[off..]`.
+pub fn openapi_begin(m: slice<mut u8>, off: u64, title: string, version: string, port: u64) -> u64:
+    mut p: u64 := off
+    p = p + put_str(m, p, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"")
+    p = p + put_str(m, p, title)
+    p = p + put_str(m, p, "\",\"version\":\"")
+    p = p + put_str(m, p, version)
+    p = p + put_str(m, p, "\"},\"servers\":[{\"url\":\"http://127.0.0.1:")
+    p = p + put_u64(m, p, port)
+    p = p + put_str(m, p, "\"}],\"paths\":{")
+    return p - off
+
+## Append one OpenAPI path entry (GET or POST). Set `comma=1` after the first route.
+pub fn openapi_route(m: slice<mut u8>, off: u64, comma: u64, method: u64, path: string, tag: string, summary: string, content_type: string) -> u64:
+    mut p: u64 := off
+    if comma == 1:
+        p = p + put_str(m, p, ",")
+    p = p + put_str(m, p, "\"")
+    p = p + put_str(m, p, path)
+    p = p + put_str(m, p, "\":{\"")
+    if method == METHOD_POST:
+        p = p + put_str(m, p, "post")
+    else:
+        p = p + put_str(m, p, "get")
+    p = p + put_str(m, p, "\":{\"tags\":[\"")
+    p = p + put_str(m, p, tag)
+    p = p + put_str(m, p, "\"],\"summary\":\"")
+    p = p + put_str(m, p, summary)
+    p = p + put_str(m, p, "\",\"responses\":{\"200\":{\"description\":\"OK\",\"content\":{\"")
+    p = p + put_str(m, p, content_type)
+    p = p + put_str(m, p, "\":{\"schema\":{\"type\":\"object\"}}}}}}}")
+    return p - off
+
+## Append the `/api/sales` route with explicit request/response schema and 400/409 errors.
+pub fn openapi_sales_route(m: slice<mut u8>, off: u64, comma: u64) -> u64:
+    mut p: u64 := off
+    if comma == 1:
+        p = p + put_str(m, p, ",")
+    p = p + put_str(m, p, "\"/api/sales\":{\"post\":{\"tags\":[\"Inventory\"],\"summary\":\"Commit an atomic stock sale\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"required\":[\"qty\"],\"properties\":{\"qty\":{\"type\":\"integer\",\"minimum\":1,\"example\":4}}}}}},\"responses\":{\"200\":{\"description\":\"Sale committed\"},\"400\":{\"description\":\"Invalid JSON or qty == 0\"},\"409\":{\"description\":\"Insufficient stock\"}}}}")
+    return p - off
+
+## Close an OpenAPI 3.1.0 document.
+pub fn openapi_end(m: slice<mut u8>, off: u64) -> u64:
+    return put_str(m, off, "}}")
+
+# Hidden arena writer slots (located in unused gap 32752..32768 before BODY_OFF=32768).
+const WRITER_BASE_SLOT: u64 = 32752
+const WRITER_CUR_SLOT: u64 = 32760
+
+## Reset the hidden arena writer at `off`.
+pub fn w_begin(m: slice<mut u8>, off: u64) -> u64:
+    set_u64_le(m, WRITER_BASE_SLOT, off)
+    set_u64_le(m, WRITER_CUR_SLOT, off)
+    return 0
+
+## Append a string to the hidden arena writer.
+pub fn w_str(m: slice<mut u8>, s: string) -> u64:
+    p := get_u64_le(m, WRITER_CUR_SLOT)
+    n := put_str(m, p, s)
+    set_u64_le(m, WRITER_CUR_SLOT, p + n)
+    return n
+
+## Append a decimal unsigned integer to the hidden arena writer.
+pub fn w_u64(m: slice<mut u8>, val: u64) -> u64:
+    p := get_u64_le(m, WRITER_CUR_SLOT)
+    n := put_u64(m, p, val)
+    set_u64_le(m, WRITER_CUR_SLOT, p + n)
+    return n
+
+## Append a single byte to the hidden arena writer.
+pub fn w_byte(m: slice<mut u8>, b: u64) -> u64:
+    p := get_u64_le(m, WRITER_CUR_SLOT)
+    m[p] = b as u8
+    set_u64_le(m, WRITER_CUR_SLOT, p + 1)
+    return 1
+
+## Return current cursor offset of the hidden arena writer.
+pub fn w_cur(m: slice<u8>) -> u64:
+    return get_u64_le(m, WRITER_CUR_SLOT)
+
+## Advance the hidden arena writer cursor by `delta` bytes.
+pub fn w_advance(m: slice<mut u8>, delta: u64) -> u64:
+    p := get_u64_le(m, WRITER_CUR_SLOT)
+    set_u64_le(m, WRITER_CUR_SLOT, p + delta)
+    return p + delta
+
+## Finish writing and return total bytes written since `w_begin`.
+pub fn w_finish(m: slice<u8>) -> u64:
+    return get_u64_le(m, WRITER_CUR_SLOT) - get_u64_le(m, WRITER_BASE_SLOT)
+
+# ---------------------------------------------------------------------------
+# Phase W2: Typed JSON readers (bool / string) and 422 field validation error.
+# ---------------------------------------------------------------------------
+
+## Parse a boolean JSON field `"<key>": true|false` inside `buffer[body_start..body_start+body_length)`.
+## Writes `1` (true) or `0` (false) to `output_offset` (8-byte LE) and returns `1` if valid.
+pub fn json_find_bool(buffer: slice<mut u8>, body_start: u64, body_length: u64, key: string, output_offset: u64) -> u64:
+    key_length := str.len(key)
+    limit := body_start + body_length
+    mut scan: u64 := body_start
+    while scan + key_length + 2 < limit:
+        if buffer[scan] == 34:
+            mut matched: u64 := 1
+            mut i: u64 := 0
+            while i < key_length:
+                if (buffer[scan + 1 + i] as u64) != str.at(key, i):
+                    matched = 0
+                    break
+                i = i + 1
+            if matched == 1 and buffer[scan + 1 + key_length] == 34:
+                mut pos: u64 := scan + 2 + key_length
+                while pos < limit and (buffer[pos] == 32 or buffer[pos] == 9 or buffer[pos] == 10 or buffer[pos] == 13):
+                    pos = pos + 1
+                if pos < limit and buffer[pos] == 58:
+                    pos = pos + 1
+                    while pos < limit and (buffer[pos] == 32 or buffer[pos] == 9 or buffer[pos] == 10 or buffer[pos] == 13):
+                        pos = pos + 1
+                    if pos + 4 <= limit and buffer[pos] == 116 and buffer[pos + 1] == 114 and buffer[pos + 2] == 117 and buffer[pos + 3] == 101:
+                        set_u64_le(buffer, output_offset, 1)
+                        return 1
+                    if pos + 5 <= limit and buffer[pos] == 102 and buffer[pos + 1] == 97 and buffer[pos + 2] == 108 and buffer[pos + 3] == 115 and buffer[pos + 4] == 101:
+                        set_u64_le(buffer, output_offset, 0)
+                        return 1
+        scan = scan + 1
+    return 0
+
+## Write a structured HTTP 422 field-level validation error payload into `buffer[offset..]`.
+pub fn emit_validation_error(buffer: slice<mut u8>, offset: u64, field: string, rule: string, message: string) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + put_str(buffer, cursor, "{\"error\":{\"status\":422,\"code\":\"validation_failed\",\"field\":\"")
+    cursor = cursor + put_str(buffer, cursor, field)
+    cursor = cursor + put_str(buffer, cursor, "\",\"rule\":\"")
+    cursor = cursor + put_str(buffer, cursor, rule)
+    cursor = cursor + put_str(buffer, cursor, "\",\"message\":\"")
+    cursor = cursor + put_str(buffer, cursor, message)
+    cursor = cursor + put_str(buffer, cursor, "\"}}")
+    return cursor - offset
