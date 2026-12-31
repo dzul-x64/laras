@@ -8,7 +8,9 @@
 # Never reports unsupported/unknown obligations as VERIFIED.
 
 use:
+    gpmdi
     linux
+    pace
     rules
 
 const ARENA_SIZE: u64 = 327680
@@ -459,49 +461,43 @@ fn copy_argument(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) 
     return 0
 
 pub fn main() -> u64:
-    match linux.alloc(ARENA_SIZE):
-        ok(hm):
-            memory := linux.bytes(hm)
-            path_length := copy_argument(memory, 1, PATH_OFFSET, 4000)
-            if path_length == 0:
-                print_message(memory, "usage: laras-proof-check <file.laras> [expected_fnv1a64_hex]\n")
-                match linux.free(hm):
-                    ok(z):
-                        return 2
-                    err(e):
-                        return 2
-            string_length := read_source(memory, path_length)
-            if string_length > SOURCE_CAPACITY:
-                print_message(memory, "PROOF_STATUS: ERROR (cannot read input)\n")
-                match linux.free(hm):
-                    ok(z):
-                        return 3
-                    err(e):
-                        return 3
-            digest := fnv1a_64(memory, SOURCE_OFFSET, string_length)
-            mut outp: u64 := put_text(memory, OUTPUT_OFFSET, "DIGEST: ")
-            outp = outp + format_hex64(memory, OUTPUT_OFFSET + outp, digest)
-            outp = outp + put_text(memory, OUTPUT_OFFSET + outp, "\n")
-            write_out(memory, OUTPUT_OFFSET, outp)
+    pace_owner := pace.pace_open(ARENA_SIZE + 4096)
+    if pace_owner == 0:
+        return 88
+    ticket := pace.pace_acquire(pace_owner, ARENA_SIZE, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 88
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    path_length := copy_argument(memory, 1, PATH_OFFSET, 4000)
+    if path_length == 0:
+        print_message(memory, "usage: laras-proof-check <file.laras> [expected_fnv1a64_hex]\n")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 2
+    string_length := read_source(memory, path_length)
+    if string_length > SOURCE_CAPACITY:
+        print_message(memory, "PROOF_STATUS: ERROR (cannot read input)\n")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 3
+    digest := fnv1a_64(memory, SOURCE_OFFSET, string_length)
+    mut outp: u64 := put_text(memory, OUTPUT_OFFSET, "DIGEST: ")
+    outp = outp + format_hex64(memory, OUTPUT_OFFSET + outp, digest)
+    outp = outp + put_text(memory, OUTPUT_OFFSET + outp, "\n")
+    write_out(memory, OUTPUT_OFFSET, outp)
 
-            # Optional certificate digest verification (argv[2])
-            data_length := copy_argument(memory, 2, NAME_OFFSET, 32)
-            if data_length > 0:
-                format_hex64(memory, OUTPUT_OFFSET + 128, digest)
-                if eq_slices(memory, OUTPUT_OFFSET + 128, 16, NAME_OFFSET, data_length) == 0:
-                    print_message(memory, "PROOF_STATUS: CERTIFICATE_MISMATCH\n")
-                    match linux.free(hm):
-                        ok(z):
-                            return 14
-                        err(e):
-                            return 14
+    # Optional certificate digest verification (argv[2])
+    data_length := copy_argument(memory, 2, NAME_OFFSET, 32)
+    if data_length > 0:
+        format_hex64(memory, OUTPUT_OFFSET + 128, digest)
+        if eq_slices(memory, OUTPUT_OFFSET + 128, 16, NAME_OFFSET, data_length) == 0:
+            print_message(memory, "PROOF_STATUS: CERTIFICATE_MISMATCH\n")
+            _ := pace.pace_drop(pace_owner, ticket)
+            _ := pace.pace_close(pace_owner)
+            return 14
 
-            rc := verify_source(memory, string_length)
-            match linux.free(hm):
-                ok(z):
-                    return rc
-                err(e):
-                    return rc
-        err(e):
-            return 88
-    return 1
+    result_code := verify_source(memory, string_length)
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+    return result_code

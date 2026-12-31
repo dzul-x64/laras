@@ -3,7 +3,9 @@
 # Usage: test_a4_corpus_gate <repo-root> <tmp-dir>
 
 use:
+    gpmdi
     linux
+    pace
 
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
@@ -180,14 +182,15 @@ pub fn main() -> u64:
     if linux.argc() != 3:
         println("usage: test_a4_corpus_gate <repo-root> <tmp-dir>")
         return 2
-    match linux.alloc(81920):
-        ok(h):
-            memory := linux.bytes(h)
-            rc := run_all(memory, linux.arg(1), linux.arg(2))
-            match linux.free(h):
-                ok(z):
-                    return rc
-                err(e):
-                    return 1
-        err(e):
-            return 3
+    pace_owner := pace.pace_open(86016)
+    if pace_owner == 0:
+        return 3
+    ticket := pace.pace_acquire(pace_owner, 81920, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 3
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    result_code := run_all(memory, linux.arg(1), linux.arg(2))
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+    return result_code

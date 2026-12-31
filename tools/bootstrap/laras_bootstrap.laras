@@ -1,0 +1,455 @@
+#! Pure-Laras native bootstrap tool replacing `bootstrap/native/*.sh`.
+#! Provides deterministic `stage`, `regenerate`, `install`, and `recover`
+#! subcommands inside caller-owned PACE arenas (zero raw `linux.alloc`).
+#! Keeps only `bootstrap/C/bootstrap.sh` as the single C cold-recovery launcher
+#! for completely empty hosts without a Laras binary.
+
+use:
+    gpmdi
+    linux
+    pace
+
+const OP_RUN_COMMAND: u64 = 422
+const COPY_CHUNK_BYTES: u64 = 16384
+const COMMAND_BUFFER_OFFSET: u64 = 0
+const STDIN_BUFFER_OFFSET: u64 = 8192
+const PATH_FIRST_OFFSET: u64 = 12288
+const PATH_SECOND_OFFSET: u64 = 16384
+const STREAM_BUFFER_OFFSET: u64 = 24576
+const COMPARE_SECOND_OFFSET: u64 = 40960
+const TOTAL_ARENA_BYTES: u64 = 65536
+
+fn strings_equal(first: string, second: string) -> u64:
+    first_length := str.len(first)
+    if first_length != str.len(second):
+        return 0
+    mut index: u64 := 0
+    while index < first_length:
+        if str.at(first, index) != str.at(second, index):
+            return 0
+        index = index + 1
+    return 1
+
+fn append_bytes(memory: slice<mut u8>, position: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        memory[position + index] = (str.at(text, index) & 255) as u8
+        index = index + 1
+    return position + length
+
+fn join_into(memory: slice<mut u8>, base_offset: u64, base: string, suffix: string) -> slice<u8>:
+    mut cursor: u64 := append_bytes(memory, base_offset, base)
+    base_length := str.len(base)
+    if base_length > 0 and str.at(base, base_length - 1) != 47:
+        memory[cursor] = 47 as u8
+        cursor = cursor + 1
+    cursor = append_bytes(memory, cursor, suffix)
+    return slice(memory, base_offset, cursor - base_offset)
+
+fn join_c_path(memory: slice<mut u8>, base_offset: u64, base: string, suffix: string) -> slice<u8>:
+    mut cursor: u64 := append_bytes(memory, base_offset, base)
+    base_length := str.len(base)
+    if base_length > 0 and str.at(base, base_length - 1) != 47:
+        memory[cursor] = 47 as u8
+        cursor = cursor + 1
+    cursor = append_bytes(memory, cursor, suffix)
+    memory[cursor] = 0 as u8
+    return slice(memory, base_offset, cursor - base_offset)
+
+fn write_line(text: string):
+    println(text)
+
+fn run_shell_finish(memory: slice<mut u8>, cursor: u64) -> u64:
+    memory[cursor] = 34 as u8
+    memory[cursor + 1] = 0 as u8
+    memory[STDIN_BUFFER_OFFSET] = 0 as u8
+    return linux.host_op(OP_RUN_COMMAND, linux.buf_addr(slice(memory, COMMAND_BUFFER_OFFSET, cursor + 2)), 0, 0)
+
+fn start_shell(memory: slice<mut u8>) -> u64:
+    return append_bytes(memory, COMMAND_BUFFER_OFFSET, "/bin/sh -c \"")
+
+fn path_exists_bytes(path: string) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            match linux.close(file_handle):
+                ok(closed):
+                    return 1
+                err(close_error):
+                    return 1
+        err(open_error):
+            return 0
+
+fn make_directory_bytes(path: string) -> u64:
+    match linux.make_dir(path):
+        ok(created):
+            return 0
+        err(error_code):
+            return 1
+
+fn copy_file_streaming(memory: slice<mut u8>, source_path: slice<u8>, destination_path: slice<u8>, make_executable: u64) -> u64:
+    mut copy_ok: u64 := 0
+    match linux.open_path(source_path):
+        ok(read_handle):
+            match linux.create_file(destination_path):
+                ok(write_handle):
+                    mut done: u64 := 0
+                    copy_ok = 1
+                    while done == 0:
+                        match linux.read(read_handle, slice(memory, STREAM_BUFFER_OFFSET, COPY_CHUNK_BYTES)):
+                            ok(bytes_read):
+                                if bytes_read == 0:
+                                    done = 1
+                                else:
+                                    match linux.write_all(write_handle, slice(memory, STREAM_BUFFER_OFFSET, bytes_read)):
+                                        ok(written):
+                                            copy_ok = copy_ok
+                                        err(write_error):
+                                            copy_ok = 0
+                                            done = 1
+                            err(read_error):
+                                copy_ok = 0
+                                done = 1
+                    if copy_ok == 1 and make_executable == 1:
+                        match linux.make_executable(write_handle):
+                            ok(chmod_ok):
+                                copy_ok = copy_ok
+                            err(chmod_error):
+                                copy_ok = 0
+                    match linux.close(write_handle):
+                        ok(closed):
+                            copy_ok = copy_ok
+                        err(close_error):
+                            copy_ok = 0
+                err(create_error):
+                    copy_ok = 0
+            match linux.close(read_handle):
+                ok(closed):
+                    copy_ok = copy_ok
+                err(close_error):
+                    copy_ok = 0
+        err(open_error):
+            return 1
+    if copy_ok == 1:
+        return 0
+    return 1
+
+fn files_identical(memory: slice<mut u8>, first_path: slice<u8>, second_path: slice<u8>) -> u64:
+    mut identical: u64 := 1
+    match linux.open_path(first_path):
+        ok(first_handle):
+            match linux.open_path(second_path):
+                ok(second_handle):
+                    mut done: u64 := 0
+                    while done == 0:
+                        mut first_bytes: u64 := 0
+                        mut second_bytes: u64 := 0
+                        match linux.read(first_handle, slice(memory, STREAM_BUFFER_OFFSET, COPY_CHUNK_BYTES)):
+                            ok(read_count):
+                                first_bytes = read_count
+                            err(read_error):
+                                identical = 0
+                                done = 1
+                        if done == 0:
+                            match linux.read(second_handle, slice(memory, COMPARE_SECOND_OFFSET, COPY_CHUNK_BYTES)):
+                                ok(read_count):
+                                    second_bytes = read_count
+                                err(read_error):
+                                    identical = 0
+                                    done = 1
+                        if done == 0:
+                            if first_bytes != second_bytes:
+                                identical = 0
+                                done = 1
+                            elif first_bytes == 0:
+                                done = 1
+                            else:
+                                mut index: u64 := 0
+                                while index < first_bytes:
+                                    if memory[STREAM_BUFFER_OFFSET + index] != memory[COMPARE_SECOND_OFFSET + index]:
+                                        identical = 0
+                                        index = first_bytes
+                                        done = 1
+                                    else:
+                                        index = index + 1
+                    match linux.close(second_handle):
+                        ok(closed):
+                            identical = identical
+                        err(close_error):
+                            identical = 0
+                err(open_error):
+                    identical = 0
+            match linux.close(first_handle):
+                ok(closed):
+                    identical = identical
+                err(close_error):
+                    identical = 0
+        err(open_error):
+            return 0
+    return identical
+
+fn stage_one(memory: slice<mut u8>, compiler_directory: string, work_directory: string, relative_source: string, output_name: string) -> u64:
+    source := join_c_path(memory, PATH_FIRST_OFFSET, compiler_directory, relative_source)
+    target := join_c_path(memory, PATH_SECOND_OFFSET, work_directory, output_name)
+    return copy_file_streaming(memory, source, target, 0)
+
+## Mirror `bootstrap/native/stage-compiler.sh`: copy the exact 16-module closure.
+pub fn command_stage(memory: slice<mut u8>, compiler_directory: string, work_directory: string) -> u64:
+    _ := make_directory_bytes(work_directory)
+    if stage_one(memory, compiler_directory, work_directory, "frontend/tokens.laras", "tokens.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "diagnostics/diag.laras", "diag.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "frontend/consts.laras", "consts.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "frontend/lexer.laras", "lexer.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "semantic/rules.laras", "rules.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "diagnostics/diagnostics.laras", "diagnostics.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "semantic/source_graph.laras", "source_graph.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "ir/tac.laras", "tac.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "ir/tac_state.laras", "tac_state.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "ir/tac_collections.laras", "tac_collections.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "../library/alloc/pace.laras", "pace.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "ir/laras_to_tac.laras", "laras_to_tac.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "backend/host_x64.laras", "host_x64.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "backend/tac_x64.laras", "tac_x64.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "backend/native_image.laras", "native_image.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "driver/native_cc.laras", "native_cc.laras") != 0:
+        return 1
+    return 0
+
+fn remove_tree_suffix(memory: slice<mut u8>, base_path: string, suffix: string) -> u64:
+    mut cursor: u64 := start_shell(memory)
+    cursor = append_bytes(memory, cursor, "rm -rf -- '")
+    cursor = append_bytes(memory, cursor, base_path)
+    cursor = append_bytes(memory, cursor, suffix)
+    cursor = append_bytes(memory, cursor, "'")
+    return run_shell_finish(memory, cursor)
+
+fn stage_compiler_into_suffix(memory: slice<mut u8>, output_path: string, suffix: string) -> u64:
+    mut cursor: u64 := start_shell(memory)
+    cursor = append_bytes(memory, cursor, "mkdir -p -- '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, suffix)
+    cursor = append_bytes(memory, cursor, "' && cp -- compiler/frontend/tokens.laras compiler/diagnostics/diag.laras compiler/frontend/consts.laras compiler/frontend/lexer.laras compiler/semantic/rules.laras compiler/diagnostics/diagnostics.laras compiler/semantic/source_graph.laras compiler/ir/tac.laras compiler/ir/tac_state.laras compiler/ir/tac_collections.laras library/alloc/pace.laras compiler/ir/laras_to_tac.laras compiler/backend/host_x64.laras compiler/backend/tac_x64.laras compiler/backend/native_image.laras compiler/driver/native_cc.laras '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, suffix)
+    cursor = append_bytes(memory, cursor, "/'")
+    return run_shell_finish(memory, cursor)
+
+## Regenerate compiler binary (`--fast` builds G1 only; full mode verifies G2 == G3).
+pub fn command_regenerate(memory: slice<mut u8>, fast_mode: u64, seed_path: string, output_path: string) -> u64:
+    if path_exists_bytes(seed_path) == 0:
+        write_line("BOOTSTRAP_ERROR: seed binary not found")
+        return 2
+    if path_exists_bytes(output_path) == 1:
+        write_line("BOOTSTRAP_ERROR: output already exists")
+        return 2
+
+    _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+    if stage_compiler_into_suffix(memory, output_path, ".laras-regen-work") != 0:
+        write_line("BOOTSTRAP_ERROR: failed to stage compiler closure")
+        _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+        return 1
+
+    mut cursor: u64 := start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cd '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, ".laras-regen-work' && PATH=/nonexistent '")
+    cursor = append_bytes(memory, cursor, seed_path)
+    cursor = append_bytes(memory, cursor, "' native_cc.laras linux-x64 g1")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: G1 compilation failed")
+        _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+        return 1
+
+    if fast_mode == 1:
+        cursor = start_shell(memory)
+        cursor = append_bytes(memory, cursor, "cp -- '")
+        cursor = append_bytes(memory, cursor, output_path)
+        cursor = append_bytes(memory, cursor, ".laras-regen-work/g1' '")
+        cursor = append_bytes(memory, cursor, output_path)
+        cursor = append_bytes(memory, cursor, "' && chmod +x -- '")
+        cursor = append_bytes(memory, cursor, output_path)
+        cursor = append_bytes(memory, cursor, "'")
+        copy_status := run_shell_finish(memory, cursor)
+        _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+        return copy_status
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cd '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, ".laras-regen-work' && PATH=/nonexistent ./g1 native_cc.laras linux-x64 g2 && PATH=/nonexistent ./g2 native_cc.laras linux-x64 g3")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: G2/G3 compilation failed")
+        _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cmp -s -- '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, ".laras-regen-work/g2' '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, ".laras-regen-work/g3'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: G2 and G3 differ (non-reproducible fixed point)")
+        _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cp -- '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, ".laras-regen-work/g3' '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, "' && chmod +x -- '")
+    cursor = append_bytes(memory, cursor, output_path)
+    cursor = append_bytes(memory, cursor, "'")
+    copy_status := run_shell_finish(memory, cursor)
+    _ := remove_tree_suffix(memory, output_path, ".laras-regen-work")
+    if copy_status == 0:
+        write_line("BOOTSTRAP_REGENERATE: PASS (G2 == G3 byte-identical)")
+    return copy_status
+
+## Install regenerated Linux x64 toolchain atomically into a fresh directory.
+pub fn command_install(memory: slice<mut u8>, seed_path: string, destination: string) -> u64:
+    if path_exists_bytes(destination) == 1:
+        write_line("BOOTSTRAP_ERROR: destination already exists")
+        return 2
+
+    _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+    mut cursor: u64 := start_shell(memory)
+    cursor = append_bytes(memory, cursor, "mkdir -p -- '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/bin/lib' '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/src'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: cannot create staging directories")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cp -- library/core/core.laras library/alloc/pace.laras library/alloc/pace_coord.laras library/alloc/owned.laras library/alloc/gpmdi.laras library/std/*.laras '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/bin/lib/'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: failed to copy standard library")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    if stage_compiler_into_suffix(memory, destination, ".laras-install-staging/regen") != 0:
+        write_line("BOOTSTRAP_ERROR: failed to stage compiler closure")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cd '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/regen' && PATH=/nonexistent '")
+    cursor = append_bytes(memory, cursor, seed_path)
+    cursor = append_bytes(memory, cursor, "' native_cc.laras linux-x64 g1 && PATH=/nonexistent ./g1 native_cc.laras linux-x64 g2 && PATH=/nonexistent ./g2 native_cc.laras linux-x64 g3 && cmp -s g2 g3 && cp -- g3 '../bin/laras-native' && chmod +x -- '../bin/laras-native'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: G1/G2/G3 regeneration or parity check failed")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cp -- compiler/driver/laras.laras compiler/driver/policy_check.laras tools/lsp/editor.laras tools/lsp/lsp_lint.laras tools/lsp/lsp_semantic.laras tools/lsp/lsp_alloc.laras tools/lsp/lsp_d22.laras compiler/std/iter_verify.laras compiler/frontend/tokens.laras compiler/frontend/consts.laras compiler/diagnostics/diag.laras compiler/frontend/lexer.laras compiler/semantic/rules.laras compiler/diagnostics/diagnostics.laras compiler/semantic/source_graph.laras compiler/ir/tac.laras compiler/ir/tac_state.laras compiler/ir/tac_collections.laras compiler/ir/laras_to_tac.laras compiler/backend/tac_c11.laras compiler/backend/tac_wasm.laras library/std/url.laras library/alloc/pace.laras '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/src/' && cp -- tools/lsp/main.laras '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/src/server.laras'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: failed to stage driver/LSP sources")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "cd '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/src' && PATH=/nonexistent ../bin/laras-native laras.laras linux-x64 ../bin/laras && PATH=/nonexistent ../bin/laras-native server.laras linux-x64 ../bin/laras-lsp")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: driver/LSP compilation failed")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    cursor = start_shell(memory)
+    cursor = append_bytes(memory, cursor, "mv -nT -- '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-install-staging/bin' '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, "'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: atomic publish failed")
+        _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+        return 1
+
+    _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
+    write_line("BOOTSTRAP_INSTALL: PASS (G2 == G3 byte-identical)")
+    return 0
+
+## Cold recovery via the single minimal C launcher (`bootstrap/C/bootstrap.sh`).
+pub fn command_recover(memory: slice<mut u8>, destination: string) -> u64:
+    if path_exists_bytes(destination) == 1:
+        write_line("BOOTSTRAP_ERROR: destination already exists")
+        return 2
+    _ := remove_tree_suffix(memory, destination, ".laras-c-seed")
+    mut cursor: u64 := start_shell(memory)
+    cursor = append_bytes(memory, cursor, "sh bootstrap/C/bootstrap.sh '")
+    cursor = append_bytes(memory, cursor, destination)
+    cursor = append_bytes(memory, cursor, ".laras-c-seed'")
+    if run_shell_finish(memory, cursor) != 0:
+        write_line("BOOTSTRAP_ERROR: C cold-recovery seed failed")
+        _ := remove_tree_suffix(memory, destination, ".laras-c-seed")
+        return 1
+    write_line("BOOTSTRAP_RECOVER: seed built; run install with the generated native2 binary")
+    return 0
+
+pub fn main() -> u64:
+    if linux.argc() < 2:
+        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [args...]")
+        return 2
+
+    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
+    if pace_owner == 0:
+        return 3
+    ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 3
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    subcommand := linux.arg(1)
+    mut result_code: u64 := 2
+    if strings_equal(subcommand, "stage") == 1:
+        if linux.argc() == 4:
+            result_code = command_stage(memory, linux.arg(2), linux.arg(3))
+    elif strings_equal(subcommand, "regenerate") == 1:
+        if linux.argc() == 4:
+            result_code = command_regenerate(memory, 0, linux.arg(2), linux.arg(3))
+        elif linux.argc() == 5 and strings_equal(linux.arg(2), "--fast") == 1:
+            result_code = command_regenerate(memory, 1, linux.arg(3), linux.arg(4))
+    elif strings_equal(subcommand, "install") == 1:
+        if linux.argc() == 4:
+            result_code = command_install(memory, linux.arg(2), linux.arg(3))
+    elif strings_equal(subcommand, "recover") == 1:
+        if linux.argc() == 3:
+            result_code = command_recover(memory, linux.arg(2))
+    else:
+        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [args...]")
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+    return result_code

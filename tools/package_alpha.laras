@@ -3,7 +3,9 @@
 # Usage: package_alpha <laras-binary> <sysroot-linux-dir> <out-dir> <commit-sha>
 
 use:
+    gpmdi
     linux
+    pace
 
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
@@ -37,9 +39,11 @@ fn write_file_text(path: string, text: string) -> u64:
     mut ok_w: u64 := 0
     match linux.create_file(path):
         ok(wf):
-            match linux.alloc(2048):
-                ok(h):
-                    pm := linux.bytes(h)
+            pace_owner := pace.pace_open(4096)
+            if pace_owner != 0:
+                ticket := pace.pace_acquire(pace_owner, 2048, 8)
+                if ticket != 0:
+                    pm := linux.bytes(pace.pace_borrow(pace_owner, ticket))
                     mut index: u64 := 0
                     while index < count:
                         pm[index] = str.at(text, index) as u8
@@ -49,13 +53,8 @@ fn write_file_text(path: string, text: string) -> u64:
                             ok_w = 1
                         err(we):
                             ok_w = 0
-                    match linux.free(h):
-                        ok(fz):
-                            ok_w = ok_w
-                        err(fe):
-                            ok_w = 0
-                err(ae):
-                    ok_w = 0
+                    _ := pace.pace_drop(pace_owner, ticket)
+                _ := pace.pace_close(pace_owner)
             match linux.close(wf):
                 ok(cz):
                     ok_w = ok_w
@@ -221,14 +220,15 @@ pub fn main() -> u64:
     mut commit := "unknown"
     if linux.argc() >= 5:
         commit = linux.arg(4)
-    match linux.alloc(81920):
-        ok(h):
-            memory := linux.bytes(h)
-            rc := run_all(memory, linux.arg(1), linux.arg(2), linux.arg(3), commit)
-            match linux.free(h):
-                ok(z):
-                    return rc
-                err(e):
-                    return 1
-        err(e):
-            return 3
+    pace_owner := pace.pace_open(86016)
+    if pace_owner == 0:
+        return 3
+    ticket := pace.pace_acquire(pace_owner, 81920, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 3
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    result_code := run_all(memory, linux.arg(1), linux.arg(2), linux.arg(3), commit)
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+    return result_code
