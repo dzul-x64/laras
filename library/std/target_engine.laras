@@ -8,29 +8,29 @@ use:
     rtguard
 
 const TGT_OK: u64 = 0
-const TGT_ERR_ADDR: u64 = 1
-const TGT_ERR_OWNED: u64 = 2
-const TGT_ERR_DMA_BUSY: u64 = 3
-const TGT_ERR_EMPTY: u64 = 4
-const TGT_ERR_RT: u64 = 5
+const TGT_ERROR_ADDRESS: u64 = 1
+const TGT_ERROR_OWNED: u64 = 2
+const TGT_ERROR_DMA_BUSY: u64 = 3
+const TGT_ERROR_EMPTY: u64 = 4
+const TGT_ERROR_RT: u64 = 5
 
 ## Validate MMIO mapping with separated physical and virtual spaces.
 pub fn tgt_map_mmio(phys_space: u64, virt_space: u64, has_mmio_cap: u64) -> u64:
     if osguard.check_map(phys_space, virt_space, has_mmio_cap) != 0:
-        return TGT_ERR_ADDR
+        return TGT_ERROR_ADDRESS
     return TGT_OK
 
 ## Acquire a GPIO pin exclusively; pin_state[0] holds 0 (free) or 1 (owned).
 pub fn tgt_pin_acquire(mut pin_state: List<u64>) -> u64:
     if embguard.acquire_pin(pin_state.get(0).or(1)) != 0:
-        return TGT_ERR_OWNED
+        return TGT_ERROR_OWNED
     pin_state.set(0, 1)
     return TGT_OK
 
 ## Toggle an owned GPIO pin; pin_state[1] holds 0 (low) or 1 (high).
 pub fn tgt_pin_toggle(mut pin_state: List<u64>) -> u64:
     if pin_state.get(0).or(0) != 1:
-        return TGT_ERR_OWNED
+        return TGT_ERROR_OWNED
     cursor := pin_state.get(1).or(0)
     pin_state.set(1, 1 - cursor)
     return TGT_OK
@@ -38,21 +38,21 @@ pub fn tgt_pin_toggle(mut pin_state: List<u64>) -> u64:
 ## Release a GPIO pin back to free state.
 pub fn tgt_pin_release(mut pin_state: List<u64>) -> u64:
     if pin_state.get(0).or(0) != 1:
-        return TGT_ERR_OWNED
+        return TGT_ERROR_OWNED
     pin_state.set(0, 0)
     return TGT_OK
 
 ## Start DMA transfer on buffer; dma_state[0] is in_flight flag (0/1).
 pub fn tgt_dma_start(mut dma_state: List<u64>) -> u64:
     if embguard.reuse_dma(dma_state.get(0).or(1)) != 0:
-        return TGT_ERR_DMA_BUSY
+        return TGT_ERROR_DMA_BUSY
     dma_state.set(0, 1)
     return TGT_OK
 
 ## Complete in-flight DMA transfer, making buffer reusable again.
 pub fn tgt_dma_complete(mut dma_state: List<u64>) -> u64:
     if dma_state.get(0).or(0) != 1:
-        return TGT_ERR_DMA_BUSY
+        return TGT_ERROR_DMA_BUSY
     dma_state.set(0, 0)
     return TGT_OK
 
@@ -66,7 +66,7 @@ pub fn tgt_ipc_send(mut q_ids: List<u64>, mut q_vals: List<u64>, message_id: u64
 pub fn tgt_ipc_recv(mut q_ids: List<u64>, mut q_vals: List<u64>, mut head: List<u64>, mut out: List<u64>) -> u64:
     handle := head.get(0).or(0)
     if handle >= q_ids.len():
-        return TGT_ERR_EMPTY
+        return TGT_ERROR_EMPTY
     out.set(0, q_ids.get(handle).or(0))
     out.set(1, q_vals.get(handle).or(0))
     head.set(0, handle + 1)
@@ -75,7 +75,7 @@ pub fn tgt_ipc_recv(mut q_ids: List<u64>, mut q_vals: List<u64>, mut head: List<
 ## Verify real-time no_alloc and overflow-safe deadline constraints together.
 pub fn tgt_rt_check(callee_allocs: u64, release: u64, deadline: u64, finish: u64) -> u64:
     if rtguard.check_no_alloc(callee_allocs) != 0:
-        return TGT_ERR_RT
+        return TGT_ERROR_RT
     if rtguard.check_deadline(release, deadline, finish) != 0:
-        return TGT_ERR_RT
+        return TGT_ERROR_RT
     return TGT_OK

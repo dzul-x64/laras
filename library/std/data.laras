@@ -7,12 +7,12 @@
 # All 64-bit outputs use explicit 8-byte little-endian layout.
 
 const DATA_OK: u64 = 0
-const DATA_ERR_FORMAT: u64 = 1
-const DATA_ERR_OVERFLOW: u64 = 2
-const DATA_ERR_CSV_UNCLOSED: u64 = 3
-const DATA_ERR_DATE: u64 = 4
-const DATA_ERR_JSON_TYPE: u64 = 5
-const DATA_ERR_BOUNDS: u64 = 6
+const DATA_ERROR_FORMAT: u64 = 1
+const DATA_ERROR_OVERFLOW: u64 = 2
+const DATA_ERROR_CSV_UNCLOSED: u64 = 3
+const DATA_ERROR_DATE: u64 = 4
+const DATA_ERROR_JSON_TYPE: u64 = 5
+const DATA_ERROR_BOUNDS: u64 = 6
 
 const DATA_U64_MAX: u64 = 18446744073709551615
 
@@ -36,11 +36,11 @@ pub fn data_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
 ## Parse unsigned decimal digits with up to two fractional places into scaled hundredths. Reject excess precision or overflow.
 pub fn dec2_parse(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u64) -> u64:
     if out_offset > slice.len(memory) or slice.len(memory) - out_offset < 8:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     if offset > slice.len(memory) or count > slice.len(memory) - offset:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     if count == 0:
-        return DATA_ERR_FORMAT
+        return DATA_ERROR_FORMAT
     mut i: u64 := 0
     mut value: u64 := 0
     mut saw_digit: u64 := 0
@@ -50,26 +50,26 @@ pub fn dec2_parse(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u6
         character_code := memory[offset + i]
         if character_code == 46:
             if in_frac == 1:
-                return DATA_ERR_FORMAT
+                return DATA_ERROR_FORMAT
             in_frac = 1
         else:
             if character_code < 48 or character_code > 57:
-                return DATA_ERR_FORMAT
+                return DATA_ERROR_FORMAT
             saw_digit = 1
             if in_frac == 1:
                 if frac >= 2:
-                    return DATA_ERR_FORMAT
+                    return DATA_ERROR_FORMAT
                 frac = frac + 1
             digit_value := (character_code - 48) as u64
             if value > (DATA_U64_MAX - digit_value) / 10:
-                return DATA_ERR_OVERFLOW
+                return DATA_ERROR_OVERFLOW
             value = value * 10 + digit_value
         i = i + 1
     if saw_digit == 0:
-        return DATA_ERR_FORMAT
+        return DATA_ERROR_FORMAT
     while frac < 2:
         if value > DATA_U64_MAX / 10:
-            return DATA_ERR_OVERFLOW
+            return DATA_ERROR_OVERFLOW
         value = value * 10
         frac = frac + 1
     data_u64_set(memory, out_offset, value)
@@ -82,7 +82,7 @@ pub fn dec2_parse(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u6
 ## Read decoded bytes at out_off + 32 only after success.
 pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, out_offset: u64) -> u64:
     if position > end_position or end_position > slice.len(memory) or out_offset > slice.len(memory) or slice.len(memory) - out_offset < 32:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     # Measure before writing so malformed fields cannot change the destination.
     mut i := position
     mut quoted := 0
@@ -96,7 +96,7 @@ pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, o
         character_code := memory[i]
         if character_code == 34:
             if quoted == 0:
-                return DATA_ERR_FORMAT
+                return DATA_ERROR_FORMAT
             i = i + 1
             if i == end_position or memory[i] != 34:
                 closed = 1
@@ -106,7 +106,7 @@ pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, o
         i = i + 1
         width = width + 1
     if quoted == 1 and closed == 0:
-        return DATA_ERR_CSV_UNCLOSED
+        return DATA_ERROR_CSV_UNCLOSED
     mut delimiter := 0
     if i < end_position:
         if memory[i] == 44:
@@ -117,13 +117,13 @@ pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, o
             delimiter = 2
             i = i + 1
         else:
-            return DATA_ERR_FORMAT
+            return DATA_ERROR_FORMAT
         i = i + 1
     payload := out_offset + 32
     if width > slice.len(memory) - payload:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     if out_offset < end_position and payload + width > position:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     mut read_at := start
     mut wrote := 0
     while wrote < width:
@@ -170,7 +170,7 @@ pub fn date_is_valid(y: u64, memory: u64, digit_value: u64) -> u64:
 ## Convert YYYYMMDD and HHMMSS to unsigned Unix seconds. The next eight bytes after the output hold offset seconds, followed by a sign byte (0 east, 1 west).
 pub fn timestamp_to_utc_epoch(memory: slice<mut u8>, out_offset: u64, ymd: u64, hms: u64) -> u64:
     if out_offset > slice.len(memory) or slice.len(memory) - out_offset < 17:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     y := ymd / 10000
     mo := (ymd / 100) % 100
     digit_value := ymd % 100
@@ -180,9 +180,9 @@ pub fn timestamp_to_utc_epoch(memory: slice<mut u8>, out_offset: u64, ymd: u64, 
     offset_sec := data_u64_get(memory, out_offset + 8)
     offset_sign := memory[out_offset + 16] as u64
     if date_is_valid(y, mo, digit_value) == 0:
-        return DATA_ERR_DATE
+        return DATA_ERROR_DATE
     if handle > 23 or mi > 59 or text_value > 59 or offset_sec > 86399 or offset_sign > 1:
-        return DATA_ERR_DATE
+        return DATA_ERROR_DATE
     # Gregorian leap days through 1969 total 477. Account for complete
     # years in constant time even for an untrusted, very large year.
     prior := y - 1
@@ -196,42 +196,42 @@ pub fn timestamp_to_utc_epoch(memory: slice<mut u8>, out_offset: u64, ymd: u64, 
     clock := handle * 3600 + mi * 60 + text_value
     if offset_sign == 1:
         if days > (DATA_U64_MAX - clock - offset_sec) / 86400:
-            return DATA_ERR_OVERFLOW
+            return DATA_ERROR_OVERFLOW
         data_u64_set(memory, out_offset, days * 86400 + clock + offset_sec)
         return DATA_OK
     if clock < offset_sec:
         if days == 0:
-            return DATA_ERR_DATE
+            return DATA_ERROR_DATE
         days = days - 1
         clock2 := clock + 86400 - offset_sec
         if days > (DATA_U64_MAX - clock2) / 86400:
-            return DATA_ERR_OVERFLOW
+            return DATA_ERROR_OVERFLOW
         data_u64_set(memory, out_offset, days * 86400 + clock2)
         return DATA_OK
     if days > (DATA_U64_MAX - (clock - offset_sec)) / 86400:
-        return DATA_ERR_OVERFLOW
+        return DATA_ERROR_OVERFLOW
     data_u64_set(memory, out_offset, days * 86400 + (clock - offset_sec))
     return DATA_OK
 
 ## Parse an entire unsigned JSON integer token into eight little-endian bytes. Reject leading zeros except the single digit 0.
 pub fn json_parse_u64(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u64) -> u64:
     if out_offset > slice.len(memory) or slice.len(memory) - out_offset < 8:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     if offset > slice.len(memory) or count > slice.len(memory) - offset:
-        return DATA_ERR_BOUNDS
+        return DATA_ERROR_BOUNDS
     if count == 0:
-        return DATA_ERR_JSON_TYPE
+        return DATA_ERROR_JSON_TYPE
     if count > 1 and memory[offset] == 48:
-        return DATA_ERR_JSON_TYPE
+        return DATA_ERROR_JSON_TYPE
     mut i: u64 := 0
     mut value: u64 := 0
     while i < count:
         character_code := memory[offset + i]
         if character_code < 48 or character_code > 57:
-            return DATA_ERR_JSON_TYPE
+            return DATA_ERROR_JSON_TYPE
         digit_value := (character_code - 48) as u64
         if value > (DATA_U64_MAX - digit_value) / 10:
-            return DATA_ERR_OVERFLOW
+            return DATA_ERROR_OVERFLOW
         value = value * 10 + digit_value
         i = i + 1
     data_u64_set(memory, out_offset, value)

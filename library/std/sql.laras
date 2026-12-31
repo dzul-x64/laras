@@ -4,11 +4,11 @@
 # state machine for idempotent double-entry persistence.
 
 const SQL_OK: u64 = 0
-const SQL_ERR_INVALID_IDENT: u64 = 1
-const SQL_ERR_INVALID_BYTE: u64 = 2
-const SQL_ERR_OVERFLOW: u64 = 3
-const SQL_ERR_TX_STATE: u64 = 4
-const SQL_ERR_COMMIT_FAILED: u64 = 5
+const SQL_ERROR_INVALID_IDENT: u64 = 1
+const SQL_ERROR_INVALID_BYTE: u64 = 2
+const SQL_ERROR_OVERFLOW: u64 = 3
+const SQL_ERROR_TX_STATE: u64 = 4
+const SQL_ERROR_COMMIT_FAILED: u64 = 5
 
 const SQL_TX_IDLE: u64 = 0
 const SQL_TX_OPEN: u64 = 1
@@ -40,7 +40,7 @@ pub fn sql_valid_ident(memory: slice<u8>, offset: u64, count: u64) -> u64:
 ## Surround a byte range with single quotes and double embedded quotes. Discard partial output on error.
 pub fn sql_quote_text(memory: slice<mut u8>, source_offset: u64, source_length: u64, destination_offset: u64, destination_cap: u64) -> u64:
     if destination_cap < 10:
-        return SQL_ERR_OVERFLOW
+        return SQL_ERROR_OVERFLOW
     body_offset := destination_offset + 8
     body_cap := destination_cap - 8
     mut output_offset: u64 := 0
@@ -50,16 +50,16 @@ pub fn sql_quote_text(memory: slice<mut u8>, source_offset: u64, source_length: 
     while i < source_length:
         character_code := memory[source_offset + i]
         if character_code == 0:
-            return SQL_ERR_INVALID_BYTE
+            return SQL_ERROR_INVALID_BYTE
         if character_code == 39:
             if output_offset + 2 >= body_cap:
-                return SQL_ERR_OVERFLOW
+                return SQL_ERROR_OVERFLOW
             memory[body_offset + output_offset] = 39
             memory[body_offset + output_offset + 1] = 39
             output_offset = output_offset + 2
         else:
             if output_offset + 1 >= body_cap:
-                return SQL_ERR_OVERFLOW
+                return SQL_ERROR_OVERFLOW
             memory[body_offset + output_offset] = character_code
             output_offset = output_offset + 1
         i = i + 1
@@ -79,23 +79,23 @@ pub fn sql_quote_text(memory: slice<mut u8>, source_offset: u64, source_length: 
 pub fn sql_tx_begin(memory: slice<mut u8>, state_offset: u64) -> u64:
     st := memory[state_offset] as u64
     if st != SQL_TX_IDLE and st != SQL_TX_COMMITTED and st != SQL_TX_ROLLED_BACK:
-        return SQL_ERR_TX_STATE
+        return SQL_ERROR_TX_STATE
     memory[state_offset] = SQL_TX_OPEN as u8
     return SQL_OK
 
 ## Finish an open transaction in the local model. Propagate a simulated commit failure.
 pub fn sql_tx_commit(memory: slice<mut u8>, state_offset: u64, backend_rc: u64) -> u64:
     if (memory[state_offset] as u64) != SQL_TX_OPEN:
-        return SQL_ERR_TX_STATE
+        return SQL_ERROR_TX_STATE
     if backend_rc != 0:
         memory[state_offset] = SQL_TX_ROLLED_BACK as u8
-        return SQL_ERR_COMMIT_FAILED
+        return SQL_ERROR_COMMIT_FAILED
     memory[state_offset] = SQL_TX_COMMITTED as u8
     return SQL_OK
 
 ## Mark an open transaction rolled back. Reject other states.
 pub fn sql_tx_rollback(memory: slice<mut u8>, state_offset: u64) -> u64:
     if (memory[state_offset] as u64) != SQL_TX_OPEN:
-        return SQL_ERR_TX_STATE
+        return SQL_ERROR_TX_STATE
     memory[state_offset] = SQL_TX_ROLLED_BACK as u8
     return SQL_OK

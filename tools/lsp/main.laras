@@ -21,7 +21,7 @@ use:
     lsp_alloc
     lsp_semantic
 
-const LSP_HDR_CAP: u64 = 4096
+const LSP_HEADER_CAP: u64 = 4096
 const LSP_BODY_CAP: u64 = 1048576
 const LSP_ARENA: u64 = 21197312
 
@@ -29,22 +29,22 @@ const HDR_OFF: u64 = 0
 const BODY_OFF: u64 = 4096
 const OUT_OFF: u64 = 1052672
 const MSG_OFF: u64 = 1056768
-const TEXT_OFF: u64 = 3153920
-const FMT_BUF_OFF: u64 = 3678208
-const URI_OFF: u64 = 4202496
-const DIAG_OFF: u64 = 4204544
-const NAME_OFF: u64 = 4217856
-const VER_OFF: u64 = 4218240
+const TEXT_OFFSET: u64 = 3153920
+const FORMAT_BUFFER_OFFSET: u64 = 3678208
+const URI_OFFSET: u64 = 4202496
+const DIAG_OFFSET: u64 = 4204544
+const NAME_OFFSET: u64 = 4217856
+const VERSION_OFFSET: u64 = 4218240
 const CODE_OFF: u64 = 4218368
-const META_OFF: u64 = 4218496
-const BYTE_OFF: u64 = 4218624
-const NEWNAME_OFF: u64 = 4218640
+const META_OFFSET: u64 = 4218496
+const BYTE_OFFSET: u64 = 4218624
+const NEWNAME_OFFSET: u64 = 4218640
 
 const TEXT_CAP: u64 = 524280
 const URI_CAP: u64 = 2000
 
 fn meta_set(memory: slice<mut u8>, index: u64, value: u64) -> u64:
-    base := META_OFF + index * 8
+    base := META_OFFSET + index * 8
     mut i: u64 := 0
     mut item_value: u64 := value
     while i < 8:
@@ -54,7 +54,7 @@ fn meta_set(memory: slice<mut u8>, index: u64, value: u64) -> u64:
     return value
 
 fn meta_get(memory: slice<u8>, index: u64) -> u64:
-    base := META_OFF + index * 8
+    base := META_OFFSET + index * 8
     mut i: u64 := 0
     mut item_value: u64 := 0
     while i < 8:
@@ -76,11 +76,11 @@ fn write_all(handle: WriteHandle, memory: slice<u8>, offset: u64, count: u64) ->
     return 1
 
 fn read_byte(memory: slice<mut u8>) -> u64:
-    match linux.read(linux.stdin(), slice(memory, BYTE_OFF, 1)):
+    match linux.read(linux.stdin(), slice(memory, BYTE_OFFSET, 1)):
         ok(k):
             if k == 0:
                 return 256
-            return memory[BYTE_OFF] as u64
+            return memory[BYTE_OFFSET] as u64
         err(e):
             return 256
     return 256
@@ -97,7 +97,7 @@ fn read_exact(memory: slice<mut u8>, offset: u64, count: u64) -> u64:
                 return 1
     return 0
 
-fn fmt_u64(destination: slice<mut u8>, offset: u64, value: u64) -> u64:
+fn format_u64(destination: slice<mut u8>, offset: u64, value: u64) -> u64:
     mut width := 1
     mut remaining := value
     while remaining >= 10:
@@ -161,7 +161,7 @@ fn put_json_escaped(memory: slice<mut u8>, destination: u64, source: u64, count:
         i = i + 1
     return output_offset
 
-fn put_str(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
+fn put_text(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
     count := str.len(text_value)
     mut i: u64 := 0
     while i < count:
@@ -169,7 +169,7 @@ fn put_str(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
         i = i + 1
     return count
 
-fn find_str(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
+fn find_text(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
     path_length := str.len(pattern)
     if path_length == 0 or path_length > count:
         return count
@@ -188,8 +188,8 @@ fn find_str(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
         i = i + 1
     return count
 
-fn has_str(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
-    if find_str(memory, offset, count, pattern) < count:
+fn has_text(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
+    if find_text(memory, offset, count, pattern) < count:
         return 1
     return 0
 
@@ -236,14 +236,14 @@ fn parse_content_length(memory: slice<u8>, hlen: u64) -> u64:
     return 0
 
 fn send_json_rpc(memory: slice<mut u8>, json_offset: u64, json_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, OUT_OFF, "Content-Length: ")
-    cursor = cursor + fmt_u64(memory, OUT_OFF + cursor, json_length)
-    cursor = cursor + put_str(memory, OUT_OFF + cursor, "\r\n\r\n")
+    mut cursor: u64 := put_text(memory, OUT_OFF, "Content-Length: ")
+    cursor = cursor + format_u64(memory, OUT_OFF + cursor, json_length)
+    cursor = cursor + put_text(memory, OUT_OFF + cursor, "\r\n\r\n")
     write_all(linux.stdout(), memory, OUT_OFF, cursor)
     return write_all(linux.stdout(), memory, json_offset, json_length)
 
 fn find_id_digits(memory: slice<mut u8>, body_length: u64, destination: u64) -> u64:
-    rel := find_str(memory, BODY_OFF, body_length, "\"id\":")
+    rel := find_text(memory, BODY_OFF, body_length, "\"id\":")
     if rel < body_length:
         mut cursor: u64 := rel + 5
         while cursor < body_length and (memory[BODY_OFF + cursor] == 32 or memory[BODY_OFF + cursor] == 9):
@@ -259,7 +259,7 @@ fn find_id_digits(memory: slice<mut u8>, body_length: u64, destination: u64) -> 
     return 1
 
 fn find_version_digits(memory: slice<mut u8>, body_length: u64, destination: u64) -> u64:
-    rel := find_str(memory, BODY_OFF, body_length, "\"version\"")
+    rel := find_text(memory, BODY_OFF, body_length, "\"version\"")
     if rel < body_length:
         mut cursor: u64 := BODY_OFF + rel + 9
         end := BODY_OFF + body_length
@@ -274,20 +274,20 @@ fn find_version_digits(memory: slice<mut u8>, body_length: u64, destination: u64
             return key_item
     return 0
 
-fn extract_json_str(memory: slice<mut u8>, start: u64, end: u64, destination_kind: u64) -> u64:
+fn extract_json_text(memory: slice<mut u8>, start: u64, end: u64, destination_kind: u64) -> u64:
     mut key_length: u64 := 5
-    mut destination: u64 := URI_OFF
+    mut destination: u64 := URI_OFFSET
     mut cap: u64 := URI_CAP
     mut rel: u64 := end - start
     if destination_kind == 0:
-        rel = find_str(memory, start, end - start, "\"uri\"")
+        rel = find_text(memory, start, end - start, "\"uri\"")
         key_length = 5
-        destination = URI_OFF
+        destination = URI_OFFSET
         cap = URI_CAP
     else:
-        rel = find_str(memory, start, end - start, "\"text\"")
+        rel = find_text(memory, start, end - start, "\"text\"")
         key_length = 6
-        destination = TEXT_OFF
+        destination = TEXT_OFFSET
         cap = TEXT_CAP
     if rel >= end - start:
         return 0
@@ -353,13 +353,13 @@ fn extract_json_str(memory: slice<mut u8>, start: u64, end: u64, destination_kin
 fn extract_last_text(memory: slice<mut u8>, body_length: u64) -> u64:
     mut text_value: u64 := BODY_OFF
     end := BODY_OFF + body_length
-    cc := find_str(memory, BODY_OFF, body_length, "\"contentChanges\"")
+    cc := find_text(memory, BODY_OFF, body_length, "\"contentChanges\"")
     if cc < body_length:
         text_value = BODY_OFF + cc + 16
     mut last_position: u64 := end
     mut scan: u64 := text_value
     while scan < end:
-        result_item := find_str(memory, scan, end - scan, "\"text\"")
+        result_item := find_text(memory, scan, end - scan, "\"text\"")
         if result_item >= end - scan:
             scan = end
         else:
@@ -380,19 +380,19 @@ fn extract_last_text(memory: slice<mut u8>, body_length: u64) -> u64:
             if character_code == 92 and cursor + 1 < end:
                 nx := memory[cursor + 1]
                 if nx == 110:
-                    memory[TEXT_OFF + out] = 10
+                    memory[TEXT_OFFSET + out] = 10
                 else:
                     if nx == 114:
-                        memory[TEXT_OFF + out] = 13
+                        memory[TEXT_OFFSET + out] = 13
                     else:
                         if nx == 116:
-                            memory[TEXT_OFF + out] = 9
+                            memory[TEXT_OFFSET + out] = 9
                         else:
-                            memory[TEXT_OFF + out] = nx
+                            memory[TEXT_OFFSET + out] = nx
                 out = out + 1
                 cursor = cursor + 2
             else:
-                memory[TEXT_OFF + out] = character_code
+                memory[TEXT_OFFSET + out] = character_code
                 out = out + 1
                 cursor = cursor + 1
         return out
@@ -407,29 +407,29 @@ fn parse_u64_at(memory: slice<u8>, start: u64, end: u64) -> u64:
     return value
 
 fn emit_publish_empty(memory: slice<mut u8>, uri_length: u64, version_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 2048)
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 2048)
     memory[MSG_OFF + cursor] = 34
     cursor = cursor + 1
     if version_length > 0:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"version\":")
-        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VER_OFF, version_length)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"diagnostics\":[]}}")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"version\":")
+        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VERSION_OFFSET, version_length)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"diagnostics\":[]}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn diag_end_col(memory: slice<u8>, text_length: u64, ln0: u64, col0: u64) -> u64:
+fn diag_end_column(memory: slice<u8>, text_length: u64, ln0: u64, col0: u64) -> u64:
     mut i: u64 := 0
     mut current_line: u64 := 0
     while i < text_length and current_line < ln0:
-        if memory[TEXT_OFF + i] == 10:
+        if memory[TEXT_OFFSET + i] == 10:
             current_line = current_line + 1
         i = i + 1
     mut current_column: u64 := 0
-    while i < text_length and current_column < col0 and memory[TEXT_OFF + i] != 10:
+    while i < text_length and current_column < col0 and memory[TEXT_OFFSET + i] != 10:
         i = i + 1
         current_column = current_column + 1
     mut end_column: u64 := col0
-    while i < text_length and memory[TEXT_OFF + i] != 10 and is_ident_b(memory[TEXT_OFF + i] as u64) == 1:
+    while i < text_length and memory[TEXT_OFFSET + i] != 10 and is_ident_b(memory[TEXT_OFFSET + i] as u64) == 1:
         i = i + 1
         end_column = end_column + 1
     if end_column <= col0:
@@ -439,44 +439,44 @@ fn diag_end_col(memory: slice<u8>, text_length: u64, ln0: u64, col0: u64) -> u64
 fn emit_publish_diag(memory: slice<mut u8>, uri_length: u64, version_length: u64, message_offset: u64, message_length: u64, severity: u64) -> u64:
     ln0 := meta_get(memory, 0)
     col0 := meta_get(memory, 1)
-    end_column := diag_end_col(memory, meta_get(memory, 3), ln0, col0)
+    end_column := diag_end_column(memory, meta_get(memory, 3), ln0, col0)
     code_length := meta_get(memory, 2)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 2048)
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 2048)
     memory[MSG_OFF + cursor] = 34
     cursor = cursor + 1
     if version_length > 0:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"version\":")
-        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VER_OFF, version_length)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ln0)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, col0)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ln0)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, end_column)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"severity\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, severity)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"source\":\"laras\",\"code\":\"")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"version\":")
+        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VERSION_OFFSET, version_length)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, ln0)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, col0)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, ln0)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, end_column)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"severity\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, severity)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"source\":\"laras\",\"code\":\"")
     cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, CODE_OFF, code_length, 64)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\",\"message\":\"")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\",\"message\":\"")
     cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, message_offset, message_length, 1024)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\"}]}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\"}]}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
 fn emit_publish_lints_tail(memory: slice<mut u8>, text_length: u64, cursor: u64, count: u64) -> u64:
-    c1 := lsp_lint.emit_legacy_use_group(memory, TEXT_OFF, text_length, MSG_OFF, cursor, count, FMT_BUF_OFF)
-    p1 := lsp_state_get(memory, FMT_BUF_OFF, 0)
-    c2 := lsp_lint.emit_legacy_syntax(memory, TEXT_OFF, text_length, MSG_OFF, p1, c1, FMT_BUF_OFF)
-    p2_in := lsp_state_get(memory, FMT_BUF_OFF, 0)
-    c3 := lsp_d22.emit_d22_diagnostics(memory, TEXT_OFF, text_length, MSG_OFF, p2_in, c2, FMT_BUF_OFF)
-    p3_in := lsp_state_get(memory, FMT_BUF_OFF, 0)
-    c4 := lsp_alloc.emit_alloc_and_naming(memory, TEXT_OFF, text_length, MSG_OFF, p3_in, c3, FMT_BUF_OFF)
-    mut p2 := lsp_state_get(memory, FMT_BUF_OFF, 0)
+    c1 := lsp_lint.emit_legacy_use_group(memory, TEXT_OFFSET, text_length, MSG_OFF, cursor, count, FORMAT_BUFFER_OFFSET)
+    p1 := lsp_state_get(memory, FORMAT_BUFFER_OFFSET, 0)
+    c2 := lsp_lint.emit_legacy_syntax(memory, TEXT_OFFSET, text_length, MSG_OFF, p1, c1, FORMAT_BUFFER_OFFSET)
+    p2_in := lsp_state_get(memory, FORMAT_BUFFER_OFFSET, 0)
+    c3 := lsp_d22.emit_d22_diagnostics(memory, TEXT_OFFSET, text_length, MSG_OFF, p2_in, c2, FORMAT_BUFFER_OFFSET)
+    p3_in := lsp_state_get(memory, FORMAT_BUFFER_OFFSET, 0)
+    c4 := lsp_alloc.emit_alloc_and_naming(memory, TEXT_OFFSET, text_length, MSG_OFF, p3_in, c3, FORMAT_BUFFER_OFFSET)
+    mut p2 := lsp_state_get(memory, FORMAT_BUFFER_OFFSET, 0)
     if c4 > 16:
         p2 = p3_in
-    p2 = p2 + put_str(memory, MSG_OFF + p2, "]}}")
+    p2 = p2 + put_text(memory, MSG_OFF + p2, "]}}")
     return send_json_rpc(memory, MSG_OFF, p2)
 
 fn lsp_state_get(memory: slice<u8>, offset: u64, index: u64) -> u64:
@@ -490,51 +490,51 @@ fn lsp_state_get(memory: slice<u8>, offset: u64, index: u64) -> u64:
 
 fn emit_publish_lints(memory: slice<mut u8>, uri_length: u64, version_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 2048)
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 2048)
     memory[MSG_OFF + cursor] = 34
     cursor = cursor + 1
     if version_length > 0:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"version\":")
-        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VER_OFF, version_length)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"diagnostics\":[")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"version\":")
+        cursor = cursor + copy_mem(memory, MSG_OFF + cursor, VERSION_OFFSET, version_length)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"diagnostics\":[")
     mut position: u64 := 0
     mut line: u64 := 0
     mut count: u64 := 0
     mut previous_term_indent: u64 := 9999
     while position < text_length and count < 16:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut lend: u64 := end
-        if lend > position and memory[TEXT_OFF + lend - 1] == 13:
+        if lend > position and memory[TEXT_OFFSET + lend - 1] == 13:
             lend = lend - 1
         mut ls: u64 := position
-        while ls < lend and memory[TEXT_OFF + ls] == 32:
+        while ls < lend and memory[TEXT_OFFSET + ls] == 32:
             ls = ls + 1
         indent := ls - position
         mut is_blank_or_comment: u64 := 0
-        if ls == lend or memory[TEXT_OFF + ls] == 35:
+        if ls == lend or memory[TEXT_OFFSET + ls] == 35:
             is_blank_or_comment = 1
         if is_blank_or_comment == 0:
             if previous_term_indent != 9999 and indent == previous_term_indent:
                 if count > 0:
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, indent)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, lend - position)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"unreachable_code\",\"message\":\"Unreachable statement after return, break, or continue.\"}")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, indent)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, lend - position)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"unreachable_code\",\"message\":\"Unreachable statement after return, break, or continue.\"}")
                 count = count + 1
             mut query_item: u64 := ls
             mut in_text: u64 := 0
             mut last_code: u64 := ls
             while query_item < lend:
-                character := memory[TEXT_OFF + query_item] as u64
+                character := memory[TEXT_OFFSET + query_item] as u64
                 if in_text == 1:
                     if character == 92 and query_item + 1 < lend:
                         query_item = query_item + 1
@@ -549,21 +549,21 @@ fn emit_publish_lints(memory: slice<mut u8>, uri_length: u64, version_length: u6
                     last_code = query_item
                 if query_item < lend:
                     query_item = query_item + 1
-            if in_text == 0 and last_code >= ls and memory[TEXT_OFF + last_code] == 59 and count < 16:
+            if in_text == 0 and last_code >= ls and memory[TEXT_OFFSET + last_code] == 59 and count < 16:
                 scol := last_code - position
                 if count > 0:
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, scol)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, scol + 1)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"redundant_semicolon\",\"message\":\"Redundant semicolon; Laras uses indentation instead of ';'.\"}")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, scol)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, scol + 1)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"redundant_semicolon\",\"message\":\"Redundant semicolon; Laras uses indentation instead of ';'.\"}")
                 count = count + 1
-            if match_decl_kw(memory, ls, lend, "return ") == 1 or (lend - ls == 6 and match_decl_kw(memory, ls, lend, "return") == 1) or (lend - ls == 5 and match_decl_kw(memory, ls, lend, "break") == 1) or (lend - ls == 8 and match_decl_kw(memory, ls, lend, "continue") == 1):
+            if match_declaration_kw(memory, ls, lend, "return ") == 1 or (lend - ls == 6 and match_declaration_kw(memory, ls, lend, "return") == 1) or (lend - ls == 5 and match_declaration_kw(memory, ls, lend, "break") == 1) or (lend - ls == 8 and match_declaration_kw(memory, ls, lend, "continue") == 1):
                 previous_term_indent = indent
             else:
                 previous_term_indent = 9999
@@ -574,64 +574,64 @@ fn emit_publish_lints(memory: slice<mut u8>, uri_length: u64, version_length: u6
     mut mln: u64 := 0
     while mpos < text_length and count < 16:
         mut mend: u64 := mpos
-        while mend < text_length and memory[TEXT_OFF + mend] != 10:
+        while mend < text_length and memory[TEXT_OFFSET + mend] != 10:
             mend = mend + 1
         mut mlend: u64 := mend
-        if mlend > mpos and memory[TEXT_OFF + mlend - 1] == 13:
+        if mlend > mpos and memory[TEXT_OFFSET + mlend - 1] == 13:
             mlend = mlend - 1
         mut mls: u64 := mpos
-        while mls < mlend and memory[TEXT_OFF + mls] == 32:
+        while mls < mlend and memory[TEXT_OFFSET + mls] == 32:
             mls = mls + 1
-        if match_decl_kw(memory, mls, mlend, "mut ") == 1:
+        if match_declaration_kw(memory, mls, mlend, "mut ") == 1:
             ns := mls + 4
             mut ne: u64 := ns
-            while ne < mlend and is_ident_b(memory[TEXT_OFF + ne] as u64) == 1:
+            while ne < mlend and is_ident_b(memory[TEXT_OFFSET + ne] as u64) == 1:
                 ne = ne + 1
             mut q2: u64 := ne
-            while q2 < mlend and memory[TEXT_OFF + q2] == 32:
+            while q2 < mlend and memory[TEXT_OFFSET + q2] == 32:
                 q2 = q2 + 1
-            if ne > ns and q2 + 1 < mlend and memory[TEXT_OFF + q2] == 58 and memory[TEXT_OFF + q2 + 1] == 61:
+            if ne > ns and q2 + 1 < mlend and memory[TEXT_OFFSET + q2] == 58 and memory[TEXT_OFFSET + q2 + 1] == 61:
                 nlen := ne - ns
                 # Scan forward for `<name> = ` (not `==`, `!=`, `<=`, `>=`, `:=`) or pass as `mut`
                 mut used_mut: u64 := 0
                 mut spos: u64 := mend + 1
                 while spos < text_length and used_mut == 0:
                     mut send: u64 := spos
-                    while send < text_length and memory[TEXT_OFF + send] != 10:
+                    while send < text_length and memory[TEXT_OFFSET + send] != 10:
                         send = send + 1
                     mut slend: u64 := send
-                    if slend > spos and memory[TEXT_OFF + slend - 1] == 13:
+                    if slend > spos and memory[TEXT_OFFSET + slend - 1] == 13:
                         slend = slend - 1
                     mut sls: u64 := spos
-                    while sls < slend and memory[TEXT_OFF + sls] == 32:
+                    while sls < slend and memory[TEXT_OFFSET + sls] == 32:
                         sls = sls + 1
                     # Stop at next top-level fn/pub fn declaration
-                    if sls == spos and (match_decl_kw(memory, sls, slend, "fn ") == 1 or match_decl_kw(memory, sls, slend, "pub fn ") == 1):
+                    if sls == spos and (match_declaration_kw(memory, sls, slend, "fn ") == 1 or match_declaration_kw(memory, sls, slend, "pub fn ") == 1):
                         spos = text_length
                     else:
-                        if sls + nlen < slend and ident_eq(memory, TEXT_OFF + sls, nlen, TEXT_OFF + ns, nlen) == 1:
+                        if sls + nlen < slend and ident_eq(memory, TEXT_OFFSET + sls, nlen, TEXT_OFFSET + ns, nlen) == 1:
                             mut result_item: u64 := sls + nlen
-                            while result_item < slend and memory[TEXT_OFF + result_item] == 32:
+                            while result_item < slend and memory[TEXT_OFFSET + result_item] == 32:
                                 result_item = result_item + 1
-                            if result_item + 1 < slend and memory[TEXT_OFF + result_item] == 61 and memory[TEXT_OFF + result_item + 1] != 61:
+                            if result_item + 1 < slend and memory[TEXT_OFFSET + result_item] == 61 and memory[TEXT_OFFSET + result_item + 1] != 61:
                                 used_mut = 1
                         # Also treat tuple/parallel assignment `a, b = ...` and `b, a = ...` as mutation
                         mut lscan: u64 := sls
                         mut has_eq: u64 := 0
-                        while lscan < slend and memory[TEXT_OFF + lscan] != 35 and has_eq == 0:
-                            if memory[TEXT_OFF + lscan] == 61:
-                                if lscan + 1 < slend and memory[TEXT_OFF + lscan + 1] != 61 and lscan > sls and memory[TEXT_OFF + lscan - 1] != 58 and memory[TEXT_OFF + lscan - 1] != 33 and memory[TEXT_OFF + lscan - 1] != 60 and memory[TEXT_OFF + lscan - 1] != 62:
+                        while lscan < slend and memory[TEXT_OFFSET + lscan] != 35 and has_eq == 0:
+                            if memory[TEXT_OFFSET + lscan] == 61:
+                                if lscan + 1 < slend and memory[TEXT_OFFSET + lscan + 1] != 61 and lscan > sls and memory[TEXT_OFFSET + lscan - 1] != 58 and memory[TEXT_OFFSET + lscan - 1] != 33 and memory[TEXT_OFFSET + lscan - 1] != 60 and memory[TEXT_OFFSET + lscan - 1] != 62:
                                     has_eq = lscan
                             lscan = lscan + 1
                         if has_eq > sls and used_mut == 0:
                             mut tscan: u64 := sls
                             while tscan + nlen <= has_eq and used_mut == 0:
-                                if ident_eq(memory, TEXT_OFF + tscan, nlen, TEXT_OFF + ns, nlen) == 1:
+                                if ident_eq(memory, TEXT_OFFSET + tscan, nlen, TEXT_OFFSET + ns, nlen) == 1:
                                     mut ok_l: u64 := 0
-                                    if tscan == sls or is_ident_b(memory[TEXT_OFF + tscan - 1] as u64) == 0:
+                                    if tscan == sls or is_ident_b(memory[TEXT_OFFSET + tscan - 1] as u64) == 0:
                                         ok_l = 1
                                     mut ok_r: u64 := 0
-                                    if tscan + nlen == has_eq or is_ident_b(memory[TEXT_OFF + tscan + nlen] as u64) == 0:
+                                    if tscan + nlen == has_eq or is_ident_b(memory[TEXT_OFFSET + tscan + nlen] as u64) == 0:
                                         ok_r = 1
                                     if ok_l == 1 and ok_r == 1:
                                         used_mut = 1
@@ -639,23 +639,23 @@ fn emit_publish_lints(memory: slice<mut u8>, uri_length: u64, version_length: u6
                         # Also treat `name.` method calls as potential mutation (avoid false positives)
                         mut scan: u64 := sls
                         while scan + nlen < slend and used_mut == 0:
-                            if memory[TEXT_OFF + scan + nlen] == 46 and ident_eq(memory, TEXT_OFF + scan, nlen, TEXT_OFF + ns, nlen) == 1:
-                                if scan == sls or is_ident_b(memory[TEXT_OFF + scan - 1] as u64) == 0:
+                            if memory[TEXT_OFFSET + scan + nlen] == 46 and ident_eq(memory, TEXT_OFFSET + scan, nlen, TEXT_OFFSET + ns, nlen) == 1:
+                                if scan == sls or is_ident_b(memory[TEXT_OFFSET + scan - 1] as u64) == 0:
                                     used_mut = 1
                             scan = scan + 1
                         spos = send + 1
                 if used_mut == 0:
                     if count > 0:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, mln)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, mls - mpos)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, mln)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ne - mpos)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"unused_mut\",\"message\":\"Variable does not need to be mutable; remove 'mut'.\"}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, mln)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, mls - mpos)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, mln)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, ne - mpos)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"severity\":2,\"tags\":[1],\"source\":\"laras-lint\",\"code\":\"unused_mut\",\"message\":\"Variable does not need to be mutable; remove 'mut'.\"}")
                     count = count + 1
         mln = mln + 1
         mpos = mend + 1
@@ -699,7 +699,7 @@ fn doc_get(memory: slice<u8>, index: u64) -> u64:
 # Edits and closes invalidate only roots that used this open version. An
 # opening can shadow a file previously read from disk, including a missing one.
 fn invalidate_importers(memory: slice<mut u8>, changed: u64, opening: u64, size: u64) -> u64:
-    prefix := editor.directory_end(slice(memory, URI_OFF, size), size)
+    prefix := editor.directory_end(slice(memory, URI_OFFSET, size), size)
     mut slot := 0
     while slot < DOC_COUNT:
         index := slot * DOC_STRIDE / 8
@@ -711,7 +711,7 @@ fn invalidate_importers(memory: slice<mut u8>, changed: u64, opening: u64, size:
                 uri_size := doc_get(memory, index)
                 if editor.directory_end(slice(memory, uri_start, uri_size), uri_size) == prefix:
                     mut j := 0
-                    while j < prefix and memory[URI_OFF + j] == memory[uri_start + j]:
+                    while j < prefix and memory[URI_OFFSET + j] == memory[uri_start + j]:
                         j = j + 1
                     if j == prefix:
                         shadow = 1
@@ -722,7 +722,7 @@ fn invalidate_importers(memory: slice<mut u8>, changed: u64, opening: u64, size:
 
 fn check_and_publish(memory: slice<mut u8>, uri_length: u64, version_length: u64, text_length: u64, index: u64) -> u64:
     mut deps: List<u64> := []
-    result := editor.analyze(slice(memory, TEXT_OFF, text_length), text_length, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 4608), slice(memory, DOC_BASE, DOC_COUNT * DOC_STRIDE), DOC_STRIDE, deps)
+    result := editor.analyze(slice(memory, TEXT_OFFSET, text_length), text_length, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 4608), slice(memory, DOC_BASE, DOC_COUNT * DOC_STRIDE), DOC_STRIDE, deps)
     mut flags := 0
     mut edge := 0
     while edge < deps.len():
@@ -742,7 +742,7 @@ fn check_and_publish(memory: slice<mut u8>, uri_length: u64, version_length: u64
     mut column := 0
     mut i := 0
     while i < text_length and i < limit:
-        byte_item := memory[TEXT_OFF + i] as u64
+        byte_item := memory[TEXT_OFFSET + i] as u64
         if byte_item == 10:
             line = line + 1
             column = 0
@@ -751,37 +751,37 @@ fn check_and_publish(memory: slice<mut u8>, uri_length: u64, version_length: u64
         elif byte_item < 128 or byte_item >= 192:
             column = column + 1
         i = i + 1
-    mut size := put_str(memory, CODE_OFF, "LARAS_")
-    size = size + fmt_u64(memory, CODE_OFF + size, code)
+    mut size := put_text(memory, CODE_OFF, "LARAS_")
+    size = size + format_u64(memory, CODE_OFF + size, code)
     meta_set(memory, 0, line)
     meta_set(memory, 1, column)
     meta_set(memory, 2, size)
-    mut count := put_str(memory, DIAG_OFF, diagnostics.diagnostic_message(code))
-    count = count + put_str(memory, DIAG_OFF + count, "\nhelp: ")
-    count = count + put_str(memory, DIAG_OFF + count, diagnostics.diagnostic_help(code))
-    return emit_publish_diag(memory, uri_length, version_length, DIAG_OFF, count, diagnostics.diagnostic_severity(code))
+    mut count := put_text(memory, DIAG_OFFSET, diagnostics.diagnostic_message(code))
+    count = count + put_text(memory, DIAG_OFFSET + count, "\nhelp: ")
+    count = count + put_text(memory, DIAG_OFFSET + count, diagnostics.diagnostic_help(code))
+    return emit_publish_diag(memory, uri_length, version_length, DIAG_OFFSET, count, diagnostics.diagnostic_severity(code))
 
-fn send_init_resp(memory: slice<mut u8>, body_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+fn send_init_response(memory: slice<mut u8>, body_length: u64) -> u64:
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeActionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"string\",\"operator\",\"variable\",\"function\",\"namespace\",\"type\",\"keyword\",\"number\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"laras-lsp-native\",\"version\":\"0.1.0\"}}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeActionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"string\",\"operator\",\"variable\",\"function\",\"namespace\",\"type\",\"keyword\",\"number\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"laras-lsp-native\",\"version\":\"0.1.0\"}}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn parse_pos_into_meta(memory: slice<mut u8>, body_length: u64) -> u64:
+fn parse_position_into_meta(memory: slice<mut u8>, body_length: u64) -> u64:
     end := BODY_OFF + body_length
     mut ln0: u64 := 0
     mut col0: u64 := 0
-    prel := find_str(memory, BODY_OFF, body_length, "\"position\"")
+    prel := find_text(memory, BODY_OFF, body_length, "\"position\"")
     if prel < body_length:
         sub := BODY_OFF + prel
         string_length := end - sub
-        lrel := find_str(memory, sub, string_length, "\"line\"")
+        lrel := find_text(memory, sub, string_length, "\"line\"")
         if lrel < string_length:
             mut cursor: u64 := sub + lrel + 6
             while cursor < end and (memory[cursor] == 32 or memory[cursor] == 9 or memory[cursor] == 58):
                 cursor = cursor + 1
             ln0 = parse_u64_at(memory, cursor, end)
-        crel := find_str(memory, sub, string_length, "\"character\"")
+        crel := find_text(memory, sub, string_length, "\"character\"")
         if crel < string_length:
             mut p2: u64 := sub + crel + 11
             while p2 < end and (memory[p2] == 32 or memory[p2] == 9 or memory[p2] == 58):
@@ -800,92 +800,92 @@ fn extract_word_at_cursor(memory: slice<mut u8>, text_length: u64, ln0: u64, col
     mut i: u64 := 0
     mut current_line: u64 := 0
     while i < text_length and current_line < ln0:
-        if memory[TEXT_OFF + i] == 10:
+        if memory[TEXT_OFFSET + i] == 10:
             current_line = current_line + 1
         i = i + 1
     mut current_column: u64 := 0
-    while i < text_length and current_column < col0 and memory[TEXT_OFF + i] != 10:
+    while i < text_length and current_column < col0 and memory[TEXT_OFFSET + i] != 10:
         i = i + 1
         current_column = current_column + 1
     if i >= text_length:
         return 0
     mut ws: u64 := i
-    while ws > 0 and is_ident_b(memory[TEXT_OFF + ws - 1] as u64) == 1:
+    while ws > 0 and is_ident_b(memory[TEXT_OFFSET + ws - 1] as u64) == 1:
         ws = ws - 1
     mut we: u64 := i
-    while we < text_length and is_ident_b(memory[TEXT_OFF + we] as u64) == 1:
+    while we < text_length and is_ident_b(memory[TEXT_OFFSET + we] as u64) == 1:
         we = we + 1
     if we <= ws or (we - ws) > 120:
         return 0
-    return copy_mem(memory, destination, TEXT_OFF + ws, we - ws)
+    return copy_mem(memory, destination, TEXT_OFFSET + ws, we - ws)
 
 fn extract_qualifier_at_cursor(memory: slice<mut u8>, text_length: u64, ln0: u64, col0: u64, destination: u64) -> u64:
     mut i: u64 := 0
     mut current_line: u64 := 0
     while i < text_length and current_line < ln0:
-        if memory[TEXT_OFF + i] == 10:
+        if memory[TEXT_OFFSET + i] == 10:
             current_line = current_line + 1
         i = i + 1
     mut current_column: u64 := 0
-    while i < text_length and current_column < col0 and memory[TEXT_OFF + i] != 10:
+    while i < text_length and current_column < col0 and memory[TEXT_OFFSET + i] != 10:
         i = i + 1
         current_column = current_column + 1
     if i >= text_length:
         return 0
     mut ws: u64 := i
-    while ws > 0 and is_ident_b(memory[TEXT_OFF + ws - 1] as u64) == 1:
+    while ws > 0 and is_ident_b(memory[TEXT_OFFSET + ws - 1] as u64) == 1:
         ws = ws - 1
-    if ws == 0 or memory[TEXT_OFF + ws - 1] != 46:
+    if ws == 0 or memory[TEXT_OFFSET + ws - 1] != 46:
         return 0
     mut qe: u64 := ws - 1
     mut qs: u64 := qe
-    while qs > 0 and is_ident_b(memory[TEXT_OFF + qs - 1] as u64) == 1:
+    while qs > 0 and is_ident_b(memory[TEXT_OFFSET + qs - 1] as u64) == 1:
         qs = qs - 1
     if qe <= qs or (qe - qs) > 120:
         return 0
-    return copy_mem(memory, destination, TEXT_OFF + qs, qe - qs)
+    return copy_mem(memory, destination, TEXT_OFFSET + qs, qe - qs)
 
-fn match_decl_kw(memory: slice<u8>, ls: u64, end: u64, kw: string) -> u64:
+fn match_declaration_kw(memory: slice<u8>, ls: u64, end: u64, kw: string) -> u64:
     count := str.len(kw)
     if ls + count > end:
         return 0
     mut i: u64 := 0
     while i < count:
-        if (memory[TEXT_OFF + ls + i] as u64) != str.at(kw, i):
+        if (memory[TEXT_OFFSET + ls + i] as u64) != str.at(kw, i):
             return 0
         i = i + 1
     return 1
 
-fn find_fn_def_line(memory: slice<mut u8>, text_length: u64, woff: u64, wlen: u64) -> u64:
+fn find_function_def_line(memory: slice<mut u8>, text_length: u64, woff: u64, wlen: u64) -> u64:
     mut position: u64 := 0
     mut line: u64 := 0
     while position < text_length:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut ls: u64 := position
-        while ls < end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
-        if match_decl_kw(memory, ls, end, "pub ") == 1:
+        if match_declaration_kw(memory, ls, end, "pub ") == 1:
             ls = ls + 4
         mut ns: u64 := 0
-        if match_decl_kw(memory, ls, end, "fn ") == 1:
+        if match_declaration_kw(memory, ls, end, "fn ") == 1:
             ns = ls + 3
-        elif match_decl_kw(memory, ls, end, "struct ") == 1:
+        elif match_declaration_kw(memory, ls, end, "struct ") == 1:
             ns = ls + 7
-        elif match_decl_kw(memory, ls, end, "enum ") == 1:
+        elif match_declaration_kw(memory, ls, end, "enum ") == 1:
             ns = ls + 5
-        elif match_decl_kw(memory, ls, end, "const ") == 1:
+        elif match_declaration_kw(memory, ls, end, "const ") == 1:
             ns = ls + 6
         if ns != 0:
             mut ne: u64 := ns
-            while ne < end and is_ident_b(memory[TEXT_OFF + ne] as u64) == 1:
+            while ne < end and is_ident_b(memory[TEXT_OFFSET + ne] as u64) == 1:
                 ne = ne + 1
             if (ne - ns) == wlen:
                 mut matched: u64 := 1
                 mut key_item: u64 := 0
                 while key_item < wlen:
-                    if memory[TEXT_OFF + ns + key_item] != memory[woff + key_item]:
+                    if memory[TEXT_OFFSET + ns + key_item] != memory[woff + key_item]:
                         matched = 0
                         key_item = wlen
                     else:
@@ -917,33 +917,33 @@ fn find_local_binding_line(memory: slice<mut u8>, text_length: u64, cursor_line:
     mut line: u64 := 0
     while position < text_length and line <= cursor_line:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut line_end: u64 := end
-        if line_end > position and memory[TEXT_OFF + line_end - 1] == 13:
+        if line_end > position and memory[TEXT_OFFSET + line_end - 1] == 13:
             line_end = line_end - 1
         mut ls: u64 := position
-        while ls < line_end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < line_end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
         # Case 1: local binding `[mut ]<ident>[: <type>] := <expr>`
         mut bs: u64 := ls
-        if match_decl_kw(memory, bs, line_end, "mut ") == 1:
+        if match_declaration_kw(memory, bs, line_end, "mut ") == 1:
             bs = bs + 4
         mut be: u64 := bs
-        while be < line_end and is_ident_b(memory[TEXT_OFF + be] as u64) == 1:
+        while be < line_end and is_ident_b(memory[TEXT_OFFSET + be] as u64) == 1:
             be = be + 1
-        if be > bs and ident_eq(memory, TEXT_OFF + bs, be - bs, woff, wlen) == 1:
+        if be > bs and ident_eq(memory, TEXT_OFFSET + bs, be - bs, woff, wlen) == 1:
             mut query_item: u64 := be
-            while query_item < line_end and memory[TEXT_OFF + query_item] == 32:
+            while query_item < line_end and memory[TEXT_OFFSET + query_item] == 32:
                 query_item = query_item + 1
             mut is_bind: u64 := 0
-            if query_item + 1 < line_end and memory[TEXT_OFF + query_item] == 58 and memory[TEXT_OFF + query_item + 1] == 61:
+            if query_item + 1 < line_end and memory[TEXT_OFFSET + query_item] == 58 and memory[TEXT_OFFSET + query_item + 1] == 61:
                 is_bind = 1
-            elif query_item < line_end and memory[TEXT_OFF + query_item] == 58:
+            elif query_item < line_end and memory[TEXT_OFFSET + query_item] == 58:
                 # Typed binding: scan ahead for `:=`
                 mut result_item: u64 := query_item + 1
                 while result_item + 1 < line_end:
-                    if memory[TEXT_OFF + result_item] == 58 and memory[TEXT_OFF + result_item + 1] == 61:
+                    if memory[TEXT_OFFSET + result_item] == 58 and memory[TEXT_OFFSET + result_item + 1] == 61:
                         is_bind = 1
                         result_item = line_end
                     else:
@@ -956,40 +956,40 @@ fn find_local_binding_line(memory: slice<mut u8>, text_length: u64, cursor_line:
                 found = 1
         # Case 2: function parameter inside `[pub ]fn name(..., [mut ]<ident>: <type>, ...)`
         mut fs: u64 := ls
-        if match_decl_kw(memory, fs, line_end, "pub ") == 1:
+        if match_declaration_kw(memory, fs, line_end, "pub ") == 1:
             fs = fs + 4
-        if match_decl_kw(memory, fs, line_end, "fn ") == 1:
+        if match_declaration_kw(memory, fs, line_end, "fn ") == 1:
             mut lp: u64 := fs + 3
-            while lp < line_end and memory[TEXT_OFF + lp] != 40:
+            while lp < line_end and memory[TEXT_OFFSET + lp] != 40:
                 lp = lp + 1
             mut rp: u64 := lp + 1
-            while rp < line_end and memory[TEXT_OFF + rp] != 41:
+            while rp < line_end and memory[TEXT_OFFSET + rp] != 41:
                 rp = rp + 1
             if lp < line_end and rp < line_end:
                 mut cursor: u64 := lp + 1
                 while cursor < rp:
-                    while cursor < rp and (memory[TEXT_OFF + cursor] == 32 or memory[TEXT_OFF + cursor] == 44):
+                    while cursor < rp and (memory[TEXT_OFFSET + cursor] == 32 or memory[TEXT_OFFSET + cursor] == 44):
                         cursor = cursor + 1
                     mut path_start: u64 := cursor
-                    if match_decl_kw(memory, path_start, rp, "mut ") == 1:
+                    if match_declaration_kw(memory, path_start, rp, "mut ") == 1:
                         path_start = path_start + 4
                     mut path_end: u64 := path_start
-                    while path_end < rp and is_ident_b(memory[TEXT_OFF + path_end] as u64) == 1:
+                    while path_end < rp and is_ident_b(memory[TEXT_OFFSET + path_end] as u64) == 1:
                         path_end = path_end + 1
                     mut cpos: u64 := path_end
-                    while cpos < rp and memory[TEXT_OFF + cpos] == 32:
+                    while cpos < rp and memory[TEXT_OFFSET + cpos] == 32:
                         cpos = cpos + 1
-                    if path_end > path_start and cpos < rp and memory[TEXT_OFF + cpos] == 58 and ident_eq(memory, TEXT_OFF + path_start, path_end - path_start, woff, wlen) == 1:
+                    if path_end > path_start and cpos < rp and memory[TEXT_OFFSET + cpos] == 58 and ident_eq(memory, TEXT_OFFSET + path_start, path_end - path_start, woff, wlen) == 1:
                         # Capture parameter slice `<ident>: <type>` up to `,` or `)`
                         mut pend: u64 := cpos + 1
-                        while pend < rp and memory[TEXT_OFF + pend] != 44:
+                        while pend < rp and memory[TEXT_OFFSET + pend] != 44:
                             pend = pend + 1
                         meta_set(memory, 6, line)
                         meta_set(memory, 7, path_start - position)
                         meta_set(memory, 8, path_start)
                         meta_set(memory, 9, pend - path_start)
                         found = 1
-                    while cursor < rp and memory[TEXT_OFF + cursor] != 44:
+                    while cursor < rp and memory[TEXT_OFFSET + cursor] != 44:
                         cursor = cursor + 1
                     if cursor < rp:
                         cursor = cursor + 1
@@ -1008,17 +1008,17 @@ fn collect_attached_doc(memory: slice<mut u8>, def_line_start: u64, destination:
     mut keep: u64 := 1
     while keep == 1 and current_end > 0:
         mut le: u64 := current_end - 1
-        if le > 0 and memory[TEXT_OFF + le - 1] == 13:
+        if le > 0 and memory[TEXT_OFFSET + le - 1] == 13:
             le = le - 1
         mut ls: u64 := le
-        while ls > 0 and memory[TEXT_OFF + ls - 1] != 10:
+        while ls > 0 and memory[TEXT_OFFSET + ls - 1] != 10:
             ls = ls - 1
         mut cursor: u64 := ls
-        while cursor < le and (memory[TEXT_OFF + cursor] == 32 or memory[TEXT_OFF + cursor] == 9):
+        while cursor < le and (memory[TEXT_OFFSET + cursor] == 32 or memory[TEXT_OFFSET + cursor] == 9):
             cursor = cursor + 1
-        if cursor + 1 < le and memory[TEXT_OFF + cursor] == 35 and memory[TEXT_OFF + cursor + 1] == 35:
+        if cursor + 1 < le and memory[TEXT_OFFSET + cursor] == 35 and memory[TEXT_OFFSET + cursor + 1] == 35:
             mut ds: u64 := cursor + 2
-            if ds < le and memory[TEXT_OFF + ds] == 32:
+            if ds < le and memory[TEXT_OFFSET + ds] == 32:
                 ds = ds + 1
             starts.add(ds)
             lens.add(le - ds)
@@ -1037,7 +1037,7 @@ fn collect_attached_doc(memory: slice<mut u8>, def_line_start: u64, destination:
             out = out + 1
         mut key_item: u64 := 0
         while key_item < line and out < cap:
-            memory[destination + out] = memory[TEXT_OFF + st + key_item]
+            memory[destination + out] = memory[TEXT_OFFSET + st + key_item]
             out = out + 1
             key_item = key_item + 1
     starts.free()
@@ -1050,7 +1050,7 @@ fn hex_digit_upper(digit_value: u64) -> u64:
     return 55 + digit_value
 
 fn put_u64_base(memory: slice<mut u8>, destination: u64, value: u64, base: u64, prefix: string) -> u64:
-    mut cursor: u64 := put_str(memory, destination, prefix)
+    mut cursor: u64 := put_text(memory, destination, prefix)
     mut width: u64 := 1
     mut remaining: u64 := value
     while remaining >= base:
@@ -1136,15 +1136,15 @@ fn extract_const_rhs_int(memory: slice<mut u8>, signature_offset: u64, signature
     return parse_u64_literal(memory, rs, re - rs)
 
 fn append_int_bases(memory: slice<mut u8>, destination: u64, value: u64) -> u64:
-    mut cursor: u64 := put_str(memory, destination, "- Decimal: `")
+    mut cursor: u64 := put_text(memory, destination, "- Decimal: `")
     cursor = cursor + put_u64_base(memory, destination + cursor, value, 10, "")
-    cursor = cursor + put_str(memory, destination + cursor, "`\\n- Binary: `")
+    cursor = cursor + put_text(memory, destination + cursor, "`\\n- Binary: `")
     cursor = cursor + put_u64_base(memory, destination + cursor, value, 2, "0b")
-    cursor = cursor + put_str(memory, destination + cursor, "`\\n- Hex: `")
+    cursor = cursor + put_text(memory, destination + cursor, "`\\n- Hex: `")
     cursor = cursor + put_u64_base(memory, destination + cursor, value, 16, "0x")
-    cursor = cursor + put_str(memory, destination + cursor, "`\\n- Octal: `")
+    cursor = cursor + put_text(memory, destination + cursor, "`\\n- Octal: `")
     cursor = cursor + put_u64_base(memory, destination + cursor, value, 8, "0o")
-    cursor = cursor + put_str(memory, destination + cursor, "`")
+    cursor = cursor + put_text(memory, destination + cursor, "`")
     return cursor
 
 fn match_name_kw(memory: slice<u8>, offset: u64, wlen: u64, kw: string) -> u64:
@@ -1161,233 +1161,233 @@ fn has_dot_before_cursor(memory: slice<u8>, text_length: u64, ln0: u64, col0: u6
     mut i: u64 := 0
     mut current_line: u64 := 0
     while i < text_length and current_line < ln0:
-        if memory[TEXT_OFF + i] == 10:
+        if memory[TEXT_OFFSET + i] == 10:
             current_line = current_line + 1
         i = i + 1
     mut current_column: u64 := 0
-    while i < text_length and current_column < col0 and memory[TEXT_OFF + i] != 10:
+    while i < text_length and current_column < col0 and memory[TEXT_OFFSET + i] != 10:
         i = i + 1
         current_column = current_column + 1
     if i >= text_length:
         return 0
     mut ws: u64 := i
-    while ws > 0 and is_ident_b(memory[TEXT_OFF + ws - 1] as u64) == 1:
+    while ws > 0 and is_ident_b(memory[TEXT_OFFSET + ws - 1] as u64) == 1:
         ws = ws - 1
-    if ws > 0 and memory[TEXT_OFF + ws - 1] == 46:
+    if ws > 0 and memory[TEXT_OFFSET + ws - 1] == 46:
         return 1
     return 0
 
 fn send_builtin_method_hover(memory: slice<mut u8>, body_length: u64, name_offset: u64, wlen: u64) -> u64:
     mut matched: u64 := 0
-    mut hp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut hp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     hp = hp + find_id_digits(memory, body_length, MSG_OFF + hp)
-    hp = hp + put_str(memory, MSG_OFF + hp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
+    hp = hp + put_text(memory, MSG_OFF + hp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
     if match_name_kw(memory, name_offset, wlen, "len") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn len(self) -> u64\\n```\\n\\nReturns the number of elements (or bytes for `slice`/`string`).\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn len(self) -> u64\\n```\\n\\nReturns the number of elements (or bytes for `slice`/`string`).\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "get") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn get(self, key_or_index: u64) -> Option<u64>\\n```\\n\\nReads the element at `index` (`List`/`slice`) or value for `key` (`Map`).\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn get(self, key_or_index: u64) -> Option<u64>\\n```\\n\\nReads the element at `index` (`List`/`slice`) or value for `key` (`Map`).\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "set") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn set(mut self, key_or_index: u64, value: u64)\\n```\\n\\nUpdates the element at `index` (`List`/`slice`) or stores `value` under `key` (`Map`).\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn set(mut self, key_or_index: u64, value: u64)\\n```\\n\\nUpdates the element at `index` (`List`/`slice`) or stores `value` under `key` (`Map`).\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "push") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn push(mut self, value: u64)\\n```\\n\\nAppends `value` to the end of the `List`, growing via PACE if needed.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn push(mut self, value: u64)\\n```\\n\\nAppends `value` to the end of the `List`, growing via PACE if needed.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "pop") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn pop(mut self) -> Option<u64>\\n```\\n\\nRemoves and returns the last element from the `List`, or none if empty.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn pop(mut self) -> Option<u64>\\n```\\n\\nRemoves and returns the last element from the `List`, or none if empty.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "free") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn free(mut self)\\n```\\n\\nExplicitly releases the owned collection buffer back to the allocator.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn free(mut self)\\n```\\n\\nExplicitly releases the owned collection buffer back to the allocator.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "add") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn add(mut self, value: u64)\\n```\\n\\nInserts `value` into the `Set` if not already present.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn add(mut self, value: u64)\\n```\\n\\nInserts `value` into the `Set` if not already present.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "has") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn has(self, value: u64) -> u64\\n```\\n\\nReturns `1` if `value` / `key` is present in the `Set` or `Map`, else `0`.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn has(self, value: u64) -> u64\\n```\\n\\nReturns `1` if `value` / `key` is present in the `Set` or `Map`, else `0`.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "remove") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn remove(mut self, value: u64) -> u64\\n```\\n\\nRemoves `value` / `key` from the `Set` or `Map` if present.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn remove(mut self, value: u64) -> u64\\n```\\n\\nRemoves `value` / `key` from the `Set` or `Map` if present.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "or") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn or(self, default: u64) -> u64\\n```\\n\\nUnwraps an `Option`/`Result` value or returns `default` when absent/error.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn or(self, default: u64) -> u64\\n```\\n\\nUnwraps an `Option`/`Result` value or returns `default` when absent/error.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "clear") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn clear(mut self)\\n```\\n\\nRemoves all elements from the collection while keeping allocated capacity.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn clear(mut self)\\n```\\n\\nRemoves all elements from the collection while keeping allocated capacity.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "contains") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn contains(self, value: u64) -> u64\\n```\\n\\nReturns `1` if `value` is present in the collection, else `0`.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn contains(self, value: u64) -> u64\\n```\\n\\nReturns `1` if `value` is present in the collection, else `0`.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "is_ok") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn is_ok(self) -> u64\\n```\\n\\nReturns `1` if the `Result` holds an `ok` value, else `0`.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn is_ok(self) -> u64\\n```\\n\\nReturns `1` if the `Result` holds an `ok` value, else `0`.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "is_err") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn is_err(self) -> u64\\n```\\n\\nReturns `1` if the `Result` holds an `err` value, else `0`.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn is_err(self) -> u64\\n```\\n\\nReturns `1` if the `Result` holds an `err` value, else `0`.\"}}}")
         matched = 1
     elif match_name_kw(memory, name_offset, wlen, "unwrap") == 1:
-        hp = hp + put_str(memory, MSG_OFF + hp, "fn unwrap(self) -> u64\\n```\\n\\nReturns the inner value or traps if the `Option`/`Result` is empty/error.\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "fn unwrap(self) -> u64\\n```\\n\\nReturns the inner value or traps if the `Option`/`Result` is empty/error.\"}}}")
         matched = 1
     if matched == 1:
         send_json_rpc(memory, MSG_OFF, hp)
         return 1
     return 0
 
-fn send_hover_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_hover_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-    parse_pos_into_meta(memory, body_length)
+    uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    parse_position_into_meta(memory, body_length)
     ln0 := meta_get(memory, 4)
     col0 := meta_get(memory, 5)
-    wlen := extract_word_at_cursor(memory, text_length, ln0, col0, NAME_OFF)
+    wlen := extract_word_at_cursor(memory, text_length, ln0, col0, NAME_OFFSET)
     if wlen == 0:
-        return send_null_resp(memory, body_length)
-    if parse_u64_literal(memory, NAME_OFF, wlen) == 1:
+        return send_null_response(memory, body_length)
+    if parse_u64_literal(memory, NAME_OFFSET, wlen) == 1:
         value := meta_get(memory, 12)
-        mut hp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        mut hp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
         hp = hp + find_id_digits(memory, body_length, MSG_OFF + hp)
-        hp = hp + put_str(memory, MSG_OFF + hp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+        hp = hp + put_text(memory, MSG_OFF + hp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
         hp = hp + append_int_bases(memory, MSG_OFF + hp, value)
-        hp = hp + put_str(memory, MSG_OFF + hp, "\"}}}")
+        hp = hp + put_text(memory, MSG_OFF + hp, "\"}}}")
         return send_json_rpc(memory, MSG_OFF, hp)
-    qlen := extract_qualifier_at_cursor(memory, text_length, ln0, col0, NAME_OFF + 192)
+    qlen := extract_qualifier_at_cursor(memory, text_length, ln0, col0, NAME_OFFSET + 192)
     if qlen > 0:
         mut info: List<u64> := List()
-        found := editor.resolve_member(slice(memory, NAME_OFF + 192, qlen), qlen, slice(memory, NAME_OFF, wlen), wlen, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1024, 512), slice(memory, DIAG_OFF, 1024), slice(memory, DIAG_OFF + 1536, 512), info)
+        found := editor.resolve_member(slice(memory, NAME_OFFSET + 192, qlen), qlen, slice(memory, NAME_OFFSET, wlen), wlen, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1024, 512), slice(memory, DIAG_OFFSET, 1024), slice(memory, DIAG_OFFSET + 1536, 512), info)
         rsig_length := info.get(3).or(0)
         rdoc_length := info.get(4).or(0)
         rpath_length := info.get(5).or(0)
         info.free()
         if found == 1:
-            mut qp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mut qp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             qp = qp + find_id_digits(memory, body_length, MSG_OFF + qp)
-            qp = qp + put_str(memory, MSG_OFF + qp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
-            qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFF + 1024, rsig_length, 256)
-            qp = qp + put_str(memory, MSG_OFF + qp, "\\n```")
+            qp = qp + put_text(memory, MSG_OFF + qp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
+            qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFFSET + 1024, rsig_length, 256)
+            qp = qp + put_text(memory, MSG_OFF + qp, "\\n```")
             if rdoc_length > 0:
-                qp = qp + put_str(memory, MSG_OFF + qp, "\\n\\n")
-                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFF, rdoc_length, 1024)
+                qp = qp + put_text(memory, MSG_OFF + qp, "\\n\\n")
+                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFFSET, rdoc_length, 1024)
             if rpath_length > 0:
-                qp = qp + put_str(memory, MSG_OFF + qp, "\\n\\n*Defined in `")
-                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFF + 1536, rpath_length, 512)
-                qp = qp + put_str(memory, MSG_OFF + qp, "`*")
-            qp = qp + put_str(memory, MSG_OFF + qp, "\"}}}")
+                qp = qp + put_text(memory, MSG_OFF + qp, "\\n\\n*Defined in `")
+                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFFSET + 1536, rpath_length, 512)
+                qp = qp + put_text(memory, MSG_OFF + qp, "`*")
+            qp = qp + put_text(memory, MSG_OFF + qp, "\"}}}")
             return send_json_rpc(memory, MSG_OFF, qp)
-        if send_builtin_method_hover(memory, body_length, NAME_OFF, wlen) > 0:
+        if send_builtin_method_hover(memory, body_length, NAME_OFFSET, wlen) > 0:
             return 1
     if has_dot_before_cursor(memory, text_length, ln0, col0) == 1:
-        if send_builtin_method_hover(memory, body_length, NAME_OFF, wlen) > 0:
+        if send_builtin_method_hover(memory, body_length, NAME_OFFSET, wlen) > 0:
             return 1
-    if find_fn_def_line(memory, text_length, NAME_OFF, wlen) == 0:
-        if find_local_binding_line(memory, text_length, ln0, NAME_OFF, wlen) == 1:
-            vsig_offset := TEXT_OFF + meta_get(memory, 8)
+    if find_function_def_line(memory, text_length, NAME_OFFSET, wlen) == 0:
+        if find_local_binding_line(memory, text_length, ln0, NAME_OFFSET, wlen) == 1:
+            vsig_offset := TEXT_OFFSET + meta_get(memory, 8)
             vsig_length := meta_get(memory, 9)
-            mut vp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mut vp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             vp = vp + find_id_digits(memory, body_length, MSG_OFF + vp)
-            vp = vp + put_str(memory, MSG_OFF + vp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
+            vp = vp + put_text(memory, MSG_OFF + vp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
             vp = vp + put_json_escaped(memory, MSG_OFF + vp, vsig_offset, vsig_length, 256)
-            vp = vp + put_str(memory, MSG_OFF + vp, "\\n```\"}}}")
+            vp = vp + put_text(memory, MSG_OFF + vp, "\\n```\"}}}")
             return send_json_rpc(memory, MSG_OFF, vp)
         mut minfo: List<u64> := List()
-        mfound := editor.resolve_member(slice(memory, NAME_OFF, wlen), wlen, slice(memory, NAME_OFF, 0), 0, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1024, 512), slice(memory, DIAG_OFF, 1024), slice(memory, DIAG_OFF + 1536, 512), minfo)
+        mfound := editor.resolve_member(slice(memory, NAME_OFFSET, wlen), wlen, slice(memory, NAME_OFFSET, 0), 0, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1024, 512), slice(memory, DIAG_OFFSET, 1024), slice(memory, DIAG_OFFSET + 1536, 512), minfo)
         mdoc_length := minfo.get(4).or(0)
         mpath_length := minfo.get(5).or(0)
         minfo.free()
         if mfound == 1:
-            mut mp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mut mp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             mp = mp + find_id_digits(memory, body_length, MSG_OFF + mp)
-            mp = mp + put_str(memory, MSG_OFF + mp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\nuse:\\n    ")
-            mp = mp + put_json_escaped(memory, MSG_OFF + mp, NAME_OFF, wlen, 200)
-            mp = mp + put_str(memory, MSG_OFF + mp, "\\n```")
+            mp = mp + put_text(memory, MSG_OFF + mp, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\nuse:\\n    ")
+            mp = mp + put_json_escaped(memory, MSG_OFF + mp, NAME_OFFSET, wlen, 200)
+            mp = mp + put_text(memory, MSG_OFF + mp, "\\n```")
             if mdoc_length > 0:
-                mp = mp + put_str(memory, MSG_OFF + mp, "\\n\\n")
-                mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFF, mdoc_length, 1024)
+                mp = mp + put_text(memory, MSG_OFF + mp, "\\n\\n")
+                mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFFSET, mdoc_length, 1024)
             if mpath_length > 0:
-                mp = mp + put_str(memory, MSG_OFF + mp, "\\n\\n*Defined in `")
-                mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFF + 1536, mpath_length, 512)
-                mp = mp + put_str(memory, MSG_OFF + mp, "`*")
-            mp = mp + put_str(memory, MSG_OFF + mp, "\"}}}")
+                mp = mp + put_text(memory, MSG_OFF + mp, "\\n\\n*Defined in `")
+                mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFFSET + 1536, mpath_length, 512)
+                mp = mp + put_text(memory, MSG_OFF + mp, "`*")
+            mp = mp + put_text(memory, MSG_OFF + mp, "\"}}}")
             return send_json_rpc(memory, MSG_OFF, mp)
-        return send_null_resp(memory, body_length)
+        return send_null_response(memory, body_length)
     def_line_start := meta_get(memory, 8)
-    signature_offset := TEXT_OFF + def_line_start
+    signature_offset := TEXT_OFFSET + def_line_start
     signature_length := meta_get(memory, 9)
-    doc_length := collect_attached_doc(memory, def_line_start, DIAG_OFF, 1024)
+    doc_length := collect_attached_doc(memory, def_line_start, DIAG_OFFSET, 1024)
     has_int := extract_const_rhs_int(memory, signature_offset, signature_length)
     const_value := meta_get(memory, 12)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```laras\\n")
     cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, signature_offset, signature_length, 256)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\\n```")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\\n```")
     if has_int == 1:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "\\n\\n")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "\\n\\n")
         cursor = cursor + append_int_bases(memory, MSG_OFF + cursor, const_value)
     if doc_length > 0:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "\\n\\n")
-        cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, DIAG_OFF, doc_length, 1024)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\"}}}")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "\\n\\n")
+        cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, DIAG_OFFSET, doc_length, 1024)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\"}}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_definition_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_definition_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-    parse_pos_into_meta(memory, body_length)
+    uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    parse_position_into_meta(memory, body_length)
     ln0 := meta_get(memory, 4)
     col0 := meta_get(memory, 5)
-    wlen := extract_word_at_cursor(memory, text_length, ln0, col0, NAME_OFF)
+    wlen := extract_word_at_cursor(memory, text_length, ln0, col0, NAME_OFFSET)
     if wlen == 0:
-        return send_null_resp(memory, body_length)
-    qlen := extract_qualifier_at_cursor(memory, text_length, ln0, col0, NAME_OFF + 192)
+        return send_null_response(memory, body_length)
+    qlen := extract_qualifier_at_cursor(memory, text_length, ln0, col0, NAME_OFFSET + 192)
     if qlen > 0:
         mut info: List<u64> := List()
-        found := editor.resolve_member(slice(memory, NAME_OFF + 192, qlen), qlen, slice(memory, NAME_OFF, wlen), wlen, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1024, 512), slice(memory, DIAG_OFF, 1024), slice(memory, DIAG_OFF + 1536, 512), info)
+        found := editor.resolve_member(slice(memory, NAME_OFFSET + 192, qlen), qlen, slice(memory, NAME_OFFSET, wlen), wlen, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1024, 512), slice(memory, DIAG_OFFSET, 1024), slice(memory, DIAG_OFFSET + 1536, 512), info)
         rln := info.get(1).or(0)
         rcol := info.get(2).or(0)
         rpath_length := info.get(5).or(0)
         info.free()
         if found == 1:
-            mut qp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mut qp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             qp = qp + find_id_digits(memory, body_length, MSG_OFF + qp)
-            qp = qp + put_str(memory, MSG_OFF + qp, ",\"result\":{\"uri\":\"file://")
-            qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFF + 1536, rpath_length, 512)
-            qp = qp + put_str(memory, MSG_OFF + qp, "\",\"range\":{\"start\":{\"line\":")
-            qp = qp + fmt_u64(memory, MSG_OFF + qp, rln)
-            qp = qp + put_str(memory, MSG_OFF + qp, ",\"character\":")
-            qp = qp + fmt_u64(memory, MSG_OFF + qp, rcol)
-            qp = qp + put_str(memory, MSG_OFF + qp, "},\"end\":{\"line\":")
-            qp = qp + fmt_u64(memory, MSG_OFF + qp, rln)
-            qp = qp + put_str(memory, MSG_OFF + qp, ",\"character\":")
-            qp = qp + fmt_u64(memory, MSG_OFF + qp, rcol + wlen)
-            qp = qp + put_str(memory, MSG_OFF + qp, "}}}}")
+            qp = qp + put_text(memory, MSG_OFF + qp, ",\"result\":{\"uri\":\"file://")
+            qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFFSET + 1536, rpath_length, 512)
+            qp = qp + put_text(memory, MSG_OFF + qp, "\",\"range\":{\"start\":{\"line\":")
+            qp = qp + format_u64(memory, MSG_OFF + qp, rln)
+            qp = qp + put_text(memory, MSG_OFF + qp, ",\"character\":")
+            qp = qp + format_u64(memory, MSG_OFF + qp, rcol)
+            qp = qp + put_text(memory, MSG_OFF + qp, "},\"end\":{\"line\":")
+            qp = qp + format_u64(memory, MSG_OFF + qp, rln)
+            qp = qp + put_text(memory, MSG_OFF + qp, ",\"character\":")
+            qp = qp + format_u64(memory, MSG_OFF + qp, rcol + wlen)
+            qp = qp + put_text(memory, MSG_OFF + qp, "}}}}")
             return send_json_rpc(memory, MSG_OFF, qp)
-    if find_fn_def_line(memory, text_length, NAME_OFF, wlen) == 0 and find_local_binding_line(memory, text_length, ln0, NAME_OFF, wlen) == 0:
+    if find_function_def_line(memory, text_length, NAME_OFFSET, wlen) == 0 and find_local_binding_line(memory, text_length, ln0, NAME_OFFSET, wlen) == 0:
         mut minfo: List<u64> := List()
-        mfound := editor.resolve_member(slice(memory, NAME_OFF, wlen), wlen, slice(memory, NAME_OFF, 0), 0, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1024, 512), slice(memory, DIAG_OFF, 1024), slice(memory, DIAG_OFF + 1536, 512), minfo)
+        mfound := editor.resolve_member(slice(memory, NAME_OFFSET, wlen), wlen, slice(memory, NAME_OFFSET, 0), 0, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1024, 512), slice(memory, DIAG_OFFSET, 1024), slice(memory, DIAG_OFFSET + 1536, 512), minfo)
         mpath_length := minfo.get(5).or(0)
         minfo.free()
         if mfound == 1:
-            mut mp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            mut mp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             mp = mp + find_id_digits(memory, body_length, MSG_OFF + mp)
-            mp = mp + put_str(memory, MSG_OFF + mp, ",\"result\":{\"uri\":\"file://")
-            mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFF + 1536, mpath_length, 512)
-            mp = mp + put_str(memory, MSG_OFF + mp, "\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}}")
+            mp = mp + put_text(memory, MSG_OFF + mp, ",\"result\":{\"uri\":\"file://")
+            mp = mp + put_json_escaped(memory, MSG_OFF + mp, DIAG_OFFSET + 1536, mpath_length, 512)
+            mp = mp + put_text(memory, MSG_OFF + mp, "\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}}")
             return send_json_rpc(memory, MSG_OFF, mp)
-        return send_null_resp(memory, body_length)
+        return send_null_response(memory, body_length)
     dln := meta_get(memory, 6)
     dcol := meta_get(memory, 7)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":{\"uri\":\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 512)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\",\"range\":{\"start\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, dln)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, dcol)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, dln)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, dcol + wlen)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "}}}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":{\"uri\":\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 512)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\",\"range\":{\"start\":{\"line\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, dln)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, dcol)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, dln)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, dcol + wlen)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "}}}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
 fn has_use_module(memory: slice<u8>, text_length: u64, mod_name: string) -> u64:
@@ -1396,16 +1396,16 @@ fn has_use_module(memory: slice<u8>, text_length: u64, mod_name: string) -> u64:
     mut in_use: u64 := 0
     while position < text_length:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut ls: u64 := position
-        while ls < end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
         mut le: u64 := end
-        while le > ls and (memory[TEXT_OFF + le - 1] == 32 or memory[TEXT_OFF + le - 1] == 9 or memory[TEXT_OFF + le - 1] == 13):
+        while le > ls and (memory[TEXT_OFFSET + le - 1] == 32 or memory[TEXT_OFFSET + le - 1] == 9 or memory[TEXT_OFFSET + le - 1] == 13):
             le = le - 1
         if le > ls:
-            if ls == position and le - ls == 4 and match_decl_kw(memory, ls, le, "use:") == 1:
+            if ls == position and le - ls == 4 and match_declaration_kw(memory, ls, le, "use:") == 1:
                 in_use = 1
             elif in_use == 1:
                 if ls == position:
@@ -1413,19 +1413,19 @@ fn has_use_module(memory: slice<u8>, text_length: u64, mod_name: string) -> u64:
                 else:
                     # Check H13 grouped line `group: a, b, c`
                     mut cp: u64 := ls
-                    while cp < le and memory[TEXT_OFF + cp] != 58:
+                    while cp < le and memory[TEXT_OFFSET + cp] != 58:
                         cp = cp + 1
                     if cp < le:
                         mut gp: u64 := cp + 1
                         while gp < le:
-                            while gp < le and (memory[TEXT_OFF + gp] == 32 or memory[TEXT_OFF + gp] == 9 or memory[TEXT_OFF + gp] == 44):
+                            while gp < le and (memory[TEXT_OFFSET + gp] == 32 or memory[TEXT_OFFSET + gp] == 9 or memory[TEXT_OFFSET + gp] == 44):
                                 gp = gp + 1
                             mut gs: u64 := gp
-                            while gp < le and is_ident_b(memory[TEXT_OFF + gp] as u64) == 1:
+                            while gp < le and is_ident_b(memory[TEXT_OFFSET + gp] as u64) == 1:
                                 gp = gp + 1
-                            if gp - gs == nlen and match_decl_kw(memory, gs, gp, mod_name) == 1:
+                            if gp - gs == nlen and match_declaration_kw(memory, gs, gp, mod_name) == 1:
                                 return 1
-                    elif le - ls == nlen and match_decl_kw(memory, ls, le, mod_name) == 1:
+                    elif le - ls == nlen and match_declaration_kw(memory, ls, le, mod_name) == 1:
                         return 1
         position = end + 1
     return 0
@@ -1438,44 +1438,44 @@ fn find_use_group_line(memory: slice<u8>, text_length: u64, group_name: string) 
     mut in_use: u64 := 0
     while position < text_length:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut ls: u64 := position
-        while ls < end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
         mut le: u64 := end
-        while le > ls and (memory[TEXT_OFF + le - 1] == 32 or memory[TEXT_OFF + le - 1] == 9 or memory[TEXT_OFF + le - 1] == 13):
+        while le > ls and (memory[TEXT_OFFSET + le - 1] == 32 or memory[TEXT_OFFSET + le - 1] == 9 or memory[TEXT_OFFSET + le - 1] == 13):
             le = le - 1
         if le > ls:
-            if ls == position and le - ls == 4 and match_decl_kw(memory, ls, le, "use:") == 1:
+            if ls == position and le - ls == 4 and match_declaration_kw(memory, ls, le, "use:") == 1:
                 in_use = 1
             elif in_use == 1:
                 if ls == position:
                     return 0
-                if le - ls > glen and memory[TEXT_OFF + ls + glen] == 58 and match_decl_kw(memory, ls, ls + glen, group_name) == 1:
+                if le - ls > glen and memory[TEXT_OFFSET + ls + glen] == 58 and match_declaration_kw(memory, ls, ls + glen, group_name) == 1:
                     return (line * 4096) + (le - position) + 1
         position = end + 1
         line = line + 1
     return 0
 
 # Returns (insert_line * 2) | has_use_block
-fn find_use_insert_pos(memory: slice<u8>, text_length: u64) -> u64:
+fn find_use_insert_position(memory: slice<u8>, text_length: u64) -> u64:
     mut position: u64 := 0
     mut line: u64 := 0
     mut in_use: u64 := 0
     mut last_use_next: u64 := 0
     while position < text_length:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut ls: u64 := position
-        while ls < end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
         mut le: u64 := end
-        while le > ls and (memory[TEXT_OFF + le - 1] == 32 or memory[TEXT_OFF + le - 1] == 9 or memory[TEXT_OFF + le - 1] == 13):
+        while le > ls and (memory[TEXT_OFFSET + le - 1] == 32 or memory[TEXT_OFFSET + le - 1] == 9 or memory[TEXT_OFFSET + le - 1] == 13):
             le = le - 1
         if le > ls:
-            if ls == position and le - ls == 4 and match_decl_kw(memory, ls, le, "use:") == 1:
+            if ls == position and le - ls == 4 and match_declaration_kw(memory, ls, le, "use:") == 1:
                 in_use = 1
                 last_use_next = line + 1
             elif in_use == 1:
@@ -1490,131 +1490,131 @@ fn find_use_insert_pos(memory: slice<u8>, text_length: u64) -> u64:
 
 fn emit_auto_import_item(memory: slice<mut u8>, offset: u64, group_name: string, mod_name: string, text_length: u64, use_position: u64) -> u64:
     mut cursor: u64 := offset
-    cursor = cursor + put_str(memory, cursor, ",{\"label\":\"")
-    cursor = cursor + put_str(memory, cursor, mod_name)
+    cursor = cursor + put_text(memory, cursor, ",{\"label\":\"")
+    cursor = cursor + put_text(memory, cursor, mod_name)
     if has_use_module(memory, text_length, mod_name) == 1:
-        cursor = cursor + put_str(memory, cursor, "\",\"kind\":9,\"detail\":\"imported\"}")
+        cursor = cursor + put_text(memory, cursor, "\",\"kind\":9,\"detail\":\"imported\"}")
         return cursor - offset
     has_group := str.len(group_name) > 0
     mut gloc: u64 := 0
     if has_group:
         gloc = find_use_group_line(memory, text_length, group_name)
-    cursor = cursor + put_str(memory, cursor, "\",\"kind\":9,\"detail\":\"")
+    cursor = cursor + put_text(memory, cursor, "\",\"kind\":9,\"detail\":\"")
     if has_group:
-        cursor = cursor + put_str(memory, cursor, group_name)
-        cursor = cursor + put_str(memory, cursor, ": ")
+        cursor = cursor + put_text(memory, cursor, group_name)
+        cursor = cursor + put_text(memory, cursor, ": ")
     else:
-        cursor = cursor + put_str(memory, cursor, "use: ")
-    cursor = cursor + put_str(memory, cursor, mod_name)
-    cursor = cursor + put_str(memory, cursor, "\",\"additionalTextEdits\":[{\"range\":{\"start\":{\"line\":")
+        cursor = cursor + put_text(memory, cursor, "use: ")
+    cursor = cursor + put_text(memory, cursor, mod_name)
+    cursor = cursor + put_text(memory, cursor, "\",\"additionalTextEdits\":[{\"range\":{\"start\":{\"line\":")
     if gloc != 0:
         gline := (gloc - 1) / 4096
         gcol := (gloc - 1) % 4096
-        cursor = cursor + fmt_u64(memory, cursor, gline)
-        cursor = cursor + put_str(memory, cursor, ",\"character\":")
-        cursor = cursor + fmt_u64(memory, cursor, gcol)
-        cursor = cursor + put_str(memory, cursor, "},\"end\":{\"line\":")
-        cursor = cursor + fmt_u64(memory, cursor, gline)
-        cursor = cursor + put_str(memory, cursor, ",\"character\":")
-        cursor = cursor + fmt_u64(memory, cursor, gcol)
-        cursor = cursor + put_str(memory, cursor, "}},\"newText\":\", ")
-        cursor = cursor + put_str(memory, cursor, mod_name)
-        cursor = cursor + put_str(memory, cursor, "\"}]}")
+        cursor = cursor + format_u64(memory, cursor, gline)
+        cursor = cursor + put_text(memory, cursor, ",\"character\":")
+        cursor = cursor + format_u64(memory, cursor, gcol)
+        cursor = cursor + put_text(memory, cursor, "},\"end\":{\"line\":")
+        cursor = cursor + format_u64(memory, cursor, gline)
+        cursor = cursor + put_text(memory, cursor, ",\"character\":")
+        cursor = cursor + format_u64(memory, cursor, gcol)
+        cursor = cursor + put_text(memory, cursor, "}},\"newText\":\", ")
+        cursor = cursor + put_text(memory, cursor, mod_name)
+        cursor = cursor + put_text(memory, cursor, "\"}]}")
         return cursor - offset
     has_use := use_position & 1
     ins_line := use_position / 2
-    cursor = cursor + fmt_u64(memory, cursor, ins_line)
-    cursor = cursor + put_str(memory, cursor, ",\"character\":0},\"end\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, cursor, ins_line)
-    cursor = cursor + put_str(memory, cursor, ",\"character\":0}},\"newText\":\"")
+    cursor = cursor + format_u64(memory, cursor, ins_line)
+    cursor = cursor + put_text(memory, cursor, ",\"character\":0},\"end\":{\"line\":")
+    cursor = cursor + format_u64(memory, cursor, ins_line)
+    cursor = cursor + put_text(memory, cursor, ",\"character\":0}},\"newText\":\"")
     if has_use == 0:
-        cursor = cursor + put_str(memory, cursor, "use:\\n    ")
+        cursor = cursor + put_text(memory, cursor, "use:\\n    ")
     else:
-        cursor = cursor + put_str(memory, cursor, "    ")
+        cursor = cursor + put_text(memory, cursor, "    ")
     if has_group:
-        cursor = cursor + put_str(memory, cursor, group_name)
-        cursor = cursor + put_str(memory, cursor, ": ")
-    cursor = cursor + put_str(memory, cursor, mod_name)
+        cursor = cursor + put_text(memory, cursor, group_name)
+        cursor = cursor + put_text(memory, cursor, ": ")
+    cursor = cursor + put_text(memory, cursor, mod_name)
     if has_use == 0:
-        cursor = cursor + put_str(memory, cursor, "\\n\\n\"}]}")
+        cursor = cursor + put_text(memory, cursor, "\\n\\n\"}]}")
     else:
-        cursor = cursor + put_str(memory, cursor, "\\n\"}]}")
+        cursor = cursor + put_text(memory, cursor, "\\n\"}]}")
     return cursor - offset
 
-fn send_completion_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_completion_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-    parse_pos_into_meta(memory, body_length)
+    uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    parse_position_into_meta(memory, body_length)
     ln0 := meta_get(memory, 4)
     col0 := meta_get(memory, 5)
     # Check for `<mod>.` member completion directly before cursor
     mut ci: u64 := 0
     mut cln: u64 := 0
     while ci < text_length and cln < ln0:
-        if memory[TEXT_OFF + ci] == 10:
+        if memory[TEXT_OFFSET + ci] == 10:
             cln = cln + 1
         ci = ci + 1
     mut cursor: u64 := ci + col0
     if cursor > text_length:
         cursor = text_length
     mut ws: u64 := cursor
-    while ws > ci and is_ident_b(memory[TEXT_OFF + ws - 1] as u64) == 1:
+    while ws > ci and is_ident_b(memory[TEXT_OFFSET + ws - 1] as u64) == 1:
         ws = ws - 1
-    if ws > ci and memory[TEXT_OFF + ws - 1] == 46:
+    if ws > ci and memory[TEXT_OFFSET + ws - 1] == 46:
         qe := ws - 1
         mut qs: u64 := qe
-        while qs > ci and is_ident_b(memory[TEXT_OFF + qs - 1] as u64) == 1:
+        while qs > ci and is_ident_b(memory[TEXT_OFFSET + qs - 1] as u64) == 1:
             qs = qs - 1
         if qe > qs and qe - qs < 120:
-            qlen := copy_mem(memory, NAME_OFF + 192, TEXT_OFF + qs, qe - qs)
-            match_length := editor.list_module_members(slice(memory, NAME_OFF + 192, qlen), qlen, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1536, 512), slice(memory, DIAG_OFF + 2048, 8192), 8192)
+            qlen := copy_mem(memory, NAME_OFFSET + 192, TEXT_OFFSET + qs, qe - qs)
+            match_length := editor.list_module_members(slice(memory, NAME_OFFSET + 192, qlen), qlen, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1536, 512), slice(memory, DIAG_OFFSET + 2048, 8192), 8192)
             if match_length > 0:
-                mut mp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+                mut mp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
                 mp = mp + find_id_digits(memory, body_length, MSG_OFF + mp)
-                mp = mp + put_str(memory, MSG_OFF + mp, ",\"result\":{\"isIncomplete\":false,\"items\":[")
-                mp = mp + copy_mem(memory, MSG_OFF + mp, DIAG_OFF + 2048, match_length)
-                mp = mp + put_str(memory, MSG_OFF + mp, "]}}")
+                mp = mp + put_text(memory, MSG_OFF + mp, ",\"result\":{\"isIncomplete\":false,\"items\":[")
+                mp = mp + copy_mem(memory, MSG_OFF + mp, DIAG_OFFSET + 2048, match_length)
+                mp = mp + put_text(memory, MSG_OFF + mp, "]}}")
                 return send_json_rpc(memory, MSG_OFF, mp)
     # Context-aware suppression: inspect previous word/char before the identifier being typed
     mut sp: u64 := ws
-    while sp > ci and (memory[TEXT_OFF + sp - 1] == 32 or memory[TEXT_OFF + sp - 1] == 9):
+    while sp > ci and (memory[TEXT_OFFSET + sp - 1] == 32 or memory[TEXT_OFFSET + sp - 1] == 9):
         sp = sp - 1
     mut pwe: u64 := sp
     mut pws: u64 := pwe
-    while pws > ci and is_ident_b(memory[TEXT_OFF + pws - 1] as u64) == 1:
+    while pws > ci and is_ident_b(memory[TEXT_OFFSET + pws - 1] as u64) == 1:
         pws = pws - 1
     if pwe > pws:
         # After declaration/binding name introducers, do not spam builtin keywords
-        if (pwe - pws == 3 and match_decl_kw(memory, pws, pwe, "mut") == 1) or (pwe - pws == 2 and match_decl_kw(memory, pws, pwe, "fn") == 1) or (pwe - pws == 6 and match_decl_kw(memory, pws, pwe, "struct") == 1) or (pwe - pws == 4 and match_decl_kw(memory, pws, pwe, "enum") == 1) or (pwe - pws == 5 and match_decl_kw(memory, pws, pwe, "union") == 1) or (pwe - pws == 5 and match_decl_kw(memory, pws, pwe, "trait") == 1) or (pwe - pws == 4 and match_decl_kw(memory, pws, pwe, "impl") == 1) or (pwe - pws == 5 and match_decl_kw(memory, pws, pwe, "const") == 1) or (pwe - pws == 3 and match_decl_kw(memory, pws, pwe, "for") == 1):
-            mut ep: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        if (pwe - pws == 3 and match_declaration_kw(memory, pws, pwe, "mut") == 1) or (pwe - pws == 2 and match_declaration_kw(memory, pws, pwe, "fn") == 1) or (pwe - pws == 6 and match_declaration_kw(memory, pws, pwe, "struct") == 1) or (pwe - pws == 4 and match_declaration_kw(memory, pws, pwe, "enum") == 1) or (pwe - pws == 5 and match_declaration_kw(memory, pws, pwe, "union") == 1) or (pwe - pws == 5 and match_declaration_kw(memory, pws, pwe, "trait") == 1) or (pwe - pws == 4 and match_declaration_kw(memory, pws, pwe, "impl") == 1) or (pwe - pws == 5 and match_declaration_kw(memory, pws, pwe, "const") == 1) or (pwe - pws == 3 and match_declaration_kw(memory, pws, pwe, "for") == 1):
+            mut ep: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             ep = ep + find_id_digits(memory, body_length, MSG_OFF + ep)
-            ep = ep + put_str(memory, MSG_OFF + ep, ",\"result\":{\"isIncomplete\":false,\"items\":[]}}")
+            ep = ep + put_text(memory, MSG_OFF + ep, ",\"result\":{\"isIncomplete\":false,\"items\":[]}}")
             return send_json_rpc(memory, MSG_OFF, ep)
         # After `pub`, suggest only valid declaration keywords
-        if pwe - pws == 3 and match_decl_kw(memory, pws, pwe, "pub") == 1:
-            mut pp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        if pwe - pws == 3 and match_declaration_kw(memory, pws, pwe, "pub") == 1:
+            mut pp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             pp = pp + find_id_digits(memory, body_length, MSG_OFF + pp)
-            pp = pp + put_str(memory, MSG_OFF + pp, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"fn\",\"kind\":14},{\"label\":\"struct\",\"kind\":14},{\"label\":\"enum\",\"kind\":14},{\"label\":\"union\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},{\"label\":\"const\",\"kind\":14}]}}")
+            pp = pp + put_text(memory, MSG_OFF + pp, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"fn\",\"kind\":14},{\"label\":\"struct\",\"kind\":14},{\"label\":\"enum\",\"kind\":14},{\"label\":\"union\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},{\"label\":\"const\",\"kind\":14}]}}")
             return send_json_rpc(memory, MSG_OFF, pp)
         # After `as`, suggest only types
-        if pwe - pws == 2 and match_decl_kw(memory, pws, pwe, "as") == 1:
-            mut tp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        if pwe - pws == 2 and match_declaration_kw(memory, pws, pwe, "as") == 1:
+            mut tp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
             tp = tp + find_id_digits(memory, body_length, MSG_OFF + tp)
-            tp = tp + put_str(memory, MSG_OFF + tp, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22}]}}")
+            tp = tp + put_text(memory, MSG_OFF + tp, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22}]}}")
             return send_json_rpc(memory, MSG_OFF, tp)
     # After `: ` type annotation (not `:=`), suggest only types
-    if sp > ci and memory[TEXT_OFF + sp - 1] == 58:
-        mut tp2: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    if sp > ci and memory[TEXT_OFFSET + sp - 1] == 58:
+        mut tp2: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
         tp2 = tp2 + find_id_digits(memory, body_length, MSG_OFF + tp2)
-        tp2 = tp2 + put_str(memory, MSG_OFF + tp2, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22}]}}")
+        tp2 = tp2 + put_text(memory, MSG_OFF + tp2, ",\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22}]}}")
         return send_json_rpc(memory, MSG_OFF, tp2)
-    mut p: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut p: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(memory, body_length, MSG_OFF + p)
-    p = p + put_str(memory, MSG_OFF + p, ",\"result\":{\"isIncomplete\":false,\"items\":[")
-    p = p + put_str(memory, MSG_OFF + p, "{\"label\":\"pub\",\"kind\":14},{\"label\":\"fn\",\"kind\":14},{\"label\":\"return\",\"kind\":14},{\"label\":\"mut\",\"kind\":14},{\"label\":\"if\",\"kind\":14},{\"label\":\"elif\",\"kind\":14},{\"label\":\"else\",\"kind\":14},{\"label\":\"while\",\"kind\":14},{\"label\":\"for\",\"kind\":14},{\"label\":\"in\",\"kind\":14},{\"label\":\"break\",\"kind\":14},{\"label\":\"continue\",\"kind\":14},{\"label\":\"match\",\"kind\":14},{\"label\":\"and\",\"kind\":14},{\"label\":\"or\",\"kind\":14},{\"label\":\"not\",\"kind\":14},{\"label\":\"as\",\"kind\":14},{\"label\":\"const\",\"kind\":14},{\"label\":\"struct\",\"kind\":14},{\"label\":\"enum\",\"kind\":14},{\"label\":\"union\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},{\"label\":\"impl\",\"kind\":14},{\"label\":\"use\",\"kind\":14},{\"label\":\"with\",\"kind\":14},{\"label\":\"requires\",\"kind\":14},{\"label\":\"ensures\",\"kind\":14},{\"label\":\"invariant\",\"kind\":14},{\"label\":\"forbid\",\"kind\":14},{\"label\":\"extern\",\"kind\":14},{\"label\":\"ok\",\"kind\":14},{\"label\":\"err\",\"kind\":14}")
-    p = p + put_str(memory, MSG_OFF + p, ",{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22},{\"label\":\"print\",\"kind\":3},{\"label\":\"println\",\"kind\":3}")
+    p = p + put_text(memory, MSG_OFF + p, ",\"result\":{\"isIncomplete\":false,\"items\":[")
+    p = p + put_text(memory, MSG_OFF + p, "{\"label\":\"pub\",\"kind\":14},{\"label\":\"fn\",\"kind\":14},{\"label\":\"return\",\"kind\":14},{\"label\":\"mut\",\"kind\":14},{\"label\":\"if\",\"kind\":14},{\"label\":\"elif\",\"kind\":14},{\"label\":\"else\",\"kind\":14},{\"label\":\"while\",\"kind\":14},{\"label\":\"for\",\"kind\":14},{\"label\":\"in\",\"kind\":14},{\"label\":\"break\",\"kind\":14},{\"label\":\"continue\",\"kind\":14},{\"label\":\"match\",\"kind\":14},{\"label\":\"and\",\"kind\":14},{\"label\":\"or\",\"kind\":14},{\"label\":\"not\",\"kind\":14},{\"label\":\"as\",\"kind\":14},{\"label\":\"const\",\"kind\":14},{\"label\":\"struct\",\"kind\":14},{\"label\":\"enum\",\"kind\":14},{\"label\":\"union\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},{\"label\":\"impl\",\"kind\":14},{\"label\":\"use\",\"kind\":14},{\"label\":\"with\",\"kind\":14},{\"label\":\"requires\",\"kind\":14},{\"label\":\"ensures\",\"kind\":14},{\"label\":\"invariant\",\"kind\":14},{\"label\":\"forbid\",\"kind\":14},{\"label\":\"extern\",\"kind\":14},{\"label\":\"ok\",\"kind\":14},{\"label\":\"err\",\"kind\":14}")
+    p = p + put_text(memory, MSG_OFF + p, ",{\"label\":\"u64\",\"kind\":22},{\"label\":\"u8\",\"kind\":22},{\"label\":\"bool\",\"kind\":22},{\"label\":\"string\",\"kind\":22},{\"label\":\"slice\",\"kind\":22},{\"label\":\"List\",\"kind\":22},{\"label\":\"Set\",\"kind\":22},{\"label\":\"Map\",\"kind\":22},{\"label\":\"Result\",\"kind\":22},{\"label\":\"print\",\"kind\":3},{\"label\":\"println\",\"kind\":3}")
     # Auto-import completion (H13 canonical grouping: `alloc: pace`, `std: math, json`)
-    use_position := find_use_insert_pos(memory, text_length)
+    use_position := find_use_insert_position(memory, text_length)
     p = p + emit_auto_import_item(memory, MSG_OFF + p, "", "core", text_length, use_position)
     p = p + emit_auto_import_item(memory, MSG_OFF + p, "alloc", "pace", text_length, use_position)
     p = p + emit_auto_import_item(memory, MSG_OFF + p, "alloc", "owned", text_length, use_position)
@@ -1677,64 +1677,64 @@ fn send_completion_resp(memory: slice<mut u8>, body_length: u64) -> u64:
     mut added: u64 := 0
     while position < text_length and added < 64:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut ls: u64 := position
-        while ls < end and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < end and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
-        if match_decl_kw(memory, ls, end, "pub ") == 1:
+        if match_declaration_kw(memory, ls, end, "pub ") == 1:
             ls = ls + 4
         mut ns: u64 := 0
         mut kind: u64 := 0
-        if match_decl_kw(memory, ls, end, "fn ") == 1:
+        if match_declaration_kw(memory, ls, end, "fn ") == 1:
             ns = ls + 3
             kind = 3
-        elif match_decl_kw(memory, ls, end, "struct ") == 1:
+        elif match_declaration_kw(memory, ls, end, "struct ") == 1:
             ns = ls + 7
             kind = 22
-        elif match_decl_kw(memory, ls, end, "enum ") == 1:
+        elif match_declaration_kw(memory, ls, end, "enum ") == 1:
             ns = ls + 5
             kind = 22
-        elif match_decl_kw(memory, ls, end, "const ") == 1:
+        elif match_declaration_kw(memory, ls, end, "const ") == 1:
             ns = ls + 6
             kind = 21
         if ns != 0:
             mut ne: u64 := ns
-            while ne < end and is_ident_b(memory[TEXT_OFF + ne] as u64) == 1:
+            while ne < end and is_ident_b(memory[TEXT_OFFSET + ne] as u64) == 1:
                 ne = ne + 1
             if ne > ns:
-                p = p + put_str(memory, MSG_OFF + p, ",{\"label\":\"")
-                p = p + put_json_escaped(memory, MSG_OFF + p, TEXT_OFF + ns, ne - ns, 64)
-                p = p + put_str(memory, MSG_OFF + p, "\",\"kind\":")
-                p = p + fmt_u64(memory, MSG_OFF + p, kind)
-                p = p + put_str(memory, MSG_OFF + p, "}")
+                p = p + put_text(memory, MSG_OFF + p, ",{\"label\":\"")
+                p = p + put_json_escaped(memory, MSG_OFF + p, TEXT_OFFSET + ns, ne - ns, 64)
+                p = p + put_text(memory, MSG_OFF + p, "\",\"kind\":")
+                p = p + format_u64(memory, MSG_OFF + p, kind)
+                p = p + put_text(memory, MSG_OFF + p, "}")
                 added = added + 1
         position = end + 1
-    p = p + put_str(memory, MSG_OFF + p, "]}}")
+    p = p + put_text(memory, MSG_OFF + p, "]}}")
     return send_json_rpc(memory, MSG_OFF, p)
 
-fn send_null_resp(memory: slice<mut u8>, body_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+fn send_null_response(memory: slice<mut u8>, body_length: u64) -> u64:
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":null}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":null}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_empty_edits_resp(memory: slice<mut u8>, body_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+fn send_empty_edits_response(memory: slice<mut u8>, body_length: u64) -> u64:
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_error_resp(memory: slice<mut u8>, body_length: u64, message: string) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+fn send_error_response(memory: slice<mut u8>, body_length: u64, message: string) -> u64:
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"error\":{\"code\":-32602,\"message\":\"")
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, message)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\"}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"error\":{\"code\":-32602,\"message\":\"")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, message)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\"}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
 fn extract_new_name(memory: slice<mut u8>, body_length: u64) -> u64:
-    rel := find_str(memory, BODY_OFF, body_length, "\"newName\"")
+    rel := find_text(memory, BODY_OFF, body_length, "\"newName\"")
     if rel >= body_length:
         return 0
     end := BODY_OFF + body_length
@@ -1746,138 +1746,138 @@ fn extract_new_name(memory: slice<mut u8>, body_length: u64) -> u64:
     cursor = cursor + 1
     mut key_item: u64 := 0
     while cursor < end and memory[cursor] != 34 and key_item < 120:
-        memory[NEWNAME_OFF + key_item] = memory[cursor]
+        memory[NEWNAME_OFFSET + key_item] = memory[cursor]
         key_item = key_item + 1
         cursor = cursor + 1
     return key_item
 
-fn send_references_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_references_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-    parse_pos_into_meta(memory, body_length)
-    wlen := extract_word_at_cursor(memory, text_length, meta_get(memory, 4), meta_get(memory, 5), NAME_OFF)
+    uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    parse_position_into_meta(memory, body_length)
+    wlen := extract_word_at_cursor(memory, text_length, meta_get(memory, 4), meta_get(memory, 5), NAME_OFFSET)
     if wlen == 0:
-        return send_empty_edits_resp(memory, body_length)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+        return send_empty_edits_response(memory, body_length)
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[")
     mut position: u64 := 0
     mut line: u64 := 0
     mut column: u64 := 0
     mut count: u64 := 0
     while position < text_length and count < 64:
-        character_code := memory[TEXT_OFF + position] as u64
+        character_code := memory[TEXT_OFFSET + position] as u64
         if character_code == 10:
             line = line + 1
             column = 0
             position = position + 1
         else:
             mut previous_ok: u64 := 1
-            if position > 0 and is_ident_b(memory[TEXT_OFF + position - 1] as u64) == 1:
+            if position > 0 and is_ident_b(memory[TEXT_OFFSET + position - 1] as u64) == 1:
                 previous_ok = 0
             mut next_ok: u64 := 1
-            if position + wlen < text_length and is_ident_b(memory[TEXT_OFF + position + wlen] as u64) == 1:
+            if position + wlen < text_length and is_ident_b(memory[TEXT_OFFSET + position + wlen] as u64) == 1:
                 next_ok = 0
             if previous_ok == 1 and next_ok == 1 and position + wlen <= text_length:
                 mut matched: u64 := 1
                 mut key_item: u64 := 0
                 while key_item < wlen:
-                    if memory[TEXT_OFF + position + key_item] != memory[NAME_OFF + key_item]:
+                    if memory[TEXT_OFFSET + position + key_item] != memory[NAME_OFFSET + key_item]:
                         matched = 0
                         key_item = wlen
                     else:
                         key_item = key_item + 1
                 if matched == 1:
                     if count > 0:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"uri\":\"")
-                    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 512)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\",\"range\":{\"start\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, column)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, column + wlen)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "}}}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"uri\":\"")
+                    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 512)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\",\"range\":{\"start\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, column)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, column + wlen)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "}}}")
                     count = count + 1
             column = column + 1
             position = position + 1
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_rename_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_rename_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-    parse_pos_into_meta(memory, body_length)
-    wlen := extract_word_at_cursor(memory, text_length, meta_get(memory, 4), meta_get(memory, 5), NAME_OFF)
+    uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    parse_position_into_meta(memory, body_length)
+    wlen := extract_word_at_cursor(memory, text_length, meta_get(memory, 4), meta_get(memory, 5), NAME_OFFSET)
     nnlen := extract_new_name(memory, body_length)
     if wlen == 0 or nnlen == 0:
-        return send_error_resp(memory, body_length, "invalid rename target or name")
+        return send_error_response(memory, body_length, "invalid rename target or name")
     # Reject collision with an existing function definition of the new name
-    if find_fn_def_line(memory, text_length, NEWNAME_OFF, nnlen) == 1:
-        return send_error_resp(memory, body_length, "rename collision: symbol already exists")
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    if find_function_def_line(memory, text_length, NEWNAME_OFFSET, nnlen) == 1:
+        return send_error_response(memory, body_length, "rename collision: symbol already exists")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":{\"changes\":{\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFF, uri_length, 512)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\":[")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":{\"changes\":{\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, URI_OFFSET, uri_length, 512)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\":[")
     mut position: u64 := 0
     mut line: u64 := 0
     mut column: u64 := 0
     mut count: u64 := 0
     while position < text_length and count < 64:
-        character_code := memory[TEXT_OFF + position] as u64
+        character_code := memory[TEXT_OFFSET + position] as u64
         if character_code == 10:
             line = line + 1
             column = 0
             position = position + 1
         else:
             mut previous_ok: u64 := 1
-            if position > 0 and is_ident_b(memory[TEXT_OFF + position - 1] as u64) == 1:
+            if position > 0 and is_ident_b(memory[TEXT_OFFSET + position - 1] as u64) == 1:
                 previous_ok = 0
             mut next_ok: u64 := 1
-            if position + wlen < text_length and is_ident_b(memory[TEXT_OFF + position + wlen] as u64) == 1:
+            if position + wlen < text_length and is_ident_b(memory[TEXT_OFFSET + position + wlen] as u64) == 1:
                 next_ok = 0
             if previous_ok == 1 and next_ok == 1 and position + wlen <= text_length:
                 mut matched: u64 := 1
                 mut key_item: u64 := 0
                 while key_item < wlen:
-                    if memory[TEXT_OFF + position + key_item] != memory[NAME_OFF + key_item]:
+                    if memory[TEXT_OFFSET + position + key_item] != memory[NAME_OFFSET + key_item]:
                         matched = 0
                         key_item = wlen
                     else:
                         key_item = key_item + 1
                 if matched == 1:
                     if count > 0:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, column)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, column + wlen)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"newText\":\"")
-                    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, NEWNAME_OFF, nnlen, 120)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\"}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"range\":{\"start\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, column)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, column + wlen)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"newText\":\"")
+                    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, NEWNAME_OFFSET, nnlen, 120)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\"}")
                     count = count + 1
             column = column + 1
             position = position + 1
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_signature_help_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_signature_help_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    parse_pos_into_meta(memory, body_length)
+    parse_position_into_meta(memory, body_length)
     ln0 := meta_get(memory, 4)
     col0 := meta_get(memory, 5)
     mut i: u64 := 0
     mut current_line: u64 := 0
     while i < text_length and current_line < ln0:
-        if memory[TEXT_OFF + i] == 10:
+        if memory[TEXT_OFFSET + i] == 10:
             current_line = current_line + 1
         i = i + 1
     mut cursor: u64 := i + col0
@@ -1888,264 +1888,264 @@ fn send_signature_help_resp(memory: slice<mut u8>, body_length: u64) -> u64:
     mut found_lp: u64 := 0
     while lp > i and found_lp == 0:
         lp = lp - 1
-        if memory[TEXT_OFF + lp] == 40:
+        if memory[TEXT_OFFSET + lp] == 40:
             found_lp = 1
     if found_lp == 0:
-        return send_null_resp(memory, body_length)
+        return send_null_response(memory, body_length)
     mut we: u64 := lp
     mut ws: u64 := we
-    while ws > i and is_ident_b(memory[TEXT_OFF + ws - 1] as u64) == 1:
+    while ws > i and is_ident_b(memory[TEXT_OFFSET + ws - 1] as u64) == 1:
         ws = ws - 1
     if we <= ws:
-        return send_null_resp(memory, body_length)
-    wlen := copy_mem(memory, NAME_OFF, TEXT_OFF + ws, we - ws)
-    if ws > i and memory[TEXT_OFF + ws - 1] == 46:
+        return send_null_response(memory, body_length)
+    wlen := copy_mem(memory, NAME_OFFSET, TEXT_OFFSET + ws, we - ws)
+    if ws > i and memory[TEXT_OFFSET + ws - 1] == 46:
         qe := ws - 1
         mut qs: u64 := qe
-        while qs > i and is_ident_b(memory[TEXT_OFF + qs - 1] as u64) == 1:
+        while qs > i and is_ident_b(memory[TEXT_OFFSET + qs - 1] as u64) == 1:
             qs = qs - 1
         if qe > qs and qe - qs < 120:
-            uri_length := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
-            qlen := copy_mem(memory, NAME_OFF + 192, TEXT_OFF + qs, qe - qs)
+            uri_length := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
+            qlen := copy_mem(memory, NAME_OFFSET + 192, TEXT_OFFSET + qs, qe - qs)
             mut info: List<u64> := List()
-            found := editor.resolve_member(slice(memory, NAME_OFF + 192, qlen), qlen, slice(memory, NAME_OFF, wlen), wlen, slice(memory, URI_OFF, uri_length), uri_length, slice(memory, FMT_BUF_OFF, 65536), slice(memory, DIAG_OFF + 1024, 512), slice(memory, DIAG_OFF, 1024), slice(memory, DIAG_OFF + 1536, 512), info)
+            found := editor.resolve_member(slice(memory, NAME_OFFSET + 192, qlen), qlen, slice(memory, NAME_OFFSET, wlen), wlen, slice(memory, URI_OFFSET, uri_length), uri_length, slice(memory, FORMAT_BUFFER_OFFSET, 65536), slice(memory, DIAG_OFFSET + 1024, 512), slice(memory, DIAG_OFFSET, 1024), slice(memory, DIAG_OFFSET + 1536, 512), info)
             rsig_length := info.get(3).or(0)
             info.free()
             if found == 1:
-                mut qp: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+                mut qp: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
                 qp = qp + find_id_digits(memory, body_length, MSG_OFF + qp)
-                qp = qp + put_str(memory, MSG_OFF + qp, ",\"result\":{\"signatures\":[{\"label\":\"")
-                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFF + 1024, rsig_length, 256)
-                qp = qp + put_str(memory, MSG_OFF + qp, "\"}],\"activeSignature\":0,\"activeParameter\":0}}")
+                qp = qp + put_text(memory, MSG_OFF + qp, ",\"result\":{\"signatures\":[{\"label\":\"")
+                qp = qp + put_json_escaped(memory, MSG_OFF + qp, DIAG_OFFSET + 1024, rsig_length, 256)
+                qp = qp + put_text(memory, MSG_OFF + qp, "\"}],\"activeSignature\":0,\"activeParameter\":0}}")
                 return send_json_rpc(memory, MSG_OFF, qp)
-    if find_fn_def_line(memory, text_length, NAME_OFF, wlen) == 0:
-        return send_null_resp(memory, body_length)
-    signature_offset := TEXT_OFF + meta_get(memory, 8)
+    if find_function_def_line(memory, text_length, NAME_OFFSET, wlen) == 0:
+        return send_null_response(memory, body_length)
+    signature_offset := TEXT_OFFSET + meta_get(memory, 8)
     signature_length := meta_get(memory, 9)
-    mut p: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut p: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     p = p + find_id_digits(memory, body_length, MSG_OFF + p)
-    p = p + put_str(memory, MSG_OFF + p, ",\"result\":{\"signatures\":[{\"label\":\"")
+    p = p + put_text(memory, MSG_OFF + p, ",\"result\":{\"signatures\":[{\"label\":\"")
     p = p + put_json_escaped(memory, MSG_OFF + p, signature_offset, signature_length, 256)
-    p = p + put_str(memory, MSG_OFF + p, "\"}],\"activeSignature\":0,\"activeParameter\":0}}")
+    p = p + put_text(memory, MSG_OFF + p, "\"}],\"activeSignature\":0,\"activeParameter\":0}}")
     return send_json_rpc(memory, MSG_OFF, p)
 
-fn send_inlay_hint_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_inlay_hint_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[")
     mut position: u64 := 0
     mut line: u64 := 0
     mut count: u64 := 0
     while position < text_length and count < 64:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut lend: u64 := end
-        if lend > position and memory[TEXT_OFF + lend - 1] == 13:
+        if lend > position and memory[TEXT_OFFSET + lend - 1] == 13:
             lend = lend - 1
         mut ls: u64 := position
-        while ls < lend and memory[TEXT_OFF + ls] == 32:
+        while ls < lend and memory[TEXT_OFFSET + ls] == 32:
             ls = ls + 1
-        if match_decl_kw(memory, ls, lend, "mut ") == 1:
+        if match_declaration_kw(memory, ls, lend, "mut ") == 1:
             ls = ls + 4
         mut ne: u64 := ls
-        while ne < lend and is_ident_b(memory[TEXT_OFF + ne] as u64) == 1:
+        while ne < lend and is_ident_b(memory[TEXT_OFFSET + ne] as u64) == 1:
             ne = ne + 1
         mut query_item: u64 := ne
-        while query_item < lend and memory[TEXT_OFF + query_item] == 32:
+        while query_item < lend and memory[TEXT_OFFSET + query_item] == 32:
             query_item = query_item + 1
-        if ne > ls and query_item + 1 < lend and memory[TEXT_OFF + query_item] == 58 and memory[TEXT_OFF + query_item + 1] == 61:
+        if ne > ls and query_item + 1 < lend and memory[TEXT_OFFSET + query_item] == 58 and memory[TEXT_OFFSET + query_item + 1] == 61:
             mut rs: u64 := query_item + 2
-            while rs < lend and memory[TEXT_OFF + rs] == 32:
+            while rs < lend and memory[TEXT_OFFSET + rs] == 32:
                 rs = rs + 1
             if rs < lend:
-                character := memory[TEXT_OFF + rs] as u64
+                character := memory[TEXT_OFFSET + rs] as u64
                 mut re: u64 := lend
-                while re > rs and (memory[TEXT_OFF + re - 1] == 32 or memory[TEXT_OFF + re - 1] == 9):
+                while re > rs and (memory[TEXT_OFFSET + re - 1] == 32 or memory[TEXT_OFFSET + re - 1] == 9):
                     re = re - 1
                 mut tlabel := 0
-                if character == 34 and re > rs + 1 and memory[TEXT_OFF + re - 1] == 34:
+                if character == 34 and re > rs + 1 and memory[TEXT_OFFSET + re - 1] == 34:
                     tlabel = 1
                 elif character >= 48 and character <= 57:
                     mut all_number := 1
                     mut key_item: u64 := rs
                     while key_item < re:
-                        kb := memory[TEXT_OFF + key_item] as u64
+                        kb := memory[TEXT_OFFSET + key_item] as u64
                         if (kb < 48 or kb > 57) and kb != 95:
                             all_number = 0
                         key_item = key_item + 1
                     if all_number == 1:
                         tlabel = 2
-                elif (re - rs == 4 and match_decl_kw(memory, rs, re, "true") == 1) or (re - rs == 5 and match_decl_kw(memory, rs, re, "false") == 1):
+                elif (re - rs == 4 and match_declaration_kw(memory, rs, re, "true") == 1) or (re - rs == 5 and match_declaration_kw(memory, rs, re, "false") == 1):
                     tlabel = 3
                 if tlabel != 0:
                     if count > 0:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"position\":{\"line\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ne - position)
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"position\":{\"line\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                    cursor = cursor + format_u64(memory, MSG_OFF + cursor, ne - position)
                     if tlabel == 1:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"label\":\": string\",\"kind\":1}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"label\":\": string\",\"kind\":1}")
                     elif tlabel == 2:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"label\":\": u64\",\"kind\":1}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"label\":\": u64\",\"kind\":1}")
                     else:
-                        cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"label\":\": bool\",\"kind\":1}")
+                        cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"label\":\": bool\",\"kind\":1}")
                     count = count + 1
         line = line + 1
         position = end + 1
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_document_symbol_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_document_symbol_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[")
     mut position: u64 := 0
     mut line: u64 := 0
     mut count: u64 := 0
     while position < text_length and count < 128:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != 10:
+        while end < text_length and memory[TEXT_OFFSET + end] != 10:
             end = end + 1
         mut lend: u64 := end
-        if lend > position and memory[TEXT_OFF + lend - 1] == 13:
+        if lend > position and memory[TEXT_OFFSET + lend - 1] == 13:
             lend = lend - 1
         mut ls: u64 := position
-        while ls < lend and (memory[TEXT_OFF + ls] == 32 or memory[TEXT_OFF + ls] == 9):
+        while ls < lend and (memory[TEXT_OFFSET + ls] == 32 or memory[TEXT_OFFSET + ls] == 9):
             ls = ls + 1
-        if match_decl_kw(memory, ls, lend, "pub ") == 1:
+        if match_declaration_kw(memory, ls, lend, "pub ") == 1:
             ls = ls + 4
         mut ns: u64 := 0
         mut kind: u64 := 0
-        if match_decl_kw(memory, ls, lend, "fn ") == 1:
+        if match_declaration_kw(memory, ls, lend, "fn ") == 1:
             ns = ls + 3
             kind = 12
-        elif match_decl_kw(memory, ls, lend, "struct ") == 1:
+        elif match_declaration_kw(memory, ls, lend, "struct ") == 1:
             ns = ls + 7
             kind = 23
-        elif match_decl_kw(memory, ls, lend, "enum ") == 1:
+        elif match_declaration_kw(memory, ls, lend, "enum ") == 1:
             ns = ls + 5
             kind = 10
-        elif match_decl_kw(memory, ls, lend, "const ") == 1:
+        elif match_declaration_kw(memory, ls, lend, "const ") == 1:
             ns = ls + 6
             kind = 14
         if ns != 0:
             mut ne: u64 := ns
-            while ne < lend and is_ident_b(memory[TEXT_OFF + ne] as u64) == 1:
+            while ne < lend and is_ident_b(memory[TEXT_OFFSET + ne] as u64) == 1:
                 ne = ne + 1
             if ne > ns:
                 if count > 0:
-                    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"name\":\"")
-                cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, TEXT_OFF + ns, ne - ns, 64)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "\",\"kind\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, kind)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"range\":{\"start\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":0},\"end\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, lend - position)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "}},\"selectionRange\":{\"start\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ns - position)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, line)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":")
-                cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, ne - position)
-                cursor = cursor + put_str(memory, MSG_OFF + cursor, "}}}")
+                    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"name\":\"")
+                cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, TEXT_OFFSET + ns, ne - ns, 64)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "\",\"kind\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, kind)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"range\":{\"start\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":0},\"end\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, lend - position)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "}},\"selectionRange\":{\"start\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, ns - position)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "},\"end\":{\"line\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, line)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":")
+                cursor = cursor + format_u64(memory, MSG_OFF + cursor, ne - position)
+                cursor = cursor + put_text(memory, MSG_OFF + cursor, "}}}")
                 count = count + 1
         line = line + 1
         position = end + 1
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-fn send_code_action_resp(memory: slice<mut u8>, body_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+fn send_code_action_response(memory: slice<mut u8>, body_length: u64) -> u64:
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[")
     mut count: u64 := 0
-    if has_str(memory, BODY_OFF, body_length, "LARAS_49") == 1:
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"title\":\"Make binding mutable (add mut)\",\"kind\":\"quickfix\"}")
+    if has_text(memory, BODY_OFF, body_length, "LARAS_49") == 1:
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"title\":\"Make binding mutable (add mut)\",\"kind\":\"quickfix\"}")
         count = count + 1
-    if has_str(memory, BODY_OFF, body_length, "LARAS_92") == 1:
+    if has_text(memory, BODY_OFF, body_length, "LARAS_92") == 1:
         if count > 0:
-            cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"title\":\"Wrap top-level statements inside fn main() -> u64:\",\"kind\":\"quickfix\"}")
+            cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"title\":\"Wrap top-level statements inside fn main() -> u64:\",\"kind\":\"quickfix\"}")
         count = count + 1
-    if has_str(memory, BODY_OFF, body_length, "LARAS_52") == 1:
+    if has_text(memory, BODY_OFF, body_length, "LARAS_52") == 1:
         if count > 0:
-            cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"title\":\"Remove duplicate .free() call\",\"kind\":\"quickfix\"}")
+            cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"title\":\"Remove duplicate .free() call\",\"kind\":\"quickfix\"}")
         count = count + 1
-    if has_str(memory, BODY_OFF, body_length, "LARAS_83") == 1:
+    if has_text(memory, BODY_OFF, body_length, "LARAS_83") == 1:
         if count > 0:
-            cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"title\":\"Check spelling or import module under use:\",\"kind\":\"quickfix\"}")
+            cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"title\":\"Check spelling or import module under use:\",\"kind\":\"quickfix\"}")
         count = count + 1
-    if has_str(memory, BODY_OFF, body_length, "redundant_semicolon") == 1:
+    if has_text(memory, BODY_OFF, body_length, "redundant_semicolon") == 1:
         if count > 0:
-            cursor = cursor + put_str(memory, MSG_OFF + cursor, ",")
-        cursor = cursor + put_str(memory, MSG_OFF + cursor, "{\"title\":\"Remove redundant semicolon ';'\",\"kind\":\"quickfix\"}")
+            cursor = cursor + put_text(memory, MSG_OFF + cursor, ",")
+        cursor = cursor + put_text(memory, MSG_OFF + cursor, "{\"title\":\"Remove redundant semicolon ';'\",\"kind\":\"quickfix\"}")
         count = count + 1
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
-const CH_TAB: u64 = 9
-const CH_LF: u64 = 10
-const CH_CR: u64 = 13
-const CH_SP: u64 = 32
-const CH_BANG: u64 = 33
-const CH_QUOTE: u64 = 34
-const CH_HASH: u64 = 35
-const CH_LPAREN: u64 = 40
-const CH_RPAREN: u64 = 41
-const CH_COMMA: u64 = 44
-const CH_DASH: u64 = 45
-const CH_COLON: u64 = 58
-const CH_LT: u64 = 60
-const CH_EQ: u64 = 61
-const CH_GT: u64 = 62
-const CH_LBRACKET: u64 = 91
-const CH_BACKSLASH: u64 = 92
-const CH_RBRACKET: u64 = 93
-const FMT_MAX_OUT: u64 = 520000
-const FMT_SAFE_OUT: u64 = 519990
+const CHARACTER_TAB: u64 = 9
+const CHARACTER_LF: u64 = 10
+const CHARACTER_CR: u64 = 13
+const CHARACTER_SP: u64 = 32
+const CHARACTER_BANG: u64 = 33
+const CHARACTER_QUOTE: u64 = 34
+const CHARACTER_HASH: u64 = 35
+const CHARACTER_LPAREN: u64 = 40
+const CHARACTER_RPAREN: u64 = 41
+const CHARACTER_COMMA: u64 = 44
+const CHARACTER_DASH: u64 = 45
+const CHARACTER_COLON: u64 = 58
+const CHARACTER_LT: u64 = 60
+const CHARACTER_EQ: u64 = 61
+const CHARACTER_GT: u64 = 62
+const CHARACTER_LBRACKET: u64 = 91
+const CHARACTER_BACKSLASH: u64 = 92
+const CHARACTER_RBRACKET: u64 = 93
+const FORMAT_MAX_OUT: u64 = 520000
+const FORMAT_SAFE_OUT: u64 = 519990
 
 ## Returns 1 when `(b1, b2)` forms a two-character operator that takes single spaces on both sides.
-fn is_fmt_op2(b1: u64, b2: u64) -> u64:
-    if b1 == CH_DASH and b2 == CH_GT:
+fn is_format_op2(b1: u64, b2: u64) -> u64:
+    if b1 == CHARACTER_DASH and b2 == CHARACTER_GT:
         return 1
-    if b1 == CH_COLON and b2 == CH_EQ:
+    if b1 == CHARACTER_COLON and b2 == CHARACTER_EQ:
         return 1
-    if b1 == CH_EQ and b2 == CH_GT:
+    if b1 == CHARACTER_EQ and b2 == CHARACTER_GT:
         return 1
-    if b1 == CH_EQ and b2 == CH_EQ:
+    if b1 == CHARACTER_EQ and b2 == CHARACTER_EQ:
         return 1
-    if b1 == CH_BANG and b2 == CH_EQ:
+    if b1 == CHARACTER_BANG and b2 == CHARACTER_EQ:
         return 1
-    if b1 == CH_LT and b2 == CH_EQ:
+    if b1 == CHARACTER_LT and b2 == CHARACTER_EQ:
         return 1
-    if b1 == CH_GT and b2 == CH_EQ:
+    if b1 == CHARACTER_GT and b2 == CHARACTER_EQ:
         return 1
-    if b1 == CH_LT and b2 == CH_LT:
+    if b1 == CHARACTER_LT and b2 == CHARACTER_LT:
         return 1
-    if b1 == CH_GT and b2 == CH_GT:
+    if b1 == CHARACTER_GT and b2 == CHARACTER_GT:
         return 1
     return 0
 
 ## Formats one line `[start, trim_end)` into `FMT_BUF_OFF` starting at `out_start`.
 ## Preserves leading indentation, string literals, and `#` comments verbatim.
-fn fmt_line(memory: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) -> u64:
+fn format_line(memory: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) -> u64:
     mut out_length: u64 := out_start
     mut j: u64 := start
     # Preserve leading indentation verbatim
-    while j < trim_end and (memory[TEXT_OFF + j] == CH_SP or memory[TEXT_OFF + j] == CH_TAB) and out_length < FMT_MAX_OUT:
-        memory[FMT_BUF_OFF + out_length] = memory[TEXT_OFF + j]
+    while j < trim_end and (memory[TEXT_OFFSET + j] == CHARACTER_SP or memory[TEXT_OFFSET + j] == CHARACTER_TAB) and out_length < FORMAT_MAX_OUT:
+        memory[FORMAT_BUFFER_OFFSET + out_length] = memory[TEXT_OFFSET + j]
         out_length = out_length + 1
         j = j + 1
     code_out_start := out_length
@@ -2153,45 +2153,45 @@ fn fmt_line(memory: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) ->
     mut esc: u64 := 0
     mut in_comment: u64 := 0
     mut need_sp: u64 := 0
-    while j < trim_end and out_length < FMT_SAFE_OUT:
-        byte_item := memory[TEXT_OFF + j] as u64
+    while j < trim_end and out_length < FORMAT_SAFE_OUT:
+        byte_item := memory[TEXT_OFFSET + j] as u64
         if in_comment == 1:
-            memory[FMT_BUF_OFF + out_length] = byte_item as u8
+            memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
             out_length = out_length + 1
             j = j + 1
         else:
             if in_text == 1:
-                memory[FMT_BUF_OFF + out_length] = byte_item as u8
+                memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
                 out_length = out_length + 1
                 if esc == 1:
                     esc = 0
                 else:
-                    if byte_item == CH_BACKSLASH:
+                    if byte_item == CHARACTER_BACKSLASH:
                         esc = 1
                     else:
-                        if byte_item == CH_QUOTE:
+                        if byte_item == CHARACTER_QUOTE:
                             in_text = 0
                 j = j + 1
             else:
-                if byte_item == CH_SP or byte_item == CH_TAB:
+                if byte_item == CHARACTER_SP or byte_item == CHARACTER_TAB:
                     need_sp = 1
                     j = j + 1
                 else:
-                    if byte_item == CH_HASH:
+                    if byte_item == CHARACTER_HASH:
                         if need_sp == 1 and out_length > code_out_start:
-                            memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                            memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                             out_length = out_length + 1
-                        memory[FMT_BUF_OFF + out_length] = CH_HASH as u8
+                        memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_HASH as u8
                         out_length = out_length + 1
                         in_comment = 1
                         need_sp = 0
                         j = j + 1
                     else:
-                        if byte_item == CH_QUOTE:
+                        if byte_item == CHARACTER_QUOTE:
                             if need_sp == 1 and out_length > code_out_start:
-                                memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                                memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                                 out_length = out_length + 1
-                            memory[FMT_BUF_OFF + out_length] = CH_QUOTE as u8
+                            memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_QUOTE as u8
                             out_length = out_length + 1
                             in_text = 1
                             esc = 0
@@ -2200,48 +2200,48 @@ fn fmt_line(memory: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) ->
                         else:
                             mut handled: u64 := 0
                             if j + 1 < trim_end:
-                                b2 := memory[TEXT_OFF + j + 1] as u64
-                                if is_fmt_op2(byte_item, b2) == 1:
-                                    if out_length > code_out_start and memory[FMT_BUF_OFF + out_length - 1] != CH_SP:
-                                        memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                                b2 := memory[TEXT_OFFSET + j + 1] as u64
+                                if is_format_op2(byte_item, b2) == 1:
+                                    if out_length > code_out_start and memory[FORMAT_BUFFER_OFFSET + out_length - 1] != CHARACTER_SP:
+                                        memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                                         out_length = out_length + 1
-                                    memory[FMT_BUF_OFF + out_length] = byte_item as u8
-                                    memory[FMT_BUF_OFF + out_length + 1] = b2 as u8
+                                    memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
+                                    memory[FORMAT_BUFFER_OFFSET + out_length + 1] = b2 as u8
                                     out_length = out_length + 2
                                     need_sp = 1
                                     j = j + 2
                                     handled = 1
                             if handled == 0:
-                                if byte_item == CH_EQ:
-                                    if out_length > code_out_start and memory[FMT_BUF_OFF + out_length - 1] != CH_SP:
-                                        memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                                if byte_item == CHARACTER_EQ:
+                                    if out_length > code_out_start and memory[FORMAT_BUFFER_OFFSET + out_length - 1] != CHARACTER_SP:
+                                        memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                                         out_length = out_length + 1
-                                    memory[FMT_BUF_OFF + out_length] = CH_EQ as u8
+                                    memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_EQ as u8
                                     out_length = out_length + 1
                                     need_sp = 1
                                 else:
-                                    if byte_item == CH_COLON or byte_item == CH_COMMA:
-                                        memory[FMT_BUF_OFF + out_length] = byte_item as u8
+                                    if byte_item == CHARACTER_COLON or byte_item == CHARACTER_COMMA:
+                                        memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
                                         out_length = out_length + 1
                                         need_sp = 1
                                     else:
-                                        if byte_item == CH_LPAREN or byte_item == CH_LBRACKET:
+                                        if byte_item == CHARACTER_LPAREN or byte_item == CHARACTER_LBRACKET:
                                             if need_sp == 1 and out_length > code_out_start:
-                                                memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                                                memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                                                 out_length = out_length + 1
-                                            memory[FMT_BUF_OFF + out_length] = byte_item as u8
+                                            memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
                                             out_length = out_length + 1
                                             need_sp = 0
                                         else:
-                                            if byte_item == CH_RPAREN or byte_item == CH_RBRACKET:
-                                                memory[FMT_BUF_OFF + out_length] = byte_item as u8
+                                            if byte_item == CHARACTER_RPAREN or byte_item == CHARACTER_RBRACKET:
+                                                memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
                                                 out_length = out_length + 1
                                                 need_sp = 0
                                             else:
                                                 if need_sp == 1 and out_length > code_out_start:
-                                                    memory[FMT_BUF_OFF + out_length] = CH_SP as u8
+                                                    memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_SP as u8
                                                     out_length = out_length + 1
-                                                memory[FMT_BUF_OFF + out_length] = byte_item as u8
+                                                memory[FORMAT_BUFFER_OFFSET + out_length] = byte_item as u8
                                                 out_length = out_length + 1
                                                 need_sp = 0
                                 j = j + 1
@@ -2249,23 +2249,23 @@ fn fmt_line(memory: slice<mut u8>, start: u64, trim_end: u64, out_start: u64) ->
 
 ## Handles `textDocument/formatting` with deterministic, idempotent spacing and newline rules.
 ## Returns an empty edit list `[]` when the buffer is already formatted identically.
-fn send_formatting_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_formatting_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
     if text_length == 0:
-        return send_empty_edits_resp(memory, body_length)
+        return send_empty_edits_response(memory, body_length)
     mut out_length: u64 := 0
     mut position: u64 := 0
     mut total_lines: u64 := 0
     while position < text_length:
         mut end: u64 := position
-        while end < text_length and memory[TEXT_OFF + end] != CH_LF:
+        while end < text_length and memory[TEXT_OFFSET + end] != CHARACTER_LF:
             end = end + 1
         mut trim_end: u64 := end
-        while trim_end > position and (memory[TEXT_OFF + trim_end - 1] == CH_SP or memory[TEXT_OFF + trim_end - 1] == CH_TAB or memory[TEXT_OFF + trim_end - 1] == CH_CR):
+        while trim_end > position and (memory[TEXT_OFFSET + trim_end - 1] == CHARACTER_SP or memory[TEXT_OFFSET + trim_end - 1] == CHARACTER_TAB or memory[TEXT_OFFSET + trim_end - 1] == CHARACTER_CR):
             trim_end = trim_end - 1
-        out_length = fmt_line(memory, position, trim_end, out_length)
-        if out_length < FMT_MAX_OUT:
-            memory[FMT_BUF_OFF + out_length] = CH_LF as u8
+        out_length = format_line(memory, position, trim_end, out_length)
+        if out_length < FORMAT_MAX_OUT:
+            memory[FORMAT_BUFFER_OFFSET + out_length] = CHARACTER_LF as u8
             out_length = out_length + 1
         total_lines = total_lines + 1
         if end < text_length:
@@ -2277,20 +2277,20 @@ fn send_formatting_resp(memory: slice<mut u8>, body_length: u64) -> u64:
         mut same: u64 := 1
         mut key_item: u64 := 0
         while key_item < text_length:
-            if memory[FMT_BUF_OFF + key_item] != memory[TEXT_OFF + key_item]:
+            if memory[FORMAT_BUFFER_OFFSET + key_item] != memory[TEXT_OFFSET + key_item]:
                 same = 0
                 key_item = text_length
             else:
                 key_item = key_item + 1
         if same == 1:
-            return send_empty_edits_resp(memory, body_length)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+            return send_empty_edits_response(memory, body_length)
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
-    cursor = cursor + fmt_u64(memory, MSG_OFF + cursor, total_lines + 1)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"character\":0}},\"newText\":\"")
-    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, FMT_BUF_OFF, out_length, 2000000)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "\"}]}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
+    cursor = cursor + format_u64(memory, MSG_OFF + cursor, total_lines + 1)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"character\":0}},\"newText\":\"")
+    cursor = cursor + put_json_escaped(memory, MSG_OFF + cursor, FORMAT_BUFFER_OFFSET, out_length, 2000000)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "\"}]}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
 fn document_slot(memory: slice<mut u8>, size: u64, create: u64) -> u64:
@@ -2305,7 +2305,7 @@ fn document_slot(memory: slice<mut u8>, size: u64, create: u64) -> u64:
             spare = slot
         if count == size:
             mut j: u64 := 0
-            while j < size and memory[DOC_BASE + base + 32 + j] == memory[URI_OFF + j]:
+            while j < size and memory[DOC_BASE + base + 32 + j] == memory[URI_OFFSET + j]:
                 j = j + 1
             if j == size:
                 return slot
@@ -2315,47 +2315,47 @@ fn document_slot(memory: slice<mut u8>, size: u64, create: u64) -> u64:
     return DOC_COUNT
 
 fn update_document(memory: slice<mut u8>, body_length: u64, opening: u64) -> u64:
-    size := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    size := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
     slot := document_slot(memory, size, opening)
-    digits := find_version_digits(memory, body_length, VER_OFF)
+    digits := find_version_digits(memory, body_length, VERSION_OFFSET)
     if slot == DOC_COUNT:
         if size > 0:
-            put_str(memory, CODE_OFF, "LSP_DOC_LIMIT")
-            dmlen := put_str(memory, DIAG_OFF, "Document limit reached; analysis incomplete")
+            put_text(memory, CODE_OFF, "LSP_DOC_LIMIT")
+            dmlen := put_text(memory, DIAG_OFFSET, "Document limit reached; analysis incomplete")
             meta_set(memory, 0, 0)
             meta_set(memory, 1, 0)
             meta_set(memory, 2, 13)
-            emit_publish_diag(memory, size, digits, DIAG_OFF, dmlen, 1)
+            emit_publish_diag(memory, size, digits, DIAG_OFFSET, dmlen, 1)
         return 0
     if digits == 0:
         return 0
     base := slot * DOC_STRIDE
     index := base / 8
-    version := parse_u64_at(memory, VER_OFF, VER_OFF + digits)
+    version := parse_u64_at(memory, VERSION_OFFSET, VERSION_OFFSET + digits)
     if doc_get(memory, index) > 0 and version <= doc_get(memory, index + 1):
         return 0
     invalidate_importers(memory, slot, opening, size)
     mut size_text: u64 := 0
     if opening == 1:
-        size_text = extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 1)
+        size_text = extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 1)
     else:
         size_text = extract_last_text(memory, body_length)
     if size_text >= TEXT_CAP:
-        copy_mem(memory, DOC_BASE + base + 32, URI_OFF, size)
+        copy_mem(memory, DOC_BASE + base + 32, URI_OFFSET, size)
         doc_set(memory, index, size)
         doc_set(memory, index + 1, version)
         doc_set(memory, index + 2, 0)
         doc_set(memory, index + 3, 2)
         if size > 0:
-            put_str(memory, CODE_OFF, "LSP_TEXT_LIMIT")
-            tmlen := put_str(memory, DIAG_OFF, "Document exceeds LSP buffer capacity; analysis incomplete")
+            put_text(memory, CODE_OFF, "LSP_TEXT_LIMIT")
+            tmlen := put_text(memory, DIAG_OFFSET, "Document exceeds LSP buffer capacity; analysis incomplete")
             meta_set(memory, 0, 0)
             meta_set(memory, 1, 0)
             meta_set(memory, 2, 14)
-            emit_publish_diag(memory, size, digits, DIAG_OFF, tmlen, 1)
+            emit_publish_diag(memory, size, digits, DIAG_OFFSET, tmlen, 1)
         return 0
-    copy_mem(memory, DOC_BASE + base + 32, URI_OFF, size)
-    copy_mem(memory, DOC_BASE + base + 2032, TEXT_OFF, size_text)
+    copy_mem(memory, DOC_BASE + base + 32, URI_OFFSET, size)
+    copy_mem(memory, DOC_BASE + base + 2032, TEXT_OFFSET, size_text)
     doc_set(memory, index, size)
     doc_set(memory, index + 1, version)
     doc_set(memory, index + 2, size_text)
@@ -2381,27 +2381,27 @@ fn flush_dirty_documents(memory: slice<mut u8>) -> u64:
         if uri_length > 0 and (doc_get(memory, index + 3) & 1) == 1:
             version := doc_get(memory, index + 1)
             text_length := doc_get(memory, index + 2)
-            copy_mem(memory, URI_OFF, DOC_BASE + base + 32, uri_length)
-            copy_mem(memory, TEXT_OFF, DOC_BASE + base + 2032, text_length)
-            vlen := fmt_u64(memory, VER_OFF, version)
+            copy_mem(memory, URI_OFFSET, DOC_BASE + base + 32, uri_length)
+            copy_mem(memory, TEXT_OFFSET, DOC_BASE + base + 2032, text_length)
+            vlen := format_u64(memory, VERSION_OFFSET, version)
             check_and_publish(memory, uri_length, vlen, text_length, index)
         slot = slot + 1
     return 0
 
 fn select_document(memory: slice<mut u8>, body_length: u64) -> u64:
     meta_set(memory, 3, 0)
-    size := extract_json_str(memory, BODY_OFF, BODY_OFF + body_length, 0)
+    size := extract_json_text(memory, BODY_OFF, BODY_OFF + body_length, 0)
     slot := document_slot(memory, size, 0)
     if slot < DOC_COUNT:
         base := slot * DOC_STRIDE
         count := doc_get(memory, base / 8 + 2)
-        copy_mem(memory, TEXT_OFF, DOC_BASE + base + 2032, count)
+        copy_mem(memory, TEXT_OFFSET, DOC_BASE + base + 2032, count)
         meta_set(memory, 3, count)
     return size
 
 fn read_frame(memory: slice<mut u8>) -> u64:
     mut count := 0
-    while count < LSP_HDR_CAP:
+    while count < LSP_HEADER_CAP:
         byte_item := read_byte(memory)
         if byte_item == 256:
             return 0
@@ -2443,7 +2443,7 @@ fn method_start(memory: slice<u8>, length: u64) -> u64:
                 if memory[position] == 92:
                     position = position + 1
                 position = position + 1
-            if depth == 1 and position < end and position - start == 7 and has_str(memory, start + 1, 6, "method") == 1:
+            if depth == 1 and position < end and position - start == 7 and has_text(memory, start + 1, 6, "method") == 1:
                 colon := skip_space(memory, position + 1, end)
                 if colon < end and memory[colon] == 58:
                     value := skip_space(memory, colon + 1, end)
@@ -2456,10 +2456,10 @@ fn is_method(memory: slice<u8>, position: u64, length: u64, name: string) -> u64
     count := str.len(name)
     if position == 0 or position + count >= BODY_OFF + length or memory[position + count] != 34:
         return 0
-    return has_str(memory, position, count, name)
+    return has_text(memory, position, count, name)
 
 fn close_document(memory: slice<mut u8>, length: u64) -> u64:
-    size := extract_json_str(memory, BODY_OFF, BODY_OFF + length, 0)
+    size := extract_json_text(memory, BODY_OFF, BODY_OFF + length, 0)
     slot := document_slot(memory, size, 0)
     if slot < DOC_COUNT:
         index := slot * DOC_STRIDE / 8
@@ -2470,39 +2470,39 @@ fn close_document(memory: slice<mut u8>, length: u64) -> u64:
     return emit_publish_empty(memory, size, 0)
 
 ## Handles `textDocument/semanticTokens/full` via `lsp_semantic`.
-fn send_semantic_tokens_resp(memory: slice<mut u8>, body_length: u64) -> u64:
+fn send_semantic_tokens_response(memory: slice<mut u8>, body_length: u64) -> u64:
     text_length := meta_get(memory, 3)
-    mut cursor: u64 := put_str(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
+    mut cursor: u64 := put_text(memory, MSG_OFF, "{\"jsonrpc\":\"2.0\",\"id\":")
     cursor = cursor + find_id_digits(memory, body_length, MSG_OFF + cursor)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, ",\"result\":{\"data\":[")
-    cursor = lsp_semantic.encode_tokens(memory, TEXT_OFF, text_length, MSG_OFF, cursor, FMT_BUF_OFF)
-    cursor = cursor + put_str(memory, MSG_OFF + cursor, "]}}")
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, ",\"result\":{\"data\":[")
+    cursor = lsp_semantic.encode_tokens(memory, TEXT_OFFSET, text_length, MSG_OFF, cursor, FORMAT_BUFFER_OFFSET)
+    cursor = cursor + put_text(memory, MSG_OFF + cursor, "]}}")
     return send_json_rpc(memory, MSG_OFF, cursor)
 
 fn document_request(memory: slice<mut u8>, method: u64, length: u64) -> u64:
     select_document(memory, length)
     if is_method(memory, method, length, "textDocument/hover") == 1:
-        return send_hover_resp(memory, length)
+        return send_hover_response(memory, length)
     if is_method(memory, method, length, "textDocument/definition") == 1:
-        return send_definition_resp(memory, length)
+        return send_definition_response(memory, length)
     if is_method(memory, method, length, "textDocument/completion") == 1:
-        return send_completion_resp(memory, length)
+        return send_completion_response(memory, length)
     if is_method(memory, method, length, "textDocument/references") == 1:
-        return send_references_resp(memory, length)
+        return send_references_response(memory, length)
     if is_method(memory, method, length, "textDocument/rename") == 1:
-        return send_rename_resp(memory, length)
+        return send_rename_response(memory, length)
     if is_method(memory, method, length, "textDocument/signatureHelp") == 1:
-        return send_signature_help_resp(memory, length)
+        return send_signature_help_response(memory, length)
     if is_method(memory, method, length, "textDocument/codeAction") == 1:
-        return send_code_action_resp(memory, length)
+        return send_code_action_response(memory, length)
     if is_method(memory, method, length, "textDocument/documentSymbol") == 1:
-        return send_document_symbol_resp(memory, length)
+        return send_document_symbol_response(memory, length)
     if is_method(memory, method, length, "textDocument/inlayHint") == 1:
-        return send_inlay_hint_resp(memory, length)
+        return send_inlay_hint_response(memory, length)
     if is_method(memory, method, length, "textDocument/formatting") == 1:
-        return send_formatting_resp(memory, length)
+        return send_formatting_response(memory, length)
     if is_method(memory, method, length, "textDocument/semanticTokens/full") == 1:
-        return send_semantic_tokens_resp(memory, length)
+        return send_semantic_tokens_response(memory, length)
     return 0
 
 fn serve(memory: slice<mut u8>) -> u64:
@@ -2522,7 +2522,7 @@ fn serve(memory: slice<mut u8>) -> u64:
         if status == 0:
             continue
         if is_method(memory, method, length, "initialize") == 1:
-            send_init_resp(memory, length)
+            send_init_response(memory, length)
         elif is_method(memory, method, length, "initialized") == 1:
             meta_set(memory, 11, 1)
         elif is_method(memory, method, length, "textDocument/didOpen") == 1:
@@ -2539,7 +2539,7 @@ fn serve(memory: slice<mut u8>) -> u64:
         elif is_method(memory, method, length, "shutdown") == 1:
             flush_dirty_documents(memory)
             status = 0
-            send_null_resp(memory, length)
+            send_null_response(memory, length)
         elif method != 0:
             document_request(memory, method, length)
     return status

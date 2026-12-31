@@ -4,19 +4,19 @@ use:
 #! CVN mean acceptance slice (CV1-CV2) with dynamic CLI mode.
 #! Pure Laras: exact rational arithmetic with explicit unit, uncertainty, and unbound-symbol checks.
 
-const ERR_OK: u64 = 0
-const ERR_EMPTY: u64 = 1
-const ERR_UNIT: u64 = 2
-const ERR_LEN: u64 = 3
-const ERR_OVERFLOW: u64 = 4
-const ERR_UNSUPPORTED: u64 = 5
+const ERROR_OK: u64 = 0
+const ERROR_EMPTY: u64 = 1
+const ERROR_UNIT: u64 = 2
+const ERROR_LENGTH: u64 = 3
+const ERROR_OVERFLOW: u64 = 4
+const ERROR_UNSUPPORTED: u64 = 5
 
 const UNIT_SCORE: u64 = 1
 const UNIT_METER: u64 = 2
 const UNIT_SECOND: u64 = 3
 
-const FMT_TYPST: u64 = 1
-const FMT_LATEX: u64 = 2
+const FORMAT_TYPST: u64 = 1
+const FORMAT_LATEX: u64 = 2
 
 fn gcd_u64(a0: u64, b0: u64) -> u64:
     mut left_operand: u64 := a0
@@ -34,11 +34,11 @@ fn gcd_u64(a0: u64, b0: u64) -> u64:
 fn eval_mean(values: List<u64>, units: List<u64>, expected_n: u64, mut out: List<u64>) -> u64:
     count := values.len()
     if count == 0 or expected_n == 0:
-        out.set(0, ERR_EMPTY)
-        return ERR_EMPTY
+        out.set(0, ERROR_EMPTY)
+        return ERROR_EMPTY
     if count != expected_n or units.len() != count:
-        out.set(0, ERR_LEN)
-        return ERR_LEN
+        out.set(0, ERROR_LENGTH)
+        return ERROR_LENGTH
     base_unit := units.get(0).or(0)
     mut sum: u64 := 0
     mut i: u64 := 0
@@ -46,22 +46,22 @@ fn eval_mean(values: List<u64>, units: List<u64>, expected_n: u64, mut out: List
     while i < count:
         unit_item := units.get(i).or(0)
         if unit_item != base_unit:
-            out.set(0, ERR_UNIT)
-            return ERR_UNIT
+            out.set(0, ERROR_UNIT)
+            return ERROR_UNIT
         item_value := values.get(i).or(0)
         if sum > max_u64 - item_value:
-            out.set(0, ERR_OVERFLOW)
-            return ERR_OVERFLOW
+            out.set(0, ERROR_OVERFLOW)
+            return ERROR_OVERFLOW
         sum = sum + item_value
         i = i + 1
     group_item := gcd_u64(sum, count)
-    out.set(0, ERR_OK)
+    out.set(0, ERROR_OK)
     out.set(1, sum)
     out.set(2, count)
     out.set(3, sum / group_item)
     out.set(4, count / group_item)
     out.set(5, base_unit)
-    return ERR_OK
+    return ERROR_OK
 
 fn unit_name(unit_item: u64) -> string:
     if unit_item == UNIT_SCORE:
@@ -89,9 +89,9 @@ fn validate_static_symbol(sym: string) -> u64:
     while i < count:
         character_code := str.at(sym, i)
         if character_code == 35 or character_code == 92:
-            return ERR_UNSUPPORTED
+            return ERROR_UNSUPPORTED
         i = i + 1
-    return ERR_OK
+    return ERROR_OK
 
 ## Check semantic round-trip for Typst/LaTeX rational export.
 fn check_notation_roundtrip(format: u64, out: List<u64>) -> u64:
@@ -99,25 +99,25 @@ fn check_notation_roundtrip(format: u64, out: List<u64>) -> u64:
     den := out.get(4).or(0)
     unit := out.get(5).or(0)
     if den == 0:
-        return ERR_EMPTY
+        return ERROR_EMPTY
     # Reconstruct reduced fraction and verify invariant preservation across both targets.
     group_item := gcd_u64(number, den)
     rt_number := number / group_item
     rt_den := den / group_item
     if rt_number != number or rt_den != den:
-        return ERR_LEN
-    if format == FMT_TYPST:
+        return ERROR_LENGTH
+    if format == FORMAT_TYPST:
         println("  typst: (sum(x_1..x_n)) / (n)")
-        return ERR_OK
-    if format == FMT_LATEX:
+        return ERROR_OK
+    if format == FORMAT_LATEX:
         println("  latex: \\frac{\\sum_{i=1}^{n} x_i}{n}")
-        return ERR_OK
-    return ERR_UNSUPPORTED
+        return ERROR_OK
+    return ERROR_UNSUPPORTED
 
 fn parse_csv_u64(text_value: string, mut vals: List<u64>) -> u64:
     count := str.len(text_value)
     if count == 0:
-        return ERR_EMPTY
+        return ERROR_EMPTY
     mut i: u64 := 0
     mut cursor: u64 := 0
     mut has_digit: u64 := 0
@@ -126,28 +126,28 @@ fn parse_csv_u64(text_value: string, mut vals: List<u64>) -> u64:
         character_code := str.at(text_value, i)
         if character_code == 44:
             if has_digit == 0:
-                return ERR_LEN
+                return ERROR_LENGTH
             vals.add(cursor)
             cursor = 0
             has_digit = 0
         elif character_code >= 48 and character_code <= 57:
             digit_value := character_code - 48
             if cursor > 1844674407370955161 or (cursor == 1844674407370955161 and digit_value > 5):
-                return ERR_OVERFLOW
+                return ERROR_OVERFLOW
             cursor = cursor * 10 + digit_value
             has_digit = 1
         elif character_code == 32 or character_code == 9:
             skip := 0
         else:
-            return ERR_UNSUPPORTED
+            return ERROR_UNSUPPORTED
         i = i + 1
     if has_digit == 0:
-        return ERR_EMPTY
+        return ERROR_EMPTY
     vals.add(cursor)
-    return ERR_OK
+    return ERROR_OK
 
-fn parse_unit_arg(text_value: string) -> u64:
-    if validate_static_symbol(text_value) != ERR_OK:
+fn parse_unit_argument(text_value: string) -> u64:
+    if validate_static_symbol(text_value) != ERROR_OK:
         return 0
     if str.len(text_value) == 5 and str.at(text_value, 0) == 115 and str.at(text_value, 1) == 99 and str.at(text_value, 2) == 111 and str.at(text_value, 3) == 114 and str.at(text_value, 4) == 101:
         return UNIT_SCORE
@@ -157,7 +157,7 @@ fn parse_unit_arg(text_value: string) -> u64:
         return UNIT_SECOND
     return 0
 
-fn str_eq_lit(text_value: string, pattern: string) -> u64:
+fn text_eq_lit(text_value: string, pattern: string) -> u64:
     count := str.len(text_value)
     if count != str.len(pattern):
         return 0
@@ -178,32 +178,32 @@ fn rat_skip_ws(expression: string, mut position: List<u64>) -> u64:
 
 fn rat_norm(number: u64, den: u64, mut out_number: List<u64>, mut out_den: List<u64>) -> u64:
     if den == 0:
-        return ERR_EMPTY
+        return ERROR_EMPTY
     group_item := gcd_u64(number, den)
     out_number.add(number / group_item)
     out_den.add(den / group_item)
-    return ERR_OK
+    return ERROR_OK
 
 fn rat_parse_atom(expression: string, mut position: List<u64>, mut out_number: List<u64>, mut out_den: List<u64>) -> u64:
     rat_skip_ws(expression, position)
     count := str.len(expression)
     i0 := position.get(0).or(0)
     if i0 >= count:
-        return ERR_LEN
+        return ERROR_LENGTH
     c0 := str.at(expression, i0)
     if c0 == 40:
         position.set(0, i0 + 1)
         rc := rat_parse_add(expression, position, out_number, out_den)
-        if rc != ERR_OK:
+        if rc != ERROR_OK:
             return rc
         rat_skip_ws(expression, position)
         ic := position.get(0).or(0)
         if ic >= count or str.at(expression, ic) != 41:
-            return ERR_LEN
+            return ERROR_LENGTH
         position.set(0, ic + 1)
-        return ERR_OK
+        return ERROR_OK
     if c0 < 48 or c0 > 57:
-        return ERR_UNSUPPORTED
+        return ERROR_UNSUPPORTED
     mut cursor: u64 := 0
     mut i := i0
     while i < count:
@@ -211,7 +211,7 @@ fn rat_parse_atom(expression: string, mut position: List<u64>, mut out_number: L
         if character_code >= 48 and character_code <= 57:
             digit_value := character_code - 48
             if cursor > 1844674407370955161 or (cursor == 1844674407370955161 and digit_value > 5):
-                return ERR_OVERFLOW
+                return ERROR_OVERFLOW
             cursor = cursor * 10 + digit_value
             i = i + 1
         else:
@@ -219,13 +219,13 @@ fn rat_parse_atom(expression: string, mut position: List<u64>, mut out_number: L
     position.set(0, i)
     out_number.add(cursor)
     out_den.add(1)
-    return ERR_OK
+    return ERROR_OK
 
 fn rat_parse_mul(expression: string, mut position: List<u64>, mut out_number: List<u64>, mut out_den: List<u64>) -> u64:
     mut line := List<u64>()
     mut ld := List<u64>()
     rc := rat_parse_atom(expression, position, line, ld)
-    if rc != ERR_OK:
+    if rc != ERROR_OK:
         return rc
     mut acc_n := line.get(0).or(0)
     mut acc_d := ld.get(0).or(1)
@@ -242,7 +242,7 @@ fn rat_parse_mul(expression: string, mut position: List<u64>, mut out_number: Li
                 mut rn := List<u64>()
                 mut rd := List<u64>()
                 rrc := rat_parse_atom(expression, position, rn, rd)
-                if rrc != ERR_OK:
+                if rrc != ERROR_OK:
                     return rrc
                 rv_n := rn.get(0).or(0)
                 rv_d := rd.get(0).or(1)
@@ -253,7 +253,7 @@ fn rat_parse_mul(expression: string, mut position: List<u64>, mut out_number: Li
                     den = acc_d * rv_d
                 else:
                     if rv_n == 0:
-                        return ERR_EMPTY
+                        return ERROR_EMPTY
                     number = acc_n * rv_d
                     den = acc_d * rv_n
                 group_item := gcd_u64(number, den)
@@ -267,7 +267,7 @@ fn rat_parse_add(expression: string, mut position: List<u64>, mut out_number: Li
     mut line := List<u64>()
     mut ld := List<u64>()
     rc := rat_parse_mul(expression, position, line, ld)
-    if rc != ERR_OK:
+    if rc != ERROR_OK:
         return rc
     mut acc_n := line.get(0).or(0)
     mut acc_d := ld.get(0).or(1)
@@ -284,7 +284,7 @@ fn rat_parse_add(expression: string, mut position: List<u64>, mut out_number: Li
                 mut rn := List<u64>()
                 mut rd := List<u64>()
                 rrc := rat_parse_mul(expression, position, rn, rd)
-                if rrc != ERR_OK:
+                if rrc != ERROR_OK:
                     return rrc
                 rv_n := rn.get(0).or(0)
                 rv_d := rd.get(0).or(1)
@@ -295,7 +295,7 @@ fn rat_parse_add(expression: string, mut position: List<u64>, mut out_number: Li
                     number = t1 + t2
                 else:
                     if t1 < t2:
-                        return ERR_OVERFLOW
+                        return ERROR_OVERFLOW
                     number = t1 - t2
                 den := acc_d * rv_d
                 group_item := gcd_u64(number, den)
@@ -305,39 +305,39 @@ fn rat_parse_add(expression: string, mut position: List<u64>, mut out_number: Li
                 done = 1
     return rat_norm(acc_n, acc_d, out_number, out_den)
 
-fn parse_rational_expr(expression: string, mut out_number: List<u64>, mut out_den: List<u64>) -> u64:
+fn parse_rational_expression(expression: string, mut out_number: List<u64>, mut out_den: List<u64>) -> u64:
     # Evaluates exact non-negative rational expressions with +, -, *, / and ( ... ).
     if str.len(expression) == 0:
-        return ERR_EMPTY
+        return ERROR_EMPTY
     mut position := List<u64>()
     position.add(0)
     rc := rat_parse_add(expression, position, out_number, out_den)
-    if rc != ERR_OK:
+    if rc != ERROR_OK:
         return rc
     rat_skip_ws(expression, position)
     if position.get(0).or(0) != str.len(expression):
-        return ERR_UNSUPPORTED
-    return ERR_OK
+        return ERROR_UNSUPPORTED
+    return ERROR_OK
 
 fn run_cli_mode() -> u64:
     argc := linux.argc()
     if argc < 3:
         println("usage: cvn_mean <unit|unbound|expr> <v1,v2,...|symbol|a+b/d> [uncertainty|expr]")
-        return ERR_LEN
+        return ERROR_LENGTH
     unit_argument := linux.arg(1)
     value_argument := linux.arg(2)
-    if str_eq_lit(unit_argument, "expr") == 1:
+    if text_eq_lit(unit_argument, "expr") == 1:
         if argc < 4:
-            return ERR_LEN
+            return ERROR_LENGTH
         expression_s := linux.arg(3)
-        unit_e := parse_unit_arg(value_argument)
+        unit_e := parse_unit_argument(value_argument)
         if unit_e == 0:
             println("ERROR: ERR_UNIT")
-            return ERR_UNIT
+            return ERROR_UNIT
         mut en := List<u64>()
         mut ed := List<u64>()
-        erc := parse_rational_expr(expression_s, en, ed)
-        if erc != ERR_OK:
+        erc := parse_rational_expression(expression_s, en, ed)
+        if erc != ERROR_OK:
             println("ERROR: expr rejected")
             return erc
         println("STATUS: OK_EXPR")
@@ -354,21 +354,21 @@ fn run_cli_mode() -> u64:
         if argc >= 5:
             uarg_e := linux.arg(4)
             mut uv_e := List<u64>()
-            if parse_csv_u64(uarg_e, uv_e) == ERR_OK and uv_e.len() == 1:
+            if parse_csv_u64(uarg_e, uv_e) == ERROR_OK and uv_e.len() == 1:
                 println("  uncertainty_abs:")
                 println(uv_e.get(0).or(0))
             else:
                 println("ERROR: ERR_UNSUPPORTED")
-                return ERR_UNSUPPORTED
+                return ERROR_UNSUPPORTED
         println("  typst_num_den:")
         println(en0)
         println(ed0)
         println("  latex: \\frac{num}{den}")
         return 0
-    if str_eq_lit(unit_argument, "unbound") == 1:
-        if validate_static_symbol(value_argument) != ERR_OK:
+    if text_eq_lit(unit_argument, "unbound") == 1:
+        if validate_static_symbol(value_argument) != ERROR_OK:
             println("ERROR: ERR_UNSUPPORTED")
-            return ERR_UNSUPPORTED
+            return ERROR_UNSUPPORTED
         println("STATUS: UNBOUND_SYMBOL")
         println("  expr: sum(x_1..x_n) / n")
         println("  symbol:")
@@ -376,21 +376,21 @@ fn run_cli_mode() -> u64:
         println("  missing_context: symbol has no bound data series or unit; meaning not invented")
         println("  comprehension: provide numeric values and a shared unit to evaluate")
         return 0
-    if validate_static_symbol(unit_argument) != ERR_OK:
+    if validate_static_symbol(unit_argument) != ERROR_OK:
         println("ERROR: ERR_UNSUPPORTED")
-        return ERR_UNSUPPORTED
-    unit := parse_unit_arg(unit_argument)
+        return ERROR_UNSUPPORTED
+    unit := parse_unit_argument(unit_argument)
     if unit == 0:
         println("ERROR: ERR_UNIT")
-        return ERR_UNIT
+        return ERROR_UNIT
     mut vals := List<u64>()
     prc := parse_csv_u64(value_argument, vals)
-    if prc != ERR_OK:
-        if prc == ERR_EMPTY:
+    if prc != ERROR_OK:
+        if prc == ERROR_EMPTY:
             println("ERROR: ERR_EMPTY")
-        elif prc == ERR_OVERFLOW:
+        elif prc == ERROR_OVERFLOW:
             println("ERROR: ERR_OVERFLOW")
-        elif prc == ERR_UNSUPPORTED:
+        elif prc == ERROR_UNSUPPORTED:
             println("ERROR: ERR_UNSUPPORTED")
         else:
             println("ERROR: ERR_LEN")
@@ -404,11 +404,11 @@ fn run_cli_mode() -> u64:
     if argc >= 4:
         uarg := linux.arg(3)
         mut uvals := List<u64>()
-        if str.len(uarg) > 0 and parse_csv_u64(uarg, uvals) == ERR_OK and uvals.len() == 1:
+        if str.len(uarg) > 0 and parse_csv_u64(uarg, uvals) == ERROR_OK and uvals.len() == 1:
             unc_abs = uvals.get(0).or(0)
         elif str.len(uarg) > 0:
             println("ERROR: ERR_UNSUPPORTED")
-            return ERR_UNSUPPORTED
+            return ERROR_UNSUPPORTED
     mut out := List<u64>()
     out.add(0)
     out.add(0)
@@ -417,7 +417,7 @@ fn run_cli_mode() -> u64:
     out.add(0)
     out.add(0)
     rc := eval_mean(vals, units, vals.len(), out)
-    if rc != ERR_OK:
+    if rc != ERROR_OK:
         println("ERROR: eval_mean failed")
         return rc
     sum := out.get(1).or(0)
@@ -470,7 +470,7 @@ pub fn main() -> u64:
     u1.add(UNIT_SCORE)
     u1.add(UNIT_SCORE)
     u1.add(UNIT_SCORE)
-    if eval_mean(v1, u1, 3, out) == ERR_OK and out.get(1).or(0) == 240 and out.get(2).or(0) == 3 and out.get(3).or(0) == 80 and out.get(4).or(0) == 1 and out.get(5).or(0) == UNIT_SCORE:
+    if eval_mean(v1, u1, 3, out) == ERROR_OK and out.get(1).or(0) == 240 and out.get(2).or(0) == 3 and out.get(3).or(0) == 80 and out.get(4).or(0) == 1 and out.get(5).or(0) == UNIT_SCORE:
         print_ok("PASS case1 (70,80,90):", out)
         passed = passed + 1
     else:
@@ -483,7 +483,7 @@ pub fn main() -> u64:
     mut u2 := List<u64>()
     u2.add(UNIT_METER)
     u2.add(UNIT_METER)
-    if eval_mean(v2, u2, 2, out) == ERR_OK and out.get(1).or(0) == 3 and out.get(2).or(0) == 2 and out.get(3).or(0) == 3 and out.get(4).or(0) == 2 and out.get(5).or(0) == UNIT_METER:
+    if eval_mean(v2, u2, 2, out) == ERROR_OK and out.get(1).or(0) == 3 and out.get(2).or(0) == 2 and out.get(3).or(0) == 3 and out.get(4).or(0) == 2 and out.get(5).or(0) == UNIT_METER:
         print_ok("PASS case2 (1,2):", out)
         passed = passed + 1
     else:
@@ -492,7 +492,7 @@ pub fn main() -> u64:
     # Case 3: adverse empty input -> ERR_EMPTY
     mut v3 := List<u64>()
     mut u3 := List<u64>()
-    if eval_mean(v3, u3, 0, out) == ERR_EMPTY:
+    if eval_mean(v3, u3, 0, out) == ERROR_EMPTY:
         println("PASS case3 (reject empty): ERR_EMPTY")
         passed = passed + 1
     else:
@@ -505,7 +505,7 @@ pub fn main() -> u64:
     mut u4 := List<u64>()
     u4.add(UNIT_METER)
     u4.add(UNIT_SECOND)
-    if eval_mean(v4, u4, 2, out) == ERR_UNIT:
+    if eval_mean(v4, u4, 2, out) == ERROR_UNIT:
         println("PASS case4 (reject unit mismatch): ERR_UNIT")
         passed = passed + 1
     else:
@@ -518,21 +518,21 @@ pub fn main() -> u64:
     mut u5 := List<u64>()
     u5.add(UNIT_SCORE)
     u5.add(UNIT_SCORE)
-    if eval_mean(v5, u5, 3, out) == ERR_LEN:
+    if eval_mean(v5, u5, 3, out) == ERROR_LENGTH:
         println("PASS case5 (reject length mismatch): ERR_LEN")
         passed = passed + 1
     else:
         println("FAIL case5")
 
     # Case 6: CV3 Typst and LaTeX semantic round-trip on 1,2 -> 3/2
-    if eval_mean(v2, u2, 2, out) == ERR_OK and check_notation_roundtrip(FMT_TYPST, out) == ERR_OK and check_notation_roundtrip(FMT_LATEX, out) == ERR_OK:
+    if eval_mean(v2, u2, 2, out) == ERROR_OK and check_notation_roundtrip(FORMAT_TYPST, out) == ERROR_OK and check_notation_roundtrip(FORMAT_LATEX, out) == ERROR_OK:
         println("PASS case6 (Typst/LaTeX round-trip): OK")
         passed = passed + 1
     else:
         println("FAIL case6")
 
     # Case 7: adverse dynamic notation token rejected
-    if validate_static_symbol("#eval(1+1)") == ERR_UNSUPPORTED and validate_static_symbol("score") == ERR_OK:
+    if validate_static_symbol("#eval(1+1)") == ERROR_UNSUPPORTED and validate_static_symbol("score") == ERROR_OK:
         println("PASS case7 (reject dynamic notation): ERR_UNSUPPORTED")
         passed = passed + 1
     else:
@@ -543,7 +543,7 @@ pub fn main() -> u64:
     v8.add(70)
     v8.add(80)
     v8.add(120)
-    if eval_mean(v8, u1, 3, out) == ERR_OK and out.get(1).or(0) == 270 and out.get(2).or(0) == 3 and out.get(3).or(0) == 90 and out.get(4).or(0) == 1:
+    if eval_mean(v8, u1, 3, out) == ERROR_OK and out.get(1).or(0) == 270 and out.get(2).or(0) == 3 and out.get(3).or(0) == 90 and out.get(4).or(0) == 1:
         print_ok("PASS case8 (70,80,120):", out)
         passed = passed + 1
     else:

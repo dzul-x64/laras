@@ -14,9 +14,9 @@ const WAL_KIND_RESTOCK: u64 = 3
 const WAL_KIND_REJECT: u64 = 4
 
 const WAL_OK: u64 = 0
-const WAL_ERR_IO: u64 = 1
-const WAL_ERR_CORRUPT: u64 = 2
-const WAL_ERR_FULL: u64 = 3
+const WAL_ERROR_IO: u64 = 1
+const WAL_ERROR_CORRUPT: u64 = 2
+const WAL_ERROR_FULL: u64 = 3
 
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
@@ -62,7 +62,7 @@ pub fn wal_fnv1a(buffer: slice<u8>, offset: u64, count: u64) -> u64:
 ## Encode one 40-byte WAL record into buf[off .. off + 40].
 pub fn wal_encode_record(buffer: slice<mut u8>, offset: u64, opcode_id: u64, kind: u64, argument: u64) -> u64:
     if offset + WAL_REC_SIZE > linux.len(buffer):
-        return WAL_ERR_FULL
+        return WAL_ERROR_FULL
     # Magic "LWAL"
     buffer[offset] = 76
     buffer[offset + 1] = 87
@@ -79,16 +79,16 @@ pub fn wal_encode_record(buffer: slice<mut u8>, offset: u64, opcode_id: u64, kin
 ## Verify magic, version, and FNV-1a checksum of a 40-byte WAL record.
 pub fn wal_verify_record(buffer: slice<u8>, offset: u64, avail: u64) -> u64:
     if avail < WAL_REC_SIZE:
-        return WAL_ERR_CORRUPT
+        return WAL_ERROR_CORRUPT
     if buffer[offset] != 76 or buffer[offset + 1] != 87 or buffer[offset + 2] != 65 or buffer[offset + 3] != 76:
-        return WAL_ERR_CORRUPT
+        return WAL_ERROR_CORRUPT
     version := get_u32_le(buffer, offset + 4)
     if version != WAL_VERSION:
-        return WAL_ERR_CORRUPT
+        return WAL_ERROR_CORRUPT
     want := get_u64_le(buffer, offset + 32)
     got := wal_fnv1a(buffer, offset, 32)
     if want != got:
-        return WAL_ERR_CORRUPT
+        return WAL_ERROR_CORRUPT
     return WAL_OK
 
 ## Read op_id, kind, and arg from an already verified record at buf[off].
@@ -112,20 +112,20 @@ pub fn wal_write_atomic(scratch_path: slice<u8>, target_path: slice<u8>, buffer:
                 ok(_):
                     rc = WAL_OK
                 err(_):
-                    rc = WAL_ERR_IO
+                    rc = WAL_ERROR_IO
             match linux.close(wf):
                 ok(_):
                     if rc != WAL_OK:
                         return rc
                 err(_):
-                    return WAL_ERR_IO
+                    return WAL_ERROR_IO
             match linux.rename_at(scratch_path, target_path):
                 ok(_):
                     return WAL_OK
                 err(_):
-                    return WAL_ERR_IO
+                    return WAL_ERROR_IO
         err(_):
-            return WAL_ERR_IO
+            return WAL_ERROR_IO
 
 ## Read up to len(dst) bytes from path into dst. Returns bytes read or 0 on error.
 pub fn wal_read_file(path: slice<u8>, destination: slice<mut u8>) -> u64:

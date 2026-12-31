@@ -48,7 +48,7 @@ fn put_u64_le(mut out: List<u64>, value: u64) -> u64:
         key_item = key_item + 1
     return 0
 
-fn put_str_name(mut out: List<u64>, text_value: string) -> u64:
+fn put_text_name(mut out: List<u64>, text_value: string) -> u64:
     count := str.len(text_value)
     put_uleb(out, count)
     mut i: u64 := 0
@@ -66,7 +66,7 @@ fn put_section(mut out: List<u64>, sec_id: u64, payload: List<u64>) -> u64:
         i = i + 1
     return 0
 
-fn is_supported_op(opcode: u64) -> u64:
+fn is_supported_opcode(opcode: u64) -> u64:
     if opcode == tac.op_iconst() or opcode == tac.op_copy() or opcode == tac.op_add() or opcode == tac.op_sub() or opcode == tac.op_mul() or opcode == tac.op_div() or opcode == tac.op_mod():
         return 1
     if opcode == tac.op_bit_and() or opcode == tac.op_bit_or() or opcode == tac.op_bit_xor() or opcode == tac.op_shl() or opcode == tac.op_shr():
@@ -85,7 +85,7 @@ fn is_supported_op(opcode: u64) -> u64:
         return 1
     return 0
 
-fn find_fn_idx(function_ids: List<u64>, target_id: u64) -> u64:
+fn find_function_index(function_ids: List<u64>, target_id: u64) -> u64:
     mut i: u64 := 0
     while i < function_ids.len():
         if function_ids.get(i).or(0) == target_id:
@@ -93,7 +93,7 @@ fn find_fn_idx(function_ids: List<u64>, target_id: u64) -> u64:
         i = i + 1
     return 18446744073709551615
 
-fn find_lbl_block(label_ids: List<u64>, label_blks: List<u64>, label: u64) -> u64:
+fn find_label_block(label_ids: List<u64>, label_blks: List<u64>, label: u64) -> u64:
     mut i: u64 := 0
     while i < label_ids.len():
         if label_ids.get(i).or(0) == label:
@@ -101,7 +101,7 @@ fn find_lbl_block(label_ids: List<u64>, label_blks: List<u64>, label: u64) -> u6
         i = i + 1
     return 0
 
-fn emit_i32_mem_load_str_field(mut body: List<u64>, id_local: u64, field_offset: u64) -> u64:
+fn emit_i32_mem_load_text_field(mut body: List<u64>, id_local: u64, field_offset: u64) -> u64:
     # addr = 8 + id * 16 + field_off
     body.add(32)
     put_uleb(body, id_local)
@@ -117,7 +117,7 @@ fn emit_i32_mem_load_str_field(mut body: List<u64>, id_local: u64, field_offset:
     body.add(0)
     return 0
 
-fn emit_simple_op(opcode: u64, digit_value: u64, a1: u64, a2: u64, function_ids: List<u64>, rt_meta: List<u64>, mut pending_arguments: List<u64>, mut body: List<u64>) -> u64:
+fn emit_simple_opcode(opcode: u64, digit_value: u64, a1: u64, a2: u64, function_ids: List<u64>, rt_meta: List<u64>, mut pending_arguments: List<u64>, mut body: List<u64>) -> u64:
     # rt_meta: [imp_count, imp_print_u64, imp_print_str, list_new_fidx, list_add_fidx, list_get_fidx, list_set_fidx, list_sum_fidx]
     imp_count := rt_meta.get(0).or(0)
     imp_pu64 := rt_meta.get(1).or(0)
@@ -146,7 +146,7 @@ fn emit_simple_op(opcode: u64, digit_value: u64, a1: u64, a2: u64, function_ids:
             body.add(32)
             put_uleb(body, pending_arguments.get(argument_base + key_item).or(0))
             key_item = key_item + 1
-        fidx := find_fn_idx(function_ids, a1)
+        fidx := find_function_index(function_ids, a1)
         body.add(16) # call
         put_uleb(body, imp_count + fidx)
         body.add(33)
@@ -191,28 +191,28 @@ fn emit_simple_op(opcode: u64, digit_value: u64, a1: u64, a2: u64, function_ids:
         body.add(16)
         put_uleb(body, imp_pstr)
     elif opcode == tac.op_print_str_val():
-        emit_i32_mem_load_str_field(body, a1, 0)
+        emit_i32_mem_load_text_field(body, a1, 0)
         body.add(167)
-        emit_i32_mem_load_str_field(body, a1, 8)
+        emit_i32_mem_load_text_field(body, a1, 8)
         body.add(167)
         body.add(16)
         put_uleb(body, imp_pstr)
     elif opcode == tac.op_str_len():
-        emit_i32_mem_load_str_field(body, a1, 8)
+        emit_i32_mem_load_text_field(body, a1, 8)
         body.add(33)
         put_uleb(body, digit_value)
     elif opcode == tac.op_str_at():
         # bounds check: if (idx >= len) unreachable
         body.add(32)
         put_uleb(body, a2)
-        emit_i32_mem_load_str_field(body, a1, 8)
+        emit_i32_mem_load_text_field(body, a1, 8)
         body.add(90) # i64.ge_u
         body.add(4)
         body.add(64)
         body.add(0) # unreachable
         body.add(11)
         # byte = i64.extend_i32_u(i32.load8_u(i32.wrap(ptr + idx)))
-        emit_i32_mem_load_str_field(body, a1, 0)
+        emit_i32_mem_load_text_field(body, a1, 0)
         body.add(32)
         put_uleb(body, a2)
         body.add(124) # i64.add
@@ -754,7 +754,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         digit_value := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
-        if is_supported_op(opcode) == 0:
+        if is_supported_opcode(opcode) == 0:
             return opcode
         if opcode == tac.op_print_u64():
             uses_pu64 = 1
@@ -835,7 +835,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
     rt_meta.add(helper_base + 5) # __list_sum
 
     mut entry_index := nfn - 1
-    mut e0 := find_fn_idx(function_ids, 0)
+    mut e0 := find_function_index(function_ids, 0)
     if e0 != 18446744073709551615 and function_argcs.get(e0).or(0) == 0:
         entry_index = e0
 
@@ -925,13 +925,13 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         mut sec_imp := List<u64>()
         put_uleb(sec_imp, imp_count)
         if uses_pu64 == 1:
-            put_str_name(sec_imp, "env")
-            put_str_name(sec_imp, "print_u64")
+            put_text_name(sec_imp, "env")
+            put_text_name(sec_imp, "print_u64")
             sec_imp.add(0) # func
             put_uleb(sec_imp, nfn + imp_pu64_index)
         if uses_pstr == 1:
-            put_str_name(sec_imp, "env")
-            put_str_name(sec_imp, "print_str")
+            put_text_name(sec_imp, "env")
+            put_text_name(sec_imp, "print_str")
             sec_imp.add(0) # func
             put_uleb(sec_imp, nfn + imp_pstr_index)
         put_section(out, 2, sec_imp)
@@ -960,10 +960,10 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
     # Export section (7): "main" -> imp_count + entry_idx, "memory" -> 0
     mut sec_exp := List<u64>()
     sec_exp.add(2)
-    put_str_name(sec_exp, "main")
+    put_text_name(sec_exp, "main")
     sec_exp.add(0)
     put_uleb(sec_exp, imp_count + entry_index)
-    put_str_name(sec_exp, "memory")
+    put_text_name(sec_exp, "memory")
     sec_exp.add(2)
     sec_exp.add(0)
     put_section(out, 7, sec_exp)
@@ -1003,7 +1003,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         if has_config == 0:
             i = fst
             while i < fend:
-                emit_simple_op(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), function_ids, rt_meta, pending_arguments, body)
+                emit_simple_opcode(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), function_ids, rt_meta, pending_arguments, body)
                 i = i + 1
         else:
             mut blk_starts := List<u64>()
@@ -1051,7 +1051,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                     a1 := a1s.get(i).or(0)
                     a2 := a2s.get(i).or(0)
                     if opcode == tac.op_jmp():
-                        tgt := find_lbl_block(label_ids, label_blks, digit_value)
+                        tgt := find_label_block(label_ids, label_blks, digit_value)
                         body.add(66)
                         put_sleb_i64(body, tgt)
                         body.add(33)
@@ -1061,7 +1061,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                         terminated = 1
                         break
                     elif opcode == tac.op_br_false():
-                        tgt := find_lbl_block(label_ids, label_blks, digit_value)
+                        tgt := find_label_block(label_ids, label_blks, digit_value)
                         body.add(32)
                         put_uleb(body, a1)
                         body.add(80)
@@ -1081,7 +1081,7 @@ pub fn emit_wasm_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
                         terminated = 1
                         break
                     else:
-                        emit_simple_op(opcode, digit_value, a1, a2, function_ids, rt_meta, pending_arguments, body)
+                        emit_simple_opcode(opcode, digit_value, a1, a2, function_ids, rt_meta, pending_arguments, body)
                     i = i + 1
                 if terminated == 0 and bi + 1 < nblk:
                     body.add(66)

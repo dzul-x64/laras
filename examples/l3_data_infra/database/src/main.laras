@@ -2,11 +2,11 @@
 #! Reference implementation: examples/l3_data_infra/inventory and examples/l3_data_infra/gpmdi_pace (opt-in).
 
 const DB_OK: u64 = 0
-const DB_ERR_STOCK: u64 = 1
-const DB_ERR_MIGRATE: u64 = 2
-const DB_ERR_NOT_FOUND: u64 = 3
-const DB_ERR_DUP_TX: u64 = 4
-const DB_ERR_QTY: u64 = 5
+const DB_ERROR_STOCK: u64 = 1
+const DB_ERROR_MIGRATE: u64 = 2
+const DB_ERROR_NOT_FOUND: u64 = 3
+const DB_ERROR_DUP_TX: u64 = 4
+const DB_ERROR_QUANTITY: u64 = 5
 
 fn tx_buy(
     sku: u64,
@@ -17,14 +17,14 @@ fn tx_buy(
     mut wal_len: List<u64>,
 ) -> u64:
     if qty == 0:
-        return DB_ERR_QTY
+        return DB_ERROR_QUANTITY
     if applied_tx.has(tx_id) == 1:
-        return DB_ERR_DUP_TX
+        return DB_ERROR_DUP_TX
     if stock.has(sku) == 0:
-        return DB_ERR_NOT_FOUND
+        return DB_ERROR_NOT_FOUND
     current_stock := stock.get(sku)
     if current_stock < qty:
-        return DB_ERR_STOCK
+        return DB_ERROR_STOCK
     stock.set(sku, current_stock - qty)
     applied_tx.add(tx_id)
     wal_len.set(0, wal_len.get(0).or(0) + 1)
@@ -34,7 +34,7 @@ fn tx_migrate(fail: u64, mut schema: List<u64>) -> u64:
     previous := schema.get(0).or(0)
     if fail == 1:
         schema.set(0, previous)
-        return DB_ERR_MIGRATE
+        return DB_ERROR_MIGRATE
     schema.set(0, previous + 1)
     return DB_OK
 
@@ -47,18 +47,18 @@ pub fn main() -> u64:
 
     r1 := tx_buy(101, 4, 1, stock, applied_tx, wal)
     r2 := tx_buy(101, 4, 2, stock, applied_tx, wal)
-    if r1 == DB_OK and r2 == DB_ERR_STOCK and stock.get(101) == 1 and wal.get(0).or(0) == 1:
+    if r1 == DB_OK and r2 == DB_ERROR_STOCK and stock.get(101) == 1 and wal.get(0).or(0) == 1:
         println("PASS case1 (stock race: one sale, stock=\(stock.get(101)), wal=\(wal.get(0).or(0)))")
         passed = passed + 1
 
-    if tx_migrate(1, schema) == DB_ERR_MIGRATE and schema.get(0).or(0) == 1:
+    if tx_migrate(1, schema) == DB_ERROR_MIGRATE and schema.get(0).or(0) == 1:
         println("PASS case2 (failed migration rolled back, schema=\(schema.get(0).or(0)))")
         passed = passed + 1
 
     rd := tx_buy(101, 1, 1, stock, applied_tx, wal)
     rn := tx_buy(999, 1, 3, stock, applied_tx, wal)
     rq := tx_buy(102, 0, 4, stock, applied_tx, wal)
-    if rd == DB_ERR_DUP_TX and rn == DB_ERR_NOT_FOUND and rq == DB_ERR_QTY:
+    if rd == DB_ERROR_DUP_TX and rn == DB_ERROR_NOT_FOUND and rq == DB_ERROR_QUANTITY:
         println("PASS case3 (idempotency, unknown SKU & zero qty rejected)")
         passed = passed + 1
 

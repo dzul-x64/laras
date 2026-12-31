@@ -4,9 +4,9 @@
 #! whitespace, and non-canonical trailing pad bits.
 
 const ENC_OK: u64 = 0
-const ENC_ERR_FORMAT: u64 = 1
-const ENC_ERR_BOUNDS: u64 = 2
-const ENC_ERR_PADDING: u64 = 3
+const ENC_ERROR_FORMAT: u64 = 1
+const ENC_ERROR_BOUNDS: u64 = 2
+const ENC_ERROR_PADDING: u64 = 3
 
 fn enc_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
     memory[offset] = (item_value & 255) as u8
@@ -24,7 +24,7 @@ fn hex_nibble_char(item_value: u64) -> u8:
         return (48 + item_value) as u8
     return (87 + item_value) as u8
 
-fn hex_val(character_code: u8) -> u64:
+fn hex_value(character_code: u8) -> u64:
     if character_code >= 48 and character_code <= 57:
         return (character_code - 48) as u64
     if character_code >= 97 and character_code <= 102:
@@ -36,9 +36,9 @@ fn hex_val(character_code: u8) -> u64:
 ## Encode `src[0..slen]` as lowercase hex into `dst`. Writes output byte count into `out_len[0..8]`.
 pub fn hex_encode(source: slice<u8>, string_length: u64, destination: slice<mut u8>, out_length: slice<mut u8>) -> u64:
     if string_length > slice.len(source) or slice.len(out_length) < 8:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     if string_length > slice.len(destination) / 2:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     mut i: u64 := 0
     while i < string_length:
         byte_item := source[i] as u64
@@ -51,18 +51,18 @@ pub fn hex_encode(source: slice<u8>, string_length: u64, destination: slice<mut 
 ## Decode hex string `src[0..slen]` into `dst`. Rejects odd length and non-hex bytes.
 pub fn hex_decode(source: slice<u8>, string_length: u64, destination: slice<mut u8>, out_length: slice<mut u8>) -> u64:
     if string_length > slice.len(source) or slice.len(out_length) < 8:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     if (string_length & 1) != 0:
-        return ENC_ERR_FORMAT
+        return ENC_ERROR_FORMAT
     olen := string_length / 2
     if olen > slice.len(destination):
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     mut i: u64 := 0
     while i < olen:
-        hi := hex_val(source[i * 2])
-        lo := hex_val(source[i * 2 + 1])
+        hi := hex_value(source[i * 2])
+        lo := hex_value(source[i * 2 + 1])
         if hi == 255 or lo == 255:
-            return ENC_ERR_FORMAT
+            return ENC_ERROR_FORMAT
         destination[i] = ((hi << 4) | lo) as u8
         i = i + 1
     enc_u64_set(out_length, 0, olen)
@@ -79,7 +79,7 @@ fn b64_enc_char(item_value: u64) -> u8:
         return 43
     return 47
 
-fn b64_dec_val(character_code: u8) -> u64:
+fn b64_dec_value(character_code: u8) -> u64:
     if character_code >= 65 and character_code <= 90:
         return (character_code - 65) as u64
     if character_code >= 97 and character_code <= 122:
@@ -95,13 +95,13 @@ fn b64_dec_val(character_code: u8) -> u64:
 ## Encode `src[0..slen]` using standard RFC 4648 Base64 with '=' padding.
 pub fn base64_encode(source: slice<u8>, string_length: u64, destination: slice<mut u8>, out_length: slice<mut u8>) -> u64:
     if string_length > slice.len(source) or slice.len(out_length) < 8:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     groups := (string_length + 2) / 3
     if string_length == 0:
         enc_u64_set(out_length, 0, 0)
         return ENC_OK
     if groups > slice.len(destination) / 4:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     mut i: u64 := 0
     mut output_offset: u64 := 0
     while i < string_length:
@@ -133,12 +133,12 @@ pub fn base64_encode(source: slice<u8>, string_length: u64, destination: slice<m
 ## bad alphabet bytes, misplaced '=' padding, and non-zero unused pad bits.
 pub fn base64_decode(source: slice<u8>, string_length: u64, destination: slice<mut u8>, out_length: slice<mut u8>) -> u64:
     if string_length > slice.len(source) or slice.len(out_length) < 8:
-        return ENC_ERR_BOUNDS
+        return ENC_ERROR_BOUNDS
     if string_length == 0:
         enc_u64_set(out_length, 0, 0)
         return ENC_OK
     if (string_length & 3) != 0:
-        return ENC_ERR_PADDING
+        return ENC_ERROR_PADDING
     mut i: u64 := 0
     mut output_offset: u64 := 0
     while i < string_length:
@@ -146,40 +146,40 @@ pub fn base64_decode(source: slice<u8>, string_length: u64, destination: slice<m
         c1 := source[i + 1]
         c2 := source[i + 2]
         c3 := source[i + 3]
-        v0 := b64_dec_val(c0)
-        v1 := b64_dec_val(c1)
+        v0 := b64_dec_value(c0)
+        v1 := b64_dec_value(c1)
         if v0 == 255 or v1 == 255:
-            return ENC_ERR_FORMAT
+            return ENC_ERROR_FORMAT
         is_last := (i + 4 == string_length)
         if c2 == 61:
             if not is_last or c3 != 61:
-                return ENC_ERR_PADDING
+                return ENC_ERROR_PADDING
             if (v1 & 15) != 0:
-                return ENC_ERR_FORMAT
+                return ENC_ERROR_FORMAT
             if output_offset >= slice.len(destination):
-                return ENC_ERR_BOUNDS
+                return ENC_ERROR_BOUNDS
             destination[output_offset] = ((v0 << 2) | (v1 >> 4)) as u8
             output_offset = output_offset + 1
         elif c3 == 61:
             if not is_last:
-                return ENC_ERR_PADDING
-            v2 := b64_dec_val(c2)
+                return ENC_ERROR_PADDING
+            v2 := b64_dec_value(c2)
             if v2 == 255:
-                return ENC_ERR_FORMAT
+                return ENC_ERROR_FORMAT
             if (v2 & 3) != 0:
-                return ENC_ERR_FORMAT
+                return ENC_ERROR_FORMAT
             if output_offset + 2 > slice.len(destination):
-                return ENC_ERR_BOUNDS
+                return ENC_ERROR_BOUNDS
             destination[output_offset] = ((v0 << 2) | (v1 >> 4)) as u8
             destination[output_offset + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
             output_offset = output_offset + 2
         else:
-            v2 := b64_dec_val(c2)
-            v3 := b64_dec_val(c3)
+            v2 := b64_dec_value(c2)
+            v3 := b64_dec_value(c3)
             if v2 == 255 or v3 == 255:
-                return ENC_ERR_FORMAT
+                return ENC_ERROR_FORMAT
             if output_offset + 3 > slice.len(destination):
-                return ENC_ERR_BOUNDS
+                return ENC_ERROR_BOUNDS
             destination[output_offset] = ((v0 << 2) | (v1 >> 4)) as u8
             destination[output_offset + 1] = (((v1 & 15) << 4) | (v2 >> 2)) as u8
             destination[output_offset + 2] = (((v2 & 3) << 6) | v3) as u8

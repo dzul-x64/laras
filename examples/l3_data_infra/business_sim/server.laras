@@ -7,36 +7,36 @@ use:
     gpmdi
 
 const ARENA_CAP: u64 = 262144
-const REQ_OFF: u64 = 0
-const REQ_CAP: u64 = 16384
-const RESP_OFF: u64 = 16384
-const RESP_CAP: u64 = 16384
-const BODY_OFF: u64 = 32768
+const REQUEST_OFFSET: u64 = 0
+const REQUEST_CAP: u64 = 16384
+const RESPONSE_OFFSET: u64 = 16384
+const RESPONSE_CAP: u64 = 16384
+const BODY_OFFSET: u64 = 32768
 const BODY_CAP: u64 = 8192
-const SQL_OFF: u64 = 40960
+const SQL_OFFSET: u64 = 40960
 const SQL_CAP: u64 = 16384
-const ROW_OFF: u64 = 57344
+const ROW_OFFSET: u64 = 57344
 const ROW_CAP: u64 = 4096
-const DBPATH_OFF: u64 = 61440
-const OID_OFF: u64 = 62464
-const KEY_OFF: u64 = 63488
-const QOID_OFF: u64 = 64512
-const QKEY_OFF: u64 = 65536
+const DBPATH_OFFSET: u64 = 61440
+const OID_OFFSET: u64 = 62464
+const KEY_OFFSET: u64 = 63488
+const QOID_OFFSET: u64 = 64512
+const QKEY_OFFSET: u64 = 65536
 const PATH_OFF: u64 = 66560
-const TMP_OFF: u64 = 67584
+const SCRATCH_OFFSET: u64 = 67584
 
-const OP_GETPID: u64 = 401
-const OP_INSTALL_SIG: u64 = 402
-const OP_STOP_REQ: u64 = 403
-const OP_DB_OPEN: u64 = 410
-const OP_DB_CLOSE: u64 = 411
-const OP_DB_EXEC: u64 = 412
-const OP_DB_QUERY: u64 = 413
-const OP_TCP_LISTEN: u64 = 420
-const OP_TCP_ACCEPT: u64 = 421
-const OP_TCP_READ: u64 = 422
-const OP_TCP_WRITE: u64 = 423
-const OP_TCP_CLOSE: u64 = 424
+const OPCODE_GETPID: u64 = 401
+const OPCODE_INSTALL_SIGNATURE: u64 = 402
+const OPCODE_STOP_REQUEST: u64 = 403
+const OPCODE_DB_OPEN: u64 = 410
+const OPCODE_DB_CLOSE: u64 = 411
+const OPCODE_DB_EXEC: u64 = 412
+const OPCODE_DB_QUERY: u64 = 413
+const OPCODE_TCP_LISTEN: u64 = 420
+const OPCODE_TCP_ACCEPT: u64 = 421
+const OPCODE_TCP_READ: u64 = 422
+const OPCODE_TCP_WRITE: u64 = 423
+const OPCODE_TCP_CLOSE: u64 = 424
 
 fn copy_mem(memory: slice<mut u8>, destination: u64, source: u64, count: u64) -> u64:
     mut i: u64 := 0
@@ -52,7 +52,7 @@ fn put_lit(memory: slice<mut u8>, destination: u64, source: slice<u8>, count: u6
         i = i + 1
     return count
 
-fn put_str(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
+fn put_text(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
     count := str.len(text_value)
     mut i: u64 := 0
     while i < count:
@@ -60,7 +60,7 @@ fn put_str(memory: slice<mut u8>, destination: u64, text_value: string) -> u64:
         i = i + 1
     return count
 
-fn fmt_u64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+fn format_u64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
     if value == 0:
         memory[offset] = 48
         return 1
@@ -89,7 +89,7 @@ fn parse_u64(memory: slice<u8>, offset: u64, count: u64) -> u64:
         i = i + 1
     return item_value
 
-fn find_str(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
+fn find_text(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
     path_length := str.len(pattern)
     if path_length == 0 or path_length > count:
         return count
@@ -108,7 +108,7 @@ fn find_str(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
         i = i + 1
     return count
 
-fn eq_str(memory: slice<u8>, left_operand: u64, alen: u64, pattern: string) -> u64:
+fn eq_text(memory: slice<u8>, left_operand: u64, alen: u64, pattern: string) -> u64:
     path_length := str.len(pattern)
     if alen != path_length:
         return 0
@@ -140,59 +140,59 @@ fn sql_quote(memory: slice<mut u8>, destination: u64, source: u64, count: u64) -
     memory[destination + output_offset] = 0
     return output_offset
 
-fn db_exec_buf(memory: slice<mut u8>, sqlen: u64) -> u64:
-    memory[SQL_OFF + sqlen] = 0
-    return linux.host_op(OP_DB_EXEC, linux.buf_addr(slice(memory, SQL_OFF, sqlen + 1)), 0, 0)
+fn db_exec_buffer(memory: slice<mut u8>, sqlen: u64) -> u64:
+    memory[SQL_OFFSET + sqlen] = 0
+    return linux.host_op(OPCODE_DB_EXEC, linux.buf_addr(slice(memory, SQL_OFFSET, sqlen + 1)), 0, 0)
 
-fn db_query_buf(memory: slice<mut u8>, sqlen: u64) -> u64:
-    memory[SQL_OFF + sqlen] = 0
-    return linux.host_op(OP_DB_QUERY, linux.buf_addr(slice(memory, SQL_OFF, sqlen + 1)), linux.buf_addr(slice(memory, ROW_OFF, ROW_CAP)), ROW_CAP)
+fn db_query_buffer(memory: slice<mut u8>, sqlen: u64) -> u64:
+    memory[SQL_OFFSET + sqlen] = 0
+    return linux.host_op(OPCODE_DB_QUERY, linux.buf_addr(slice(memory, SQL_OFFSET, sqlen + 1)), linux.buf_addr(slice(memory, ROW_OFFSET, ROW_CAP)), ROW_CAP)
 
 fn init_schema(memory: slice<mut u8>) -> u64:
-    mut cursor := put_str(memory, SQL_OFF, "PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON")
-    db_exec_buf(memory, cursor)
-    cursor = put_str(memory, SQL_OFF, "CREATE TABLE IF NOT EXISTS inventory(sku TEXT PRIMARY KEY,stock INTEGER CHECK(stock>=0),unit_price_idr INTEGER)")
-    db_exec_buf(memory, cursor)
-    cursor = put_str(memory, SQL_OFF, "CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY,sku TEXT,qty INTEGER,amount_idr INTEGER,state TEXT NOT NULL)")
-    db_exec_buf(memory, cursor)
-    cursor = put_str(memory, SQL_OFF, "CREATE TABLE IF NOT EXISTS idempotency_keys(req_key TEXT PRIMARY KEY,order_id TEXT,qty INTEGER)")
-    db_exec_buf(memory, cursor)
-    cursor = put_str(memory, SQL_OFF, "CREATE TABLE IF NOT EXISTS ledger_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,order_id TEXT,account TEXT,debit_idr INTEGER,credit_idr INTEGER)")
-    db_exec_buf(memory, cursor)
+    mut cursor := put_text(memory, SQL_OFFSET, "PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON")
+    db_exec_buffer(memory, cursor)
+    cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS inventory(sku TEXT PRIMARY KEY,stock INTEGER CHECK(stock>=0),unit_price_idr INTEGER)")
+    db_exec_buffer(memory, cursor)
+    cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY,sku TEXT,qty INTEGER,amount_idr INTEGER,state TEXT NOT NULL)")
+    db_exec_buffer(memory, cursor)
+    cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS idempotency_keys(req_key TEXT PRIMARY KEY,order_id TEXT,qty INTEGER)")
+    db_exec_buffer(memory, cursor)
+    cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS ledger_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,order_id TEXT,account TEXT,debit_idr INTEGER,credit_idr INTEGER)")
+    db_exec_buffer(memory, cursor)
     return 0
 
 fn send_http(memory: slice<mut u8>, cfd: u64, status_code: u64, body_length: u64) -> u64:
-    mut cursor: u64 := put_str(memory, RESP_OFF, "HTTP/1.1 ")
-    cursor = cursor + fmt_u64(memory, RESP_OFF + cursor, status_code)
-    cursor = cursor + put_str(memory, RESP_OFF + cursor, " OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
-    cursor = cursor + fmt_u64(memory, RESP_OFF + cursor, body_length)
-    cursor = cursor + put_str(memory, RESP_OFF + cursor, "\r\n\r\n")
-    cursor = cursor + copy_mem(memory, RESP_OFF + cursor, BODY_OFF, body_length)
-    return linux.host_op(OP_TCP_WRITE, cfd, linux.buf_addr(slice(memory, RESP_OFF, cursor)), cursor)
+    mut cursor: u64 := put_text(memory, RESPONSE_OFFSET, "HTTP/1.1 ")
+    cursor = cursor + format_u64(memory, RESPONSE_OFFSET + cursor, status_code)
+    cursor = cursor + put_text(memory, RESPONSE_OFFSET + cursor, " OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    cursor = cursor + format_u64(memory, RESPONSE_OFFSET + cursor, body_length)
+    cursor = cursor + put_text(memory, RESPONSE_OFFSET + cursor, "\r\n\r\n")
+    cursor = cursor + copy_mem(memory, RESPONSE_OFFSET + cursor, BODY_OFFSET, body_length)
+    return linux.host_op(OPCODE_TCP_WRITE, cfd, linux.buf_addr(slice(memory, RESPONSE_OFFSET, cursor)), cursor)
 
-fn send_err(memory: slice<mut u8>, cfd: u64, code: u64, message: string) -> u64:
-    mut cursor: u64 := put_str(memory, BODY_OFF, "{\"error\":\"")
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, message)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, "\"}")
+fn send_error(memory: slice<mut u8>, cfd: u64, code: u64, message: string) -> u64:
+    mut cursor: u64 := put_text(memory, BODY_OFFSET, "{\"error\":\"")
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, message)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, "\"}")
     return send_http(memory, cfd, code, cursor)
 
-fn json_get_str(memory: slice<mut u8>, jlen: u64, kind: u64) -> u64:
+fn json_get_text(memory: slice<mut u8>, jlen: u64, kind: u64) -> u64:
     # kind=0 -> "order_id" into OID_OFF, kind=1 -> "req_key" into KEY_OFF
     mut key_length: u64 := 10
-    mut destination: u64 := OID_OFF
+    mut destination: u64 := OID_OFFSET
     mut rel: u64 := jlen
     if kind == 0:
-        rel = find_str(memory, BODY_OFF, jlen, "\"order_id\"")
+        rel = find_text(memory, BODY_OFFSET, jlen, "\"order_id\"")
         key_length = 10
-        destination = OID_OFF
+        destination = OID_OFFSET
     else:
-        rel = find_str(memory, BODY_OFF, jlen, "\"req_key\"")
+        rel = find_text(memory, BODY_OFFSET, jlen, "\"req_key\"")
         key_length = 9
-        destination = KEY_OFF
+        destination = KEY_OFFSET
     if rel >= jlen:
         return 0
-    mut cursor: u64 := BODY_OFF + rel + key_length
-    end := BODY_OFF + jlen
+    mut cursor: u64 := BODY_OFFSET + rel + key_length
+    end := BODY_OFFSET + jlen
     while cursor < end and (memory[cursor] == 32 or memory[cursor] == 9 or memory[cursor] == 58):
         cursor = cursor + 1
     if cursor >= end or memory[cursor] != 34:
@@ -207,40 +207,40 @@ fn json_get_str(memory: slice<mut u8>, jlen: u64, kind: u64) -> u64:
     return output_offset
 
 fn json_get_u64(memory: slice<u8>, jlen: u64) -> u64:
-    rel := find_str(memory, BODY_OFF, jlen, "\"qty\"")
+    rel := find_text(memory, BODY_OFFSET, jlen, "\"qty\"")
     if rel >= jlen:
         return 0
-    mut cursor: u64 := BODY_OFF + rel + 5
-    end := BODY_OFF + jlen
+    mut cursor: u64 := BODY_OFFSET + rel + 5
+    end := BODY_OFFSET + jlen
     while cursor < end and (memory[cursor] == 32 or memory[cursor] == 9 or memory[cursor] == 58):
         cursor = cursor + 1
     return parse_u64(memory, cursor, end - cursor)
 
 fn json_has_fail_payment(memory: slice<u8>, jlen: u64) -> u64:
-    rel := find_str(memory, BODY_OFF, jlen, "\"fail_payment\"")
+    rel := find_text(memory, BODY_OFFSET, jlen, "\"fail_payment\"")
     if rel >= jlen:
         return 0
-    mut cursor: u64 := BODY_OFF + rel + 14
-    end := BODY_OFF + jlen
+    mut cursor: u64 := BODY_OFFSET + rel + 14
+    end := BODY_OFFSET + jlen
     while cursor < end and (memory[cursor] == 32 or memory[cursor] == 9 or memory[cursor] == 58):
         cursor = cursor + 1
-    if cursor + 4 <= end and eq_str(memory, cursor, 4, "true") == 1:
+    if cursor + 4 <= end and eq_text(memory, cursor, 4, "true") == 1:
         return 1
     return 0
 
 fn handle_health(memory: slice<mut u8>, cfd: u64) -> u64:
-    mut cursor: u64 := put_str(memory, BODY_OFF, "{\"service\":\"laras-biz-server\",\"pid\":")
-    pid := linux.host_op(OP_GETPID, 0, 0, 0)
-    cursor = cursor + fmt_u64(memory, BODY_OFF + cursor, pid)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, ",\"status\":\"ok\"}")
+    mut cursor: u64 := put_text(memory, BODY_OFFSET, "{\"service\":\"laras-biz-server\",\"pid\":")
+    pid := linux.host_op(OPCODE_GETPID, 0, 0, 0)
+    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, pid)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"status\":\"ok\"}")
     return send_http(memory, cfd, 200, cursor)
 
 fn handle_state(memory: slice<mut u8>, cfd: u64) -> u64:
     # Query: stock|orders|debit|credit|o1_state
-    mut qp: u64 := put_str(memory, SQL_OFF, "SELECT stock,(SELECT COUNT(*) FROM orders),(SELECT COALESCE(SUM(debit_idr),0) FROM ledger_entries),(SELECT COALESCE(SUM(credit_idr),0) FROM ledger_entries),COALESCE((SELECT state FROM orders WHERE order_id='O1'),'none') FROM inventory WHERE sku='ITEM-1';")
-    rlen := db_query_buf(memory, qp)
+    mut qp: u64 := put_text(memory, SQL_OFFSET, "SELECT stock,(SELECT COUNT(*) FROM orders),(SELECT COALESCE(SUM(debit_idr),0) FROM ledger_entries),(SELECT COALESCE(SUM(credit_idr),0) FROM ledger_entries),COALESCE((SELECT state FROM orders WHERE order_id='O1'),'none') FROM inventory WHERE sku='ITEM-1';")
+    rlen := db_query_buffer(memory, qp)
     if rlen == 0:
-        return send_err(memory, cfd, 500, "no_state")
+        return send_error(memory, cfd, 500, "no_state")
     # Split 5 fields by '|'
     mut f0: u64 := 0
     mut f1: u64 := 0
@@ -251,167 +251,167 @@ fn handle_state(memory: slice<mut u8>, cfd: u64) -> u64:
     mut seg_start: u64 := 0
     mut i: u64 := 0
     while i <= rlen:
-        if i == rlen or memory[ROW_OFF + i] == 124:
+        if i == rlen or memory[ROW_OFFSET + i] == 124:
             if fidx == 0:
-                f0 = parse_u64(memory, ROW_OFF + seg_start, i - seg_start)
+                f0 = parse_u64(memory, ROW_OFFSET + seg_start, i - seg_start)
             if fidx == 1:
-                f1 = parse_u64(memory, ROW_OFF + seg_start, i - seg_start)
+                f1 = parse_u64(memory, ROW_OFFSET + seg_start, i - seg_start)
             if fidx == 2:
-                f2 = parse_u64(memory, ROW_OFF + seg_start, i - seg_start)
+                f2 = parse_u64(memory, ROW_OFFSET + seg_start, i - seg_start)
             if fidx == 3:
-                f3 = parse_u64(memory, ROW_OFF + seg_start, i - seg_start)
+                f3 = parse_u64(memory, ROW_OFFSET + seg_start, i - seg_start)
             if fidx == 4:
                 f4 = seg_start
             seg_start = i + 1
             fidx = fidx + 1
         i = i + 1
     st_length := rlen - f4
-    mut cursor: u64 := put_str(memory, BODY_OFF, "{\"stock\":")
-    cursor = cursor + fmt_u64(memory, BODY_OFF + cursor, f0)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, ",\"orders\":")
-    cursor = cursor + fmt_u64(memory, BODY_OFF + cursor, f1)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, ",\"debit\":")
-    cursor = cursor + fmt_u64(memory, BODY_OFF + cursor, f2)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, ",\"credit\":")
-    cursor = cursor + fmt_u64(memory, BODY_OFF + cursor, f3)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, ",\"o1_state\":\"")
-    cursor = cursor + copy_mem(memory, BODY_OFF + cursor, ROW_OFF + f4, st_length)
-    cursor = cursor + put_str(memory, BODY_OFF + cursor, "\"}")
+    mut cursor: u64 := put_text(memory, BODY_OFFSET, "{\"stock\":")
+    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, f0)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"orders\":")
+    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, f1)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"debit\":")
+    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, f2)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"credit\":")
+    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, f3)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"o1_state\":\"")
+    cursor = cursor + copy_mem(memory, BODY_OFFSET + cursor, ROW_OFFSET + f4, st_length)
+    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, "\"}")
     return send_http(memory, cfd, 200, cursor)
 
 fn handle_orders(memory: slice<mut u8>, cfd: u64, jlen: u64) -> u64:
-    oid_length := json_get_str(memory, jlen, 0)
-    key_length := json_get_str(memory, jlen, 1)
+    oid_length := json_get_text(memory, jlen, 0)
+    key_length := json_get_text(memory, jlen, 1)
     quantity := json_get_u64(memory, jlen)
     fail_pay := json_has_fail_payment(memory, jlen)
     if oid_length == 0 or key_length == 0 or quantity == 0:
-        return send_err(memory, cfd, 400, "invalid_order")
-    qoid_length := sql_quote(memory, QOID_OFF, OID_OFF, oid_length)
-    qkey_length := sql_quote(memory, QKEY_OFF, KEY_OFF, key_length)
+        return send_error(memory, cfd, 400, "invalid_order")
+    qoid_length := sql_quote(memory, QOID_OFFSET, OID_OFFSET, oid_length)
+    qkey_length := sql_quote(memory, QKEY_OFFSET, KEY_OFFSET, key_length)
 
     # Check idempotency key
-    mut qp: u64 := put_str(memory, SQL_OFF, "SELECT order_id,qty FROM idempotency_keys WHERE req_key=")
-    qp = qp + copy_mem(memory, SQL_OFF + qp, QKEY_OFF, qkey_length)
-    rlen := db_query_buf(memory, qp)
+    mut qp: u64 := put_text(memory, SQL_OFFSET, "SELECT order_id,qty FROM idempotency_keys WHERE req_key=")
+    qp = qp + copy_mem(memory, SQL_OFFSET + qp, QKEY_OFFSET, qkey_length)
+    rlen := db_query_buffer(memory, qp)
     if rlen > 0:
         mut bar: u64 := 0
-        while bar < rlen and memory[ROW_OFF + bar] != 124:
+        while bar < rlen and memory[ROW_OFFSET + bar] != 124:
             bar = bar + 1
-        previous_quantity := parse_u64(memory, ROW_OFF + bar + 1, rlen - bar - 1)
+        previous_quantity := parse_u64(memory, ROW_OFFSET + bar + 1, rlen - bar - 1)
         mut same_oid: u64 := 0
         if bar == oid_length:
             same_oid = 1
             mut key_item: u64 := 0
             while key_item < oid_length:
-                if memory[ROW_OFF + key_item] != memory[OID_OFF + key_item]:
+                if memory[ROW_OFFSET + key_item] != memory[OID_OFFSET + key_item]:
                     same_oid = 0
                 key_item = key_item + 1
         if same_oid == 1 and previous_quantity == quantity:
-            mut bp: u64 := put_str(memory, BODY_OFF, "{\"order_id\":\"")
-            bp = bp + copy_mem(memory, BODY_OFF + bp, OID_OFF, oid_length)
-            bp = bp + put_str(memory, BODY_OFF + bp, "\",\"replayed\":true}")
+            mut bp: u64 := put_text(memory, BODY_OFFSET, "{\"order_id\":\"")
+            bp = bp + copy_mem(memory, BODY_OFFSET + bp, OID_OFFSET, oid_length)
+            bp = bp + put_text(memory, BODY_OFFSET + bp, "\",\"replayed\":true}")
             return send_http(memory, cfd, 200, bp)
-        return send_err(memory, cfd, 409, "idempotency_conflict")
+        return send_error(memory, cfd, 409, "idempotency_conflict")
 
-    mut tp: u64 := put_str(memory, SQL_OFF, "BEGIN IMMEDIATE;")
-    if db_exec_buf(memory, tp) != 0:
-        return send_err(memory, cfd, 409, "db_busy")
+    mut tp: u64 := put_text(memory, SQL_OFFSET, "BEGIN IMMEDIATE;")
+    if db_exec_buffer(memory, tp) != 0:
+        return send_error(memory, cfd, 409, "db_busy")
 
-    tp = put_str(memory, SQL_OFF, "UPDATE inventory SET stock=stock-")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, " WHERE sku='ITEM-1';")
-    mut rc := db_exec_buf(memory, tp)
+    tp = put_text(memory, SQL_OFFSET, "UPDATE inventory SET stock=stock-")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, " WHERE sku='ITEM-1';")
+    mut rc := db_exec_buffer(memory, tp)
     if rc != 0:
-        db_exec_buf(memory, put_str(memory, SQL_OFF, "ROLLBACK;"))
-        return send_err(memory, cfd, 409, "no_stock_or_constraint")
+        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
+        return send_error(memory, cfd, 409, "no_stock_or_constraint")
 
-    tp = put_str(memory, SQL_OFF, "INSERT INTO orders(order_id,sku,qty,amount_idr,state) SELECT ")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QOID_OFF, qoid_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",'ITEM-1',")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, "*unit_price_idr,'paid' FROM inventory WHERE sku='ITEM-1';")
-    rc = db_exec_buf(memory, tp)
+    tp = put_text(memory, SQL_OFFSET, "INSERT INTO orders(order_id,sku,qty,amount_idr,state) SELECT ")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",'ITEM-1',")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr,'paid' FROM inventory WHERE sku='ITEM-1';")
+    rc = db_exec_buffer(memory, tp)
     if rc != 0:
-        db_exec_buf(memory, put_str(memory, SQL_OFF, "ROLLBACK;"))
-        return send_err(memory, cfd, 409, "no_stock_or_constraint")
+        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
+        return send_error(memory, cfd, 409, "no_stock_or_constraint")
 
-    tp = put_str(memory, SQL_OFF, "INSERT INTO idempotency_keys(req_key,order_id,qty) VALUES(")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QKEY_OFF, qkey_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QOID_OFF, qoid_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, ");")
-    rc = db_exec_buf(memory, tp)
+    tp = put_text(memory, SQL_OFFSET, "INSERT INTO idempotency_keys(req_key,order_id,qty) VALUES(")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QKEY_OFFSET, qkey_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ");")
+    rc = db_exec_buffer(memory, tp)
     if rc != 0:
-        db_exec_buf(memory, put_str(memory, SQL_OFF, "ROLLBACK;"))
-        return send_err(memory, cfd, 409, "no_stock_or_constraint")
+        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
+        return send_error(memory, cfd, 409, "no_stock_or_constraint")
 
     # Double-entry ledger: debit cash, credit sales
-    tp = put_str(memory, SQL_OFF, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QOID_OFF, qoid_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",'cash',")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, "*unit_price_idr,0 FROM inventory WHERE sku='ITEM-1';")
-    db_exec_buf(memory, tp)
+    tp = put_text(memory, SQL_OFFSET, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",'cash',")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr,0 FROM inventory WHERE sku='ITEM-1';")
+    db_exec_buffer(memory, tp)
 
-    tp = put_str(memory, SQL_OFF, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QOID_OFF, qoid_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, ",'sales',0,")
-    tp = tp + fmt_u64(memory, SQL_OFF + tp, quantity)
-    tp = tp + put_str(memory, SQL_OFF + tp, "*unit_price_idr FROM inventory WHERE sku='ITEM-1';")
-    db_exec_buf(memory, tp)
+    tp = put_text(memory, SQL_OFFSET, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, ",'sales',0,")
+    tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr FROM inventory WHERE sku='ITEM-1';")
+    db_exec_buffer(memory, tp)
 
     if fail_pay == 1:
-        db_exec_buf(memory, put_str(memory, SQL_OFF, "ROLLBACK;"))
-        return send_err(memory, cfd, 402, "payment_failed_rolled_back")
+        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
+        return send_error(memory, cfd, 402, "payment_failed_rolled_back")
 
-    db_exec_buf(memory, put_str(memory, SQL_OFF, "COMMIT;"))
+    db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "COMMIT;"))
 
-    qp = put_str(memory, SQL_OFF, "SELECT amount_idr FROM orders WHERE order_id=")
-    qp = qp + copy_mem(memory, SQL_OFF + qp, QOID_OFF, qoid_length)
-    alen := db_query_buf(memory, qp)
-    amt := parse_u64(memory, ROW_OFF, alen)
-    mut bp: u64 := put_str(memory, BODY_OFF, "{\"order_id\":\"")
-    bp = bp + copy_mem(memory, BODY_OFF + bp, OID_OFF, oid_length)
-    bp = bp + put_str(memory, BODY_OFF + bp, "\",\"amount\":")
-    bp = bp + fmt_u64(memory, BODY_OFF + bp, amt)
-    bp = bp + put_str(memory, BODY_OFF + bp, ",\"state\":\"paid\"}")
+    qp = put_text(memory, SQL_OFFSET, "SELECT amount_idr FROM orders WHERE order_id=")
+    qp = qp + copy_mem(memory, SQL_OFFSET + qp, QOID_OFFSET, qoid_length)
+    alen := db_query_buffer(memory, qp)
+    amt := parse_u64(memory, ROW_OFFSET, alen)
+    mut bp: u64 := put_text(memory, BODY_OFFSET, "{\"order_id\":\"")
+    bp = bp + copy_mem(memory, BODY_OFFSET + bp, OID_OFFSET, oid_length)
+    bp = bp + put_text(memory, BODY_OFFSET + bp, "\",\"amount\":")
+    bp = bp + format_u64(memory, BODY_OFFSET + bp, amt)
+    bp = bp + put_text(memory, BODY_OFFSET + bp, ",\"state\":\"paid\"}")
     return send_http(memory, cfd, 201, bp)
 
 fn handle_ship_order(memory: slice<mut u8>, cfd: u64, oid_length: u64) -> u64:
     if oid_length == 0 or oid_length > 200:
-        return send_err(memory, cfd, 400, "invalid_order_id")
-    qoid_length := sql_quote(memory, QOID_OFF, OID_OFF, oid_length)
+        return send_error(memory, cfd, 400, "invalid_order_id")
+    qoid_length := sql_quote(memory, QOID_OFFSET, OID_OFFSET, oid_length)
     # Query current state for the requested order_id (no hardcoded fixture ID)
-    mut qp: u64 := put_str(memory, SQL_OFF, "SELECT COALESCE((SELECT state FROM orders WHERE order_id=")
-    qp = qp + copy_mem(memory, SQL_OFF + qp, QOID_OFF, qoid_length)
-    qp = qp + put_str(memory, SQL_OFF + qp, "),'none')")
-    rlen := db_query_buf(memory, qp)
-    if eq_str(memory, ROW_OFF, rlen, "paid") == 0:
-        return send_err(memory, cfd, 409, "illegal_state")
-    mut tp: u64 := put_str(memory, SQL_OFF, "BEGIN IMMEDIATE;UPDATE orders SET state='shipped' WHERE order_id=")
-    tp = tp + copy_mem(memory, SQL_OFF + tp, QOID_OFF, qoid_length)
-    tp = tp + put_str(memory, SQL_OFF + tp, " AND state='paid';COMMIT;")
-    if db_exec_buf(memory, tp) != 0:
-        return send_err(memory, cfd, 409, "ship_failed")
-    mut bp: u64 := put_str(memory, BODY_OFF, "{\"order_id\":\"")
-    bp = bp + copy_mem(memory, BODY_OFF + bp, OID_OFF, oid_length)
-    bp = bp + put_str(memory, BODY_OFF + bp, "\",\"state\":\"shipped\"}")
+    mut qp: u64 := put_text(memory, SQL_OFFSET, "SELECT COALESCE((SELECT state FROM orders WHERE order_id=")
+    qp = qp + copy_mem(memory, SQL_OFFSET + qp, QOID_OFFSET, qoid_length)
+    qp = qp + put_text(memory, SQL_OFFSET + qp, "),'none')")
+    rlen := db_query_buffer(memory, qp)
+    if eq_text(memory, ROW_OFFSET, rlen, "paid") == 0:
+        return send_error(memory, cfd, 409, "illegal_state")
+    mut tp: u64 := put_text(memory, SQL_OFFSET, "BEGIN IMMEDIATE;UPDATE orders SET state='shipped' WHERE order_id=")
+    tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
+    tp = tp + put_text(memory, SQL_OFFSET + tp, " AND state='paid';COMMIT;")
+    if db_exec_buffer(memory, tp) != 0:
+        return send_error(memory, cfd, 409, "ship_failed")
+    mut bp: u64 := put_text(memory, BODY_OFFSET, "{\"order_id\":\"")
+    bp = bp + copy_mem(memory, BODY_OFFSET + bp, OID_OFFSET, oid_length)
+    bp = bp + put_text(memory, BODY_OFFSET + bp, "\",\"state\":\"shipped\"}")
     return send_http(memory, cfd, 200, bp)
 
 fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
     mut rlen: u64 := 0
     mut header_end: u64 := 0
     mut found_header: u64 := 0
-    while found_header == 0 and rlen < REQ_CAP:
-        key_item := linux.host_op(OP_TCP_READ, cfd, linux.buf_addr(slice(memory, REQ_OFF + rlen, REQ_CAP - rlen)), REQ_CAP - rlen)
+    while found_header == 0 and rlen < REQUEST_CAP:
+        key_item := linux.host_op(OPCODE_TCP_READ, cfd, linux.buf_addr(slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen)), REQUEST_CAP - rlen)
         if key_item == 0:
             return 0
         rlen = rlen + key_item
-        position := find_str(memory, REQ_OFF, rlen, "\r\n\r\n")
+        position := find_text(memory, REQUEST_OFFSET, rlen, "\r\n\r\n")
         if position < rlen:
             header_end = position + 4
             found_header = 1
@@ -420,56 +420,56 @@ fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
 
     # Parse Content-Length (case-insensitive check for "Content-Length:" or "content-length:")
     mut cl: u64 := 0
-    mut cp := find_str(memory, REQ_OFF, header_end, "Content-Length:")
+    mut cp := find_text(memory, REQUEST_OFFSET, header_end, "Content-Length:")
     if cp >= header_end:
-        cp = find_str(memory, REQ_OFF, header_end, "content-length:")
+        cp = find_text(memory, REQUEST_OFFSET, header_end, "content-length:")
     if cp < header_end:
-        mut cursor: u64 := REQ_OFF + cp + 15
-        while cursor < REQ_OFF + header_end and (memory[cursor] == 32 or memory[cursor] == 9):
+        mut cursor: u64 := REQUEST_OFFSET + cp + 15
+        while cursor < REQUEST_OFFSET + header_end and (memory[cursor] == 32 or memory[cursor] == 9):
             cursor = cursor + 1
-        cl = parse_u64(memory, cursor, REQ_OFF + header_end - cursor)
+        cl = parse_u64(memory, cursor, REQUEST_OFFSET + header_end - cursor)
     if cl > BODY_CAP:
-        return send_err(memory, cfd, 400, "invalid_content_length")
-    while rlen < header_end + cl and rlen < REQ_CAP:
-        key_item := linux.host_op(OP_TCP_READ, cfd, linux.buf_addr(slice(memory, REQ_OFF + rlen, REQ_CAP - rlen)), REQ_CAP - rlen)
+        return send_error(memory, cfd, 400, "invalid_content_length")
+    while rlen < header_end + cl and rlen < REQUEST_CAP:
+        key_item := linux.host_op(OPCODE_TCP_READ, cfd, linux.buf_addr(slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen)), REQUEST_CAP - rlen)
         if key_item == 0:
             rlen = header_end + cl
         else:
             rlen = rlen + key_item
     if cl > 0:
-        copy_mem(memory, BODY_OFF, REQ_OFF + header_end, cl)
-    memory[BODY_OFF + cl] = 0
+        copy_mem(memory, BODY_OFFSET, REQUEST_OFFSET + header_end, cl)
+    memory[BODY_OFFSET + cl] = 0
 
     # Parse METHOD and PATH
     mut sp1: u64 := 0
-    while sp1 < header_end and memory[REQ_OFF + sp1] != 32:
+    while sp1 < header_end and memory[REQUEST_OFFSET + sp1] != 32:
         sp1 = sp1 + 1
     mut sp2: u64 := sp1 + 1
-    while sp2 < header_end and memory[REQ_OFF + sp2] != 32:
+    while sp2 < header_end and memory[REQUEST_OFFSET + sp2] != 32:
         sp2 = sp2 + 1
     path_length := sp2 - sp1 - 1
-    copy_mem(memory, PATH_OFF, REQ_OFF + sp1 + 1, path_length)
+    copy_mem(memory, PATH_OFF, REQUEST_OFFSET + sp1 + 1, path_length)
     memory[PATH_OFF + path_length] = 0
 
     # Guard against path traversal (".." or "\\")
-    if find_str(memory, PATH_OFF, path_length, "..") < path_length or find_str(memory, PATH_OFF, path_length, "\\") < path_length:
-        return send_err(memory, cfd, 400, "invalid_path")
+    if find_text(memory, PATH_OFF, path_length, "..") < path_length or find_text(memory, PATH_OFF, path_length, "\\") < path_length:
+        return send_error(memory, cfd, 400, "invalid_path")
 
-    if eq_str(memory, REQ_OFF, sp1, "GET") == 1:
-        if eq_str(memory, PATH_OFF, path_length, "/health") == 1:
+    if eq_text(memory, REQUEST_OFFSET, sp1, "GET") == 1:
+        if eq_text(memory, PATH_OFF, path_length, "/health") == 1:
             return handle_health(memory, cfd)
-        if eq_str(memory, PATH_OFF, path_length, "/state") == 1:
+        if eq_text(memory, PATH_OFF, path_length, "/state") == 1:
             return handle_state(memory, cfd)
-    if eq_str(memory, REQ_OFF, sp1, "POST") == 1:
-        if eq_str(memory, PATH_OFF, path_length, "/orders") == 1:
+    if eq_text(memory, REQUEST_OFFSET, sp1, "POST") == 1:
+        if eq_text(memory, PATH_OFF, path_length, "/orders") == 1:
             return handle_orders(memory, cfd, cl)
-        if path_length > 13 and eq_str(memory, PATH_OFF, 8, "/orders/") == 1 and eq_str(memory, PATH_OFF + path_length - 5, 5, "/ship") == 1:
+        if path_length > 13 and eq_text(memory, PATH_OFF, 8, "/orders/") == 1 and eq_text(memory, PATH_OFF + path_length - 5, 5, "/ship") == 1:
             oid_length := path_length - 13
-            copy_mem(memory, OID_OFF, PATH_OFF + 8, oid_length)
-            memory[OID_OFF + oid_length] = 0
+            copy_mem(memory, OID_OFFSET, PATH_OFF + 8, oid_length)
+            memory[OID_OFFSET + oid_length] = 0
             return handle_ship_order(memory, cfd, oid_length)
 
-    return send_err(memory, cfd, 404, "not_found")
+    return send_error(memory, cfd, 404, "not_found")
 
 pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: ARENA_CAP * 2)
@@ -485,43 +485,43 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 88
     memory := gpmdi.bytes(payload)
-    linux.host_op(OP_INSTALL_SIG, 0, 0, 0)
+    linux.host_op(OPCODE_INSTALL_SIGNATURE, 0, 0, 0)
     mut data_length: u64 := 0
     mut port: u64 := 18080
     if linux.argc() >= 2:
         match linux.arg(1):
             ok(a1):
-                data_length = put_lit(memory, DBPATH_OFF, a1, linux.len(a1))
+                data_length = put_lit(memory, DBPATH_OFFSET, a1, linux.len(a1))
             err(e):
                 data_length = 0
     if data_length == 0:
-        data_length = put_str(memory, DBPATH_OFF, "biz.db")
-    memory[DBPATH_OFF + data_length] = 0
+        data_length = put_text(memory, DBPATH_OFFSET, "biz.db")
+    memory[DBPATH_OFFSET + data_length] = 0
     if linux.argc() >= 3:
         match linux.arg(2):
             ok(a2):
-                p_length := put_lit(memory, TMP_OFF, a2, linux.len(a2))
-                port = parse_u64(memory, TMP_OFF, p_length)
+                p_length := put_lit(memory, SCRATCH_OFFSET, a2, linux.len(a2))
+                port = parse_u64(memory, SCRATCH_OFFSET, p_length)
             err(e):
                 port = 18080
-    if linux.host_op(OP_DB_OPEN, linux.buf_addr(slice(memory, DBPATH_OFF, data_length + 1)), 0, 0) != 0:
+    if linux.host_op(OPCODE_DB_OPEN, linux.buf_addr(slice(memory, DBPATH_OFFSET, data_length + 1)), 0, 0) != 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 2
     init_schema(memory)
-    lfd := linux.host_op(OP_TCP_LISTEN, port, 0, 0)
+    lfd := linux.host_op(OPCODE_TCP_LISTEN, port, 0, 0)
     if lfd == 0:
-        linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+        linux.host_op(OPCODE_DB_CLOSE, 0, 0, 0)
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 3
-    while linux.host_op(OP_STOP_REQ, 0, 0, 0) == 0:
-        cfd := linux.host_op(OP_TCP_ACCEPT, lfd, 0, 0)
+    while linux.host_op(OPCODE_STOP_REQUEST, 0, 0, 0) == 0:
+        cfd := linux.host_op(OPCODE_TCP_ACCEPT, lfd, 0, 0)
         if cfd > 0:
             handle_client(memory, cfd)
-            linux.host_op(OP_TCP_CLOSE, cfd, 0, 0)
-    linux.host_op(OP_TCP_CLOSE, lfd, 0, 0)
-    linux.host_op(OP_DB_CLOSE, 0, 0, 0)
+            linux.host_op(OPCODE_TCP_CLOSE, cfd, 0, 0)
+    linux.host_op(OPCODE_TCP_CLOSE, lfd, 0, 0)
+    linux.host_op(OPCODE_DB_CLOSE, 0, 0, 0)
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return 0

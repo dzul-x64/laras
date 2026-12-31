@@ -13,18 +13,18 @@ use:
     tcp
 
 const OSE_OK: u64 = 0
-const OSE_ERR_TRAVERSAL: u64 = 1
-const OSE_ERR_CAP: u64 = 2
-const OSE_ERR_IO: u64 = 3
-const OSE_ERR_HW: u64 = 4
-const OSE_ERR_DEADLINE: u64 = 5
+const OSE_ERROR_TRAVERSAL: u64 = 1
+const OSE_ERROR_CAP: u64 = 2
+const OSE_ERROR_IO: u64 = 3
+const OSE_ERROR_HW: u64 = 4
+const OSE_ERROR_DEADLINE: u64 = 5
 
 ## Authorize and safely open+read bytes from a file path; rejects traversal and unauthorized access before syscalls.
 pub fn os_safe_stat(path: slice<u8>, grant_result: u64, grant_ops: u64, request_result: u64, request_ops: u64, stat_out: slice<mut u8>) -> u64:
     if os.os_has_traversal(path, 0, linux.len(path)) != 0:
-        return OSE_ERR_TRAVERSAL
+        return OSE_ERROR_TRAVERSAL
     if security.check_grant(grant_result, grant_ops, request_result, request_ops) != 0:
-        return OSE_ERR_CAP
+        return OSE_ERROR_CAP
     match linux.open_path(path):
         ok(rf):
             mut rc := OSE_OK
@@ -32,28 +32,28 @@ pub fn os_safe_stat(path: slice<u8>, grant_result: u64, grant_ops: u64, request_
                 ok(_):
                     rc = OSE_OK
                 err(_):
-                    rc = OSE_ERR_IO
+                    rc = OSE_ERROR_IO
             match linux.close(rf):
                 ok(_):
                     return rc
                 err(_):
-                    return OSE_ERR_IO
+                    return OSE_ERROR_IO
         err(_):
-            return OSE_ERR_IO
+            return OSE_ERROR_IO
 
 ## Validate MMIO mapping, exclusive pin ownership, and DMA buffer state atomically.
 pub fn os_hw_acquire(phys_space: u64, virt_space: u64, has_mmio_cap: u64, pin_owned: u64, dma_busy: u64) -> u64:
     if osguard.check_map(phys_space, virt_space, has_mmio_cap) != 0:
-        return OSE_ERR_HW
+        return OSE_ERROR_HW
     if embguard.acquire_pin(pin_owned) != 0:
-        return OSE_ERR_HW
+        return OSE_ERROR_HW
     if embguard.reuse_dma(dma_busy) != 0:
-        return OSE_ERR_HW
+        return OSE_ERROR_HW
     return OSE_OK
 
 ## Check an elapsed operation against a real monotonic nanosecond deadline (overflow-safe).
 pub fn os_check_elapsed_ns(start_ns: u64, budget_ns: u64) -> u64:
     end_ns := tcp.tcp_monotonic_ns()
     if rtguard.check_deadline(start_ns, budget_ns, end_ns) != 0:
-        return OSE_ERR_DEADLINE
+        return OSE_ERROR_DEADLINE
     return OSE_OK

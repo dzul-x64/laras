@@ -11,13 +11,13 @@
 #!   4: excl_held     (0 = none, 1 = exclusive writer lease held)
 
 const PC_OK: u64 = 0
-const PC_ERR_STALE_HANDLE: u64 = 1
-const PC_ERR_WRONG_OWNER: u64 = 2
-const PC_ERR_LEASE_CONFLICT: u64 = 3
-const PC_ERR_RETIRED: u64 = 4
-const PC_ERR_GEN_EXHAUSTED: u64 = 5
-const PC_ERR_BAD_SLOT: u64 = 6
-const PC_ERR_NO_LEASE: u64 = 7
+const PC_ERROR_STALE_HANDLE: u64 = 1
+const PC_ERROR_WRONG_OWNER: u64 = 2
+const PC_ERROR_LEASE_CONFLICT: u64 = 3
+const PC_ERROR_RETIRED: u64 = 4
+const PC_ERROR_GEN_EXHAUSTED: u64 = 5
+const PC_ERROR_BAD_SLOT: u64 = 6
+const PC_ERROR_NO_LEASE: u64 = 7
 
 const PC_SLOT_FREE: u64 = 0
 const PC_SLOT_LIVE: u64 = 1
@@ -45,12 +45,12 @@ fn pc_set(byte_item: slice<mut u8>, slot: u64, field: u64, item_value: u64) -> u
 ## Reinitialization must never resurrect stale handles or clear leases.
 pub fn pc_init_slot(byte_item: slice<mut u8>, slot: u64, owner_id: u64) -> u64:
     if owner_id == 0:
-        return PC_ERR_WRONG_OWNER
+        return PC_ERROR_WRONG_OWNER
     state := pc_get(byte_item, slot, 2)
     if state == PC_SLOT_RETIRED:
-        return PC_ERR_RETIRED
+        return PC_ERROR_RETIRED
     if state != PC_SLOT_FREE or pc_get(byte_item, slot, 1) != 0:
-        return PC_ERR_BAD_SLOT
+        return PC_ERROR_BAD_SLOT
     pc_set(byte_item, slot, 0, owner_id)
     pc_set(byte_item, slot, 1, 1)
     pc_set(byte_item, slot, 2, PC_SLOT_LIVE)
@@ -66,11 +66,11 @@ pub fn pc_slot_gen(byte_item: slice<u8>, slot: u64) -> u64:
 pub fn pc_validate(byte_item: slice<u8>, slot: u64, owner_id: u64, gen: u64) -> u64:
     st := pc_get(byte_item, slot, 2)
     if st == PC_SLOT_RETIRED:
-        return PC_ERR_RETIRED
+        return PC_ERROR_RETIRED
     if pc_get(byte_item, slot, 0) != owner_id:
-        return PC_ERR_WRONG_OWNER
+        return PC_ERROR_WRONG_OWNER
     if st != PC_SLOT_LIVE or pc_get(byte_item, slot, 1) != gen:
-        return PC_ERR_STALE_HANDLE
+        return PC_ERROR_STALE_HANDLE
     return PC_OK
 
 ## Acquires a shared reader lease; rejected if an exclusive lease is active.
@@ -79,10 +79,10 @@ pub fn pc_acquire_shared(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen
     if vc != PC_OK:
         return vc
     if pc_get(byte_item, slot, 4) != 0:
-        return PC_ERR_LEASE_CONFLICT
+        return PC_ERROR_LEASE_CONFLICT
     readers := pc_get(byte_item, slot, 3)
     if readers == PC_GEN_MAX:
-        return PC_ERR_LEASE_CONFLICT
+        return PC_ERROR_LEASE_CONFLICT
     pc_set(byte_item, slot, 3, readers + 1)
     return PC_OK
 
@@ -93,7 +93,7 @@ pub fn pc_release_shared(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen
         return vc
     sc := pc_get(byte_item, slot, 3)
     if sc == 0:
-        return PC_ERR_NO_LEASE
+        return PC_ERROR_NO_LEASE
     pc_set(byte_item, slot, 3, sc - 1)
     return PC_OK
 
@@ -103,7 +103,7 @@ pub fn pc_acquire_excl(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: 
     if vc != PC_OK:
         return vc
     if pc_get(byte_item, slot, 3) != 0 or pc_get(byte_item, slot, 4) != 0:
-        return PC_ERR_LEASE_CONFLICT
+        return PC_ERROR_LEASE_CONFLICT
     pc_set(byte_item, slot, 4, 1)
     return PC_OK
 
@@ -113,7 +113,7 @@ pub fn pc_release_excl(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen: 
     if vc != PC_OK:
         return vc
     if pc_get(byte_item, slot, 4) == 0:
-        return PC_ERR_NO_LEASE
+        return PC_ERROR_NO_LEASE
     pc_set(byte_item, slot, 4, 0)
     return PC_OK
 
@@ -123,12 +123,12 @@ pub fn pc_free_and_bump(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen:
     if vc != PC_OK:
         return vc
     if pc_get(byte_item, slot, 3) != 0 or pc_get(byte_item, slot, 4) != 0:
-        return PC_ERR_LEASE_CONFLICT
+        return PC_ERROR_LEASE_CONFLICT
     current_gen := pc_get(byte_item, slot, 1)
     if current_gen >= PC_GEN_MAX:
         pc_set(byte_item, slot, 2, PC_SLOT_RETIRED)
         pc_set(byte_item, slot, 1, 0)
-        return PC_ERR_GEN_EXHAUSTED
+        return PC_ERROR_GEN_EXHAUSTED
     pc_set(byte_item, slot, 1, current_gen + 1)
     pc_set(byte_item, slot, 2, PC_SLOT_LIVE)
     return PC_OK
@@ -136,7 +136,7 @@ pub fn pc_free_and_bump(byte_item: slice<mut u8>, slot: u64, owner_id: u64, gen:
 ## With serialized access, acquire both slots or roll back the first.
 pub fn pc_acquire_pair_excl(byte_item: slice<mut u8>, s0: u64, o0: u64, g0: u64, s1: u64, o1: u64, g1: u64) -> u64:
     if s0 == s1:
-        return PC_ERR_LEASE_CONFLICT
+        return PC_ERROR_LEASE_CONFLICT
     r0 := pc_acquire_excl(byte_item, s0, o0, g0)
     if r0 != PC_OK:
         return r0

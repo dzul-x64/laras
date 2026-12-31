@@ -10,10 +10,10 @@
 #   [14..]   name bytes, followed by data bytes
 
 const ARCH_OK: u64 = 0
-const ARCH_ERR_BOUNDS: u64 = 1
-const ARCH_ERR_CORRUPT: u64 = 2
-const ARCH_ERR_PATH: u64 = 3
-const ARCH_ERR_CHECKSUM: u64 = 4
+const ARCH_ERROR_BOUNDS: u64 = 1
+const ARCH_ERROR_CORRUPT: u64 = 2
+const ARCH_ERROR_PATH: u64 = 3
+const ARCH_ERROR_CHECKSUM: u64 = 4
 
 fn arch_u32_get(memory: slice<u8>, offset: u64) -> u64:
     return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24)
@@ -58,9 +58,9 @@ fn arch_safe_name(memory: slice<u8>, offset: u64, count: u64) -> u64:
 ## Rejects unsafe paths and writes total encoded size to out_len_off (8B LE).
 pub fn archive_pack_entry(memory: slice<mut u8>, name_offset: u64, name_length: u64, data_offset: u64, data_length: u64, destination_offset: u64, destination_cap: u64, out_length_offset: u64) -> u64:
     if arch_safe_name(memory, name_offset, name_length) == 0:
-        return ARCH_ERR_PATH
+        return ARCH_ERROR_PATH
     if data_length > 4294967295 or 14 + name_length + data_length > destination_cap:
-        return ARCH_ERR_BOUNDS
+        return ARCH_ERROR_BOUNDS
     memory[destination_offset] = 76
     memory[destination_offset + 1] = 65
     memory[destination_offset + 2] = 82
@@ -89,19 +89,19 @@ pub fn archive_pack_entry(memory: slice<mut u8>, name_offset: u64, name_length: 
 ## Writes data_len (8B LE) to out_data_len_off on success.
 pub fn archive_verify_entry(memory: slice<mut u8>, offset: u64, avail: u64, out_data_length_offset: u64) -> u64:
     if avail < 14:
-        return ARCH_ERR_CORRUPT
+        return ARCH_ERROR_CORRUPT
     if memory[offset] != 76 or memory[offset + 1] != 65 or memory[offset + 2] != 82 or memory[offset + 3] != 49:
-        return ARCH_ERR_CORRUPT
+        return ARCH_ERROR_CORRUPT
     nlen := (memory[offset + 4] as u64) + ((memory[offset + 5] as u64) << 8)
     data_length := arch_u32_get(memory, offset + 6)
     expected_ck := arch_u32_get(memory, offset + 10)
     if 14 + nlen + data_length > avail:
-        return ARCH_ERR_CORRUPT
+        return ARCH_ERROR_CORRUPT
     if arch_safe_name(memory, offset + 14, nlen) == 0:
-        return ARCH_ERR_PATH
+        return ARCH_ERROR_PATH
     actual_ck := arch_checksum(memory, offset + 14, nlen, offset + 14 + nlen, data_length)
     if actual_ck != expected_ck:
-        return ARCH_ERR_CHECKSUM
+        return ARCH_ERROR_CHECKSUM
     mut key_item: u64 := 0
     while key_item < 8:
         memory[out_data_length_offset + key_item] = ((data_length >> (key_item * 8)) & 255) as u8

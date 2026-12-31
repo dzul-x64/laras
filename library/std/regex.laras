@@ -14,9 +14,9 @@
 #! scratch `cls_buf` passed at compile/match time.
 
 const REGEX_OK: u64 = 0
-const REGEX_ERR_SYNTAX: u64 = 1
-const REGEX_ERR_CAPACITY: u64 = 2
-const REGEX_ERR_BOUNDS: u64 = 3
+const REGEX_ERROR_SYNTAX: u64 = 1
+const REGEX_ERROR_CAPACITY: u64 = 2
+const REGEX_ERROR_BOUNDS: u64 = 3
 const REGEX_NO_MATCH: u64 = 4
 
 const RK_LIT: u64 = 1
@@ -70,11 +70,11 @@ fn is_quant_byte(character_code: u8) -> u64:
 ## Returns 0 on success, 1 on syntax error, 2 on capacity exhaustion, 3 on bounds error.
 pub fn regex_compile(pattern: slice<u8>, path_length: u64, prog: slice<mut u8>, class_name_buffer: slice<mut u8>) -> u64:
     if path_length > slice.len(pattern) or slice.len(prog) < 16:
-        return REGEX_ERR_BOUNDS
+        return REGEX_ERROR_BOUNDS
     max_atoms := (slice.len(prog) - 16) / 8
     class_name_cap := slice.len(class_name_buffer)
     if max_atoms == 0:
-        return REGEX_ERR_CAPACITY
+        return REGEX_ERROR_CAPACITY
     mut i: u64 := 0
     mut flags: u64 := 0
     mut na: u64 := 0
@@ -95,20 +95,20 @@ pub fn regex_compile(pattern: slice<u8>, path_length: u64, prog: slice<mut u8>, 
             end_p = end_p - 1
     while i < end_p:
         if na >= max_atoms:
-            return REGEX_ERR_CAPACITY
+            return REGEX_ERROR_CAPACITY
         character_code := pattern[i]
         mut kind: u64 := RK_LIT
         mut argument: u64 := character_code as u64
         mut clen: u64 := 0
         if is_quant_byte(character_code) == 1:
-            return REGEX_ERR_SYNTAX
+            return REGEX_ERROR_SYNTAX
         if character_code == 46:
             kind = RK_ANY
             argument = 0
             i = i + 1
         elif character_code == 92:
             if i + 1 >= end_p:
-                return REGEX_ERR_SYNTAX
+                return REGEX_ERROR_SYNTAX
             error_code := pattern[i + 1]
             if error_code == 100:
                 kind = RK_DIGIT
@@ -135,13 +135,13 @@ pub fn regex_compile(pattern: slice<u8>, path_length: u64, prog: slice<mut u8>, 
         elif character_code == 91:
             i = i + 1
             if i >= end_p:
-                return REGEX_ERR_SYNTAX
+                return REGEX_ERROR_SYNTAX
             kind = RK_CLASS
             if pattern[i] == 94:
                 kind = RK_NCLASS
                 i = i + 1
             if cp > 255:
-                return REGEX_ERR_CAPACITY
+                return REGEX_ERROR_CAPACITY
             cstart := cp
             mut closed: u64 := 0
             while i < end_p and closed == 0:
@@ -152,7 +152,7 @@ pub fn regex_compile(pattern: slice<u8>, path_length: u64, prog: slice<mut u8>, 
                     mut lo: u8 := pattern[i]
                     if lo == 92:
                         if i + 1 >= end_p:
-                            return REGEX_ERR_SYNTAX
+                            return REGEX_ERROR_SYNTAX
                         lo = pattern[i + 1]
                         i = i + 2
                     else:
@@ -163,24 +163,24 @@ pub fn regex_compile(pattern: slice<u8>, path_length: u64, prog: slice<mut u8>, 
                         hi = pattern[i]
                         if hi == 92:
                             if i + 1 >= end_p:
-                                return REGEX_ERR_SYNTAX
+                                return REGEX_ERROR_SYNTAX
                             hi = pattern[i + 1]
                             i = i + 2
                         else:
                             i = i + 1
                         if hi < lo:
-                            return REGEX_ERR_SYNTAX
+                            return REGEX_ERROR_SYNTAX
                     if cp + 2 > class_name_cap or cp - cstart + 2 > 255:
-                        return REGEX_ERR_CAPACITY
+                        return REGEX_ERROR_CAPACITY
                     class_name_buffer[cp] = lo
                     class_name_buffer[cp + 1] = hi
                     cp = cp + 2
             if closed == 0:
-                return REGEX_ERR_SYNTAX
+                return REGEX_ERROR_SYNTAX
             argument = cstart
             clen = cp - cstart
         elif character_code == 93:
-            return REGEX_ERR_SYNTAX
+            return REGEX_ERROR_SYNTAX
         else:
             kind = RK_LIT
             argument = character_code as u64
@@ -269,7 +269,7 @@ fn match_from(prog: slice<u8>, class_name_buffer: slice<u8>, text: slice<u8>, te
     flags := rx_u64_get(prog, 8)
     nstates := na + 1
     if slice.len(work) < nstates * 2 or slice.len(out_end) < 8:
-        return REGEX_ERR_BOUNDS
+        return REGEX_ERROR_BOUNDS
     mut i: u64 := 0
     while i < nstates * 2:
         work[i] = 0
@@ -330,12 +330,12 @@ fn match_from(prog: slice<u8>, class_name_buffer: slice<u8>, text: slice<u8>, te
 ## (flag bit 1) is honoured: a match is accepted only at end of text.
 pub fn regex_find(prog: slice<u8>, class_name_buffer: slice<u8>, text: slice<u8>, text_length: u64, work: slice<mut u8>, out_span: slice<mut u8>) -> u64:
     if slice.len(prog) < 16 or text_length > slice.len(text) or slice.len(out_span) < 16:
-        return REGEX_ERR_BOUNDS
+        return REGEX_ERROR_BOUNDS
     na := rx_u64_get(prog, 0)
     flags := rx_u64_get(prog, 8)
     nstates := na + 1
     if slice.len(work) < nstates * 2:
-        return REGEX_ERR_BOUNDS
+        return REGEX_ERROR_BOUNDS
     mut text_value: u64 := 0
     mut limit: u64 := text_length
     if (flags & 1) != 0:

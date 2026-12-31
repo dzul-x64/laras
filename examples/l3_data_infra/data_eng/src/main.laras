@@ -1,13 +1,13 @@
 #! Data Engineering example (incremental ETL, schema guard & dead-letter queue).
 
 const DE_OK: u64 = 0
-const DE_ERR_UNBOUNDED: u64 = 1
-const DE_ERR_SCHEMA: u64 = 2
+const DE_ERROR_UNBOUNDED: u64 = 1
+const DE_ERROR_SCHEMA: u64 = 2
 const DE_DUP: u64 = 3
 
 fn agg_check(has_boundary: u64) -> u64:
     if has_boundary == 0:
-        return DE_ERR_UNBOUNDED
+        return DE_ERROR_UNBOUNDED
     return DE_OK
 
 fn ingest_event(
@@ -22,7 +22,7 @@ fn ingest_event(
         return DE_DUP
     if schema_ok == 0:
         dlq.add(event_id)
-        return DE_ERR_SCHEMA
+        return DE_ERROR_SCHEMA
     seen.add(event_id)
     sum_out.set(0, sum_out.get(0).or(0) + value)
     return DE_OK
@@ -39,14 +39,14 @@ pub fn main() -> u64:
         println("PASS case1 (incremental delta matches full=\(full))")
         passed = passed + 1
 
-    if agg_check(0) == DE_ERR_UNBOUNDED:
+    if agg_check(0) == DE_ERROR_UNBOUNDED:
         println("PASS case2 (unbounded aggregation rejected)")
         passed = passed + 1
 
     r1 := ingest_event(1, 1, 20, seen, dlq, sum_out)
     r2 := ingest_event(1, 1, 20, seen, dlq, sum_out)
     r3 := ingest_event(2, 0, 99, seen, dlq, sum_out)
-    if r1 == DE_OK and r2 == DE_DUP and r3 == DE_ERR_SCHEMA and sum_out.get(0).or(0) == 20 and dlq.len() == 1:
+    if r1 == DE_OK and r2 == DE_DUP and r3 == DE_ERROR_SCHEMA and sum_out.get(0).or(0) == 20 and dlq.len() == 1:
         println("PASS case3 (idempotent ETL + dead-letter routing: sum=\(sum_out.get(0).or(0)), dlq=\(dlq.len()))")
         passed = passed + 1
 

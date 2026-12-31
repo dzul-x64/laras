@@ -12,17 +12,17 @@
 #!   +24: key_len (u64 LE)
 #! Value span for each entry is stored in parallel `val_spans` (16 bytes/entry: off, len).
 
-const CFG_OK: u64 = 0
-const CFG_ERR_SYNTAX: u64 = 1
-const CFG_ERR_DUP_KEY: u64 = 2
-const CFG_ERR_UNCLOSED: u64 = 3
-const CFG_ERR_CAPACITY: u64 = 4
-const CFG_ERR_BOUNDS: u64 = 5
+const CONFIG_OK: u64 = 0
+const CONFIG_ERROR_SYNTAX: u64 = 1
+const CONFIG_ERROR_DUP_KEY: u64 = 2
+const CONFIG_ERROR_UNCLOSED: u64 = 3
+const CONFIG_ERROR_CAPACITY: u64 = 4
+const CONFIG_ERROR_BOUNDS: u64 = 5
 
-fn cfg_u64_get(memory: slice<u8>, offset: u64) -> u64:
+fn config_u64_get(memory: slice<u8>, offset: u64) -> u64:
     return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
-fn cfg_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
+fn config_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
     memory[offset] = (item_value & 255) as u8
     memory[offset + 1] = ((item_value >> 8) & 255) as u8
     memory[offset + 2] = ((item_value >> 16) & 255) as u8
@@ -57,7 +57,7 @@ fn span_eq(source: slice<u8>, aoff: u64, alen: u64, boff: u64, body_length: u64)
 ## Writes the number of parsed entries into `out_count[0..8]`.
 pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8>, value_spans: slice<mut u8>, out_count: slice<mut u8>) -> u64:
     if string_length > slice.len(source) or slice.len(out_count) < 8:
-        return CFG_ERR_BOUNDS
+        return CONFIG_ERROR_BOUNDS
     max_e := slice.len(entries) / 32
     max_v := slice.len(value_spans) / 16
     mut cap: u64 := max_e
@@ -83,16 +83,16 @@ pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8
                 sstart := cursor
                 while cursor < end and source[cursor] != 93:
                     if is_key_byte(source[cursor]) == 0 and source[cursor] != 46:
-                        return CFG_ERR_SYNTAX
+                        return CONFIG_ERROR_SYNTAX
                     cursor = cursor + 1
                 if cursor >= end or cursor == sstart:
-                    return CFG_ERR_SYNTAX
+                    return CONFIG_ERROR_SYNTAX
                 string_length_current := cursor - sstart
                 cursor = cursor + 1
                 while cursor < end and is_ws(source[cursor]) == 1:
                     cursor = cursor + 1
                 if cursor < end and source[cursor] != 35:
-                    return CFG_ERR_SYNTAX
+                    return CONFIG_ERROR_SYNTAX
                 sec_offset = sstart
                 sec_length = string_length_current
             else:
@@ -101,11 +101,11 @@ pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8
                     cursor = cursor + 1
                 key_length := cursor - kstart
                 if key_length == 0:
-                    return CFG_ERR_SYNTAX
+                    return CONFIG_ERROR_SYNTAX
                 while cursor < end and is_ws(source[cursor]) == 1:
                     cursor = cursor + 1
                 if cursor >= end or source[cursor] != 61:
-                    return CFG_ERR_SYNTAX
+                    return CONFIG_ERROR_SYNTAX
                 cursor = cursor + 1
                 while cursor < end and is_ws(source[cursor]) == 1:
                     cursor = cursor + 1
@@ -118,7 +118,7 @@ pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8
                     while cursor < end and closed == 0:
                         if source[cursor] == 92:
                             if cursor + 1 >= end:
-                                return CFG_ERR_UNCLOSED
+                                return CONFIG_ERROR_UNCLOSED
                             cursor = cursor + 2
                         elif source[cursor] == 34:
                             vlen = cursor - vstart
@@ -127,11 +127,11 @@ pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8
                         else:
                             cursor = cursor + 1
                     if closed == 0:
-                        return CFG_ERR_UNCLOSED
+                        return CONFIG_ERROR_UNCLOSED
                     while cursor < end and is_ws(source[cursor]) == 1:
                         cursor = cursor + 1
                     if cursor < end and source[cursor] != 35:
-                        return CFG_ERR_SYNTAX
+                        return CONFIG_ERROR_SYNTAX
                 else:
                     mut vend: u64 := end
                     # Strip trailing whitespace on unquoted values
@@ -142,42 +142,42 @@ pub fn config_parse(source: slice<u8>, string_length: u64, entries: slice<mut u8
                 mut ei: u64 := 0
                 while ei < count:
                     eoff := ei * 32
-                    es_offset := cfg_u64_get(entries, eoff)
-                    es_length := cfg_u64_get(entries, eoff + 8)
-                    ek_offset := cfg_u64_get(entries, eoff + 16)
-                    ek_length := cfg_u64_get(entries, eoff + 24)
+                    es_offset := config_u64_get(entries, eoff)
+                    es_length := config_u64_get(entries, eoff + 8)
+                    ek_offset := config_u64_get(entries, eoff + 16)
+                    ek_length := config_u64_get(entries, eoff + 24)
                     if span_eq(source, es_offset, es_length, sec_offset, sec_length) == 1 and span_eq(source, ek_offset, ek_length, kstart, key_length) == 1:
-                        return CFG_ERR_DUP_KEY
+                        return CONFIG_ERROR_DUP_KEY
                     ei = ei + 1
                 if count >= cap:
-                    return CFG_ERR_CAPACITY
+                    return CONFIG_ERROR_CAPACITY
                 word_value := count * 32
-                cfg_u64_set(entries, word_value, sec_offset)
-                cfg_u64_set(entries, word_value + 8, sec_length)
-                cfg_u64_set(entries, word_value + 16, kstart)
-                cfg_u64_set(entries, word_value + 24, key_length)
+                config_u64_set(entries, word_value, sec_offset)
+                config_u64_set(entries, word_value + 8, sec_length)
+                config_u64_set(entries, word_value + 16, kstart)
+                config_u64_set(entries, word_value + 24, key_length)
                 vw := count * 16
-                cfg_u64_set(value_spans, vw, vstart)
-                cfg_u64_set(value_spans, vw + 8, vlen)
+                config_u64_set(value_spans, vw, vstart)
+                config_u64_set(value_spans, vw + 8, vlen)
                 count = count + 1
         i = le + 1
-    cfg_u64_set(out_count, 0, count)
-    return CFG_OK
+    config_u64_set(out_count, 0, count)
+    return CONFIG_OK
 
 ## Look up `(sec, key)` among `count` parsed entries. Writes `(val_off, val_len)` to `out_val[0..16]`.
 ## Returns 0 if found, 1 if not found, 5 on bounds error.
 pub fn config_get(source: slice<u8>, entries: slice<u8>, value_spans: slice<u8>, count: u64, sec: slice<u8>, sec_length: u64, key: slice<u8>, key_length: u64, out_value: slice<mut u8>) -> u64:
     if slice.len(out_value) < 16 or sec_length > slice.len(sec) or key_length > slice.len(key):
-        return CFG_ERR_BOUNDS
+        return CONFIG_ERROR_BOUNDS
     if count > slice.len(entries) / 32 or count > slice.len(value_spans) / 16:
-        return CFG_ERR_BOUNDS
+        return CONFIG_ERROR_BOUNDS
     mut i: u64 := 0
     while i < count:
         eoff := i * 32
-        es_offset := cfg_u64_get(entries, eoff)
-        es_length := cfg_u64_get(entries, eoff + 8)
-        ek_offset := cfg_u64_get(entries, eoff + 16)
-        ek_length := cfg_u64_get(entries, eoff + 24)
+        es_offset := config_u64_get(entries, eoff)
+        es_length := config_u64_get(entries, eoff + 8)
+        ek_offset := config_u64_get(entries, eoff + 16)
+        ek_length := config_u64_get(entries, eoff + 24)
         mut smatch: u64 := 0
         if es_length == sec_length:
             smatch = 1
@@ -196,8 +196,8 @@ pub fn config_get(source: slice<u8>, entries: slice<u8>, value_spans: slice<u8>,
                 j = j + 1
         if kmatch == 1:
             vo := i * 16
-            cfg_u64_set(out_value, 0, cfg_u64_get(value_spans, vo))
-            cfg_u64_set(out_value, 8, cfg_u64_get(value_spans, vo + 8))
-            return CFG_OK
+            config_u64_set(out_value, 0, config_u64_get(value_spans, vo))
+            config_u64_set(out_value, 8, config_u64_get(value_spans, vo + 8))
+            return CONFIG_OK
         i = i + 1
-    return CFG_ERR_SYNTAX
+    return CONFIG_ERROR_SYNTAX

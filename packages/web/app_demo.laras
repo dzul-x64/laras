@@ -16,17 +16,17 @@ const METHOD_POST: u64 = 2
 const BODY_OFF: u64 = 32768
 const REQ_OFF: u64 = 0
 const REQ_CAP: u64 = 16384
-const SIGNALS_OFF: u64 = 120000
-const STOCK_OFF: u64 = 128000
-const QTY_SCRATCH_OFF: u64 = 128008
+const SIGNALS_OFFSET: u64 = 120000
+const STOCK_OFFSET: u64 = 128000
+const QUANTITY_SCRATCH_OFFSET: u64 = 128008
 const MAX_BODY_BYTES: u64 = 8192
-const FILE_OFF: u64 = 131072
+const FILE_OFFSET: u64 = 131072
 const FILE_CAP: u64 = 8388608
 const ARENA_SIZE: u64 = 8519680
 const STORE_BUDGET_BYTES: u64 = 16777216
 
-const SIG_COUNT: u64 = 0
-const SIG_DOUBLED: u64 = 1
+const SIGNATURE_COUNT: u64 = 0
+const SIGNATURE_DOUBLED: u64 = 1
 
 # Declarative HTML UI tree.
 fn home_page(arena: slice<mut u8>, counter: u64, doubled: u64, stock: u64) -> u64:
@@ -164,10 +164,10 @@ fn handle_client(fd: u64, arena: slice<mut u8>) -> u64:
     if server.has_traversal(arena: arena, offset: path_start, n: path_length) == 1:
         return server.send_error(fd: fd, arena: arena, status: 403, status_line: "403 Forbidden", code: "forbidden", message: "path traversal rejected")
 
-    counter := signals.get_value(arena, SIGNALS_OFF, SIG_COUNT)
-    doubled := signals.get_value(arena, SIGNALS_OFF, SIG_DOUBLED)
-    evals := signals.get_eval_count(arena, SIGNALS_OFF)
-    stock := schema.get_u64_le(arena, STOCK_OFF)
+    counter := signals.get_value(arena, SIGNALS_OFFSET, SIGNATURE_COUNT)
+    doubled := signals.get_value(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED)
+    evals := signals.get_eval_count(arena, SIGNALS_OFFSET)
+    stock := schema.get_u64_le(arena, STOCK_OFFSET)
 
     if method == METHOD_GET:
         if server.eq_str(arena, path_start, path_length, "/") == 1:
@@ -175,13 +175,13 @@ fn handle_client(fd: u64, arena: slice<mut u8>) -> u64:
         if server.eq_str(arena, path_start, path_length, "/styles.css") == 1:
             return server.ok_css(fd, arena, app_styles(arena))
         if server.eq_str(arena, path_start, path_length, "/bridge.js") == 1:
-            return server.serve_file(fd: fd, arena: arena, rel_path: "packages/web/bridge.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFF, file_cap: FILE_CAP)
+            return server.serve_file(fd: fd, arena: arena, rel_path: "packages/web/bridge.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFFSET, file_cap: FILE_CAP)
         if server.eq_str(arena, path_start, path_length, "/openapi.json") == 1:
             return server.ok_json(fd, arena, api_spec(arena))
         if server.eq_str(arena, path_start, path_length, "/api-docs/") == 1 or server.eq_str(arena, path_start, path_length, "/api-docs") == 1:
             return server.ok_html(fd, arena, scalar_page(arena))
         if server.eq_str(arena, path_start, path_length, "/scalar.js") == 1:
-            return server.serve_file(fd: fd, arena: arena, rel_path: "docs/reference/api/vendor/scalar-api-reference.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFF, file_cap: FILE_CAP)
+            return server.serve_file(fd: fd, arena: arena, rel_path: "docs/reference/api/vendor/scalar-api-reference.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFFSET, file_cap: FILE_CAP)
         if server.eq_str(arena, path_start, path_length, "/health") == 1:
             schema.w_begin(arena, BODY_OFF)
             schema.w_str(arena, "{\"status\":\"ok\"}")
@@ -199,19 +199,19 @@ fn handle_client(fd: u64, arena: slice<mut u8>) -> u64:
 
     if server.eq_str(arena, path_start, path_length, "/api/inc") == 1:
         next_count := counter + 1
-        signals.set_source(arena, SIGNALS_OFF, SIG_COUNT, next_count)
-        signals.update_derived(arena, SIGNALS_OFF, SIG_DOUBLED, next_count * 2)
-        return server.ok_json(fd, arena, state_json(arena, next_count, signals.get_value(arena, SIGNALS_OFF, SIG_DOUBLED), stock, signals.get_eval_count(arena, SIGNALS_OFF)))
+        signals.set_source(arena, SIGNALS_OFFSET, SIGNATURE_COUNT, next_count)
+        signals.update_derived(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED, next_count * 2)
+        return server.ok_json(fd, arena, state_json(arena, next_count, signals.get_value(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED), stock, signals.get_eval_count(arena, SIGNALS_OFFSET)))
 
     if server.eq_str(arena, path_start, path_length, "/api/sales") == 1:
-        ok_quantity := schema.json_find_u64(arena: arena, body_offset: REQ_OFF + bstart, body_length: body_length, key: "qty", out_offset: QTY_SCRATCH_OFF)
-        quantity := schema.get_u64_le(arena, QTY_SCRATCH_OFF)
+        ok_quantity := schema.json_find_u64(arena: arena, body_offset: REQ_OFF + bstart, body_length: body_length, key: "qty", out_offset: QUANTITY_SCRATCH_OFFSET)
+        quantity := schema.get_u64_le(arena, QUANTITY_SCRATCH_OFFSET)
         if ok_quantity == 0 or quantity == 0:
             return server.send_error(fd: fd, arena: arena, status: 400, status_line: "400 Bad Request", code: "invalid_qty", message: "qty must be a positive integer")
         if quantity > stock:
             return server.send_error(fd: fd, arena: arena, status: 409, status_line: "409 Conflict", code: "insufficient_stock", message: "requested qty exceeds available stock")
         remaining_stock := stock - quantity
-        schema.set_u64_le(arena, STOCK_OFF, remaining_stock)
+        schema.set_u64_le(arena, STOCK_OFFSET, remaining_stock)
         return server.ok_json(fd, arena, sale_json(arena, quantity, remaining_stock))
 
     return server.send_error(fd: fd, arena: arena, status: 404, status_line: "404 Not Found", code: "not_found", message: "route not found")
@@ -238,12 +238,12 @@ fn main() -> u64:
         println("ERROR: failed to borrow GPMDI server region")
         return 1
     arena := gpmdi.bytes(payload)
-    signals.init(arena, SIGNALS_OFF)
-    counter_node_id := signals.create_node(arena, SIGNALS_OFF, 0, 0)
-    derived_node_id := signals.create_node(arena, SIGNALS_OFF, 1, 0)
-    signals.connect(arena, SIGNALS_OFF, counter_node_id, derived_node_id)
-    schema.set_u64_le(arena, STOCK_OFF, 5)
-    schema.set_u64_le(arena, QTY_SCRATCH_OFF, 0)
+    signals.init(arena, SIGNALS_OFFSET)
+    counter_node_id := signals.create_node(arena, SIGNALS_OFFSET, 0, 0)
+    derived_node_id := signals.create_node(arena, SIGNALS_OFFSET, 1, 0)
+    signals.connect(arena, SIGNALS_OFFSET, counter_node_id, derived_node_id)
+    schema.set_u64_le(arena, STOCK_OFFSET, 5)
+    schema.set_u64_le(arena, QUANTITY_SCRATCH_OFFSET, 0)
     println("Laras full-stack demo listening at http://127.0.0.1:\(port)/")
     println("API Docs (Scalar offline): http://127.0.0.1:\(port)/api-docs/")
     println("OpenAPI 3.1 JSON: http://127.0.0.1:\(port)/openapi.json")

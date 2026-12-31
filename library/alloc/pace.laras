@@ -14,10 +14,10 @@ use:
     linux
 
 const PACE_OK: u64 = 0
-const PACE_ERR_OVERFLOW: u64 = 1
-const PACE_ERR_INSUFFICIENT: u64 = 2
-const PACE_ERR_BAD_ALIGN: u64 = 3
-const PACE_ERR_INVARIANT: u64 = 4
+const PACE_ERROR_OVERFLOW: u64 = 1
+const PACE_ERROR_INSUFFICIENT: u64 = 2
+const PACE_ERROR_BAD_ALIGN: u64 = 3
+const PACE_ERROR_INVARIANT: u64 = 4
 const U64_MAX: u64 = 18446744073709551615
 
 fn get_slot(byte_item: slice<u8>, slot: u64) -> u64:
@@ -40,7 +40,7 @@ fn set_slot(byte_item: slice<mut u8>, slot: u64, item_value: u64) -> u64:
 ## Sets U = L = limit, C = R = A = 0.
 pub fn pace_init(byte_item: slice<mut u8>, limit: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK or pace_u(byte_item) != pace_l(byte_item):
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     set_slot(byte_item, 0, limit)
     set_slot(byte_item, 1, 0)
     set_slot(byte_item, 2, 0)
@@ -76,13 +76,13 @@ pub fn pace_check_invariant(byte_item: slice<u8>) -> u64:
     left_operand := get_slot(byte_item, 3)
     l := get_slot(byte_item, 4)
     if unit_item > l:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if character_code > l - unit_item:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if result_item > l - unit_item - character_code:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if left_operand != l - unit_item - character_code - result_item:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     return PACE_OK
 
 ## Checked layout calculation: computes aligned byte size for `count * elem_size`.
@@ -92,16 +92,16 @@ pub fn pace_checked_layout(count: u64, element_size: u64, align: u64, out: slice
 
 fn checked_slot(count: u64, element_size: u64, align: u64, out: slice<mut u8>, slot: u64) -> u64:
     if align == 0 or (align & (align - 1)) != 0:
-        return PACE_ERR_BAD_ALIGN
+        return PACE_ERROR_BAD_ALIGN
     if count != 0 and element_size > U64_MAX / count:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     raw := count * element_size
     if raw == 0:
         set_slot(out, slot, 0)
         return PACE_OK
     mask := align - 1
     if raw > U64_MAX - mask:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     aligned := (raw + mask) & (U64_MAX - mask)
     set_slot(out, slot, aligned)
     return PACE_OK
@@ -109,13 +109,13 @@ fn checked_slot(count: u64, element_size: u64, align: u64, out: slice<mut u8>, s
 ## Reserves `bytes` from available (U -> R). Leaves state unchanged on rejection.
 pub fn pace_reserve(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     unit_item := get_slot(byte_item, 0)
     if bytes > unit_item:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     result_item := get_slot(byte_item, 2)
     if result_item > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 0, unit_item - bytes)
     set_slot(byte_item, 2, result_item + bytes)
     return PACE_OK
@@ -123,13 +123,13 @@ pub fn pace_reserve(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Commits reserved `bytes` into active charge (R -> A).
 pub fn pace_commit(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     result_item := get_slot(byte_item, 2)
     if bytes > result_item:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     left_operand := get_slot(byte_item, 3)
     if left_operand > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 2, result_item - bytes)
     set_slot(byte_item, 3, left_operand + bytes)
     return PACE_OK
@@ -137,13 +137,13 @@ pub fn pace_commit(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Cancels reserved `bytes` back to available (R -> U).
 pub fn pace_cancel(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     result_item := get_slot(byte_item, 2)
     if bytes > result_item:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     unit_item := get_slot(byte_item, 0)
     if unit_item > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 2, result_item - bytes)
     set_slot(byte_item, 0, unit_item + bytes)
     return PACE_OK
@@ -151,13 +151,13 @@ pub fn pace_cancel(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Releases active charged `bytes` back to available (A -> U).
 pub fn pace_release(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     left_operand := get_slot(byte_item, 3)
     if bytes > left_operand:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     unit_item := get_slot(byte_item, 0)
     if unit_item > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 3, left_operand - bytes)
     set_slot(byte_item, 0, unit_item + bytes)
     return PACE_OK
@@ -165,13 +165,13 @@ pub fn pace_release(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Credit model: refills `bytes` from available into credits (U -> C).
 pub fn pace_refill(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     unit_item := get_slot(byte_item, 0)
     if bytes > unit_item:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     character_code := get_slot(byte_item, 1)
     if character_code > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 0, unit_item - bytes)
     set_slot(byte_item, 1, character_code + bytes)
     return PACE_OK
@@ -179,13 +179,13 @@ pub fn pace_refill(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Credit model: reserves `bytes` from credits (C -> R).
 pub fn pace_from_credit(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     character_code := get_slot(byte_item, 1)
     if bytes > character_code:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     result_item := get_slot(byte_item, 2)
     if result_item > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 1, character_code - bytes)
     set_slot(byte_item, 2, result_item + bytes)
     return PACE_OK
@@ -193,13 +193,13 @@ pub fn pace_from_credit(byte_item: slice<mut u8>, bytes: u64) -> u64:
 ## Credit model: drains unused `bytes` from credits back to available (C -> U).
 pub fn pace_drain(byte_item: slice<mut u8>, bytes: u64) -> u64:
     if pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     character_code := get_slot(byte_item, 1)
     if bytes > character_code:
-        return PACE_ERR_INSUFFICIENT
+        return PACE_ERROR_INSUFFICIENT
     unit_item := get_slot(byte_item, 0)
     if unit_item > U64_MAX - bytes:
-        return PACE_ERR_OVERFLOW
+        return PACE_ERROR_OVERFLOW
     set_slot(byte_item, 1, character_code - bytes)
     set_slot(byte_item, 0, unit_item + bytes)
     return PACE_OK
@@ -227,17 +227,17 @@ fn evict_credit(byte_item: slice<mut u8>) -> u64:
     amount := pace_c(byte_item)
     if cached == 0:
         if amount != 0:
-            return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
         return PACE_OK
     if amount == 0 or amount > 4096 or pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     match linux.free(cached):
         ok(done):
             set_slot(byte_item, 8, 0)
             return pace_drain(byte_item, amount)
         err(e):
-            return PACE_ERR_INVARIANT
-    return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
+    return PACE_ERROR_INVARIANT
 
 fn reacquire_credit(byte_item: slice<mut u8>, charge: u64) -> u64:
     cached := get_slot(byte_item, 8)
@@ -308,16 +308,16 @@ pub fn pace_borrow(owner: u64, ticket: u64) -> u64:
 pub fn pace_drop(owner: u64, ticket: u64) -> u64:
     payload := pace_borrow(owner, ticket)
     if payload == 0:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     byte_item := linux.bytes(owner)
     charge := get_slot(byte_item, 7)
     if pace_a(byte_item) != charge or pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if get_slot(byte_item, 8) != 0 or pace_c(byte_item) != 0 or pace_r(byte_item) != 0:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if charge <= 4096:
         if pace_release(byte_item, charge) != PACE_OK or pace_refill(byte_item, charge) != PACE_OK:
-            return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
         set_slot(byte_item, 8, payload)
         set_slot(byte_item, 5, 0)
         return PACE_OK
@@ -326,24 +326,24 @@ pub fn pace_drop(owner: u64, ticket: u64) -> u64:
             set_slot(byte_item, 5, 0)
             return pace_release(byte_item, charge)
         err(e):
-            return PACE_ERR_INVARIANT
-    return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
+    return PACE_ERROR_INVARIANT
 
 ## Consume a live owner after all leases have ended. An outstanding lease blocks close.
 pub fn pace_close(owner: u64) -> u64:
     if owner == 0:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     byte_item := linux.bytes(owner)
     if get_slot(byte_item, 5) != 0 or pace_a(byte_item) != 0 or pace_r(byte_item) != 0 or pace_check_invariant(byte_item) != PACE_OK:
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     if evict_credit(byte_item) != PACE_OK or pace_u(byte_item) != pace_l(byte_item):
-        return PACE_ERR_INVARIANT
+        return PACE_ERROR_INVARIANT
     match linux.free(owner):
         ok(done):
             return PACE_OK
         err(e):
-            return PACE_ERR_INVARIANT
-    return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
+    return PACE_ERROR_INVARIANT
 
 # Cancel a pending replacement only after the OS has released it.
 fn discard_growth(byte_item: slice<mut u8>, replacement: u64, size: u64) -> u64:
@@ -351,8 +351,8 @@ fn discard_growth(byte_item: slice<mut u8>, replacement: u64, size: u64) -> u64:
         ok(done):
             return pace_cancel(byte_item, size)
         err(e):
-            return PACE_ERR_INVARIANT
-    return PACE_ERR_INVARIANT
+            return PACE_ERROR_INVARIANT
+    return PACE_ERROR_INVARIANT
 
 ## Grow an exclusive allocation to an eight-byte multiple. Both allocations
 ## count toward the limit during copying. A zero result preserves the old

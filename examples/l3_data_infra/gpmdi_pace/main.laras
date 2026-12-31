@@ -18,11 +18,11 @@ const MODE_HASH: u64 = 1
 #   [2048 .. 4096)    hkeys  (256 * 8 B)
 #   [4096 .. 6144)    hvals  (256 * 8 B)
 #   [6144 .. 8192)    hused  (256 * 8 B)
-const OFF_KEYS: u64 = 0
-const OFF_VALS: u64 = 1024
-const OFF_HKEYS: u64 = 2048
-const OFF_HVALS: u64 = 4096
-const OFF_HUSED: u64 = 6144
+const OFFSET_KEYS: u64 = 0
+const OFFSET_VALS: u64 = 1024
+const OFFSET_HKEYS: u64 = 2048
+const OFFSET_HVALS: u64 = 4096
+const OFFSET_HUSED: u64 = 6144
 const ARENA_BYTES: u64 = 16384
 
 fn get_u64(memory: slice<u8>, offset: u64) -> u64:
@@ -40,40 +40,40 @@ fn put_u64(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
         i = i + 1
     return 0
 
-fn hash_idx(key: u64) -> u64:
+fn hash_index(key: u64) -> u64:
     return ((key ^ (key >> 7)) ^ (key >> 13)) & (HASH_CAP - 1)
 
 fn linear_find(memory: slice<u8>, count: u64, key: u64) -> u64:
     mut i: u64 := 0
     while i < count:
-        if get_u64(memory, OFF_KEYS + i * 8) == key:
-            return get_u64(memory, OFF_VALS + i * 8)
+        if get_u64(memory, OFFSET_KEYS + i * 8) == key:
+            return get_u64(memory, OFFSET_VALS + i * 8)
         i = i + 1
     return 0
 
 fn hash_put(memory: slice<mut u8>, key: u64, value: u64) -> u64:
-    mut index := hash_idx(key)
+    mut index := hash_index(key)
     mut probes: u64 := 0
     while probes < HASH_CAP:
-        used := get_u64(memory, OFF_HUSED + index * 8)
-        if used == 0 or get_u64(memory, OFF_HKEYS + index * 8) == key:
-            put_u64(memory, OFF_HUSED + index * 8, 1)
-            put_u64(memory, OFF_HKEYS + index * 8, key)
-            put_u64(memory, OFF_HVALS + index * 8, value)
+        used := get_u64(memory, OFFSET_HUSED + index * 8)
+        if used == 0 or get_u64(memory, OFFSET_HKEYS + index * 8) == key:
+            put_u64(memory, OFFSET_HUSED + index * 8, 1)
+            put_u64(memory, OFFSET_HKEYS + index * 8, key)
+            put_u64(memory, OFFSET_HVALS + index * 8, value)
             return 1
         index = (index + 1) & (HASH_CAP - 1)
         probes = probes + 1
     return 0
 
 fn hash_find(memory: slice<u8>, key: u64) -> u64:
-    mut index := hash_idx(key)
+    mut index := hash_index(key)
     mut probes: u64 := 0
     while probes < HASH_CAP:
-        used := get_u64(memory, OFF_HUSED + index * 8)
+        used := get_u64(memory, OFFSET_HUSED + index * 8)
         if used == 0:
             return 0
-        if get_u64(memory, OFF_HKEYS + index * 8) == key:
-            return get_u64(memory, OFF_HVALS + index * 8)
+        if get_u64(memory, OFFSET_HKEYS + index * 8) == key:
+            return get_u64(memory, OFFSET_HVALS + index * 8)
         index = (index + 1) & (HASH_CAP - 1)
         probes = probes + 1
     return 0
@@ -81,7 +81,7 @@ fn hash_find(memory: slice<u8>, key: u64) -> u64:
 fn clear_hash(memory: slice<mut u8>) -> u64:
     mut i: u64 := 0
     while i < HASH_CAP:
-        put_u64(memory, OFF_HUSED + i * 8, 0)
+        put_u64(memory, OFFSET_HUSED + i * 8, 0)
         i = i + 1
     return 0
 
@@ -95,8 +95,8 @@ fn migrate_to_hash(memory: slice<mut u8>, count: u64, simulate_fail: u64) -> u64
             # Roll back partially written index; linear control remains untouched.
             clear_hash(memory)
             return MODE_LINEAR
-        key_item := get_u64(memory, OFF_KEYS + i * 8)
-        item_value := get_u64(memory, OFF_VALS + i * 8)
+        key_item := get_u64(memory, OFFSET_KEYS + i * 8)
+        item_value := get_u64(memory, OFFSET_VALS + i * 8)
         if hash_put(memory, key_item, item_value) == 0:
             clear_hash(memory)
             return MODE_LINEAR
@@ -122,8 +122,8 @@ pub fn main() -> u64:
     count: u64 := 100
     mut i: u64 := 0
     while i < count:
-        put_u64(memory, OFF_KEYS + i * 8, 1000 + i * 7)
-        put_u64(memory, OFF_VALS + i * 8, (i + 1) * 13)
+        put_u64(memory, OFFSET_KEYS + i * 8, 1000 + i * 7)
+        put_u64(memory, OFFSET_VALS + i * 8, (i + 1) * 13)
         i = i + 1
 
     # Phase 2: simulated allocation failure mid-migration must roll back safely
@@ -187,7 +187,7 @@ pub fn main() -> u64:
         return 7
 
     # Phase 5: mutate one key in both representations & verify parity
-    put_u64(memory, OFF_VALS + 50 * 8, 99999)
+    put_u64(memory, OFFSET_VALS + 50 * 8, 99999)
     hash_put(memory, 1000 + 50 * 7, 99999)
     if linear_find(memory, count, 1000 + 50 * 7) != 99999 or hash_find(memory, 1000 + 50 * 7) != 99999:
         println("FAIL mutation parity")

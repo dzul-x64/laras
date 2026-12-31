@@ -7,20 +7,20 @@ const CAP_NONE: u64 = 0
 const CAP_READ: u64 = 1
 const CAP_WRITE: u64 = 2
 
-const RES_DATA_FILE: u64 = 10
-const RES_SIBLING_FILE: u64 = 11
+const RESULT_DATA_FILE: u64 = 10
+const RESULT_SIBLING_FILE: u64 = 11
 
 const SEC_OK: u64 = 0
-const SEC_DENY_RES: u64 = 1
+const SEC_DENY_RESULT: u64 = 1
 const SEC_DENY_CAP: u64 = 2
 const SEC_DENY_LOCKED: u64 = 3
 
-fn transitive_req(direct_ops: u64, callee_ops: u64) -> u64:
+fn transitive_request(direct_ops: u64, callee_ops: u64) -> u64:
     return direct_ops | callee_ops
 
 fn check_grant(grant_result: u64, grant_ops: u64, request_result: u64, request_ops: u64) -> u64:
     if grant_result != request_result:
-        return SEC_DENY_RES
+        return SEC_DENY_RESULT
     if (grant_ops & request_ops) != request_ops:
         return SEC_DENY_CAP
     return SEC_OK
@@ -40,7 +40,7 @@ fn diag_for(status: u64, is_secret: u64) -> string:
         return "SEC_DIAG: [REDACTED]"
     if status == SEC_OK:
         return "SEC_DIAG: ALLOWED"
-    if status == SEC_DENY_RES:
+    if status == SEC_DENY_RESULT:
         return "SEC_DIAG: DENIED_RESOURCE"
     if status == SEC_DENY_CAP:
         return "SEC_DIAG: DENIED_CAPABILITY"
@@ -48,7 +48,7 @@ fn diag_for(status: u64, is_secret: u64) -> string:
         return "SEC_DIAG: LOCKED"
     return "SEC_DIAG: UNKNOWN"
 
-fn str_eq(left_operand: string, byte_item: string) -> u64:
+fn text_eq(left_operand: string, byte_item: string) -> u64:
     count := str.len(left_operand)
     if count != str.len(byte_item):
         return 0
@@ -64,32 +64,32 @@ pub fn main() -> u64:
     mut denies := [0]
     mut passed: u64 := 0
 
-    if host_call(RES_DATA_FILE, CAP_READ, RES_DATA_FILE, CAP_READ, 3, effects, denies) == SEC_OK and effects.get(0).or(0) == 1:
+    if host_call(RESULT_DATA_FILE, CAP_READ, RESULT_DATA_FILE, CAP_READ, 3, effects, denies) == SEC_OK and effects.get(0).or(0) == 1:
         println("PASS case1 (granted read): ALLOWED, effects=1")
         passed = passed + 1
 
-    if host_call(RES_DATA_FILE, CAP_READ, RES_SIBLING_FILE, CAP_READ, 3, effects, denies) == SEC_DENY_RES and effects.get(0).or(0) == 1:
+    if host_call(RESULT_DATA_FILE, CAP_READ, RESULT_SIBLING_FILE, CAP_READ, 3, effects, denies) == SEC_DENY_RESULT and effects.get(0).or(0) == 1:
         println("PASS case2 (deny sibling): DENIED_RESOURCE, effects=1")
         passed = passed + 1
 
-    request := transitive_req(CAP_READ, CAP_WRITE)
-    if host_call(RES_DATA_FILE, CAP_READ, RES_DATA_FILE, request, 3, effects, denies) == SEC_DENY_CAP and effects.get(0).or(0) == 1:
+    request := transitive_request(CAP_READ, CAP_WRITE)
+    if host_call(RESULT_DATA_FILE, CAP_READ, RESULT_DATA_FILE, request, 3, effects, denies) == SEC_DENY_CAP and effects.get(0).or(0) == 1:
         println("PASS case3 (deny transitive write): DENIED_CAPABILITY, effects=1")
         passed = passed + 1
 
-    if host_call(RES_DATA_FILE, CAP_READ | CAP_WRITE, RES_DATA_FILE, request, 3, effects, denies) == SEC_OK and effects.get(0).or(0) == 2:
+    if host_call(RESULT_DATA_FILE, CAP_READ | CAP_WRITE, RESULT_DATA_FILE, request, 3, effects, denies) == SEC_OK and effects.get(0).or(0) == 2:
         println("PASS case4 (granted transitive read+write): ALLOWED, effects=2")
         passed = passed + 1
 
     digit_value := diag_for(SEC_DENY_CAP, 1)
-    if str_eq(digit_value, "SEC_DIAG: [REDACTED]") == 1:
+    if text_eq(digit_value, "SEC_DIAG: [REDACTED]") == 1:
         println(digit_value)
         println("PASS case5 (secret redacted in diagnostic)")
         passed = passed + 1
 
     # Third denial triggers fail-closed lockout even for an otherwise valid call
-    _ := host_call(RES_DATA_FILE, CAP_READ, RES_SIBLING_FILE, CAP_READ, 3, effects, denies)
-    locked := host_call(RES_DATA_FILE, CAP_READ, RES_DATA_FILE, CAP_READ, 3, effects, denies)
+    _ := host_call(RESULT_DATA_FILE, CAP_READ, RESULT_SIBLING_FILE, CAP_READ, 3, effects, denies)
+    locked := host_call(RESULT_DATA_FILE, CAP_READ, RESULT_DATA_FILE, CAP_READ, 3, effects, denies)
     if locked == SEC_DENY_LOCKED and effects.get(0).or(0) == 2 and denies.get(0).or(0) == 3:
         println("PASS case6 (fail-closed lockout after \(denies.get(0).or(0)) denials)")
         passed = passed + 1

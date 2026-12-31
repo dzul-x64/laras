@@ -7,9 +7,9 @@
 # Once layout (1 byte at off): 0 = pending, 1 = running, 2 = done.
 
 const SYNC_OK: u64 = 0
-const SYNC_ERR_EXHAUSTED: u64 = 1
-const SYNC_ERR_OVERFLOW: u64 = 2
-const SYNC_ERR_INVALID: u64 = 3
+const SYNC_ERROR_EXHAUSTED: u64 = 1
+const SYNC_ERROR_OVERFLOW: u64 = 2
+const SYNC_ERROR_INVALID: u64 = 3
 
 fn sync_get(memory: slice<u8>, offset: u64) -> u64:
     return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
@@ -24,7 +24,7 @@ fn sync_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
 ## Initialize a semaphore with `limit` permits, all available. A zero limit is invalid.
 pub fn sem_init(memory: slice<mut u8>, offset: u64, limit: u64) -> u64:
     if limit == 0:
-        return SYNC_ERR_INVALID
+        return SYNC_ERROR_INVALID
     sync_set(memory, offset, limit)
     sync_set(memory, offset + 8, limit)
     return SYNC_OK
@@ -33,7 +33,7 @@ pub fn sem_init(memory: slice<mut u8>, offset: u64, limit: u64) -> u64:
 pub fn sem_try_acquire(memory: slice<mut u8>, offset: u64) -> u64:
     avail := sync_get(memory, offset)
     if avail == 0:
-        return SYNC_ERR_EXHAUSTED
+        return SYNC_ERROR_EXHAUSTED
     sync_set(memory, offset, avail - 1)
     return SYNC_OK
 
@@ -41,7 +41,7 @@ pub fn sem_try_acquire(memory: slice<mut u8>, offset: u64) -> u64:
 pub fn sem_release(memory: slice<mut u8>, offset: u64) -> u64:
     avail := sync_get(memory, offset)
     if avail >= sync_get(memory, offset + 8):
-        return SYNC_ERR_OVERFLOW
+        return SYNC_ERROR_OVERFLOW
     sync_set(memory, offset, avail + 1)
     return SYNC_OK
 
@@ -58,14 +58,14 @@ pub fn once_init(memory: slice<mut u8>, offset: u64) -> u64:
 ## everyone else gets SYNC_ERR_EXHAUSTED while running or after completion.
 pub fn once_begin(memory: slice<mut u8>, offset: u64) -> u64:
     if memory[offset] != 0:
-        return SYNC_ERR_EXHAUSTED
+        return SYNC_ERROR_EXHAUSTED
     memory[offset] = 1
     return SYNC_OK
 
 ## Mark the initializer finished. Only valid after a successful once_begin.
 pub fn once_finish(memory: slice<mut u8>, offset: u64) -> u64:
     if memory[offset] != 1:
-        return SYNC_ERR_INVALID
+        return SYNC_ERROR_INVALID
     memory[offset] = 2
     return SYNC_OK
 

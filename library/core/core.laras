@@ -3,10 +3,10 @@
 # so full 64-bit values are preserved safely on E1 (which lowers slice<u64> as u8).
 
 const CORE_OK: u64 = 0
-const CORE_ERR_OVERFLOW: u64 = 1
-const CORE_ERR_DIV_ZERO: u64 = 2
-const CORE_ERR_UTF8: u64 = 3
-const CORE_ERR_BOUNDS: u64 = 4
+const CORE_ERROR_OVERFLOW: u64 = 1
+const CORE_ERROR_DIV_ZERO: u64 = 2
+const CORE_ERROR_UTF8: u64 = 3
+const CORE_ERROR_BOUNDS: u64 = 4
 const CORE_NONE: u64 = 18446744073709551615
 
 const U64_MAX: u64 = 18446744073709551615
@@ -33,7 +33,7 @@ pub fn core_u64_get(memory: slice<u8>, offset: u64) -> u64:
 ## Writes eight little-endian bytes. Returns 4 without writing if the span is too short.
 pub fn core_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
     if offset > slice.len(memory) or slice.len(memory) - offset < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     memory[offset] = (item_value & 255) as u8
     memory[offset + 1] = ((item_value >> 8) & 255) as u8
     memory[offset + 2] = ((item_value >> 16) & 255) as u8
@@ -48,39 +48,39 @@ pub fn core_u64_set(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
 ## Writes the sum to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_add_u64(left_operand: u64, byte_item: u64, out: slice<mut u8>) -> u64:
     if slice.len(out) < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     if left_operand > U64_MAX - byte_item:
-        return CORE_ERR_OVERFLOW
+        return CORE_ERROR_OVERFLOW
     core_u64_set(out, 0, left_operand + byte_item)
     return CORE_OK
 
 ## Writes the difference to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_sub_u64(left_operand: u64, byte_item: u64, out: slice<mut u8>) -> u64:
     if slice.len(out) < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     if left_operand < byte_item:
-        return CORE_ERR_OVERFLOW
+        return CORE_ERROR_OVERFLOW
     core_u64_set(out, 0, left_operand - byte_item)
     return CORE_OK
 
 ## Writes the product to eight little-endian output bytes. Returns 1 on overflow without writing.
 pub fn checked_mul_u64(left_operand: u64, byte_item: u64, out: slice<mut u8>) -> u64:
     if slice.len(out) < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     if left_operand == 0 or byte_item == 0:
         core_u64_set(out, 0, 0)
         return CORE_OK
     if left_operand > U64_MAX / byte_item:
-        return CORE_ERR_OVERFLOW
+        return CORE_ERROR_OVERFLOW
     core_u64_set(out, 0, left_operand * byte_item)
     return CORE_OK
 
 ## Writes the integer quotient to eight little-endian bytes. Returns 2 on zero divisor without writing.
 pub fn checked_div_u64(left_operand: u64, byte_item: u64, out: slice<mut u8>) -> u64:
     if slice.len(out) < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     if byte_item == 0:
-        return CORE_ERR_DIV_ZERO
+        return CORE_ERROR_DIV_ZERO
     core_u64_set(out, 0, left_operand / byte_item)
     return CORE_OK
 
@@ -108,7 +108,7 @@ pub fn utf8_is_cont(byte_item: u8) -> u64:
 ## Counts Unicode scalars in the valid prefix of length n into eight output bytes. Returns 3 on malformed UTF-8.
 pub fn utf8_count_codepoints(buffer: slice<u8>, n: u64, out: slice<mut u8>) -> u64:
     if n > slice.len(buffer) or slice.len(out) < 8:
-        return CORE_ERR_BOUNDS
+        return CORE_ERROR_BOUNDS
     mut i: u64 := 0
     mut count: u64 := 0
     while i < n:
@@ -119,31 +119,31 @@ pub fn utf8_count_codepoints(buffer: slice<u8>, n: u64, out: slice<mut u8>) -> u
         else:
             if b0 >= 194 and b0 <= 223:
                 if i + 1 >= n or utf8_is_cont(buffer[i + 1]) == 0:
-                    return CORE_ERR_UTF8
+                    return CORE_ERROR_UTF8
                 i = i + 2
                 count = count + 1
             else:
                 if b0 >= 224 and b0 <= 239:
                     if i + 2 >= n or utf8_is_cont(buffer[i + 1]) == 0 or utf8_is_cont(buffer[i + 2]) == 0:
-                        return CORE_ERR_UTF8
+                        return CORE_ERROR_UTF8
                     if b0 == 224 and buffer[i + 1] < 160:
-                        return CORE_ERR_UTF8
+                        return CORE_ERROR_UTF8
                     if b0 == 237 and buffer[i + 1] >= 160:
-                        return CORE_ERR_UTF8
+                        return CORE_ERROR_UTF8
                     i = i + 3
                     count = count + 1
                 else:
                     if b0 >= 240 and b0 <= 244:
                         if i + 3 >= n or utf8_is_cont(buffer[i + 1]) == 0 or utf8_is_cont(buffer[i + 2]) == 0 or utf8_is_cont(buffer[i + 3]) == 0:
-                            return CORE_ERR_UTF8
+                            return CORE_ERROR_UTF8
                         if b0 == 240 and buffer[i + 1] < 144:
-                            return CORE_ERR_UTF8
+                            return CORE_ERROR_UTF8
                         if b0 == 244 and buffer[i + 1] >= 144:
-                            return CORE_ERR_UTF8
+                            return CORE_ERROR_UTF8
                         i = i + 4
                         count = count + 1
                     else:
-                        return CORE_ERR_UTF8
+                        return CORE_ERROR_UTF8
     core_u64_set(out, 0, count)
     return CORE_OK
 

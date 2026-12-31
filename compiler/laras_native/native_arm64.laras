@@ -11,14 +11,14 @@ use:
 
 const ARENA_SZ: u64 = 65536
 const OUT_OFF: u64 = 0
-const PATH_OFF: u64 = 4096
-const MODE_OFF: u64 = 6144
-const CODE_OFF: u64 = 6208
-const IN_PATH_OFF: u64 = 6272
+const PATH_OFFSET: u64 = 4096
+const MODE_OFFSET: u64 = 6144
+const CODE_OFFSET: u64 = 6208
+const IN_PATH_OFFSET: u64 = 6272
 const SRC_OFF: u64 = 8192
 const SRC_CAP: u64 = 32768
-const SYM_NAMES_OFF: u64 = 42000
-const SYM_VALS_OFF: u64 = 46096
+const SYM_NAMES_OFFSET: u64 = 42000
+const SYM_VALS_OFFSET: u64 = 46096
 const MAX_SYMS: u64 = 64
 const SYM_STRIDE: u64 = 64
 
@@ -39,7 +39,7 @@ fn put_u64_le(memory: slice<mut u8>, offset: u64, item_value: u64) -> u64:
     put_u32_le(memory, offset + 4, (item_value >> 32) & 4294967295)
     return 8
 
-fn zero_buf(memory: slice<mut u8>, offset: u64, count: u64) -> u64:
+fn zero_buffer(memory: slice<mut u8>, offset: u64, count: u64) -> u64:
     mut i: u64 := 0
     while i < count:
         memory[offset + i] = 0
@@ -61,7 +61,7 @@ fn is_ident(byte_item: u64) -> u64:
         return 1
     return 0
 
-fn eq_str(memory: slice<u8>, offset: u64, count: u64, text_value: string) -> u64:
+fn eq_text(memory: slice<u8>, offset: u64, count: u64, text_value: string) -> u64:
     if count != str.len(text_value):
         return 0
     mut i: u64 := 0
@@ -125,27 +125,27 @@ fn skip_digits(memory: slice<u8>, cursor: u64, end: u64) -> u64:
 fn store_sym(memory: slice<mut u8>, count: u64, offset: u64, nlen: u64, value: u64) -> u64:
     if count >= MAX_SYMS or nlen >= SYM_STRIDE - 1:
         return count
-    slot := SYM_NAMES_OFF + count * SYM_STRIDE
+    slot := SYM_NAMES_OFFSET + count * SYM_STRIDE
     memory[slot] = nlen as u8
     mut i: u64 := 0
     while i < nlen:
         memory[slot + 1 + i] = memory[offset + i]
         i = i + 1
-    put_u64_le(memory, SYM_VALS_OFF + count * 8, value)
+    put_u64_le(memory, SYM_VALS_OFFSET + count * 8, value)
     return count + 1
 
 fn lookup_sym(memory: slice<u8>, count: u64, offset: u64, nlen: u64) -> u64:
     mut i: u64 := 0
     while i < count:
-        slot := SYM_NAMES_OFF + i * SYM_STRIDE
+        slot := SYM_NAMES_OFFSET + i * SYM_STRIDE
         string_length := memory[slot] as u64
         if eq_mem(memory, slot + 1, string_length, offset, nlen) == 1:
             return i
         i = i + 1
     return MAX_SYMS
 
-fn get_sym_val(memory: slice<u8>, index: u64) -> u64:
-    voff := SYM_VALS_OFF + index * 8
+fn get_sym_value(memory: slice<u8>, index: u64) -> u64:
+    voff := SYM_VALS_OFFSET + index * 8
     mut item_value: u64 := 0
     mut j: u64 := 0
     while j < 8:
@@ -168,7 +168,7 @@ fn resolve_atom(memory: slice<u8>, count: u64, cursor: u64, end: u64) -> u64:
     ie := skip_ident(memory, cursor, end)
     index := lookup_sym(memory, count, cursor, ie - cursor)
     if index < MAX_SYMS:
-        return get_sym_val(memory, index)
+        return get_sym_value(memory, index)
     return 0
 
 fn advance_atom(memory: slice<u8>, cursor: u64, end: u64) -> u64:
@@ -176,7 +176,7 @@ fn advance_atom(memory: slice<u8>, cursor: u64, end: u64) -> u64:
         return skip_digits(memory, cursor, end)
     return skip_ident(memory, cursor, end)
 
-fn copy_arg(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
+fn copy_argument(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
     match linux.arg(index):
         ok(d):
             alen := linux.len(d)
@@ -192,8 +192,8 @@ fn copy_arg(memory: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u6
             return 0
     return 0
 
-fn read_src_file(memory: slice<mut u8>, path_length: u64) -> u64:
-    match linux.open_path(slice(memory, IN_PATH_OFF, path_length)):
+fn read_source_file(memory: slice<mut u8>, path_length: u64) -> u64:
+    match linux.open_path(slice(memory, IN_PATH_OFFSET, path_length)):
         ok(fd):
             mut total: u64 := 0
             mut reading: u64 := 1
@@ -216,7 +216,7 @@ fn read_src_file(memory: slice<mut u8>, path_length: u64) -> u64:
     return SRC_CAP + 1
 
 # Emit AArch64 instructions computing `lhs <op> rhs` into x0 (trap=136 on underflow/div0).
-fn emit_arm64_expr(memory: slice<mut u8>, base: u64, opcode: u64, lhs: u64, rhs: u64) -> u64:
+fn emit_arm64_expression(memory: slice<mut u8>, base: u64, opcode: u64, lhs: u64, rhs: u64) -> u64:
     mut character_code: u64 := base
     # movz x0, #(lhs & 0xffff)
     character_code = character_code + put_u32_le(memory, character_code, 3531603968 | ((lhs & 65535) << 5))
@@ -248,9 +248,9 @@ fn emit_arm64_expr(memory: slice<mut u8>, base: u64, opcode: u64, lhs: u64, rhs:
     character_code = character_code + put_u32_le(memory, character_code, 3556769793) # 0xD4000001
     return character_code - base
 
-fn emit_elf64_arm64_expr(memory: slice<mut u8>, opcode: u64, lhs: u64, rhs: u64) -> u64:
-    zero_buf(memory, OUT_OFF, 256)
-    clen := emit_arm64_expr(memory, OUT_OFF + 120, opcode, lhs, rhs)
+fn emit_elf64_arm64_expression(memory: slice<mut u8>, opcode: u64, lhs: u64, rhs: u64) -> u64:
+    zero_buffer(memory, OUT_OFF, 256)
+    clen := emit_arm64_expression(memory, OUT_OFF + 120, opcode, lhs, rhs)
     total := 120 + clen
     memory[OUT_OFF + 0] = 127
     memory[OUT_OFF + 1] = 69
@@ -278,7 +278,7 @@ fn emit_elf64_arm64_expr(memory: slice<mut u8>, opcode: u64, lhs: u64, rhs: u64)
     return total
 
 fn write_out_file(memory: slice<u8>, path_length: u64, nbytes: u64) -> u64:
-    match linux.create_file(slice(memory, PATH_OFF, path_length)):
+    match linux.create_file(slice(memory, PATH_OFFSET, path_length)):
         ok(wf):
             match linux.write_all(wf, slice(memory, OUT_OFF, nbytes)):
                 ok(w):
@@ -312,11 +312,11 @@ fn compile_source_to_arm64(memory: slice<mut u8>, string_length: u64) -> u64:
             end = end + 1
         ls := skip_ws(memory, position, end)
         if ls < end and memory[ls] != 35:
-            if eq_str(memory, ls, 10, "pub fn mai") == 1 or eq_str(memory, ls, 7, "fn main") == 1:
+            if eq_text(memory, ls, 10, "pub fn mai") == 1 or eq_text(memory, ls, 7, "fn main") == 1:
                 in_main = 1
             else:
                 if in_main == 1:
-                    if eq_str(memory, ls, 7, "return ") == 1:
+                    if eq_text(memory, ls, 7, "return ") == 1:
                         rp := skip_ws(memory, ls + 7, end)
                         if atom_valid(memory, sym_count, rp, end) == 0:
                             return 10
@@ -357,21 +357,21 @@ fn compile_source_to_arm64(memory: slice<mut u8>, string_length: u64) -> u64:
         position = end + 1
     if in_main == 0 or saw_ret == 0:
         return 15
-    return emit_elf64_arm64_expr(memory, opcode, lhs, rhs)
+    return emit_elf64_arm64_expression(memory, opcode, lhs, rhs)
 
 pub fn main() -> u64:
     match linux.alloc(ARENA_SZ):
         ok(hm):
             memory := linux.bytes(hm)
-            match_length := copy_arg(memory, 1, MODE_OFF, 32)
+            match_length := copy_argument(memory, 1, MODE_OFFSET, 32)
             mut rc: u64 := 1
-            if match_length > 0 and eq_str(memory, MODE_OFF, match_length, "compile") == 1:
-                ilen := copy_arg(memory, 2, IN_PATH_OFF, 1800)
-                olen := copy_arg(memory, 3, PATH_OFF, 2000)
+            if match_length > 0 and eq_text(memory, MODE_OFFSET, match_length, "compile") == 1:
+                ilen := copy_argument(memory, 2, IN_PATH_OFFSET, 1800)
+                olen := copy_argument(memory, 3, PATH_OFFSET, 2000)
                 if ilen == 0 or olen == 0:
                     rc = 1
                 else:
-                    string_length := read_src_file(memory, ilen)
+                    string_length := read_source_file(memory, ilen)
                     if string_length > SRC_CAP:
                         rc = 3
                     else:
@@ -381,16 +381,16 @@ pub fn main() -> u64:
                         else:
                             rc = write_out_file(memory, olen, size)
             else:
-                path_length := copy_arg(memory, 1, PATH_OFF, 2000)
-                clen := copy_arg(memory, 2, CODE_OFF, 16)
+                path_length := copy_argument(memory, 1, PATH_OFFSET, 2000)
+                clen := copy_argument(memory, 2, CODE_OFFSET, 16)
                 if path_length == 0 or clen == 0:
                     rc = 1
                 else:
-                    code := parse_u64_dec(memory, CODE_OFF, clen)
+                    code := parse_u64_dec(memory, CODE_OFFSET, clen)
                     if code > 255:
                         rc = 5
                     else:
-                        sz2 := emit_elf64_arm64_expr(memory, 0, code, 0)
+                        sz2 := emit_elf64_arm64_expression(memory, 0, code, 0)
                         rc = write_out_file(memory, path_length, sz2)
             match linux.free(hm):
                 ok(z):
