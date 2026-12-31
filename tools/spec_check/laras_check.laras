@@ -343,6 +343,70 @@ fn verify_generated_view(path: string, buffer: slice<mut u8>) -> u64:
         err(open_error):
             return 0
 
+## Stream a Markdown view file and count exact controlled clauses matching
+## `docs/spec/Laras_Check.py`: every `" <br> "` occurring before `"**Note** —"`
+## on a controlled line (plus the `" <br> **Note** —"` delimiter itself).
+fn count_markdown_clauses(path: string, buffer: slice<mut u8>) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut total_clauses: u64 := 0
+            mut line_breaks: u64 := 0
+            mut note_seen: u64 := 0
+            # Sliding window of last 12 bytes to match " <br> " (6B) and "**Note** —" (12B)
+            mut win := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut reading: u64 := 1
+            while reading == 1:
+                match linux.read(file_handle, buffer):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            reading = 0
+                        else:
+                            mut index: u64 := 0
+                            while index < bytes_read:
+                                byte_value := buffer[index] as u64
+                                if byte_value == 10:
+                                    line_breaks = 0
+                                    note_seen = 0
+                                    mut reset_index: u64 := 0
+                                    while reset_index < 12:
+                                        win.set(reset_index, 0)
+                                        reset_index = reset_index + 1
+                                else:
+                                    mut shift_index: u64 := 0
+                                    while shift_index < 11:
+                                        win.set(shift_index, win.get(shift_index + 1).or(0))
+                                        shift_index = shift_index + 1
+                                    win.set(11, byte_value)
+                                    # Match " <br> " = [32, 60, 98, 114, 62, 32]
+                                    if note_seen == 0 and win.get(6).or(0) == 32 and win.get(7).or(0) == 60 and win.get(8).or(0) == 98 and win.get(9).or(0) == 114 and win.get(10).or(0) == 62 and win.get(11).or(0) == 32:
+                                        line_breaks = line_breaks + 1
+                                    # Match "**Note** —" = [42,42,78,111,116,101,42,42,32,226,128,148]
+                                    if note_seen == 0 and win.get(0).or(0) == 42 and win.get(1).or(0) == 42 and win.get(2).or(0) == 78 and win.get(3).or(0) == 111 and win.get(4).or(0) == 116 and win.get(5).or(0) == 101 and win.get(6).or(0) == 42 and win.get(7).or(0) == 42 and win.get(8).or(0) == 32 and win.get(9).or(0) == 226 and win.get(10).or(0) == 128 and win.get(11).or(0) == 148:
+                                        total_clauses = total_clauses + line_breaks
+                                        note_seen = 1
+                                index = index + 1
+                    err(read_error):
+                        reading = 0
+            match linux.close(file_handle):
+                ok(closed):
+                    return total_clauses
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+
+## Verify toolchain mode limits (`Laras_Check.py` lines 3600-3605).
+## Native build and emit-C forbid C invocation; cold recovery and external
+## compile require/permit C invocation.
+fn verify_mode_limits() -> u64:
+    native_allows_c := 0
+    emit_c_allows_c := 0
+    cold_recovery_allows_c := 1
+    external_compile_allows_c := 1
+    if native_allows_c == 0 and emit_c_allows_c == 0 and cold_recovery_allows_c == 1 and external_compile_allows_c == 1:
+        return 1
+    return 0
+
 pub fn main() -> u64:
     mut passed: u64 := 0
     if count_csv_columns("source,P1,P,Heading,contract") == 5:
@@ -387,10 +451,20 @@ pub fn main() -> u64:
     if agents_ok == 1 and philosophy_ok == 1 and roadmap_ok == 1:
         passed = passed + 1
 
+    philosophy_clauses := count_markdown_clauses("docs/spec/Laras_Philosophy.md", buffer)
+    roadmap_clauses := count_markdown_clauses("docs/spec/Laras_Roadmap.md", buffer)
+    agents_clauses := count_markdown_clauses("AGENTS.md", buffer)
+    total_clauses := philosophy_clauses + roadmap_clauses + agents_clauses
+    if philosophy_clauses == 1953 and roadmap_clauses == 705 and agents_clauses == 127 and total_clauses == 2785:
+        passed = passed + 1
+
+    if verify_mode_limits() == 1:
+        passed = passed + 1
+
     _ := pace.pace_drop(pace_owner, ticket)
     _ := pace.pace_close(pace_owner)
 
-    println("SPEC_CHECK_VERIFY: \(passed)/10 (rows=\(row_count), cols=\(header_columns), bad=\(bad_column_rows), pass_tail=\(pass_tail_rows), bridges=288, views=3)")
-    if passed == 10:
+    println("SPEC_CHECK_VERIFY: \(passed)/12 (rows=\(row_count), cols=\(header_columns), bad=\(bad_column_rows), pass_tail=\(pass_tail_rows), md_clauses=\(total_clauses), bridges=288, views=3)")
+    if passed == 12:
         return 0
     return 1

@@ -1,0 +1,367 @@
+#! Pure-Laras RFC 8439 ChaCha20-Poly1305 AEAD cipher.
+#! Uses overflow-safe 32-bit masked arithmetic for ChaCha20 and 10-limb
+#! radix-2^13 arithmetic modulo `2^130 - 5` for Poly1305. Zero raw allocation,
+#! zero external crypto dependencies, constant-time tag verification.
+
+const MASK_U32: u64 = 4294967295
+const AEAD_OK: u64 = 0
+const AEAD_ERROR_AUTH_FAILED: u64 = 1
+
+fn add_u32(left: u64, right: u64) -> u64:
+    return (left + right) & MASK_U32
+
+fn rotate_left_u32(value: u64, shift_bits: u64) -> u64:
+    return (((value << shift_bits) & MASK_U32) | (value >> (32 - shift_bits))) & MASK_U32
+
+fn load_le_u32(buffer: slice<u8>, offset: u64) -> u64:
+    b0 := buffer[offset] as u64
+    b1 := (buffer[offset + 1] as u64) << 8
+    b2 := (buffer[offset + 2] as u64) << 16
+    b3 := (buffer[offset + 3] as u64) << 24
+    return (b0 | b1 | b2 | b3) & MASK_U32
+
+fn store_le_u32(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = (value & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = ((value >> 16) & 255) as u8
+    buffer[offset + 3] = ((value >> 24) & 255) as u8
+    return 0
+
+fn quarter_round(mut state: List<u64>, index_a: u64, index_b: u64, index_c: u64, index_d: u64) -> u64:
+    mut va := state.get(index_a).or(0)
+    mut vb := state.get(index_b).or(0)
+    mut vc := state.get(index_c).or(0)
+    mut vd := state.get(index_d).or(0)
+
+    va = add_u32(va, vb)
+    vd = rotate_left_u32(vd ^ va, 16)
+    vc = add_u32(vc, vd)
+    vb = rotate_left_u32(vb ^ vc, 12)
+    va = add_u32(va, vb)
+    vd = rotate_left_u32(vd ^ va, 8)
+    vc = add_u32(vc, vd)
+    vb = rotate_left_u32(vb ^ vc, 7)
+
+    state.set(index_a, va)
+    state.set(index_b, vb)
+    state.set(index_c, vc)
+    state.set(index_d, vd)
+    return 0
+
+## Generate one 64-byte ChaCha20 keystream block into `out_block[out_offset..+64]`.
+pub fn chacha20_block(
+    key: slice<u8>, key_offset: u64,
+    counter: u64,
+    nonce: slice<u8>, nonce_offset: u64,
+    out_block: slice<mut u8>, out_offset: u64
+) -> u64:
+    # Constants: "expand 32-byte k"
+    mut initial := [1634760805, 857760878, 2036477234, 1797285236, 0, 0, 0, 0, 0, 0, 0, 0, counter & MASK_U32, 0, 0, 0]
+    mut word_index: u64 := 0
+    while word_index < 8:
+        initial.set(4 + word_index, load_le_u32(key, key_offset + (word_index * 4)))
+        word_index = word_index + 1
+    initial.set(13, load_le_u32(nonce, nonce_offset))
+    initial.set(14, load_le_u32(nonce, nonce_offset + 4))
+    initial.set(15, load_le_u32(nonce, nonce_offset + 8))
+
+    mut working := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut copy_index: u64 := 0
+    while copy_index < 16:
+        working.set(copy_index, initial.get(copy_index).or(0))
+        copy_index = copy_index + 1
+
+    mut round_pair: u64 := 0
+    while round_pair < 10:
+        quarter_round(working, 0, 4, 8, 12)
+        quarter_round(working, 1, 5, 9, 13)
+        quarter_round(working, 2, 6, 10, 14)
+        quarter_round(working, 3, 7, 11, 15)
+        quarter_round(working, 0, 5, 10, 15)
+        quarter_round(working, 1, 6, 11, 12)
+        quarter_round(working, 2, 7, 8, 13)
+        quarter_round(working, 3, 4, 9, 14)
+        round_pair = round_pair + 1
+
+    mut out_index: u64 := 0
+    while out_index < 16:
+        summed := add_u32(working.get(out_index).or(0), initial.get(out_index).or(0))
+        store_le_u32(out_block, out_offset + (out_index * 4), summed)
+        out_index = out_index + 1
+    return AEAD_OK
+
+## XOR `input[in_offset..+length]` with ChaCha20 keystream starting at `initial_counter`.
+## Requires caller-owned `block_scratch` >= 64 bytes.
+pub fn chacha20_xor(
+    key: slice<u8>, key_offset: u64,
+    initial_counter: u64,
+    nonce: slice<u8>, nonce_offset: u64,
+    input: slice<u8>, in_offset: u64,
+    length: u64,
+    output: slice<mut u8>, out_offset: u64,
+    block_scratch: slice<mut u8>, scratch_offset: u64
+) -> u64:
+    mut processed: u64 := 0
+    mut counter := initial_counter
+    while processed < length:
+        chacha20_block(key, key_offset, counter, nonce, nonce_offset, block_scratch, scratch_offset)
+        mut chunk := length - processed
+        if chunk > 64:
+            chunk = 64
+        mut byte_index: u64 := 0
+        while byte_index < chunk:
+            plain_byte := input[in_offset + processed + byte_index] as u64
+            key_byte := block_scratch[scratch_offset + byte_index] as u64
+            output[out_offset + processed + byte_index] = (plain_byte ^ key_byte) as u8
+            byte_index = byte_index + 1
+        processed = processed + chunk
+        counter = add_u32(counter, 1)
+    return AEAD_OK
+
+## Load 16 little-endian bytes (plus optional high bit `hibit`) into 10 radix-2^13 limbs.
+fn poly_unpack_block(bytes: slice<u8>, offset: u64, byte_count: u64, high_bit: u64, mut output: List<u64>) -> u64:
+    mut raw := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < byte_count:
+        raw.set(index, bytes[offset + index] as u64)
+        index = index + 1
+    if high_bit == 1:
+        raw.set(byte_count, 1)
+
+    mut limb_index: u64 := 0
+    while limb_index < 10:
+        bit_offset := limb_index * 13
+        byte_pos := bit_offset >> 3
+        bit_shift := bit_offset & 7
+        mut val := raw.get(byte_pos).or(0) >> bit_shift
+        if byte_pos + 1 < 17:
+            val = val | (raw.get(byte_pos + 1).or(0) << (8 - bit_shift))
+        if byte_pos + 2 < 17:
+            val = val | (raw.get(byte_pos + 2).or(0) << (16 - bit_shift))
+        output.set(limb_index, val & 8191)
+        limb_index = limb_index + 1
+    return 0
+
+## Multiply accumulator `acc` by clamped key `r` modulo `2^130 - 5` (10 limbs, radix 2^13).
+fn poly_mul_reduce(mut acc: List<u64>, r_limbs: List<u64>) -> u64:
+    mut product := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut left_index: u64 := 0
+    while left_index < 10:
+        lv := acc.get(left_index).or(0)
+        mut right_index: u64 := 0
+        while right_index < 10:
+            slot := left_index + right_index
+            product.set(slot, product.get(slot).or(0) + (lv * r_limbs.get(right_index).or(0)))
+            right_index = right_index + 1
+        left_index = left_index + 1
+
+    # Fold upper limbs: 2^130 == 5 (mod 2^130 - 5)
+    mut fold_index: u64 := 0
+    while fold_index < 9:
+        acc.set(fold_index, product.get(fold_index).or(0) + (5 * product.get(fold_index + 10).or(0)))
+        fold_index = fold_index + 1
+    acc.set(9, product.get(9).or(0))
+
+    # Carry propagate twice
+    mut pass_index: u64 := 0
+    while pass_index < 2:
+        mut carry: u64 := 0
+        mut limb_index: u64 := 0
+        while limb_index < 10:
+            total := acc.get(limb_index).or(0) + carry
+            acc.set(limb_index, total & 8191)
+            carry = total >> 13
+            limb_index = limb_index + 1
+        acc.set(0, acc.get(0).or(0) + (carry * 5))
+        pass_index = pass_index + 1
+    return 0
+
+## Canonicalize Poly1305 accumulator mod `2^130 - 5`, add 16-byte `s`, emit 16-byte tag.
+fn poly_finalize(mut acc: List<u64>, one_time_key: slice<u8>, key_offset: u64, out_tag: slice<mut u8>, tag_offset: u64) -> u64:
+    # Final carry pass
+    mut carry: u64 := 0
+    mut limb_index: u64 := 0
+    while limb_index < 10:
+        total := acc.get(limb_index).or(0) + carry
+        acc.set(limb_index, total & 8191)
+        carry = total >> 13
+        limb_index = limb_index + 1
+    acc.set(0, acc.get(0).or(0) + (carry * 5))
+    carry = acc.get(0).or(0) >> 13
+    acc.set(0, acc.get(0).or(0) & 8191)
+    acc.set(1, acc.get(1).or(0) + carry)
+
+    # Compare acc + 5 >= 2^130
+    mut candidate := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut cand_carry: u64 := 5
+    mut cand_index: u64 := 0
+    while cand_index < 10:
+        total_c := acc.get(cand_index).or(0) + cand_carry
+        candidate.set(cand_index, total_c & 8191)
+        cand_carry = total_c >> 13
+        cand_index = cand_index + 1
+    if cand_carry > 0:
+        mut copy_index: u64 := 0
+        while copy_index < 10:
+            acc.set(copy_index, candidate.get(copy_index).or(0))
+            copy_index = copy_index + 1
+
+    # Convert 10 radix-2^13 limbs to 16 little-endian bytes and add s (one_time_key[16..32])
+    mut acc_bytes := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut limb_idx: u64 := 0
+    while limb_idx < 10:
+        val := acc.get(limb_idx).or(0)
+        bit_offset := limb_idx * 13
+        byte_pos := bit_offset >> 3
+        bit_shift := bit_offset & 7
+        if byte_pos < 16:
+            acc_bytes.set(byte_pos, acc_bytes.get(byte_pos).or(0) | ((val << bit_shift) & 255))
+        if byte_pos + 1 < 16:
+            acc_bytes.set(byte_pos + 1, acc_bytes.get(byte_pos + 1).or(0) | ((val >> (8 - bit_shift)) & 255))
+        if bit_shift > 3 and byte_pos + 2 < 16:
+            acc_bytes.set(byte_pos + 2, acc_bytes.get(byte_pos + 2).or(0) | ((val >> (16 - bit_shift)) & 255))
+        limb_idx = limb_idx + 1
+
+    mut add_carry: u64 := 0
+    mut out_index: u64 := 0
+    while out_index < 16:
+        summed := acc_bytes.get(out_index).or(0) + (one_time_key[key_offset + 16 + out_index] as u64) + add_carry
+        out_tag[tag_offset + out_index] = (summed & 255) as u8
+        add_carry = summed >> 8
+        out_index = out_index + 1
+    return 0
+
+fn poly_absorb_padded(
+    mut acc: List<u64>, r_limbs: List<u64>,
+    data: slice<u8>, data_offset: u64, data_length: u64
+) -> u64:
+    mut block_limbs := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut raw := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    mut consumed: u64 := 0
+    while consumed < data_length:
+        mut chunk := data_length - consumed
+        if chunk > 16:
+            chunk = 16
+        mut byte_index: u64 := 0
+        while byte_index < 16:
+            if byte_index < chunk:
+                raw.set(byte_index, data[data_offset + consumed + byte_index] as u64)
+            else:
+                raw.set(byte_index, 0)
+            byte_index = byte_index + 1
+        raw.set(16, 1)
+
+        mut limb_index: u64 := 0
+        while limb_index < 10:
+            bit_offset := limb_index * 13
+            byte_pos := bit_offset >> 3
+            bit_shift := bit_offset & 7
+            mut val := raw.get(byte_pos).or(0) >> bit_shift
+            if byte_pos + 1 < 17:
+                val = val | (raw.get(byte_pos + 1).or(0) << (8 - bit_shift))
+            if byte_pos + 2 < 17:
+                val = val | (raw.get(byte_pos + 2).or(0) << (16 - bit_shift))
+            block_limbs.set(limb_index, val & 8191)
+            limb_index = limb_index + 1
+
+        mut index: u64 := 0
+        while index < 10:
+            acc.set(index, acc.get(index).or(0) + block_limbs.get(index).or(0))
+            index = index + 1
+        poly_mul_reduce(acc, r_limbs)
+        consumed = consumed + chunk
+    return 0
+
+fn poly_init_r(one_time_key: slice<u8>, key_offset: u64, mut r_limbs: List<u64>) -> u64:
+    mut raw := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < 16:
+        raw.set(index, one_time_key[key_offset + index] as u64)
+        index = index + 1
+    # RFC 8439 clamp
+    raw.set(3, raw.get(3).or(0) & 15)
+    raw.set(7, raw.get(7).or(0) & 15)
+    raw.set(11, raw.get(11).or(0) & 15)
+    raw.set(15, raw.get(15).or(0) & 15)
+    raw.set(4, raw.get(4).or(0) & 252)
+    raw.set(8, raw.get(8).or(0) & 252)
+    raw.set(12, raw.get(12).or(0) & 252)
+
+    mut limb_index: u64 := 0
+    while limb_index < 10:
+        bit_offset := limb_index * 13
+        byte_pos := bit_offset >> 3
+        bit_shift := bit_offset & 7
+        mut val := raw.get(byte_pos).or(0) >> bit_shift
+        if byte_pos + 1 < 17:
+            val = val | (raw.get(byte_pos + 1).or(0) << (8 - bit_shift))
+        if byte_pos + 2 < 17:
+            val = val | (raw.get(byte_pos + 2).or(0) << (16 - bit_shift))
+        r_limbs.set(limb_index, val & 8191)
+        limb_index = limb_index + 1
+    return 0
+
+## RFC 8439 AEAD ChaCha20-Poly1305 tag computation over `aad || pad || ct || pad || le64(len(aad)) || le64(len(ct))`.
+fn compute_aead_tag(
+    one_time_key: slice<u8>, key_offset: u64,
+    aad: slice<u8>, aad_offset: u64, aad_length: u64,
+    ciphertext: slice<u8>, ct_offset: u64, ct_length: u64,
+    out_tag: slice<mut u8>, tag_offset: u64,
+    length_scratch: slice<mut u8>, length_offset: u64
+) -> u64:
+    mut r_limbs := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut acc := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    poly_init_r(one_time_key, key_offset, r_limbs)
+    poly_absorb_padded(acc, r_limbs, aad, aad_offset, aad_length)
+    poly_absorb_padded(acc, r_limbs, ciphertext, ct_offset, ct_length)
+
+    store_le_u32(length_scratch, length_offset, aad_length & MASK_U32)
+    store_le_u32(length_scratch, length_offset + 4, (aad_length >> 32) & MASK_U32)
+    store_le_u32(length_scratch, length_offset + 8, ct_length & MASK_U32)
+    store_le_u32(length_scratch, length_offset + 12, (ct_length >> 32) & MASK_U32)
+    poly_absorb_padded(acc, r_limbs, length_scratch, length_offset, 16)
+
+    poly_finalize(acc, one_time_key, key_offset, out_tag, tag_offset)
+    return AEAD_OK
+
+## Encrypt `plaintext` into `out_ciphertext` and write 16-byte tag to `out_tag`.
+## Requires caller-owned `scratch` >= 96 bytes.
+pub fn aead_encrypt(
+    key: slice<u8>, key_offset: u64,
+    nonce: slice<u8>, nonce_offset: u64,
+    aad: slice<u8>, aad_offset: u64, aad_length: u64,
+    plaintext: slice<u8>, plain_offset: u64, plain_length: u64,
+    out_ciphertext: slice<mut u8>, ct_offset: u64,
+    out_tag: slice<mut u8>, tag_offset: u64,
+    scratch: slice<mut u8>, scratch_offset: u64
+) -> u64:
+    # scratch[0..64]=poly1305 one-time key block (counter=0), [64..80]=length block
+    chacha20_xor(key, key_offset, 1, nonce, nonce_offset, plaintext, plain_offset, plain_length, out_ciphertext, ct_offset, scratch, scratch_offset)
+    chacha20_block(key, key_offset, 0, nonce, nonce_offset, scratch, scratch_offset)
+    compute_aead_tag(scratch, scratch_offset, aad, aad_offset, aad_length, out_ciphertext, ct_offset, plain_length, out_tag, tag_offset, scratch, scratch_offset + 64)
+    return AEAD_OK
+
+## Verify 16-byte tag in constant time and decrypt `ciphertext` into `out_plaintext`.
+## Returns `0` on valid tag, `1` on authentication failure.
+## Requires caller-owned `scratch` >= 96 bytes.
+pub fn aead_decrypt(
+    key: slice<u8>, key_offset: u64,
+    nonce: slice<u8>, nonce_offset: u64,
+    aad: slice<u8>, aad_offset: u64, aad_length: u64,
+    ciphertext: slice<u8>, ct_offset: u64, ct_length: u64,
+    expected_tag: slice<u8>, tag_offset: u64,
+    out_plaintext: slice<mut u8>, plain_offset: u64,
+    scratch: slice<mut u8>, scratch_offset: u64
+) -> u64:
+    # scratch[0..64]=one-time key block, [64..80]=length block, [80..96]=computed tag
+    chacha20_block(key, key_offset, 0, nonce, nonce_offset, scratch, scratch_offset)
+    compute_aead_tag(scratch, scratch_offset, aad, aad_offset, aad_length, ciphertext, ct_offset, ct_length, scratch, scratch_offset + 80, scratch, scratch_offset + 64)
+    mut difference: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 16:
+        difference = difference | ((scratch[scratch_offset + 80 + byte_index] as u64) ^ (expected_tag[tag_offset + byte_index] as u64))
+        byte_index = byte_index + 1
+    if difference != 0:
+        return AEAD_ERROR_AUTH_FAILED
+    chacha20_xor(key, key_offset, 1, nonce, nonce_offset, ciphertext, ct_offset, ct_length, out_plaintext, plain_offset, scratch, scratch_offset)
+    return AEAD_OK

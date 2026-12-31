@@ -129,3 +129,46 @@ pub fn tls13_is_valid_transition(current_state: u64, next_state: u64) -> u64:
     if tls13_advance_state(current_state, next_state) == TLS13_STATE_FAILED:
         return 0
     return 1
+
+## RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
+## Requires `work_buffer` >= 192 bytes (96 bytes info + 96 bytes expand scratch)
+## and `scratch` >= 448 bytes (HMAC-SHA256 scratch).
+pub fn hkdf_expand_label(
+    secret: slice<u8>, secret_offset: u64,
+    label_text: string,
+    context: slice<u8>, context_offset: u64, context_length: u64,
+    out_okm: slice<mut u8>, okm_offset: u64,
+    out_length: u64,
+    work_buffer: slice<mut u8>, work_offset: u64,
+    scratch: slice<mut u8>, scratch_offset: u64
+) -> u64:
+    if context_length > 32 or out_length == 0 or out_length > 32:
+        return TLS13_ERROR_BAD_LENGTH
+    prefix_length := encode_tls13_hkdf_label(out_length, label_text, context_length, work_buffer, work_offset)
+    if prefix_length == 0:
+        return TLS13_ERROR_BAD_LENGTH
+    mut copy_index: u64 := 0
+    while copy_index < context_length:
+        work_buffer[work_offset + prefix_length + copy_index] = context[context_offset + copy_index]
+        copy_index = copy_index + 1
+    info_length := prefix_length + context_length
+    return hkdf_expand_block(secret, secret_offset, work_buffer, work_offset, info_length, slice(work_buffer, work_offset + 96, 96), out_okm, okm_offset, out_length, scratch, scratch_offset)
+
+## RFC 8446 Section 5.3 per-record nonce: `nonce = static_iv XOR pad_left(seq_num)`.
+pub fn compute_record_nonce(
+    static_iv: slice<u8>, iv_offset: u64,
+    sequence_number: u64,
+    out_nonce: slice<mut u8>, nonce_offset: u64
+) -> u64:
+    mut index: u64 := 0
+    while index < 4:
+        out_nonce[nonce_offset + index] = static_iv[iv_offset + index]
+        index = index + 1
+    mut seq_index: u64 := 0
+    while seq_index < 8:
+        shift := (7 - seq_index) * 8
+        seq_byte := (sequence_number >> shift) & 255
+        iv_byte := static_iv[iv_offset + 4 + seq_index] as u64
+        out_nonce[nonce_offset + 4 + seq_index] = (iv_byte ^ seq_byte) as u8
+        seq_index = seq_index + 1
+    return TLS13_OK

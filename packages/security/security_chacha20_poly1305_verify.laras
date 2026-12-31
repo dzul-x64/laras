@@ -1,0 +1,107 @@
+#! Verification harness for pure-Laras RFC 8439 ChaCha20-Poly1305 AEAD.
+#! Uses official RFC 8439 Section 2.8.2 test vector (114-byte plaintext,
+#! 12-byte AAD, 32-byte key, 12-byte nonce) plus tamper-rejection tests.
+
+use:
+    gpmdi
+    pace
+    security_chacha20_poly1305
+
+fn hex_nibble(character_code: u64) -> u64:
+    if character_code >= 48 and character_code <= 57:
+        return character_code - 48
+    if character_code >= 97 and character_code <= 102:
+        return (character_code - 97) + 10
+    if character_code >= 65 and character_code <= 70:
+        return (character_code - 65) + 10
+    return 0
+
+fn decode_hex(hex_text: string, target: slice<mut u8>, offset: u64, byte_count: u64) -> u64:
+    mut index: u64 := 0
+    while index < byte_count:
+        high := hex_nibble(str.at(hex_text, index * 2))
+        low := hex_nibble(str.at(hex_text, (index * 2) + 1))
+        target[offset + index] = ((high << 4) | low) as u8
+        index = index + 1
+    return 0
+
+fn bytes_match_hex(buffer: slice<u8>, offset: u64, expected_hex: string, byte_count: u64) -> u64:
+    mut index: u64 := 0
+    while index < byte_count:
+        high := hex_nibble(str.at(expected_hex, index * 2))
+        low := hex_nibble(str.at(expected_hex, (index * 2) + 1))
+        expected_byte := (high << 4) | low
+        if (buffer[offset + index] as u64) != expected_byte:
+            return 0
+        index = index + 1
+    return 1
+
+fn write_ascii(text: string, target: slice<mut u8>, offset: u64) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        target[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(4096)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 1024, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    # Layout:
+    # [0..32]=key, [32..44]=nonce, [48..60]=aad, [64..178]=plaintext (114 bytes),
+    # [192..306]=ciphertext, [320..336]=tag, [352..466]=decrypted, [512..640]=scratch
+    decode_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", arena, 0, 32)
+    decode_hex("070000004041424344454647", arena, 32, 12)
+    decode_hex("50515253c0c1c2c3c4c5c6c7", arena, 48, 12)
+    plain_length := write_ascii("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", arena, 64)
+
+    mut passed: u64 := 0
+    _ := security_chacha20_poly1305.aead_encrypt(arena, 0, arena, 32, arena, 48, 12, arena, 64, plain_length, arena, 192, arena, 320, arena, 512)
+
+    # RFC 8439 Section 2.8.2 expected ciphertext (first 32 bytes + full tag check)
+    if bytes_match_hex(arena, 192, "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6", 32) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: ChaCha20 ciphertext mismatch")
+
+    if bytes_match_hex(arena, 320, "1ae10b594f09e26a7e902ecbd0600691", 16) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: Poly1305 tag mismatch")
+
+    if security_chacha20_poly1305.aead_decrypt(arena, 0, arena, 32, arena, 48, 12, arena, 192, plain_length, arena, 320, arena, 352, arena, 512) == 0:
+        mut same: u64 := 1
+        mut index: u64 := 0
+        while index < plain_length:
+            if arena[64 + index] != arena[352 + index]:
+                same = 0
+            index = index + 1
+        if same == 1:
+            passed = passed + 1
+        else:
+            println("FAIL: decrypted plaintext mismatch")
+    else:
+        println("FAIL: valid tag rejected")
+
+    # Tampered tag must be rejected
+    arena[320] = ((arena[320] as u64) ^ 1) as u8
+    if security_chacha20_poly1305.aead_decrypt(arena, 0, arena, 32, arena, 48, 12, arena, 192, plain_length, arena, 320, arena, 352, arena, 512) != 0:
+        passed = passed + 1
+    else:
+        println("FAIL: tampered tag accepted")
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("CHACHA20_POLY1305_VERIFY: \(passed)/4")
+    if passed == 4:
+        println("TEST_VERDICT: PASS")
+        return 0
+    return 1

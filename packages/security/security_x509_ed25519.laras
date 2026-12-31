@@ -1,0 +1,74 @@
+#! Minimal strict ASN.1/DER X.509 parser for RFC 8410 Ed25519 certificates.
+#! Validates the outer DER `SEQUENCE` framing and length, then extracts the
+#! 32-byte Ed25519 public key from `SubjectPublicKeyInfo`:
+#!   `30 2a 30 05 06 03 2b 65 70 03 21 00 <32-byte Ed25519 key>`
+#! Zero raw allocation, zero external dependencies.
+
+const X509_OK: u64 = 0
+const X509_ERROR_INVALID_DER: u64 = 1
+const X509_ERROR_KEY_NOT_FOUND: u64 = 2
+
+## Parse a DER length field starting at `offset` inside `buffer[0..buffer_end]`.
+## Writes decoded length to `out_value[0]` and returns the byte offset after
+## the length field (or `0` on malformed DER).
+fn read_der_length(buffer: slice<u8>, offset: u64, buffer_end: u64, mut out_value: List<u64>) -> u64:
+    if offset >= buffer_end:
+        return 0
+    first := buffer[offset] as u64
+    if first < 128:
+        out_value.set(0, first)
+        return offset + 1
+    octet_count := first & 127
+    if octet_count == 0 or octet_count > 4 or offset + 1 + octet_count > buffer_end:
+        return 0
+    mut value: u64 := 0
+    mut index: u64 := 0
+    while index < octet_count:
+        value = (value << 8) | (buffer[offset + 1 + index] as u64)
+        index = index + 1
+    out_value.set(0, value)
+    return offset + 1 + octet_count
+
+## Validate DER `SEQUENCE` wrapper on `certificate[cert_offset..+cert_length]`
+## and extract the 32-byte RFC 8410 Ed25519 `SubjectPublicKeyInfo` key into
+## `out_public_key[out_offset..+32]`.
+pub fn extract_ed25519_public_key(
+    certificate: slice<u8>,
+    cert_offset: u64,
+    cert_length: u64,
+    out_public_key: slice<mut u8>,
+    out_offset: u64
+) -> u64:
+    if cert_length < 48:
+        return X509_ERROR_INVALID_DER
+    cert_end := cert_offset + cert_length
+    if (certificate[cert_offset] as u64) != 48: # ASN.1 SEQUENCE (0x30)
+        return X509_ERROR_INVALID_DER
+    mut parsed_length := [0]
+    body_start := read_der_length(certificate, cert_offset + 1, cert_end, parsed_length)
+    if body_start == 0:
+        return X509_ERROR_INVALID_DER
+    if body_start + parsed_length.get(0).or(0) != cert_end:
+        return X509_ERROR_INVALID_DER
+
+    # RFC 8410 SubjectPublicKeyInfo header (12 bytes):
+    # 30 2a 30 05 06 03 2b 65 70 03 21 00
+    spki_header := [48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0]
+    mut search_pos := body_start
+    while search_pos + 44 <= cert_end:
+        mut matched: u64 := 1
+        mut header_index: u64 := 0
+        while header_index < 12:
+            if (certificate[search_pos + header_index] as u64) != spki_header.get(header_index).or(0):
+                matched = 0
+                header_index = 12
+            else:
+                header_index = header_index + 1
+        if matched == 1:
+            mut copy_index: u64 := 0
+            while copy_index < 32:
+                out_public_key[out_offset + copy_index] = certificate[search_pos + 12 + copy_index]
+                copy_index = copy_index + 1
+            return X509_OK
+        search_pos = search_pos + 1
+    return X509_ERROR_KEY_NOT_FOUND

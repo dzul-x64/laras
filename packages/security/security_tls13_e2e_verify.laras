@@ -1,0 +1,394 @@
+#! Full end-to-end encrypted TLS 1.3 client handshake verifier against live
+#! `openssl s_server -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256`.
+#!
+#! Verifies EVERY cryptographic stage in pure Laras inside a single PACE arena:
+#!   1. RFC 7748 X25519 ephemeral ECDHE key exchange
+#!   2. RFC 8446 TLS 1.3 key schedule (`early`, `derived`, `handshake`, `s hs traffic`, `key`, `iv`)
+#!   3. RFC 8439 ChaCha20-Poly1305 AEAD record-layer decryption of server handshake records
+#!   4. RFC 8410 ASN.1/DER X.509 Ed25519 `SubjectPublicKeyInfo` extraction
+#!   5. RFC 8032 Ed25519 `CertificateVerify` signature verification over transcript hash
+#!   6. RFC 8446 constant-time HMAC-SHA256 `Finished` verification
+#! Zero raw `linux.alloc`, zero external crypto libraries.
+
+use:
+    gpmdi
+    pace
+    tcp
+    security_hmac
+    security_x25519
+    security_ed25519
+    security_chacha20_poly1305
+    security_x509_ed25519
+    security_tls13
+
+const TLS_RECORD_CHANGE_CIPHER_SPEC: u64 = 20
+const TLS_RECORD_HANDSHAKE: u64 = 22
+const TLS_RECORD_APPLICATION_DATA: u64 = 23
+
+const TLS_HANDSHAKE_CLIENT_HELLO: u64 = 1
+const TLS_HANDSHAKE_SERVER_HELLO: u64 = 2
+const TLS_HANDSHAKE_ENCRYPTED_EXTENSIONS: u64 = 8
+const TLS_HANDSHAKE_CERTIFICATE: u64 = 11
+const TLS_HANDSHAKE_CERTIFICATE_VERIFY: u64 = 15
+const TLS_HANDSHAKE_FINISHED: u64 = 20
+
+const TLS_PORT: u64 = 18444
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+fn read_be_u24(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 16) | ((buffer[offset + 1] as u64) << 8) | (buffer[offset + 2] as u64)
+
+fn copy_bytes(source: slice<u8>, source_offset: u64, target: slice<mut u8>, target_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        target[target_offset + index] = source[source_offset + index]
+        index = index + 1
+    return count
+
+fn build_client_hello(buffer: slice<mut u8>, client_public: slice<u8>, public_offset: u64) -> u64:
+    mut cursor: u64 := 9
+    cursor = write_be_u16(buffer, cursor, 771) # legacy_version 0x0303
+    mut random_index: u64 := 0
+    while random_index < 32:
+        buffer[cursor + random_index] = ((random_index * 7) + 13) as u8
+        random_index = random_index + 1
+    cursor = cursor + 32
+    buffer[cursor] = 0 as u8 # empty legacy_session_id
+    cursor = cursor + 1
+    # cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    cursor = write_be_u16(buffer, cursor, 2)
+    cursor = write_be_u16(buffer, cursor, 4867)
+    buffer[cursor] = 1 as u8 # compression_methods
+    buffer[cursor + 1] = 0 as u8
+    cursor = cursor + 2
+
+    extensions_length_offset := cursor
+    cursor = cursor + 2
+
+    # supported_versions (0x002b) -> [0x0304]
+    cursor = write_be_u16(buffer, cursor, 43)
+    cursor = write_be_u16(buffer, cursor, 3)
+    buffer[cursor] = 2 as u8
+    cursor = cursor + 1
+    cursor = write_be_u16(buffer, cursor, 772)
+
+    # supported_groups (0x000a) -> [x25519 = 0x001d]
+    cursor = write_be_u16(buffer, cursor, 10)
+    cursor = write_be_u16(buffer, cursor, 4)
+    cursor = write_be_u16(buffer, cursor, 2)
+    cursor = write_be_u16(buffer, cursor, 29)
+
+    # signature_algorithms (0x000d) -> [ed25519 = 0x0807]
+    cursor = write_be_u16(buffer, cursor, 13)
+    cursor = write_be_u16(buffer, cursor, 4)
+    cursor = write_be_u16(buffer, cursor, 2)
+    cursor = write_be_u16(buffer, cursor, 2055)
+
+    # key_share (0x0033) -> x25519 (0x001d) + 32-byte public key
+    cursor = write_be_u16(buffer, cursor, 51)
+    cursor = write_be_u16(buffer, cursor, 38)
+    cursor = write_be_u16(buffer, cursor, 36)
+    cursor = write_be_u16(buffer, cursor, 29)
+    cursor = write_be_u16(buffer, cursor, 32)
+    cursor = cursor + copy_bytes(client_public, public_offset, buffer, cursor, 32)
+
+    extensions_length := cursor - (extensions_length_offset + 2)
+    _ := write_be_u16(buffer, extensions_length_offset, extensions_length)
+
+    handshake_body_length := cursor - 9
+    buffer[5] = TLS_HANDSHAKE_CLIENT_HELLO as u8
+    _ := write_be_u24(buffer, 6, handshake_body_length)
+
+    record_body_length := cursor - 5
+    buffer[0] = TLS_RECORD_HANDSHAKE as u8
+    _ := write_be_u16(buffer, 1, 769)
+    _ := write_be_u16(buffer, 3, record_body_length)
+    return cursor
+
+fn parse_server_hello(record: slice<u8>, record_length: u64, out_server_public: slice<mut u8>, out_offset: u64) -> u64:
+    if record_length < 48:
+        return 0
+    if (record[0] as u64) != TLS_RECORD_HANDSHAKE or (record[5] as u64) != TLS_HANDSHAKE_SERVER_HELLO:
+        return 0
+    mut cursor: u64 := 43
+    session_id_length := record[cursor] as u64
+    cursor = cursor + 1 + session_id_length
+    if cursor + 5 > record_length:
+        return 0
+    cipher_suite := read_be_u16(record, cursor)
+    if cipher_suite != 4867: # TLS_CHACHA20_POLY1305_SHA256
+        return 0
+    cursor = cursor + 3
+    extensions_length := read_be_u16(record, cursor)
+    cursor = cursor + 2
+    extensions_end := cursor + extensions_length
+    if extensions_end > record_length:
+        return 0
+
+    mut found_tls13: u64 := 0
+    mut found_key_share: u64 := 0
+    while cursor + 4 <= extensions_end:
+        extension_type := read_be_u16(record, cursor)
+        extension_length := read_be_u16(record, cursor + 2)
+        cursor = cursor + 4
+        if cursor + extension_length > extensions_end:
+            return 0
+        if extension_type == 43 and extension_length == 2:
+            if read_be_u16(record, cursor) == 772:
+                found_tls13 = 1
+        elif extension_type == 51 and extension_length == 36:
+            if read_be_u16(record, cursor) == 29 and read_be_u16(record, cursor + 2) == 32:
+                _ := copy_bytes(record, cursor + 4, out_server_public, out_offset, 32)
+                found_key_share = 1
+        cursor = cursor + extension_length
+
+    if found_tls13 == 1 and found_key_share == 1:
+        return 1
+    return 0
+
+fn write_ascii(text: string, target: slice<mut u8>, offset: u64) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        target[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(24576)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 20480, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    # Memory map inside single 20 KB PACE arena:
+    # [0..32]=client_priv, [32..64]=basepoint, [64..96]=client_pub,
+    # [96..128]=server_pub, [128..160]=shared_secret, [160..192]=zeros,
+    # [192..224]=empty_hash, [224..256]=early_secret, [256..288]=derived_secret,
+    # [288..320]=handshake_secret, [320..352]=s_hs_traffic, [352..384]=s_hs_key,
+    # [384..396]=s_hs_iv, [400..412]=record_nonce, [416..448]=transcript_hash,
+    # [448..480]=finished_key, [480..512]=expected_finished,
+    # [512..544]=server_ed25519_pub, [544..608]=cert_verify_sig,
+    # [640..832]=hkdf_work (192B), [832..1280]=hmac_scratch (448B),
+    # [1280..1408]=aead_scratch (128B), [1408..2432]=ed25519_scratch (1024B),
+    # [2432..2688]=cv_signed_content (256B),
+    # [3072..3584]=client_hello_buf (512B),
+    # [4096..10240]=tcp_rx_buf (6144B),
+    # [10240..15360]=transcript_buf (5120B),
+    # [15360..20480]=decrypted_hs_buf (5120B)
+
+    mut init_index: u64 := 0
+    while init_index < 32:
+        arena[init_index] = (((init_index * 11) + 5) & 255) as u8
+        arena[32 + init_index] = 0 as u8
+        arena[160 + init_index] = 0 as u8
+        init_index = init_index + 1
+    arena[32] = 9 as u8
+
+    _ := security_x25519.x25519_scalarmult(arena, 0, arena, 32, arena, 64)
+    hello_length := build_client_hello(slice(arena, 3072, 512), arena, 64)
+
+    connection := tcp.tcp_connect(TLS_PORT)
+    if connection == 1:
+        println("TLS13_E2E_VERIFY: FAIL (connect)")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    if tcp.tcp_send(connection, slice(arena, 3072, hello_length)) != 0:
+        println("TLS13_E2E_VERIFY: FAIL (send ClientHello)")
+        _ := tcp.tcp_close(connection)
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    # Read entire server first flight (may arrive across multiple TCP segments)
+    mut receive_total: u64 := 0
+    mut reads: u64 := 0
+    while reads < 8 and receive_total < 6000:
+        chunk := tcp.tcp_receive(connection, slice(arena, 4096 + receive_total, 6144 - receive_total))
+        if chunk == 0 or chunk == 1:
+            reads = 8
+        else:
+            receive_total = receive_total + chunk
+            reads = reads + 1
+            # Stop once we have at least SH + CCS + encrypted handshake record(s)
+            if receive_total >= 400:
+                mut scan_position: u64 := 0
+                mut app_data_count: u64 := 0
+                while scan_position + 5 <= receive_total:
+                    record_header_type := arena[4096 + scan_position] as u64
+                    record_header_length := read_be_u16(arena, 4096 + scan_position + 3)
+                    if scan_position + 5 + record_header_length > receive_total:
+                        scan_position = receive_total
+                    else:
+                        if record_header_type == TLS_RECORD_APPLICATION_DATA:
+                            app_data_count = app_data_count + 1
+                        scan_position = scan_position + 5 + record_header_length
+                if app_data_count >= 1 and scan_position == receive_total:
+                    reads = 8
+    _ := tcp.tcp_close(connection)
+
+    # Append ClientHello handshake message (excluding 5-byte record header) to transcript
+    mut transcript_length: u64 := copy_bytes(arena, 3072 + 5, arena, 10240, hello_length - 5)
+
+    # Parse server flight records
+    mut record_cursor: u64 := 0
+    if record_cursor + 5 > receive_total:
+        println("TLS13_E2E_VERIFY: FAIL (empty server response)")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    server_hello_record_length := 5 + read_be_u16(arena, 4096 + 3)
+    if server_hello_record_length > receive_total:
+        println("TLS13_E2E_VERIFY: FAIL (truncated ServerHello)")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+    if parse_server_hello(slice(arena, 4096, server_hello_record_length), server_hello_record_length, arena, 96) != 1:
+        println("TLS13_E2E_VERIFY: FAIL (invalid ServerHello)")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+    transcript_length = transcript_length + copy_bytes(arena, 4096 + 5, arena, 10240 + transcript_length, server_hello_record_length - 5)
+    record_cursor = server_hello_record_length
+
+    # Derive TLS 1.3 handshake traffic keys
+    _ := security_x25519.x25519_scalarmult(arena, 0, arena, 96, arena, 128)
+    _ := security_hmac.sha256_digest(arena, 160, 0, arena, 832, arena, 192) # empty_hash
+    _ := security_hmac.sha256_digest(arena, 10240, transcript_length, arena, 832, arena, 416) # transcript_sh
+
+    _ := security_tls13.hkdf_extract(arena, 160, 32, arena, 160, 32, arena, 224, arena, 832) # early_secret
+    _ := security_tls13.hkdf_expand_label(arena, 224, "derived", arena, 192, 32, arena, 256, 32, arena, 640, arena, 832)
+    _ := security_tls13.hkdf_extract(arena, 256, 32, arena, 128, 32, arena, 288, arena, 832) # handshake_secret
+    _ := security_tls13.hkdf_expand_label(arena, 288, "s hs traffic", arena, 416, 32, arena, 320, 32, arena, 640, arena, 832)
+    _ := security_tls13.hkdf_expand_label(arena, 320, "key", arena, 160, 0, arena, 352, 32, arena, 640, arena, 832)
+    _ := security_tls13.hkdf_expand_label(arena, 320, "iv", arena, 160, 0, arena, 384, 12, arena, 640, arena, 832)
+
+    # Decrypt all encrypted server handshake records
+    mut server_sequence: u64 := 0
+    mut decrypted_length: u64 := 0
+    mut aead_ok: u64 := 1
+    while record_cursor + 5 <= receive_total:
+        record_type := arena[4096 + record_cursor] as u64
+        record_body_length := read_be_u16(arena, 4096 + record_cursor + 3)
+        if record_cursor + 5 + record_body_length > receive_total:
+            record_cursor = receive_total
+        elif record_type == TLS_RECORD_CHANGE_CIPHER_SPEC:
+            record_cursor = record_cursor + 5 + record_body_length
+        elif record_type == TLS_RECORD_APPLICATION_DATA:
+            if record_body_length < 17:
+                aead_ok = 0
+                record_cursor = receive_total
+            else:
+                ciphertext_length := record_body_length - 16
+                _ := security_tls13.compute_record_nonce(arena, 384, server_sequence, arena, 400)
+                status := security_chacha20_poly1305.aead_decrypt(arena, 352, arena, 400, arena, 4096 + record_cursor, 5, arena, 4096 + record_cursor + 5, ciphertext_length, arena, 4096 + record_cursor + 5 + ciphertext_length, arena, 15360 + decrypted_length, arena, 1280)
+                if status != 0:
+                    aead_ok = 0
+                    record_cursor = receive_total
+                else:
+                    # Strip trailing zero padding and inner content type byte
+                    mut inner_end := ciphertext_length
+                    while inner_end > 0 and arena[15360 + decrypted_length + inner_end - 1] == (0 as u8):
+                        inner_end = inner_end - 1
+                    if inner_end > 0 and (arena[15360 + decrypted_length + inner_end - 1] as u64) == TLS_RECORD_HANDSHAKE:
+                        decrypted_length = decrypted_length + (inner_end - 1)
+                    server_sequence = server_sequence + 1
+                    record_cursor = record_cursor + 5 + record_body_length
+        else:
+            record_cursor = record_cursor + 5 + record_body_length
+
+    if aead_ok != 1 or decrypted_length == 0:
+        println("TLS13_E2E_VERIFY: FAIL (AEAD decrypt failed, dec_len=\(decrypted_length))")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    # Walk decrypted handshake messages: EE, Certificate, CertificateVerify, Finished
+    mut hs_cursor: u64 := 0
+    mut cert_ok: u64 := 0
+    mut cert_verify_ok: u64 := 0
+    mut finished_ok: u64 := 0
+
+    while hs_cursor + 4 <= decrypted_length:
+        message_type := arena[15360 + hs_cursor] as u64
+        message_body_length := read_be_u24(arena, 15360 + hs_cursor + 1)
+        message_total_length := 4 + message_body_length
+        if hs_cursor + message_total_length > decrypted_length:
+            hs_cursor = decrypted_length
+        elif message_type == TLS_HANDSHAKE_ENCRYPTED_EXTENSIONS:
+            transcript_length = transcript_length + copy_bytes(arena, 15360 + hs_cursor, arena, 10240 + transcript_length, message_total_length)
+            hs_cursor = hs_cursor + message_total_length
+        elif message_type == TLS_HANDSHAKE_CERTIFICATE:
+            # Certificate message: context_len (1) + context + list_len (3) + first cert_len (3) + DER bytes
+            context_length := arena[15360 + hs_cursor + 4] as u64
+            cert_entry_start := hs_cursor + 4 + 1 + context_length + 3
+            if cert_entry_start + 3 <= hs_cursor + message_total_length:
+                leaf_cert_length := read_be_u24(arena, 15360 + cert_entry_start)
+                if cert_entry_start + 3 + leaf_cert_length <= hs_cursor + message_total_length:
+                    x509_status := security_x509_ed25519.extract_ed25519_public_key(arena, 15360 + cert_entry_start + 3, leaf_cert_length, arena, 512)
+                    if x509_status == 0:
+                        cert_ok = 1
+            transcript_length = transcript_length + copy_bytes(arena, 15360 + hs_cursor, arena, 10240 + transcript_length, message_total_length)
+            hs_cursor = hs_cursor + message_total_length
+        elif message_type == TLS_HANDSHAKE_CERTIFICATE_VERIFY:
+            # Algorithm (2) + sig_len (2) + signature
+            if message_body_length >= 68:
+                signature_algorithm := read_be_u16(arena, 15360 + hs_cursor + 4)
+                signature_length := read_be_u16(arena, 15360 + hs_cursor + 6)
+                if signature_algorithm == 2055 and signature_length == 64 and cert_ok == 1:
+                    _ := security_hmac.sha256_digest(arena, 10240, transcript_length, arena, 832, arena, 416)
+                    # Build RFC 8446 Section 4.4.3 signed content: 64*0x20 || "TLS 1.3, server CertificateVerify\0" || hash
+                    mut space_index: u64 := 0
+                    while space_index < 64:
+                        arena[2432 + space_index] = 32 as u8
+                        space_index = space_index + 1
+                    label_length := write_ascii("TLS 1.3, server CertificateVerify", arena, 2432 + 64)
+                    arena[2432 + 64 + label_length] = 0 as u8
+                    _ := copy_bytes(arena, 416, arena, 2432 + 64 + label_length + 1, 32)
+                    signed_length := 64 + label_length + 1 + 32
+                    ed_status := security_ed25519.ed25519_verify(arena, 512, arena, 2432, signed_length, arena, 15360 + hs_cursor + 8, arena, 1408)
+                    if ed_status == 0:
+                        cert_verify_ok = 1
+            transcript_length = transcript_length + copy_bytes(arena, 15360 + hs_cursor, arena, 10240 + transcript_length, message_total_length)
+            hs_cursor = hs_cursor + message_total_length
+        elif message_type == TLS_HANDSHAKE_FINISHED:
+            if message_body_length == 32:
+                _ := security_hmac.sha256_digest(arena, 10240, transcript_length, arena, 832, arena, 416)
+                _ := security_tls13.hkdf_expand_label(arena, 320, "finished", arena, 160, 0, arena, 448, 32, arena, 640, arena, 832)
+                _ := security_hmac.hmac_sha256_digest(arena, 448, 32, arena, 416, 32, arena, 832, arena, 480)
+                if security_hmac.digests_equal_constant_time(arena, 480, arena, 15360 + hs_cursor + 4) == 1:
+                    finished_ok = 1
+            transcript_length = transcript_length + copy_bytes(arena, 15360 + hs_cursor, arena, 10240 + transcript_length, message_total_length)
+            hs_cursor = hs_cursor + message_total_length
+        else:
+            transcript_length = transcript_length + copy_bytes(arena, 15360 + hs_cursor, arena, 10240 + transcript_length, message_total_length)
+            hs_cursor = hs_cursor + message_total_length
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("TLS13_E2E_STAGES: aead=\(aead_ok) x509_ed25519=\(cert_ok) cert_verify=\(cert_verify_ok) finished=\(finished_ok) records=\(server_sequence)")
+    if aead_ok == 1 and cert_ok == 1 and cert_verify_ok == 1 and finished_ok == 1:
+        println("TLS13_E2E_VERIFY: PASS")
+        return 0
+    println("TLS13_E2E_VERIFY: FAIL")
+    return 1
