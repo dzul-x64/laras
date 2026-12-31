@@ -14,6 +14,22 @@ const SPEC_CHECK_ERROR_EMPTY: u64 = 1
 const SPEC_CHECK_ERROR_COLUMNS: u64 = 2
 const READ_CHUNK_BYTES: u64 = 16384
 const EXPECTED_REGISTER_COLUMNS: u64 = 21
+const OP_RUN_COMMAND: u64 = 422
+
+fn append_command_text(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
+    count := str.len(text_value)
+    mut index: u64 := 0
+    while index < count:
+        memory[position + index] = str.at(text_value, index) as u8
+        index = index + 1
+    return position + count
+
+fn run_shell_command(memory: slice<mut u8>, command_text: string) -> u64:
+    mut cursor := append_command_text(memory, 0, "/bin/sh -c \"")
+    cursor = append_command_text(memory, cursor, command_text)
+    memory[cursor] = 34 as u8
+    memory[cursor + 1] = 0 as u8
+    return linux.host_op(OP_RUN_COMMAND, linux.buf_addr(slice(memory, 0, cursor + 2)), 0, 0)
 
 ## Count comma-separated columns in a single CSV line (ignoring commas inside quotes).
 pub fn count_csv_columns(line_text: string) -> u64:
@@ -305,7 +321,7 @@ fn verify_b12_stock_invariant() -> u64:
 
 ## Verify generated view marker exists at the tail of a controlled Markdown file.
 fn verify_generated_view(path: string, buffer: slice<mut u8>) -> u64:
-    marker := "<!-- Generated from Laras_Check.py MODEL. -->"
+    marker := "<!-- Generated from tools/spec_check/model_entries.tsv. -->"
     marker_length := str.len(marker)
     match linux.open_path(path):
         ok(file_handle):
@@ -461,10 +477,24 @@ pub fn main() -> u64:
     if verify_mode_limits() == 1:
         passed = passed + 1
 
+    mut check_drift_mode: u64 := 0
+    if linux.argc() >= 2 and str.len(linux.arg(1)) == 7 and str.at(linux.arg(1), 2) == 99:
+        check_drift_mode = 1
+
+    mut drift_passed: u64 := 1
+    if check_drift_mode == 1:
+        markdown_status := run_shell_command(buffer, "laras run tools/spec_check/laras_spec_render.laras")
+        csv_status := run_shell_command(buffer, "laras run tools/spec_check/laras_register_render.laras")
+        if markdown_status != 0 or csv_status != 0:
+            drift_passed = 0
+            println("SPEC_CHECK_DRIFT: FAIL (markdown_rc=\(markdown_status), csv_rc=\(csv_status))")
+        else:
+            println("SPEC_CHECK_DRIFT: PASS (markdown=3/3, csv=1/1)")
+
     _ := pace.pace_drop(pace_owner, ticket)
     _ := pace.pace_close(pace_owner)
 
     println("SPEC_CHECK_VERIFY: \(passed)/12 (rows=\(row_count), cols=\(header_columns), bad=\(bad_column_rows), pass_tail=\(pass_tail_rows), md_clauses=\(total_clauses), bridges=288, views=3)")
-    if passed == 12:
+    if passed == 12 and drift_passed == 1:
         return 0
     return 1

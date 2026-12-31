@@ -29,11 +29,16 @@ No pre-built signed release archive is published yet. Install locally from sourc
 Prerequisites: `bash`, `gcc`, GNU `coreutils`, `diffutils`.
 
 ```sh
+# Build the native bootstrap tool once from a trusted seed (or use an existing laras binary)
+laras build tools/bootstrap/laras_bootstrap.laras /tmp/laras-bootstrap
+
 # Path A: From an existing trusted native seed executable
-bootstrap/native/install-linux.sh /path/to/laras-native "$HOME/.local/opt/laras"
+/tmp/laras-bootstrap install /path/to/laras-native "$HOME/.local/opt/laras"
 
 # Path B: Offline disaster recovery from pinned C11 snapshot (bootstrap/C/)
-bash bootstrap/native/recover-linux.sh "$HOME/.local/opt/laras"
+/tmp/laras-bootstrap recover "$HOME/.local/opt/laras"
+# Or run the single minimal C cold-recovery launcher directly:
+bash bootstrap/C/bootstrap.sh "$HOME/.local/opt/laras"
 
 export PATH="$HOME/.local/opt/laras:$PATH"
 laras --version
@@ -65,7 +70,7 @@ Laras prioritizes readability, safety, truthful diagnostics, visible cost, deter
 
 | Path | Purpose |
 |---|---|
-| `bootstrap/` | Pinned C11 seed (`C/`), E1 bootstrap compiler (`E1/`), and recovery/install scripts (`native/`) |
+| `bootstrap/` | Pinned C11 seed (`C/` incl. minimal cold-recovery launcher `bootstrap.sh`) and E1 bootstrap compiler (`E1/`) |
 | `compiler/` | Front-end, semantic analysis, IR/TAC, x86-64/PE/freestanding/WASM backends, driver, and Linux sysroot |
 | `library/` | Core (`core/`), allocation/ownership (`alloc/`, incl. `pace` and `gpmdi`), and standard library modules (`std/`) |
 | `packages/` | Optional standalone packages outside `library/std/` (`web/`, `ops/`, `concurrency/`, `queue/`, `security/`, `terse/`, `aethelgard/`) |

@@ -402,4 +402,4 @@ When `history R391`, require `historical clean bootstrap`. <br> When `history R3
 
 ## Ecosystem · Frozen design
 - When `ecosystem admission`, require `preserve existing gates` and `require owner scope` and `separate design from implementation`. <br> **Note** — Keep existing gates and CVN order. Assess selected domains against P1013–P1049 and Domain 35. Record target evidence independently.
-<!-- Generated from Laras_Check.py MODEL. -->
+<!-- Generated from tools/spec_check/model_entries.tsv. -->
