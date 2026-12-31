@@ -21,36 +21,36 @@ const WAL_ERR_FULL: u64 = 3
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
 
-fn put_u32_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
-    buf[off] = (v & 255) as u8
-    buf[off + 1] = ((v >> 8) & 255) as u8
-    buf[off + 2] = ((v >> 16) & 255) as u8
-    buf[off + 3] = ((v >> 24) & 255) as u8
+fn put_u32_le(buffer: slice<mut u8>, offset: u64, v: u64) -> u64:
+    buffer[offset] = (v & 255) as u8
+    buffer[offset + 1] = ((v >> 8) & 255) as u8
+    buffer[offset + 2] = ((v >> 16) & 255) as u8
+    buffer[offset + 3] = ((v >> 24) & 255) as u8
     return 0
 
-fn get_u32_le(buf: slice<u8>, off: u64) -> u64:
-    b0 := buf[off] as u64
-    b1 := buf[off + 1] as u64
-    b2 := buf[off + 2] as u64
-    b3 := buf[off + 3] as u64
+fn get_u32_le(buffer: slice<u8>, offset: u64) -> u64:
+    b0 := buffer[offset] as u64
+    b1 := buffer[offset + 1] as u64
+    b2 := buffer[offset + 2] as u64
+    b3 := buffer[offset + 3] as u64
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
-fn put_u64_le(buf: slice<mut u8>, off: u64, v: u64) -> u64:
-    _a := put_u32_le(buf, off, v & 4294967295)
-    _b := put_u32_le(buf, off + 4, v >> 32)
+fn put_u64_le(buffer: slice<mut u8>, offset: u64, v: u64) -> u64:
+    _a := put_u32_le(buffer, offset, v & 4294967295)
+    _b := put_u32_le(buffer, offset + 4, v >> 32)
     return 0
 
-fn get_u64_le(buf: slice<u8>, off: u64) -> u64:
-    lo := get_u32_le(buf, off)
-    hi := get_u32_le(buf, off + 4)
+fn get_u64_le(buffer: slice<u8>, offset: u64) -> u64:
+    lo := get_u32_le(buffer, offset)
+    hi := get_u32_le(buffer, offset + 4)
     return lo | (hi << 32)
 
 ## Compute overflow-safe 64-bit checksum over buf[off .. off + n].
-pub fn wal_fnv1a(buf: slice<u8>, off: u64, n: u64) -> u64:
+pub fn wal_fnv1a(buffer: slice<u8>, offset: u64, n: u64) -> u64:
     mut h: u64 := 1469598103934665603
     mut i: u64 := 0
     while i < n:
-        b := buf[off + i] as u64
+        b := buffer[offset + i] as u64
         mut x: u64 := h ^ (b & 255)
         x = x ^ (x >> 12)
         x = x ^ ((x & 33554431) << 25)
@@ -60,55 +60,55 @@ pub fn wal_fnv1a(buf: slice<u8>, off: u64, n: u64) -> u64:
     return h
 
 ## Encode one 40-byte WAL record into buf[off .. off + 40].
-pub fn wal_encode_record(buf: slice<mut u8>, off: u64, op_id: u64, kind: u64, arg: u64) -> u64:
-    if off + WAL_REC_SIZE > linux.len(buf):
+pub fn wal_encode_record(buffer: slice<mut u8>, offset: u64, opcode_id: u64, kind: u64, argument: u64) -> u64:
+    if offset + WAL_REC_SIZE > linux.len(buffer):
         return WAL_ERR_FULL
     # Magic "LWAL"
-    buf[off] = 76
-    buf[off + 1] = 87
-    buf[off + 2] = 65
-    buf[off + 3] = 76
-    _p1 := put_u32_le(buf, off + 4, WAL_VERSION)
-    _p2 := put_u64_le(buf, off + 8, op_id)
-    _p3 := put_u64_le(buf, off + 16, kind)
-    _p4 := put_u64_le(buf, off + 24, arg)
-    ck := wal_fnv1a(buf, off, 32)
-    _p5 := put_u64_le(buf, off + 32, ck)
+    buffer[offset] = 76
+    buffer[offset + 1] = 87
+    buffer[offset + 2] = 65
+    buffer[offset + 3] = 76
+    _p1 := put_u32_le(buffer, offset + 4, WAL_VERSION)
+    _p2 := put_u64_le(buffer, offset + 8, opcode_id)
+    _p3 := put_u64_le(buffer, offset + 16, kind)
+    _p4 := put_u64_le(buffer, offset + 24, argument)
+    ck := wal_fnv1a(buffer, offset, 32)
+    _p5 := put_u64_le(buffer, offset + 32, ck)
     return WAL_OK
 
 ## Verify magic, version, and FNV-1a checksum of a 40-byte WAL record.
-pub fn wal_verify_record(buf: slice<u8>, off: u64, avail: u64) -> u64:
+pub fn wal_verify_record(buffer: slice<u8>, offset: u64, avail: u64) -> u64:
     if avail < WAL_REC_SIZE:
         return WAL_ERR_CORRUPT
-    if buf[off] != 76 or buf[off + 1] != 87 or buf[off + 2] != 65 or buf[off + 3] != 76:
+    if buffer[offset] != 76 or buffer[offset + 1] != 87 or buffer[offset + 2] != 65 or buffer[offset + 3] != 76:
         return WAL_ERR_CORRUPT
-    version := get_u32_le(buf, off + 4)
+    version := get_u32_le(buffer, offset + 4)
     if version != WAL_VERSION:
         return WAL_ERR_CORRUPT
-    want := get_u64_le(buf, off + 32)
-    got := wal_fnv1a(buf, off, 32)
+    want := get_u64_le(buffer, offset + 32)
+    got := wal_fnv1a(buffer, offset, 32)
     if want != got:
         return WAL_ERR_CORRUPT
     return WAL_OK
 
 ## Read op_id, kind, and arg from an already verified record at buf[off].
-pub fn wal_rec_op_id(buf: slice<u8>, off: u64) -> u64:
-    return get_u64_le(buf, off + 8)
+pub fn wal_rec_op_id(buffer: slice<u8>, offset: u64) -> u64:
+    return get_u64_le(buffer, offset + 8)
 
 ## Read the operation kind from an already verified record at buf[off].
-pub fn wal_rec_kind(buf: slice<u8>, off: u64) -> u64:
-    return get_u64_le(buf, off + 16)
+pub fn wal_rec_kind(buffer: slice<u8>, offset: u64) -> u64:
+    return get_u64_le(buffer, offset + 16)
 
 ## Read the operation argument from an already verified record at buf[off].
-pub fn wal_rec_arg(buf: slice<u8>, off: u64) -> u64:
-    return get_u64_le(buf, off + 24)
+pub fn wal_rec_arg(buffer: slice<u8>, offset: u64) -> u64:
+    return get_u64_le(buffer, offset + 24)
 
 ## Atomically write buf[0..n] to target_path via sibling tmp_path + rename_at.
-pub fn wal_write_atomic(tmp_path: slice<u8>, target_path: slice<u8>, buf: slice<u8>, n: u64) -> u64:
-    match linux.create_file(tmp_path):
+pub fn wal_write_atomic(scratch_path: slice<u8>, target_path: slice<u8>, buffer: slice<u8>, n: u64) -> u64:
+    match linux.create_file(scratch_path):
         ok(wf):
             mut rc := WAL_OK
-            match linux.write_all(wf, slice(buf, 0, n)):
+            match linux.write_all(wf, slice(buffer, 0, n)):
                 ok(_):
                     rc = WAL_OK
                 err(_):
@@ -119,7 +119,7 @@ pub fn wal_write_atomic(tmp_path: slice<u8>, target_path: slice<u8>, buf: slice<
                         return rc
                 err(_):
                     return WAL_ERR_IO
-            match linux.rename_at(tmp_path, target_path):
+            match linux.rename_at(scratch_path, target_path):
                 ok(_):
                     return WAL_OK
                 err(_):
@@ -128,12 +128,12 @@ pub fn wal_write_atomic(tmp_path: slice<u8>, target_path: slice<u8>, buf: slice<
             return WAL_ERR_IO
 
 ## Read up to len(dst) bytes from path into dst. Returns bytes read or 0 on error.
-pub fn wal_read_file(path: slice<u8>, dst: slice<mut u8>) -> u64:
+pub fn wal_read_file(path: slice<u8>, destination: slice<mut u8>) -> u64:
     match linux.open_path(path):
         ok(rf):
             mut total: u64 := 0
-            while total < linux.len(dst):
-                match linux.read(rf, slice(dst, total, linux.len(dst) - total)):
+            while total < linux.len(destination):
+                match linux.read(rf, slice(destination, total, linux.len(destination) - total)):
                     ok(n):
                         if n == 0:
                             break
@@ -148,10 +148,10 @@ pub fn wal_read_file(path: slice<u8>, dst: slice<mut u8>) -> u64:
         err(_):
             return 0
 
-fn seen_contains(seen: List<u64>, op_id: u64) -> u64:
+fn seen_contains(seen: List<u64>, opcode_id: u64) -> u64:
     mut i: u64 := 0
     while i < seen.len():
-        if seen.get(i).or(0) == op_id:
+        if seen.get(i).or(0) == opcode_id:
             return 1
         i = i + 1
     return 0
@@ -164,7 +164,7 @@ fn seen_contains(seen: List<u64>, op_id: u64) -> u64:
 ##   out_state[4] = rejected_insufficient
 ##   out_state[5] = stopped_corrupt (1 if trailing corruption/truncation detected)
 ## Stops at the first corrupt or truncated trailing record (crash-safe recovery).
-pub fn wal_replay_buf(buf: slice<u8>, nbytes: u64, mut seen_ops: List<u64>, mut out_state: List<u64>) -> u64:
+pub fn wal_replay_buf(buffer: slice<u8>, nbytes: u64, mut seen_ops: List<u64>, mut out_state: List<u64>) -> u64:
     mut stock: u64 := 0
     mut sales: u64 := 0
     mut valid_count: u64 := 0
@@ -174,12 +174,12 @@ pub fn wal_replay_buf(buf: slice<u8>, nbytes: u64, mut seen_ops: List<u64>, mut 
     mut offset: u64 := 0
     while offset < nbytes:
         avail := nbytes - offset
-        if wal_verify_record(buf, offset, avail) != WAL_OK:
+        if wal_verify_record(buffer, offset, avail) != WAL_OK:
             corrupt = 1
             break
-        opcode_id := wal_rec_op_id(buf, offset)
-        kind := wal_rec_kind(buf, offset)
-        argument := wal_rec_arg(buf, offset)
+        opcode_id := wal_rec_op_id(buffer, offset)
+        kind := wal_rec_kind(buffer, offset)
+        argument := wal_rec_arg(buffer, offset)
         valid_count = valid_count + 1
         if seen_contains(seen_ops, opcode_id) == 1:
             dup_count = dup_count + 1

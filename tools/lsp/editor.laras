@@ -94,11 +94,11 @@ fn append_file(work: slice<mut u8>, base: u64, start: u64, size: u64) -> u64:
 
 # Metadata uses bit 0 for pending work, bit 1 for an oversized document,
 # bit 2 for a module with imports, and the remaining bits for open dependencies.
-fn word(table: slice<u8>, pos: u64) -> u64:
+fn word(table: slice<u8>, position: u64) -> u64:
     mut value := 0
     mut i := 0
     while i < 8:
-        value = value | ((table[pos + i] as u64) << (8 * i))
+        value = value | ((table[position + i] as u64) << (8 * i))
         i = i + 1
     return value
 
@@ -109,21 +109,21 @@ pub fn directory_end(uri: slice<u8>, length: u64) -> u64:
         i = i - 1
     return i
 
-fn matches_module(table: slice<u8>, pos: u64, uri: slice<u8>, dir: u64, start: u64, size: u64) -> u64:
-    if dir == 0 or word(table, pos) != dir + size + 6:
+fn matches_module(table: slice<u8>, position: u64, uri: slice<u8>, directory: u64, start: u64, size: u64) -> u64:
+    if directory == 0 or word(table, position) != directory + size + 6:
         return 0
     mut i := 0
-    while i < dir:
-        if table[pos + 32 + i] != uri[i]:
+    while i < directory:
+        if table[position + 32 + i] != uri[i]:
             return 0
         i = i + 1
     i = 0
     while i < size:
-        if (table[pos + 32 + dir + i] as u64) != str.at(sb.as_str(), start + i):
+        if (table[position + 32 + directory + i] as u64) != str.at(sb.as_str(), start + i):
             return 0
         i = i + 1
     while i < size + 6:
-        if (table[pos + 32 + dir + i] as u64) != str.at(".laras", i - size):
+        if (table[position + 32 + directory + i] as u64) != str.at(".laras", i - size):
             return 0
         i = i + 1
     return 1
@@ -216,26 +216,26 @@ fn is_ident_byte(b: u64) -> u64:
         return 1
     return 0
 
-fn match_kw_at(buf: slice<u8>, off: u64, end: u64, kw: string) -> u64:
+fn match_kw_at(buffer: slice<u8>, offset: u64, end: u64, kw: string) -> u64:
     n := str.len(kw)
-    if off + n > end:
+    if offset + n > end:
         return 0
     mut i := 0
     while i < n:
-        if (buf[off + i] as u64) != str.at(kw, i):
+        if (buffer[offset + i] as u64) != str.at(kw, i):
             return 0
         i = i + 1
     return 1
 
-fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
-    if base == 0 or mod_len == 0 or mod_len > 200 or base + mod_len + 6 > 512:
+fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_length: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_length_out: List<u64>) -> u64:
+    if base == 0 or mod_length == 0 or mod_length > 200 or base + mod_length + 6 > 512:
         return 0
     mut i := 0
-    while i < mod_len:
+    while i < mod_length:
         work[base + i] = mod_name[i]
         i = i + 1
-    while i < mod_len + 6:
-        work[base + i] = str.at(".laras", i - mod_len) as u8
+    while i < mod_length + 6:
+        work[base + i] = str.at(".laras", i - mod_length) as u8
         i = i + 1
     full_length := base + i
     mut read_n := 0
@@ -271,14 +271,14 @@ fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_len: u64, mut work: sl
     while k < full_length and k < 512:
         path_out[k] = work[k]
         k = k + 1
-    path_len_out.add(k)
+    path_length_out.add(k)
     return read_n
 
-fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
-    if doc_dir_len == 0:
+fn try_sysroot_ancestors(doc_directory_length: u64, mod_name: slice<u8>, mod_length: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_length_out: List<u64>) -> u64:
+    if doc_directory_length == 0:
         return 0
     # Copy doc_dir into path_out temporarily so work[0..512] stays free for candidate paths
-    mut cursor := doc_dir_len
+    mut cursor := doc_directory_length
     if cursor > 240:
         cursor = 240
     mut d := 0
@@ -289,7 +289,7 @@ fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mu
     string_length := str.len(suffix)
     mut depth := 0
     while depth < 6 and cursor > 0:
-        if cursor + string_length + mod_len + 6 <= 512:
+        if cursor + string_length + mod_length + 6 <= 512:
             mut j := 0
             while j < cursor:
                 work[j] = path_out[j]
@@ -298,7 +298,7 @@ fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mu
             while s < string_length:
                 work[cursor + s] = str.at(suffix, s) as u8
                 s = s + 1
-            n := try_read_module_at(cursor + string_length, mod_name, mod_len, work, path_out, path_len_out)
+            n := try_read_module_at(cursor + string_length, mod_name, mod_length, work, path_out, path_length_out)
             if n > 0:
                 return n
         # Walk up one directory
@@ -311,20 +311,20 @@ fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mu
         depth = depth + 1
     return 0
 
-fn open_module_source(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
-    doc_directory := parent(uri, uri_len, work)
-    mut n := try_read_module_at(doc_directory, mod_name, mod_len, work, path_out, path_len_out)
+fn open_module_source(mod_name: slice<u8>, mod_length: u64, uri: slice<u8>, uri_length: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_length_out: List<u64>) -> u64:
+    doc_directory := parent(uri, uri_length, work)
+    mut n := try_read_module_at(doc_directory, mod_name, mod_length, work, path_out, path_length_out)
     if n > 0:
         return n
     # Try sysroot under workspace ancestors before installed lib/ so goto-def opens real source
     if doc_directory > 0:
-        n = try_sysroot_ancestors(doc_directory, mod_name, mod_len, work, path_out, path_len_out)
+        n = try_sysroot_ancestors(doc_directory, mod_name, mod_length, work, path_out, path_length_out)
         if n > 0:
             return n
-    n = try_read_module_at(library(work), mod_name, mod_len, work, path_out, path_len_out)
+    n = try_read_module_at(library(work), mod_name, mod_length, work, path_out, path_length_out)
     return n
 
-fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
+fn collect_doc_above(buffer: slice<u8>, def_line_start: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
     if def_line_start == 0 or doc_cap == 0:
         return 0
     mut starts: List<u64> := List()
@@ -333,17 +333,17 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
     mut keep := 1
     while keep == 1 and current_end > 0:
         mut le := current_end - 1
-        if le > 0 and buf[le - 1] == 13:
+        if le > 0 and buffer[le - 1] == 13:
             le = le - 1
         mut ls := le
-        while ls > 0 and buf[ls - 1] != 10:
+        while ls > 0 and buffer[ls - 1] != 10:
             ls = ls - 1
         mut p := ls
-        while p < le and (buf[p] == 32 or buf[p] == 9):
+        while p < le and (buffer[p] == 32 or buffer[p] == 9):
             p = p + 1
-        if p + 1 < le and buf[p] == 35 and buf[p + 1] == 35:
+        if p + 1 < le and buffer[p] == 35 and buffer[p + 1] == 35:
             mut ds := p + 2
-            if ds < le and buf[ds] == 32:
+            if ds < le and buffer[ds] == 32:
                 ds = ds + 1
             starts.add(ds)
             lens.add(le - ds)
@@ -361,34 +361,34 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
             out = out + 1
         mut k := 0
         while k < line and out < doc_cap:
-            doc_out[out] = buf[st + k]
+            doc_out[out] = buffer[st + k]
             out = out + 1
             k = k + 1
     starts.free()
     lens.free()
     return out
 
-fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
+fn collect_leading_doc(buffer: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
     mut position := 0
     mut out_n := 0
     mut keep := 1
     while keep == 1 and position < read_n:
         mut end := position
-        while end < read_n and buf[end] != 10:
+        while end < read_n and buffer[end] != 10:
             end = end + 1
         mut ls := position
-        while ls < end and (buf[ls] == 32 or buf[ls] == 9):
+        while ls < end and (buffer[ls] == 32 or buffer[ls] == 9):
             ls = ls + 1
-        if ls + 1 < end and buf[ls] == 35 and (buf[ls + 1] == 33 or buf[ls + 1] == 35):
+        if ls + 1 < end and buffer[ls] == 35 and (buffer[ls + 1] == 33 or buffer[ls + 1] == 35):
             mut ds := ls + 2
-            if ds < end and buf[ds] == 32:
+            if ds < end and buffer[ds] == 32:
                 ds = ds + 1
             if out_n > 0 and out_n < doc_cap:
                 doc_out[out_n] = 10
                 out_n = out_n + 1
             while ds < end and out_n < doc_cap:
-                if buf[ds] != 13:
-                    doc_out[out_n] = buf[ds]
+                if buffer[ds] != 13:
+                    doc_out[out_n] = buffer[ds]
                     out_n = out_n + 1
                 ds = ds + 1
             position = end + 1
@@ -400,18 +400,18 @@ fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, 
 
 ## Resolve a module or `module.member` declaration across sibling, sysroot, and installed lib files.
 ## Populates `info` with [found, line, col, sig_len, doc_len, path_len].
-pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, member_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut sig_out: slice<mut u8>, mut doc_out: slice<mut u8>, mut path_out: slice<mut u8>, mut info: List<u64>) -> u64:
-    if mod_len == 0 or mod_len > 200:
+pub fn resolve_member(mod_name: slice<u8>, mod_length: u64, member: slice<u8>, member_length: u64, uri: slice<u8>, uri_length: u64, mut work: slice<mut u8>, mut signature_out: slice<mut u8>, mut doc_out: slice<mut u8>, mut path_out: slice<mut u8>, mut info: List<u64>) -> u64:
+    if mod_length == 0 or mod_length > 200:
         return 0
     mut path_length_box: List<u64> := List()
-    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_out, path_length_box)
+    read_n := open_module_source(mod_name, mod_length, uri, uri_length, work, path_out, path_length_box)
     if read_n == 0:
         path_length_box.free()
         return 0
     path_length := path_length_box.get(0).or(0)
     path_length_box.free()
     source := slice(work, 512, read_n)
-    if member_len == 0:
+    if member_length == 0:
         doc_length := collect_leading_doc(source, read_n, doc_out, 1024)
         info.add(1)
         info.add(0)
@@ -448,13 +448,13 @@ pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, memb
             mut ne := ns
             while ne < line_end and is_ident_byte(source[ne] as u64) == 1:
                 ne = ne + 1
-            if (ne - ns) == member_len:
+            if (ne - ns) == member_length:
                 mut matched := 1
                 mut k := 0
-                while k < member_len:
+                while k < member_length:
                     if source[ns + k] != member[k]:
                         matched = 0
-                        k = member_len
+                        k = member_length
                     else:
                         k = k + 1
                 if matched == 1:
@@ -463,7 +463,7 @@ pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, memb
                         sl = 256
                     mut s := 0
                     while s < sl:
-                        sig_out[s] = source[ls + s]
+                        signature_out[s] = source[ls + s]
                         s = s + 1
                     doc_length := collect_doc_above(source, position, doc_out, 1024)
                     info.add(1)
@@ -478,11 +478,11 @@ pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, memb
     return 0
 
 ## Write JSON completion item entries for public declarations in a resolved module.
-pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_tmp: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
-    if mod_len == 0 or mod_len > 200 or cap < 64:
+pub fn list_module_members(mod_name: slice<u8>, mod_length: u64, uri: slice<u8>, uri_length: u64, mut work: slice<mut u8>, mut path_scratch: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
+    if mod_length == 0 or mod_length > 200 or cap < 64:
         return 0
     mut path_length_box: List<u64> := List()
-    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_tmp, path_length_box)
+    read_n := open_module_source(mod_name, mod_length, uri, uri_length, work, path_scratch, path_length_box)
     path_length_box.free()
     if read_n == 0:
         return 0
@@ -561,18 +561,18 @@ pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, ur
     return out_n
 
 ## Read leading doc comments (`#!` / `##`) from `<exe_dir>/lib/<mod_name>.laras`.
-pub fn read_module_doc(mod_name: slice<u8>, mod_len: u64, work: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
-    if mod_len == 0 or mod_len > 200 or cap == 0:
+pub fn read_module_doc(mod_name: slice<u8>, mod_length: u64, work: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
+    if mod_length == 0 or mod_length > 200 or cap == 0:
         return 0
     base := library(work)
     if base == 0:
         return 0
     mut i := 0
-    while i < mod_len:
+    while i < mod_length:
         work[base + i] = mod_name[i]
         i = i + 1
-    while i < mod_len + 6:
-        work[base + i] = str.at(".laras", i - mod_len) as u8
+    while i < mod_length + 6:
+        work[base + i] = str.at(".laras", i - mod_length) as u8
         i = i + 1
     mut read_n := 0
     match linux.open_path(slice(work, 0, base + i)):

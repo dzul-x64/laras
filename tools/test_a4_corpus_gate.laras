@@ -8,25 +8,25 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn append_bytes(m: slice<mut u8>, pos: u64, s: string) -> u64:
+fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
     mut i: u64 := 0
     while i < str.len(s):
-        m[pos + i] = str.at(s, i) as u8
+        m[position + i] = str.at(s, i) as u8
         i = i + 1
-    return pos + i
+    return position + i
 
-fn run_cmd(m: slice<mut u8>, cmd_len: u64) -> u64:
-    return linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, cmd_len)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(m: slice<mut u8>, command_length: u64) -> u64:
+    return linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
 
-fn make_copy(m: slice<mut u8>, root: string, dst: string) -> u64:
+fn make_copy(m: slice<mut u8>, root: string, destination: string) -> u64:
     mut p: u64 := 0
     p = append_bytes(m, 0, "/usr/bin/rm -rf ")
-    p = append_bytes(m, p, dst)
+    p = append_bytes(m, p, destination)
     m[p] = 0
     run_cmd(m, p + 1)
 
     p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, dst)
+    p = append_bytes(m, p, destination)
     p = append_bytes(m, p, "/tests")
     m[p] = 0
     if run_cmd(m, p + 1) != 0:
@@ -39,19 +39,19 @@ fn make_copy(m: slice<mut u8>, root: string, dst: string) -> u64:
     p = append_bytes(m, p, "/tests/m14_m21 ")
     p = append_bytes(m, p, root)
     p = append_bytes(m, p, "/tests/m21 ")
-    p = append_bytes(m, p, dst)
+    p = append_bytes(m, p, destination)
     p = append_bytes(m, p, "/tests/")
     m[p] = 0
     return run_cmd(m, p + 1)
 
-fn check_rc(m: slice<mut u8>, root: string, dir: string, want_rc: u64, label: string) -> u64:
+fn check_rc(m: slice<mut u8>, root: string, directory: string, want_rc: u64, label: string) -> u64:
     mut p: u64 := 0
     p = append_bytes(m, 0, "/usr/bin/python3 ")
     p = append_bytes(m, p, root)
     p = append_bytes(m, p, "/tools/verify_corpus_inventory.py --root ")
-    p = append_bytes(m, p, dir)
+    p = append_bytes(m, p, directory)
     p = append_bytes(m, p, " --roots-file ")
-    p = append_bytes(m, p, dir)
+    p = append_bytes(m, p, directory)
     p = append_bytes(m, p, "/tests/a4/inventory_roots.sha256")
     m[p] = 0
     rc := run_cmd(m, p + 1)
@@ -63,113 +63,113 @@ fn check_rc(m: slice<mut u8>, root: string, dir: string, want_rc: u64, label: st
     println(label)
     return 0
 
-fn cp_c1(m: slice<mut u8>, tmp: string, name: string) -> u64:
+fn cp_c1(m: slice<mut u8>, scratch: string, name: string) -> u64:
     mut p: u64 := 0
     p = append_bytes(m, 0, "/usr/bin/cp -a ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c1 ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/")
     p = append_bytes(m, p, name)
     m[p] = 0
     return run_cmd(m, p + 1)
 
-fn run_all(m: slice<mut u8>, root: string, tmp: string) -> u64:
+fn run_all(m: slice<mut u8>, root: string, scratch: string) -> u64:
     mut p: u64 := 0
     # 1. Valid baseline copy (rc=0)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c1")
     if make_copy(m, root, sb.as_str()) != 0:
         return 1
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c1")
     if check_rc(m, root, sb.as_str(), 0, "PASS [valid_copy] rc=0") != 0:
         return 1
 
     # 2. Mutated fixture (rc=16)
-    cp_c1(m, tmp, "c2")
+    cp_c1(m, scratch, "c2")
     p = append_bytes(m, 0, "/usr/bin/truncate -s +1 ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c2/tests/m14_m21/helium_corpus/positive/01_arith_u8_checked.laras")
     m[p] = 0
     if run_cmd(m, p + 1) != 0:
         return 1
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c2")
     if check_rc(m, root, sb.as_str(), 16, "PASS [mutated_fixture] rc=16") != 0:
         return 1
 
     # 3. Deleted manifest.md (rc=15)
-    cp_c1(m, tmp, "c3")
+    cp_c1(m, scratch, "c3")
     p = append_bytes(m, 0, "/usr/bin/rm ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c3/tests/m14_m21/helium_corpus/manifest.md")
     m[p] = 0
     run_cmd(m, p + 1)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c3")
     if check_rc(m, root, sb.as_str(), 15, "PASS [deleted_manifest] rc=15") != 0:
         return 1
 
     # 4. Extra unexpected file (rc=15)
-    cp_c1(m, tmp, "c5")
+    cp_c1(m, scratch, "c5")
     p = append_bytes(m, 0, "/usr/bin/touch ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c5/tests/m14_m21/helium_corpus/positive/99_extra.laras")
     m[p] = 0
     run_cmd(m, p + 1)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c5")
     if check_rc(m, root, sb.as_str(), 15, "PASS [extra_file] rc=15") != 0:
         return 1
 
     # 5. Symlink escape (rc=13)
-    cp_c1(m, tmp, "c7")
+    cp_c1(m, scratch, "c7")
     p = append_bytes(m, 0, "/usr/bin/ln -sf /etc/hosts ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c7/tests/m14_m21/helium_corpus/positive/99_link.laras")
     m[p] = 0
     run_cmd(m, p + 1)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c7")
     if check_rc(m, root, sb.as_str(), 13, "PASS [symlink_escape] rc=13") != 0:
         return 1
 
     # 6. Modified expected.json (rc=16)
-    cp_c1(m, tmp, "c8")
+    cp_c1(m, scratch, "c8")
     p = append_bytes(m, 0, "/usr/bin/truncate -s +1 ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c8/tests/m14_m21/helium_corpus/expected.json")
     m[p] = 0
     run_cmd(m, p + 1)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c8")
     if check_rc(m, root, sb.as_str(), 16, "PASS [modified_expected_json] rc=16") != 0:
         return 1
 
     # 7. Missing roots file (rc=10)
-    cp_c1(m, tmp, "c9")
+    cp_c1(m, scratch, "c9")
     p = append_bytes(m, 0, "/usr/bin/rm ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     p = append_bytes(m, p, "/c9/tests/a4/inventory_roots.sha256")
     m[p] = 0
     run_cmd(m, p + 1)
     sb.reset()
-    sb.str(tmp)
+    sb.str(scratch)
     sb.str("/c9")
     if check_rc(m, root, sb.as_str(), 10, "PASS [missing_roots_file] rc=10") != 0:
         return 1
 
     # Cleanup
     p = append_bytes(m, 0, "/usr/bin/rm -rf ")
-    p = append_bytes(m, p, tmp)
+    p = append_bytes(m, p, scratch)
     m[p] = 0
     run_cmd(m, p + 1)
 

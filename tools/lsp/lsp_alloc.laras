@@ -50,8 +50,8 @@ fn equals_ascii(bytes: slice<u8>, offset: u64, length: u64, pattern: string) -> 
         i = i + 1
     return 1
 
-fn is_ident_char(ch: u64) -> u64:
-    if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 95:
+fn is_ident_char(character: u64) -> u64:
+    if (character >= 65 and character <= 90) or (character >= 97 and character <= 122) or (character >= 48 and character <= 57) or character == 95:
         return 1
     return 0
 
@@ -70,19 +70,19 @@ fn write_state(bytes: slice<mut u8>, state_offset: u64, cursor: u64, count: u64)
         i = i + 1
     return 0
 
-fn emit_diagnostic(bytes: slice<mut u8>, message_offset: u64, cursor_in: u64, count_in: u64, line_num: u64, start_col: u64, end_col: u64, severity: u64, code: string, message: string) -> u64:
+fn emit_diagnostic(bytes: slice<mut u8>, message_offset: u64, cursor_in: u64, count_in: u64, line_number: u64, start_column: u64, end_column: u64, severity: u64, code: string, message: string) -> u64:
     mut cursor := cursor_in
     if count_in > 0:
         bytes[message_offset + cursor] = 44 as u8
         cursor = cursor + 1
     cursor = cursor + put_ascii(bytes, message_offset + cursor, "{\"range\":{\"start\":{\"line\":")
-    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_num)
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_number)
     cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"character\":")
-    cursor = cursor + format_decimal(bytes, message_offset + cursor, start_col)
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, start_column)
     cursor = cursor + put_ascii(bytes, message_offset + cursor, "},\"end\":{\"line\":")
-    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_num)
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, line_number)
     cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"character\":")
-    cursor = cursor + format_decimal(bytes, message_offset + cursor, end_col)
+    cursor = cursor + format_decimal(bytes, message_offset + cursor, end_column)
     cursor = cursor + put_ascii(bytes, message_offset + cursor, "}},\"severity\":")
     cursor = cursor + format_decimal(bytes, message_offset + cursor, severity)
     cursor = cursor + put_ascii(bytes, message_offset + cursor, ",\"source\":\"laras\",\"code\":\"")
@@ -92,29 +92,39 @@ fn emit_diagnostic(bytes: slice<mut u8>, message_offset: u64, cursor_in: u64, co
     cursor = cursor + put_ascii(bytes, message_offset + cursor, "\"}")
     return cursor
 
-fn is_forbidden_abbrev(bytes: slice<u8>, offset: u64, length: u64) -> u64:
-    if equals_ascii(bytes, offset, length, "ctx") == 1:
+fn is_forbidden_token(bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    if equals_ascii(bytes, offset, length, "ctx") == 1 or equals_ascii(bytes, offset, length, "idx") == 1 or equals_ascii(bytes, offset, length, "len") == 1 or equals_ascii(bytes, offset, length, "rem") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "idx") == 1:
+    if equals_ascii(bytes, offset, length, "val") == 1 or equals_ascii(bytes, offset, length, "tmp") == 1 or equals_ascii(bytes, offset, length, "res") == 1 or equals_ascii(bytes, offset, length, "cfg") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "len") == 1:
+    if equals_ascii(bytes, offset, length, "mgr") == 1 or equals_ascii(bytes, offset, length, "ver") == 1 or equals_ascii(bytes, offset, length, "cur") == 1 or equals_ascii(bytes, offset, length, "err") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "rem") == 1:
+    if equals_ascii(bytes, offset, length, "num") == 1 or equals_ascii(bytes, offset, length, "str") == 1 or equals_ascii(bytes, offset, length, "buf") == 1 or equals_ascii(bytes, offset, length, "req") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "val") == 1:
+    if equals_ascii(bytes, offset, length, "resp") == 1 or equals_ascii(bytes, offset, length, "off") == 1 or equals_ascii(bytes, offset, length, "nxt") == 1 or equals_ascii(bytes, offset, length, "src") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "tmp") == 1:
+    if equals_ascii(bytes, offset, length, "dst") == 1 or equals_ascii(bytes, offset, length, "msg") == 1 or equals_ascii(bytes, offset, length, "pat") == 1 or equals_ascii(bytes, offset, length, "lim") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "res") == 1:
+    if equals_ascii(bytes, offset, length, "cls") == 1 or equals_ascii(bytes, offset, length, "qty") == 1 or equals_ascii(bytes, offset, length, "pos") == 1 or equals_ascii(bytes, offset, length, "lbl") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "cfg") == 1:
+    if equals_ascii(bytes, offset, length, "addr") == 1 or equals_ascii(bytes, offset, length, "sz") == 1 or equals_ascii(bytes, offset, length, "cnt") == 1 or equals_ascii(bytes, offset, length, "tok") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "mgr") == 1:
+    if equals_ascii(bytes, offset, length, "ln") == 1 or equals_ascii(bytes, offset, length, "col") == 1 or equals_ascii(bytes, offset, length, "ch") == 1 or equals_ascii(bytes, offset, length, "ty") == 1:
         return 1
-    if equals_ascii(bytes, offset, length, "ver") == 1:
-        return 1
-    if equals_ascii(bytes, offset, length, "cur") == 1:
-        return 1
+    return 0
+
+## Returns 1 if any underscore-separated segment of the identifier is a forbidden abbreviation
+## (e.g. `new_val`, `buf_off`, `entry_idx`, `src_len`).
+fn has_forbidden_abbrev_segment(bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    mut seg_start: u64 := offset
+    end := offset + length
+    while seg_start < end:
+        mut seg_end: u64 := seg_start
+        while seg_end < end and bytes[seg_end] != 95:
+            seg_end = seg_end + 1
+        if seg_end > seg_start and is_forbidden_token(bytes, seg_start, seg_end - seg_start) == 1:
+            return 1
+        seg_start = seg_end + 1
     return 0
 
 fn line_contains_consent(bytes: slice<u8>, start: u64, limit: u64) -> u64:
@@ -125,7 +135,7 @@ fn line_contains_consent(bytes: slice<u8>, start: u64, limit: u64) -> u64:
         j = j + 1
     return 0
 
-## Emit ALLOC_RAW warnings and NAME_ABBR hints.
+## Emit ALLOC_RAW warnings and token-level NAME_ABBR hints (locals AND function parameters).
 ## Direct `linux.alloc(` is allowed only when the file/line explicitly declares `allow: raw_alloc`.
 ## Writes updated `(cursor, count)` into `state_offset` (16 bytes).
 pub fn emit_alloc_and_naming(bytes: slice<mut u8>, text_offset: u64, text_length: u64, message_offset: u64, cursor_in: u64, count_in: u64, state_offset: u64) -> u64:
@@ -151,8 +161,31 @@ pub fn emit_alloc_and_naming(bytes: slice<mut u8>, text_offset: u64, text_length
                         emitted = emitted + 1
                         break
                     j = j + 1
-            # 2. Check local binding name (`[mut ]<name> :=`) against forbidden abbreviations
-            if emitted < 16:
+            # 2. Check function parameters (`fn name(param: Type, ...)`) per underscore segment
+            if emitted < 16 and (has_prefix_ascii(bytes, text_offset + line_start, text_offset + line_end, "fn ") == 1 or has_prefix_ascii(bytes, text_offset + line_start, text_offset + line_end, "pub fn ") == 1):
+                mut paren_pos: u64 := line_start
+                while paren_pos < line_end and bytes[text_offset + paren_pos] != 40:
+                    paren_pos = paren_pos + 1
+                mut scan: u64 := paren_pos + 1
+                while scan < line_end and bytes[text_offset + scan] != 41 and emitted < 16:
+                    while scan < line_end and (bytes[text_offset + scan] == 32 or bytes[text_offset + scan] == 9 or bytes[text_offset + scan] == 44):
+                        scan = scan + 1
+                    if has_prefix_ascii(bytes, text_offset + scan, text_offset + line_end, "mut ") == 1:
+                        scan = scan + 4
+                    pstart := scan
+                    while scan < line_end and is_ident_char(bytes[text_offset + scan] as u64) == 1:
+                        scan = scan + 1
+                    pend := scan
+                    while scan < line_end and (bytes[text_offset + scan] == 32 or bytes[text_offset + scan] == 9):
+                        scan = scan + 1
+                    if pend > pstart and scan < line_end and bytes[text_offset + scan] == 58:
+                        if has_forbidden_abbrev_segment(bytes, text_offset + pstart, pend - pstart) == 1:
+                            cursor = emit_diagnostic(bytes, message_offset, cursor, emitted, line_number, pstart - position, pend - position, 4, "NAME_ABBR", "Avoid abbreviated parameter segments (e.g. new_val, buf_off, idx). Use full words per NAMING_PACE_GPMDI_PLAN.md.")
+                            emitted = emitted + 1
+                    while scan < line_end and bytes[text_offset + scan] != 44 and bytes[text_offset + scan] != 41:
+                        scan = scan + 1
+            # 3. Check local binding name (`[mut ]<name> :=` or `[mut ]<name>: Type :=`) per underscore segment
+            elif emitted < 16:
                 mut name_start: u64 := line_start
                 if has_prefix_ascii(bytes, text_offset + name_start, text_offset + line_end, "mut ") == 1:
                     name_start = name_start + 4
@@ -162,10 +195,19 @@ pub fn emit_alloc_and_naming(bytes: slice<mut u8>, text_offset: u64, text_length
                 mut after: u64 := name_end
                 while after < line_end and (bytes[text_offset + after] == 32 or bytes[text_offset + after] == 9):
                     after = after + 1
+                mut is_decl: u64 := 0
                 if name_end > name_start and has_prefix_ascii(bytes, text_offset + after, text_offset + line_end, ":=") == 1:
-                    if is_forbidden_abbrev(bytes, text_offset + name_start, name_end - name_start) == 1:
-                        cursor = emit_diagnostic(bytes, message_offset, cursor, emitted, line_number, name_start - position, name_end - position, 4, "NAME_ABBR", "Avoid truncated English variable names (ctx/idx/len/rem/val/tmp/res/cfg/mgr/ver/cur). Use full words per NAMING_PACE_GPMDI_PLAN.md.")
-                        emitted = emitted + 1
+                    is_decl = 1
+                elif name_end > name_start and after < line_end and bytes[text_offset + after] == 58:
+                    mut scan_eq: u64 := after + 1
+                    while scan_eq + 1 < line_end:
+                        if bytes[text_offset + scan_eq] == 58 and bytes[text_offset + scan_eq + 1] == 61:
+                            is_decl = 1
+                            break
+                        scan_eq = scan_eq + 1
+                if is_decl == 1 and has_forbidden_abbrev_segment(bytes, text_offset + name_start, name_end - name_start) == 1:
+                    cursor = emit_diagnostic(bytes, message_offset, cursor, emitted, line_number, name_start - position, name_end - position, 4, "NAME_ABBR", "Avoid abbreviated variable segments (e.g. new_val, buf_off, idx). Use full words per NAMING_PACE_GPMDI_PLAN.md.")
+                    emitted = emitted + 1
         position = line_end + 1
         line_number = line_number + 1
     write_state(bytes, state_offset, cursor, emitted)

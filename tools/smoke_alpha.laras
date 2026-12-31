@@ -8,42 +8,42 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn append_bytes(m: slice<mut u8>, pos: u64, s: string) -> u64:
+fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
     mut i: u64 := 0
     while i < str.len(s):
-        m[pos + i] = str.at(s, i) as u8
+        m[position + i] = str.at(s, i) as u8
         i = i + 1
-    return pos + i
+    return position + i
 
-fn write_buf_stdout(m: slice<u8>, off: u64, n: u64) -> u64:
+fn write_buf_stdout(m: slice<u8>, offset: u64, n: u64) -> u64:
     if n == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, off, n)):
+    match linux.write_all(linux.stdout(), slice(m, offset, n)):
         ok(wn):
             return 0
         err(e):
             return 1
 
-fn run_cmd(m: slice<mut u8>, cmd_len: u64, print_out: u64) -> u64:
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, cmd_len)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(m: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
     if print_out == 1:
         cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
         if cap_n > 0:
             write_buf_stdout(m, 8192, cap_n)
     return rc
 
-fn run_all(m: slice<mut u8>, archive: string, work_dir: string) -> u64:
+fn run_all(m: slice<mut u8>, archive: string, work_directory: string) -> u64:
     mut p: u64 := 0
     # 1. Fresh extract dir
     p = append_bytes(m, 0, "/usr/bin/rm -rf ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     m[p] = 0
     run_cmd(m, p + 1, 0)
 
     p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/prefix ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/proj")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -54,7 +54,7 @@ fn run_all(m: slice<mut u8>, archive: string, work_dir: string) -> u64:
     p = append_bytes(m, 0, "/usr/bin/tar -xzf ")
     p = append_bytes(m, p, archive)
     p = append_bytes(m, p, " --strip-components=1 -C ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/prefix")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -62,14 +62,14 @@ fn run_all(m: slice<mut u8>, archive: string, work_dir: string) -> u64:
         return 1
 
     # 3. Verify --version and --help
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/prefix/bin/laras --version")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: laras --version")
         return 1
 
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/prefix/bin/laras --help")
     m[p] = 0
     if run_cmd(m, p + 1, 0) != 0:
@@ -77,36 +77,36 @@ fn run_all(m: slice<mut u8>, archive: string, work_dir: string) -> u64:
         return 1
 
     # 4. Create, check, build, and run a new project from the extracted archive
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/prefix/bin/laras new ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/proj/hello")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: laras new hello")
         return 1
 
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/prefix/bin/laras check ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/proj/hello")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: check")
         return 1
 
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/prefix/bin/laras build ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/proj/hello ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/proj/hello/hello")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: build")
         return 1
 
-    p = append_bytes(m, 0, work_dir)
+    p = append_bytes(m, 0, work_directory)
     p = append_bytes(m, p, "/proj/hello/hello")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -115,7 +115,7 @@ fn run_all(m: slice<mut u8>, archive: string, work_dir: string) -> u64:
 
     # 5. Cleanup prefix
     p = append_bytes(m, 0, "/usr/bin/rm -rf ")
-    p = append_bytes(m, p, work_dir)
+    p = append_bytes(m, p, work_directory)
     p = append_bytes(m, p, "/prefix")
     m[p] = 0
     run_cmd(m, p + 1, 0)

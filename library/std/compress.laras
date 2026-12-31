@@ -13,79 +13,79 @@ const COMP_ERR_BOUNDS: u64 = 1
 const COMP_ERR_CORRUPT: u64 = 2
 const COMP_ERR_LEN_MISMATCH: u64 = 3
 
-fn comp_u32_get(m: slice<u8>, off: u64) -> u64:
-    return (m[off] as u64) + ((m[off + 1] as u64) << 8) + ((m[off + 2] as u64) << 16) + ((m[off + 3] as u64) << 24)
+fn comp_u32_get(m: slice<u8>, offset: u64) -> u64:
+    return (m[offset] as u64) + ((m[offset + 1] as u64) << 8) + ((m[offset + 2] as u64) << 16) + ((m[offset + 3] as u64) << 24)
 
-fn comp_u32_set(m: slice<mut u8>, off: u64, v: u64) -> u64:
-    m[off] = (v & 255) as u8
-    m[off + 1] = ((v >> 8) & 255) as u8
-    m[off + 2] = ((v >> 16) & 255) as u8
-    m[off + 3] = ((v >> 24) & 255) as u8
+fn comp_u32_set(m: slice<mut u8>, offset: u64, v: u64) -> u64:
+    m[offset] = (v & 255) as u8
+    m[offset + 1] = ((v >> 8) & 255) as u8
+    m[offset + 2] = ((v >> 16) & 255) as u8
+    m[offset + 3] = ((v >> 24) & 255) as u8
     return 0
 
 ## Compress src[src_off..src_off+src_len] into dst[dst_off..dst_off+dst_cap] using framed RLE.
 ## Stores the encoded byte count at out_len_off (8B LE) on success.
-pub fn rle_compress(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64, dst_cap: u64, out_len_off: u64) -> u64:
-    if src_len > 4294967295 or dst_cap < 8:
+pub fn rle_compress(m: slice<mut u8>, source_offset: u64, source_length: u64, destination_offset: u64, destination_cap: u64, out_length_offset: u64) -> u64:
+    if source_length > 4294967295 or destination_cap < 8:
         return COMP_ERR_BOUNDS
-    if src_off > slice.len(m) or src_len > slice.len(m) - src_off:
+    if source_offset > slice.len(m) or source_length > slice.len(m) - source_offset:
         return COMP_ERR_BOUNDS
-    if dst_off > slice.len(m) or dst_cap > slice.len(m) - dst_off:
+    if destination_offset > slice.len(m) or destination_cap > slice.len(m) - destination_offset:
         return COMP_ERR_BOUNDS
-    if out_len_off > slice.len(m) or slice.len(m) - out_len_off < 8:
+    if out_length_offset > slice.len(m) or slice.len(m) - out_length_offset < 8:
         return COMP_ERR_BOUNDS
-    m[dst_off] = 76
-    m[dst_off + 1] = 82
-    m[dst_off + 2] = 90
-    m[dst_off + 3] = 49
-    comp_u32_set(m, dst_off + 4, src_len)
+    m[destination_offset] = 76
+    m[destination_offset + 1] = 82
+    m[destination_offset + 2] = 90
+    m[destination_offset + 3] = 49
+    comp_u32_set(m, destination_offset + 4, source_length)
     mut o: u64 := 8
     mut i: u64 := 0
-    while i < src_len:
-        value := m[src_off + i]
+    while i < source_length:
+        value := m[source_offset + i]
         mut run: u64 := 1
-        while i + run < src_len and run < 255 and m[src_off + i + run] == val:
+        while i + run < source_length and run < 255 and m[source_offset + i + run] == val:
             run = run + 1
-        if o + 2 > dst_cap:
+        if o + 2 > destination_cap:
             return COMP_ERR_BOUNDS
-        m[dst_off + o] = run as u8
-        m[dst_off + o + 1] = value
+        m[destination_offset + o] = run as u8
+        m[destination_offset + o + 1] = value
         o = o + 2
         i = i + run
     mut k: u64 := 0
     while k < 8:
-        m[out_len_off + k] = ((o >> (k * 8)) & 255) as u8
+        m[out_length_offset + k] = ((o >> (k * 8)) & 255) as u8
         k = k + 1
     return COMP_OK
 
 ## Decompress framed RLE bytes into dst[dst_off..dst_off+dst_cap].
 ## Rejects bad magic, truncated pairs, zero run counts, and length mismatch.
-pub fn rle_decompress(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64, dst_cap: u64, out_len_off: u64) -> u64:
-    if src_len < 8 or ((src_len - 8) % 2) != 0:
+pub fn rle_decompress(m: slice<mut u8>, source_offset: u64, source_length: u64, destination_offset: u64, destination_cap: u64, out_length_offset: u64) -> u64:
+    if source_length < 8 or ((source_length - 8) % 2) != 0:
         return COMP_ERR_CORRUPT
-    if src_off > slice.len(m) or src_len > slice.len(m) - src_off:
+    if source_offset > slice.len(m) or source_length > slice.len(m) - source_offset:
         return COMP_ERR_BOUNDS
-    if dst_off > slice.len(m) or dst_cap > slice.len(m) - dst_off:
+    if destination_offset > slice.len(m) or destination_cap > slice.len(m) - destination_offset:
         return COMP_ERR_BOUNDS
-    if out_len_off > slice.len(m) or slice.len(m) - out_len_off < 8:
+    if out_length_offset > slice.len(m) or slice.len(m) - out_length_offset < 8:
         return COMP_ERR_BOUNDS
-    if m[src_off] != 76 or m[src_off + 1] != 82 or m[src_off + 2] != 90 or m[src_off + 3] != 49:
+    if m[source_offset] != 76 or m[source_offset + 1] != 82 or m[source_offset + 2] != 90 or m[source_offset + 3] != 49:
         return COMP_ERR_CORRUPT
-    expected := comp_u32_get(m, src_off + 4)
-    if expected > dst_cap:
+    expected := comp_u32_get(m, source_offset + 4)
+    if expected > destination_cap:
         return COMP_ERR_BOUNDS
     mut i: u64 := 8
     mut o: u64 := 0
-    while i < src_len:
-        run := m[src_off + i] as u64
-        value := m[src_off + i + 1]
+    while i < source_length:
+        run := m[source_offset + i] as u64
+        value := m[source_offset + i + 1]
         if run == 0:
             return COMP_ERR_CORRUPT
         if o + run > expected:
             return COMP_ERR_LEN_MISMATCH
         mut r: u64 := 0
         while r < run:
-            m[dst_off + o + r] = value
+            m[destination_offset + o + r] = value
             r = r + 1
         o = o + run
         i = i + 2
@@ -93,6 +93,6 @@ pub fn rle_decompress(m: slice<mut u8>, src_off: u64, src_len: u64, dst_off: u64
         return COMP_ERR_LEN_MISMATCH
     mut k: u64 := 0
     while k < 8:
-        m[out_len_off + k] = ((o >> (k * 8)) & 255) as u8
+        m[out_length_offset + k] = ((o >> (k * 8)) & 255) as u8
         k = k + 1
     return COMP_OK

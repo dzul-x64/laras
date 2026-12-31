@@ -23,22 +23,22 @@ fn emit_u64(v: u64) -> u64:
         sb.byte(buffer.get(i).or(48))
     return 0
 
-fn is_supported_op(op: u64) -> u64:
-    if op == tac.op_iconst() or op == tac.op_copy() or op == tac.op_add() or op == tac.op_sub() or op == tac.op_mul() or op == tac.op_div() or op == tac.op_mod():
+fn is_supported_op(opcode: u64) -> u64:
+    if opcode == tac.op_iconst() or opcode == tac.op_copy() or opcode == tac.op_add() or opcode == tac.op_sub() or opcode == tac.op_mul() or opcode == tac.op_div() or opcode == tac.op_mod():
         return 1
-    if op == tac.op_bit_and() or op == tac.op_bit_or() or op == tac.op_bit_xor() or op == tac.op_shl() or op == tac.op_shr():
+    if opcode == tac.op_bit_and() or opcode == tac.op_bit_or() or opcode == tac.op_bit_xor() or opcode == tac.op_shl() or opcode == tac.op_shr():
         return 1
-    if op == tac.op_cmp_lt() or op == tac.op_cmp_eq() or op == tac.op_cmp_ne() or op == tac.op_cmp_le() or op == tac.op_cmp_gt() or op == tac.op_cmp_ge():
+    if opcode == tac.op_cmp_lt() or opcode == tac.op_cmp_eq() or opcode == tac.op_cmp_ne() or opcode == tac.op_cmp_le() or opcode == tac.op_cmp_gt() or opcode == tac.op_cmp_ge():
         return 1
-    if op == tac.op_label() or op == tac.op_jmp() or op == tac.op_br_false():
+    if opcode == tac.op_label() or opcode == tac.op_jmp() or opcode == tac.op_br_false():
         return 1
-    if op == tac.op_param() or op == tac.op_call() or op == tac.op_ret():
+    if opcode == tac.op_param() or opcode == tac.op_call() or opcode == tac.op_ret():
         return 1
-    if op == tac.op_fn_begin() or op == tac.op_fn_end() or op == tac.op_print_u64():
+    if opcode == tac.op_fn_begin() or opcode == tac.op_fn_end() or opcode == tac.op_print_u64():
         return 1
-    if op == tac.op_list_new() or op == tac.op_list_add() or op == tac.op_list_len() or op == tac.op_list_get() or op == tac.op_list_set() or op == tac.op_list_sum() or op == tac.op_list_free():
+    if opcode == tac.op_list_new() or opcode == tac.op_list_add() or opcode == tac.op_list_len() or opcode == tac.op_list_get() or opcode == tac.op_list_set() or opcode == tac.op_list_sum() or opcode == tac.op_list_free():
         return 1
-    if op == tac.op_str_lit() or op == tac.op_print_str() or op == tac.op_print_str_val() or op == tac.op_str_len() or op == tac.op_str_at():
+    if opcode == tac.op_str_lit() or opcode == tac.op_print_str() or opcode == tac.op_print_str_val() or opcode == tac.op_str_len() or opcode == tac.op_str_at():
         return 1
     return 0
 
@@ -87,13 +87,13 @@ fn emit_runtime_prelude(flags: List<u64>) -> u64:
             sb.str("static void laras_list_free(uint64_t h) { LarasList *p = (LarasList *)(uintptr_t)h; if (p) { free(p->d); free(p); } }\n")
     return 0
 
-fn emit_str_tables(str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>, uses_len: u64, uses_at: u64, uses_print: u64) -> u64:
-    if str_offs.len() == 0:
+fn emit_str_tables(text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, uses_length: u64, uses_at: u64, uses_print: u64) -> u64:
+    if text_offs.len() == 0:
         return 0
     mut si: u64 := 0
-    while si < str_offs.len():
-        soff := str_offs.get(si).or(0)
-        string_length := str_lens.get(si).or(0)
+    while si < text_offs.len():
+        soff := text_offs.get(si).or(0)
+        string_length := text_lens.get(si).or(0)
         sb.str("static const unsigned char laras_str_")
         emit_u64(si)
         sb.str("[] = {")
@@ -101,13 +101,13 @@ fn emit_str_tables(str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64
         while sbj < string_length:
             if sbj > 0:
                 sb.str(",")
-            emit_u64(str_bytes.get(soff + sbj).or(0))
+            emit_u64(text_bytes.get(soff + sbj).or(0))
             sbj = sbj + 1
         sb.str(",0};\n")
         si = si + 1
     sb.str("static const unsigned char *laras_str_tbl[] = {")
     si = 0
-    while si < str_offs.len():
+    while si < text_offs.len():
         if si > 0:
             sb.str(",")
         sb.str("laras_str_")
@@ -116,13 +116,13 @@ fn emit_str_tables(str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64
     sb.str("};\n")
     sb.str("static const uint64_t laras_str_len_tbl[] = {")
     si = 0
-    while si < str_offs.len():
+    while si < text_offs.len():
         if si > 0:
             sb.str(",")
-        emit_u64(str_lens.get(si).or(0))
+        emit_u64(text_lens.get(si).or(0))
         si = si + 1
     sb.str("};\n")
-    if uses_len == 1:
+    if uses_length == 1:
         sb.str("static uint64_t laras_c_str_len(uint64_t id) { return laras_str_len_tbl[id]; }\n")
     if uses_at == 1:
         sb.str("static uint64_t laras_c_str_at(uint64_t id, uint64_t i) { if (i >= laras_str_len_tbl[id]) exit(136); return (uint64_t)laras_str_tbl[id][i]; }\n")
@@ -152,22 +152,22 @@ fn emit_c11_cmp(d: u64, a1: u64, a2: u64, sym: string) -> u64:
     sb.str(") ? 1ULL : 0ULL;\n")
     return 0
 
-fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, mut pending_state: List<u64>) -> u64:
-    if op == tac.op_iconst() or op == tac.op_str_lit():
+fn emit_c11_op(opcode: u64, d: u64, a1: u64, a2: u64, mut pending_arguments: List<u64>, mut pending_state: List<u64>) -> u64:
+    if opcode == tac.op_iconst() or opcode == tac.op_str_lit():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = UINT64_C(")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_copy():
+    elif opcode == tac.op_copy():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = v")
         emit_u64(a1)
         sb.str(";\n")
-    elif op == tac.op_param():
-        pending_args.add(a1)
-    elif op == tac.op_call():
+    elif opcode == tac.op_param():
+        pending_arguments.add(a1)
+    elif opcode == tac.op_call():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_fn_")
@@ -175,21 +175,21 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str("(")
         pbase := pending_state.get(0).or(0)
         mut pi: u64 := pbase
-        while pi < pending_args.len():
+        while pi < pending_arguments.len():
             if pi > pbase:
                 sb.str(", ")
             sb.str("v")
-            emit_u64(pending_args.get(pi).or(0))
+            emit_u64(pending_arguments.get(pi).or(0))
             pi = pi + 1
-        pending_state.set(0, pending_args.len())
+        pending_state.set(0, pending_arguments.len())
         sb.str(");\n")
-    elif op == tac.op_add():
+    elif opcode == tac.op_add():
         emit_c11_binop(d, a1, a2, " + ")
-    elif op == tac.op_sub():
+    elif opcode == tac.op_sub():
         emit_c11_binop(d, a1, a2, " - ")
-    elif op == tac.op_mul():
+    elif opcode == tac.op_mul():
         emit_c11_binop(d, a1, a2, " * ")
-    elif op == tac.op_div():
+    elif opcode == tac.op_div():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_div_u64(v")
@@ -197,7 +197,7 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(", v")
         emit_u64(a2)
         sb.str(");\n")
-    elif op == tac.op_mod():
+    elif opcode == tac.op_mod():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_mod_u64(v")
@@ -205,13 +205,13 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(", v")
         emit_u64(a2)
         sb.str(");\n")
-    elif op == tac.op_bit_and():
+    elif opcode == tac.op_bit_and():
         emit_c11_binop(d, a1, a2, " & ")
-    elif op == tac.op_bit_or():
+    elif opcode == tac.op_bit_or():
         emit_c11_binop(d, a1, a2, " | ")
-    elif op == tac.op_bit_xor():
+    elif opcode == tac.op_bit_xor():
         emit_c11_binop(d, a1, a2, " ^ ")
-    elif op == tac.op_shl():
+    elif opcode == tac.op_shl():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = v")
@@ -219,7 +219,7 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(" << (v")
         emit_u64(a2)
         sb.str(" & 63U);\n")
-    elif op == tac.op_shr():
+    elif opcode == tac.op_shr():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = v")
@@ -227,51 +227,51 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(" >> (v")
         emit_u64(a2)
         sb.str(" & 63U);\n")
-    elif op == tac.op_cmp_lt():
+    elif opcode == tac.op_cmp_lt():
         emit_c11_cmp(d, a1, a2, " < ")
-    elif op == tac.op_cmp_eq():
+    elif opcode == tac.op_cmp_eq():
         emit_c11_cmp(d, a1, a2, " == ")
-    elif op == tac.op_cmp_ne():
+    elif opcode == tac.op_cmp_ne():
         emit_c11_cmp(d, a1, a2, " != ")
-    elif op == tac.op_cmp_le():
+    elif opcode == tac.op_cmp_le():
         emit_c11_cmp(d, a1, a2, " <= ")
-    elif op == tac.op_cmp_gt():
+    elif opcode == tac.op_cmp_gt():
         emit_c11_cmp(d, a1, a2, " > ")
-    elif op == tac.op_cmp_ge():
+    elif opcode == tac.op_cmp_ge():
         emit_c11_cmp(d, a1, a2, " >= ")
-    elif op == tac.op_label():
+    elif opcode == tac.op_label():
         sb.str("L")
         emit_u64(d)
         sb.str(": ;\n")
-    elif op == tac.op_jmp():
+    elif opcode == tac.op_jmp():
         sb.str("    goto L")
         emit_u64(d)
         sb.str(";\n")
-    elif op == tac.op_br_false():
+    elif opcode == tac.op_br_false():
         sb.str("    if (v")
         emit_u64(a1)
         sb.str(" == 0) { goto L")
         emit_u64(d)
         sb.str("; }\n")
-    elif op == tac.op_print_u64():
+    elif opcode == tac.op_print_u64():
         sb.str("    printf(\"%\" PRIu64 \"\\n\", v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_print_str():
+    elif opcode == tac.op_print_str():
         sb.str("    laras_c_print_str(UINT64_C(")
         emit_u64(d)
         sb.str("));\n")
-    elif op == tac.op_print_str_val():
+    elif opcode == tac.op_print_str_val():
         sb.str("    laras_c_print_str(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_str_len():
+    elif opcode == tac.op_str_len():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_c_str_len(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_str_at():
+    elif opcode == tac.op_str_at():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_c_str_at(v")
@@ -279,23 +279,23 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(", v")
         emit_u64(a2)
         sb.str(");\n")
-    elif op == tac.op_list_new():
+    elif opcode == tac.op_list_new():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_list_new();\n")
-    elif op == tac.op_list_add():
+    elif opcode == tac.op_list_add():
         sb.str("    laras_list_add(v")
         emit_u64(d)
         sb.str(", v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_list_len():
+    elif opcode == tac.op_list_len():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_list_len(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_list_get():
+    elif opcode == tac.op_list_get():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_list_get(v")
@@ -303,7 +303,7 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(", v")
         emit_u64(a2)
         sb.str(");\n")
-    elif op == tac.op_list_set():
+    elif opcode == tac.op_list_set():
         sb.str("    laras_list_set(v")
         emit_u64(d)
         sb.str(", v")
@@ -311,17 +311,17 @@ fn emit_c11_op(op: u64, d: u64, a1: u64, a2: u64, mut pending_args: List<u64>, m
         sb.str(", v")
         emit_u64(a2)
         sb.str(");\n")
-    elif op == tac.op_list_sum():
+    elif opcode == tac.op_list_sum():
         sb.str("    v")
         emit_u64(d)
         sb.str(" = laras_list_sum(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_list_free():
+    elif opcode == tac.op_list_free():
         sb.str("    laras_list_free(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif op == tac.op_ret():
+    elif opcode == tac.op_ret():
         sb.str("    return v")
         emit_u64(a1)
         sb.str(";\n")
@@ -336,7 +336,7 @@ pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List
     return emit_c11_str(out_entry, ops, dsts, a1s, a2s, tys, empty_b, empty_o, empty_l)
 
 ## Emit standalone C11 source including interned string literals.
-pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, str_bytes: List<u64>, str_offs: List<u64>, str_lens: List<u64>) -> u64:
+pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
     n := ops.len()
     if n == 0:
         return 99
@@ -445,7 +445,7 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
     sb.reset()
     emit_runtime_prelude(flags)
     if uses_text == 1:
-        emit_str_tables(str_bytes, str_offs, str_lens, uses_text_length, uses_text_at, uses_print_text)
+        emit_str_tables(text_bytes, text_offs, text_lens, uses_text_length, uses_text_at, uses_print_text)
     sb.str("\n")
 
     mut fi: u64 := 0

@@ -268,110 +268,110 @@ pub fn trap_div_zero() -> u64:
 pub fn trap_overflow() -> u64:
     return 136
 
-pub fn emit_inst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, op: u64, dst: u64, a1: u64, a2: u64, ty: u64) -> u64:
-    ops.add(op)
-    dsts.add(dst)
+pub fn emit_inst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, opcode: u64, destination: u64, a1: u64, a2: u64, type_kind: u64) -> u64:
+    ops.add(opcode)
+    dsts.add(destination)
     a1s.add(a1)
     a2s.add(a2)
-    tys.add(ty)
+    tys.add(type_kind)
     return 0
 
-pub fn tac_to_rules_op(op: u64) -> u64:
-    if op == op_add():
+pub fn tac_to_rules_op(opcode: u64) -> u64:
+    if opcode == op_add():
         return 1
-    if op == op_sub():
+    if opcode == op_sub():
         return 2
-    if op == op_mul():
+    if opcode == op_mul():
         return 3
-    if op == op_div():
+    if opcode == op_div():
         return 4
-    if op == op_mod():
+    if opcode == op_mod():
         return 5
-    if op == op_shl():
+    if opcode == op_shl():
         return 6
-    if op == op_shr():
+    if opcode == op_shr():
         return 7
     return 0
 
-pub fn emit_binop_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, op: u64, dst: u64, a1: u64, a2: u64, lhs_ty: u64, rhs_ty: u64, rhs_is_const: u64, rhs_val: u64, lhs_val: u64, lhs_is_const: u64) -> u64:
-    rop := tac_to_rules_op(op)
-    rc := rules.ir_check_binop(rop, lhs_ty, rhs_ty, rhs_is_const, rhs_val, lhs_val, lhs_is_const)
+pub fn emit_binop_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, opcode: u64, destination: u64, a1: u64, a2: u64, lhs_type_kind: u64, rhs_type_kind: u64, rhs_is_const: u64, rhs_value: u64, lhs_value: u64, lhs_is_const: u64) -> u64:
+    rop := tac_to_rules_op(opcode)
+    rc := rules.ir_check_binop(rop, lhs_type_kind, rhs_type_kind, rhs_is_const, rhs_value, lhs_value, lhs_is_const)
     if rc != rules.code_ok():
         return rc
-    emit_inst(ops, dsts, a1s, a2s, tys, op, dst, a1, a2, lhs_ty)
+    emit_inst(ops, dsts, a1s, a2s, tys, opcode, destination, a1, a2, lhs_type_kind)
     return rules.code_ok()
 
-pub fn emit_copy_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, dst: u64, src: u64, dst_ty: u64, src_ty: u64, is_const: u64, const_val: u64) -> u64:
+pub fn emit_copy_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, destination: u64, source: u64, destination_type_kind: u64, source_type_kind: u64, is_const: u64, const_value: u64) -> u64:
     # Copying a list header would leave two independent owners of one payload.
-    if src_ty == rules.ty_list() or src_ty == rules.ty_mut_list():
+    if source_type_kind == rules.ty_list() or source_type_kind == rules.ty_mut_list():
         return rules.err_type_mismatch()
-    rc := rules.ir_check_assign(dst_ty, src_ty, is_const, const_val)
+    rc := rules.ir_check_assign(destination_type_kind, source_type_kind, is_const, const_value)
     if rc != rules.code_ok():
         return rc
-    emit_inst(ops, dsts, a1s, a2s, tys, op_copy(), dst, src, 0, dst_ty)
+    emit_inst(ops, dsts, a1s, a2s, tys, op_copy(), destination, source, 0, destination_type_kind)
     return rules.code_ok()
 
-pub fn emit_br_false_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, label_id: u64, cond_vreg: u64, cond_ty: u64) -> u64:
-    rc := rules.ir_check_branch_cond(cond_ty)
+pub fn emit_br_false_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, label_id: u64, cond_vreg: u64, cond_type_kind: u64) -> u64:
+    rc := rules.ir_check_branch_cond(cond_type_kind)
     if rc != rules.code_ok():
         return rc
     emit_inst(ops, dsts, a1s, a2s, tys, op_br_false(), label_id, cond_vreg, 0, rules.ty_bool())
     return rules.code_ok()
 
-pub fn list_has(xs: List<u64>, val: u64) -> u64:
+pub fn list_has(xs: List<u64>, value: u64) -> u64:
     mut i := 0
     while i < xs.len():
-        if xs.get(i).or(0) == val:
+        if xs.get(i).or(0) == value:
             return 1
         i = i + 1
     return 0
 
 ## Host services occupy their own opcode range. Unimplemented services fail closed.
-pub fn host_service(op: u64) -> u64:
-    if (op >= 401 and op <= 408) or op == 410 or op == 411 or (op >= 413 and op <= 415) or op == 417 or op == 418 or op == 419 or op == 430 or (op >= 421 and op <= 427):
+pub fn host_service(opcode: u64) -> u64:
+    if (opcode >= 401 and opcode <= 408) or opcode == 410 or opcode == 411 or (opcode >= 413 and opcode <= 415) or opcode == 417 or opcode == 418 or opcode == 419 or opcode == 430 or (opcode >= 421 and opcode <= 427):
         return 1
     return 0
 
-pub fn is_valid_opcode(op: u64) -> u64:
-    if host_service(op) == 1:
+pub fn is_valid_opcode(opcode: u64) -> u64:
+    if host_service(opcode) == 1:
         return 1
-    if op >= op_iconst() and op <= op_bit_xor():
+    if opcode >= op_iconst() and opcode <= op_bit_xor():
         return 1
-    if op == op_shl() or op == op_shr():
+    if opcode == op_shl() or opcode == op_shr():
         return 1
-    if op == op_label() or op == op_jmp() or op == op_br_false():
+    if opcode == op_label() or opcode == op_jmp() or opcode == op_br_false():
         return 1
-    if op == op_param() or op == op_call() or op == op_ret():
+    if opcode == op_param() or opcode == op_call() or opcode == op_ret():
         return 1
-    if op == op_print_str() or op == op_print_u64() or op == op_print_str_val():
+    if opcode == op_print_str() or opcode == op_print_u64() or opcode == op_print_str_val():
         return 1
-    if op == op_fn_begin() or op == op_fn_end():
+    if opcode == op_fn_begin() or opcode == op_fn_end():
         return 1
-    if op >= op_list_new() and op <= op_str_at():
+    if opcode >= op_list_new() and opcode <= op_str_at():
         return 1
-    if op >= op_fs_write() and op <= op_word_tail():
-        return 1
-    return 0
-
-pub fn is_binop_opcode(op: u64) -> u64:
-    if op >= op_add() and op <= op_bit_xor():
-        return 1
-    if op == op_shl() or op == op_shr():
+    if opcode >= op_fs_write() and opcode <= op_word_tail():
         return 1
     return 0
 
-pub fn is_unary_use_a1(op: u64) -> u64:
-    if op == op_copy() or op == op_ret() or op == op_br_false():
+pub fn is_binop_opcode(opcode: u64) -> u64:
+    if opcode >= op_add() and opcode <= op_bit_xor():
         return 1
-    if op == op_param() or op == op_print_u64() or op == op_print_str_val():
+    if opcode == op_shl() or opcode == op_shr():
         return 1
-    if op == op_list_len() or op == op_list_sum() or op == op_list_free():
+    return 0
+
+pub fn is_unary_use_a1(opcode: u64) -> u64:
+    if opcode == op_copy() or opcode == op_ret() or opcode == op_br_false():
         return 1
-    if op >= op_open_path() and op <= op_make_dir():
+    if opcode == op_param() or opcode == op_print_u64() or opcode == op_print_str_val():
         return 1
-    if op == op_stdin_ready() or op == op_alloc() or op == op_release() or op == op_bytes() or op == op_narrow_u8():
+    if opcode == op_list_len() or opcode == op_list_sum() or opcode == op_list_free():
         return 1
-    if op == op_arg() or op == op_str_len() or op == op_fs_read() or op == op_sb_byte() or op == op_sb_str():
+    if opcode >= op_open_path() and opcode <= op_make_dir():
+        return 1
+    if opcode == op_stdin_ready() or opcode == op_alloc() or opcode == op_release() or opcode == op_bytes() or opcode == op_narrow_u8():
+        return 1
+    if opcode == op_arg() or opcode == op_str_len() or opcode == op_fs_read() or opcode == op_sb_byte() or opcode == op_sb_str():
         return 1
     return 0
 
@@ -579,46 +579,46 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
         return ver_unbalanced_fn()
     return ver_ok()
 
-pub fn find_fn_pc(ops: List<u64>, dsts: List<u64>, fn_id: u64) -> u64:
+pub fn find_fn_pc(ops: List<u64>, dsts: List<u64>, function_id: u64) -> u64:
     mut i := 0
     while i < ops.len():
-        if ops.get(i).or(0) == op_fn_begin() and dsts.get(i).or(0) == fn_id:
+        if ops.get(i).or(0) == op_fn_begin() and dsts.get(i).or(0) == function_id:
             return i
         i = i + 1
     return 999999
 
-pub fn find_label_pc(ops: List<u64>, dsts: List<u64>, fn_pc: u64, lbl: u64) -> u64:
-    mut i := fn_pc + 1
+pub fn find_label_pc(ops: List<u64>, dsts: List<u64>, function_pc: u64, label: u64) -> u64:
+    mut i := function_pc + 1
     while i < ops.len() and ops.get(i).or(0) != op_fn_end():
-        if ops.get(i).or(0) == op_label() and dsts.get(i).or(0) == lbl:
+        if ops.get(i).or(0) == op_label() and dsts.get(i).or(0) == label:
             return i
         i = i + 1
     return 999999
 
-pub fn reg_set(mut rk: List<u64>, mut rv: List<u64>, idx: u64, val: u64) -> u64:
+pub fn reg_set(mut rk: List<u64>, mut rv: List<u64>, index: u64, value: u64) -> u64:
     # Append-only log of (vreg_id, value); keeps runtime dependency to List<u64> only.
-    rk.add(idx)
-    rv.add(val)
+    rk.add(index)
+    rv.add(value)
     return 0
 
-pub fn reg_get(rk: List<u64>, rv: List<u64>, idx: u64) -> u64:
+pub fn reg_get(rk: List<u64>, rv: List<u64>, index: u64) -> u64:
     mut i := rk.len()
     while i > 0:
         i = i - 1
-        if rk.get(i).or(0) == idx:
+        if rk.get(i).or(0) == index:
             return rv.get(i).or(0)
     return 0
 
-pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, fn_id: u64, args: List<u64>) -> u64:
+pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, function_id: u64, arguments: List<u64>) -> u64:
     # Deterministic reference interpreter for linear TAC (supports recursion/multi-fn via fresh frame).
-    function_pc := find_fn_pc(ops, dsts, fn_id)
+    function_pc := find_fn_pc(ops, dsts, function_id)
     if function_pc == 999999:
         return trap_overflow()
     mut rk: List<u64> := []
     mut rv_map: List<u64> := []
     mut pi := 0
-    while pi < args.len():
-        reg_set(rk, rv_map, pi, args.get(pi).or(0))
+    while pi < arguments.len():
+        reg_set(rk, rv_map, pi, arguments.get(pi).or(0))
         pi = pi + 1
     mut pk: List<u64> := []
     mut pv: List<u64> := []
@@ -826,82 +826,82 @@ pub fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut
 #   64  = FL_FOLDABLE     (foldable binary op)
 #   128 = FL_PURE_BIN     (pure non-trapping binary op eligible for CSE)
 
-pub fn op_flags(op: u64) -> u64:
-    if op == op_iconst():
+pub fn op_flags(opcode: u64) -> u64:
+    if opcode == op_iconst():
         return 5
-    if op == op_copy():
+    if opcode == op_copy():
         return 13
-    if op == op_add():
+    if opcode == op_add():
         return 94
-    if op == op_sub() or op == op_div() or op == op_mod() or op == op_shl() or op == op_shr():
+    if opcode == op_sub() or opcode == op_div() or opcode == op_mod() or opcode == op_shl() or opcode == op_shr():
         return 92
-    if op == op_mul():
+    if opcode == op_mul():
         return 94
-    if op == op_bit_and() or op == op_bit_or() or op == op_bit_xor():
+    if opcode == op_bit_and() or opcode == op_bit_or() or opcode == op_bit_xor():
         return 223
-    if op == op_cmp_eq() or op == op_cmp_ne():
+    if opcode == op_cmp_eq() or opcode == op_cmp_ne():
         return 223
-    if op == op_cmp_lt() or op == op_cmp_le() or op == op_cmp_gt() or op == op_cmp_ge():
+    if opcode == op_cmp_lt() or opcode == op_cmp_le() or opcode == op_cmp_gt() or opcode == op_cmp_ge():
         return 221
-    if op == op_label() or op == op_jmp() or op == op_fn_begin() or op == op_fn_end():
+    if opcode == op_label() or opcode == op_jmp() or opcode == op_fn_begin() or opcode == op_fn_end():
         return 32
-    if op == op_br_false() or op == op_ret():
+    if opcode == op_br_false() or opcode == op_ret():
         return 40
-    if op == op_param() or op == op_print_u64() or op == op_print_str_val() or op == op_list_free() or op == op_sb_byte() or op == op_release():
+    if opcode == op_param() or opcode == op_print_u64() or opcode == op_print_str_val() or opcode == op_list_free() or opcode == op_sb_byte() or opcode == op_release():
         return 8
-    if op == op_call():
+    if opcode == op_call():
         return 36
-    if op == op_list_new() or op == op_str_lit() or op == op_stack_words() or op == op_stack_bytes() or op == op_sb_len() or op == op_sb_as_str() or op == op_argc() or op == op_alloc():
+    if opcode == op_list_new() or opcode == op_str_lit() or opcode == op_stack_words() or opcode == op_stack_bytes() or opcode == op_sb_len() or opcode == op_sb_as_str() or opcode == op_argc() or opcode == op_alloc():
         return 4
-    if op == op_list_len() or op == op_list_sum() or op == op_str_len() or op == op_fs_read() or op == op_arg():
+    if opcode == op_list_len() or opcode == op_list_sum() or opcode == op_str_len() or opcode == op_fs_read() or opcode == op_arg():
         return 12
-    if op == op_list_add() or op == op_list_get() or op == op_str_at() or op == op_tail_view() or op == op_word_tail():
+    if opcode == op_list_add() or opcode == op_list_get() or opcode == op_str_at() or opcode == op_tail_view() or opcode == op_word_tail():
         return 28
-    if op == op_fs_write():
+    if opcode == op_fs_write():
         return 24
-    if op >= op_read() and op <= op_stat_path():
+    if opcode >= op_read() and opcode <= op_stat_path():
         return 4
-    if op == op_stdin_ready() or host_service(op) == 1:
+    if opcode == op_stdin_ready() or host_service(opcode) == 1:
         return 4
     return 0
 
-fn is_pure_binary_op(op: u64) -> u64:
-    if (op_flags(op) & 128) != 0:
+fn is_pure_binary_op(opcode: u64) -> u64:
+    if (op_flags(opcode) & 128) != 0:
         return 1
     return 0
 
-fn is_pure_nontrap_op(op: u64) -> u64:
-    if (op_flags(op) & 1) != 0:
+fn is_pure_nontrap_op(opcode: u64) -> u64:
+    if (op_flags(opcode) & 1) != 0:
         return 1
     return 0
 
-fn op_writes_dst(op: u64) -> u64:
-    if (op_flags(op) & 4) != 0:
+fn op_writes_dst(opcode: u64) -> u64:
+    if (op_flags(opcode) & 4) != 0:
         return 1
     return 0
 
-fn op_reads_a1(op: u64) -> u64:
-    if (op_flags(op) & 8) != 0:
+fn op_reads_a1(opcode: u64) -> u64:
+    if (op_flags(opcode) & 8) != 0:
         return 1
     return 0
 
-fn op_reads_a2(op: u64) -> u64:
-    if (op_flags(op) & 16) != 0:
+fn op_reads_a2(opcode: u64) -> u64:
+    if (op_flags(opcode) & 16) != 0:
         return 1
     return 0
 
-fn op_is_bb_barrier(op: u64) -> u64:
-    if (op_flags(op) & 32) != 0:
+fn op_is_bb_barrier(opcode: u64) -> u64:
+    if (op_flags(opcode) & 32) != 0:
         return 1
     return 0
 
-fn is_foldable_binop(op: u64) -> u64:
-    if (op_flags(op) & 64) != 0:
+fn is_foldable_binop(opcode: u64) -> u64:
+    if (op_flags(opcode) & 64) != 0:
         return 1
     return 0
 
-fn op_is_commutative(op: u64) -> u64:
-    if (op_flags(op) & 2) != 0:
+fn op_is_commutative(opcode: u64) -> u64:
+    if (op_flags(opcode) & 2) != 0:
         return 1
     return 0
 
@@ -916,18 +916,18 @@ fn map_find(keys: List<u64>, key: u64) -> u64:
         i = i + 1
     return keys.len()
 
-fn map_set(mut keys: List<u64>, mut vals: List<u64>, key: u64, val: u64) -> u64:
+fn map_set(mut keys: List<u64>, mut vals: List<u64>, key: u64, value: u64) -> u64:
     index := map_find(keys, key)
     if index < keys.len():
-        vals.set(index, val)
+        vals.set(index, value)
     else:
         sent := map_find(keys, map_sentinel())
         if sent < keys.len():
             keys.set(sent, key)
-            vals.set(sent, val)
+            vals.set(sent, value)
         else:
             keys.add(key)
-            vals.add(val)
+            vals.add(value)
     return 0
 
 fn map_del(mut keys: List<u64>, mut vals: List<u64>, key: u64) -> u64:
@@ -946,87 +946,87 @@ fn reset_list(mut xs: List<u64>) -> u64:
     xs.free()
     return 0
 
-fn try_fold_binop(op: u64, x: u64, y: u64, mut out_val: List<u64>) -> u64:
+fn try_fold_binop(opcode: u64, x: u64, y: u64, mut out_value: List<u64>) -> u64:
     max_u64 := 18446744073709551615
-    if op == op_add():
+    if opcode == op_add():
         if x <= max_u64 - y:
-            out_val.set(0, x + y)
+            out_value.set(0, x + y)
             return 1
         return 0
-    if op == op_sub():
+    if opcode == op_sub():
         if x >= y:
-            out_val.set(0, x - y)
+            out_value.set(0, x - y)
             return 1
         return 0
-    if op == op_mul():
+    if opcode == op_mul():
         if x == 0 or y <= max_u64 / x:
-            out_val.set(0, x * y)
+            out_value.set(0, x * y)
             return 1
         return 0
-    if op == op_div():
+    if opcode == op_div():
         if y != 0:
-            out_val.set(0, x / y)
+            out_value.set(0, x / y)
             return 1
         return 0
-    if op == op_mod():
+    if opcode == op_mod():
         if y != 0:
-            out_val.set(0, x % y)
+            out_value.set(0, x % y)
             return 1
         return 0
-    if op == op_bit_and():
-        out_val.set(0, x & y)
+    if opcode == op_bit_and():
+        out_value.set(0, x & y)
         return 1
-    if op == op_bit_or():
-        out_val.set(0, x | y)
+    if opcode == op_bit_or():
+        out_value.set(0, x | y)
         return 1
-    if op == op_bit_xor():
-        out_val.set(0, x ^ y)
+    if opcode == op_bit_xor():
+        out_value.set(0, x ^ y)
         return 1
-    if op == op_shl():
+    if opcode == op_shl():
         if y < 64:
-            out_val.set(0, x << y)
+            out_value.set(0, x << y)
             return 1
         return 0
-    if op == op_shr():
+    if opcode == op_shr():
         if y < 64:
-            out_val.set(0, x >> y)
+            out_value.set(0, x >> y)
             return 1
         return 0
-    if op == op_cmp_lt():
+    if opcode == op_cmp_lt():
         mut r := 0
         if x < y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
-    if op == op_cmp_eq():
+    if opcode == op_cmp_eq():
         mut r := 0
         if x == y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
-    if op == op_cmp_ne():
+    if opcode == op_cmp_ne():
         mut r := 0
         if x != y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
-    if op == op_cmp_le():
+    if opcode == op_cmp_le():
         mut r := 0
         if x <= y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
-    if op == op_cmp_gt():
+    if opcode == op_cmp_gt():
         mut r := 0
         if x > y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
-    if op == op_cmp_ge():
+    if opcode == op_cmp_ge():
         mut r := 0
         if x >= y:
             r = 1
-        out_val.set(0, r)
+        out_value.set(0, r)
         return 1
     return 0
 
@@ -1057,9 +1057,9 @@ fn init_zeros(mut xs: List<u64>, n: u64) -> u64:
         i = i + 1
     return 0
 
-fn vreg_ver(ver: List<u64>, v: u64) -> u64:
-    if v < ver.len():
-        return ver.get(v).or(0)
+fn vreg_ver(version: List<u64>, v: u64) -> u64:
+    if v < version.len():
+        return version.get(v).or(0)
     return 0
 
 fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, do_strength: u64, do_cse: u64) -> u64:

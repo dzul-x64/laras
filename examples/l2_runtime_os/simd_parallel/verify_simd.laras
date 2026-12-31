@@ -11,43 +11,43 @@ use:
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 
-fn put_cstr(m: slice<mut u8>, off: u64, s: string) -> u64:
+fn put_cstr(m: slice<mut u8>, offset: u64, s: string) -> u64:
     mut i: u64 := 0
     while i < str.len(s):
-        m[off + i] = str.at(s, i) as u8
+        m[offset + i] = str.at(s, i) as u8
         i = i + 1
-    m[off + i] = 0
+    m[offset + i] = 0
     return i + 1
 
-fn append_bytes(m: slice<mut u8>, pos: u64, s: string) -> u64:
+fn append_bytes(m: slice<mut u8>, position: u64, s: string) -> u64:
     mut i: u64 := 0
     while i < str.len(s):
-        m[pos + i] = str.at(s, i) as u8
+        m[position + i] = str.at(s, i) as u8
         i = i + 1
-    return pos + i
+    return position + i
 
-fn write_buf_stdout(m: slice<u8>, off: u64, n: u64) -> u64:
+fn write_buf_stdout(m: slice<u8>, offset: u64, n: u64) -> u64:
     if n == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, off, n)):
+    match linux.write_all(linux.stdout(), slice(m, offset, n)):
         ok(wn):
             return 0
         err(e):
             return 1
 
-fn run_cmd(m: slice<mut u8>, cmd_len: u64, print_out: u64) -> u64:
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, cmd_len)), linux.buf_addr(slice(m, 4096, 1)), 0)
+fn run_cmd(m: slice<mut u8>, command_length: u64, print_out: u64) -> u64:
+    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(m, 0, command_length)), linux.buf_addr(slice(m, 4096, 1)), 0)
     if print_out == 1:
         cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(m, 8192, 65535)), 0, 0)
         if cap_n > 0:
             write_buf_stdout(m, 8192, cap_n)
     return rc
 
-fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
+fn run_all(m: slice<mut u8>, out_directory: string) -> u64:
     mut p: u64 := 0
     # 0. mkdir -p <out_dir>
     p = append_bytes(m, 0, "/usr/bin/mkdir -p ")
-    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, out_directory)
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: mkdir out-dir")
@@ -56,7 +56,7 @@ fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
     # 1. Build runtime-dispatched SIMD + pthread binary
     println("=== 1. Build runtime-dispatched SIMD + pthread binary ===")
     p = append_bytes(m, 0, "/usr/bin/gcc -std=c11 -O2 -Wall -Wextra -pthread examples/l2_runtime_os/simd_parallel/simd_kernels.c -o ")
-    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, out_directory)
     p = append_bytes(m, p, "/simd_kernels -lm")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -65,7 +65,7 @@ fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
 
     # 2. Host CPU execution
     println("=== 2. Host CPU execution ===")
-    p = append_bytes(m, 0, out_dir)
+    p = append_bytes(m, 0, out_directory)
     p = append_bytes(m, p, "/simd_kernels 200003 4")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -75,13 +75,13 @@ fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
     # 3. Pure Laras std/simd contract verification
     println("=== 3. Pure Laras std/simd contract verification ===")
     p = append_bytes(m, 0, "/home/da578/.local/share/laras/laras build compiler/std/simd_verify.laras ")
-    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, out_directory)
     p = append_bytes(m, p, "/simd_verify")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
         println("FAIL: build simd_verify.laras")
         return 1
-    p = append_bytes(m, 0, out_dir)
+    p = append_bytes(m, 0, out_directory)
     p = append_bytes(m, p, "/simd_verify")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -92,7 +92,7 @@ fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
     # 4. QEMU software-emulated AVX2+FMA (Haswell)
     println("=== 4. QEMU software-emulated AVX2+FMA (Haswell) ===")
     p = append_bytes(m, 0, "/usr/bin/qemu-x86_64 -cpu Haswell ")
-    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, out_directory)
     p = append_bytes(m, p, "/simd_kernels 100003 4")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:
@@ -102,7 +102,7 @@ fn run_all(m: slice<mut u8>, out_dir: string) -> u64:
     # 5. Intel SDE software-emulated AVX-512F (Skylake-X)
     println("=== 5. Intel SDE software-emulated AVX-512F (Skylake-X) ===")
     p = append_bytes(m, 0, "/home/da578/.local/bin/sde64 -skx -- ")
-    p = append_bytes(m, p, out_dir)
+    p = append_bytes(m, p, out_directory)
     p = append_bytes(m, p, "/simd_kernels 100003 4")
     m[p] = 0
     if run_cmd(m, p + 1, 1) != 0:

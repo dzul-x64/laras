@@ -166,17 +166,17 @@ fn wr32(m: slice<mut u8>, o: u64, v: u64) -> u64:
     m[o + 3] = ((v >> 24) & 255) as u8
     return v
 
-fn wr_err_bytes(m: slice<mut u8>, off: u64, n: u64) -> u64:
-    match linux.write_all(linux.stderr(), slice(m, off, n)):
+fn wr_err_bytes(m: slice<mut u8>, offset: u64, n: u64) -> u64:
+    match linux.write_all(linux.stderr(), slice(m, offset, n)):
         ok(z):
             return z
         err(e):
             return 0
 
-fn fmt_u64(m: slice<mut u8>, off: u64, v0: u64) -> u64:
+fn fmt_u64(m: slice<mut u8>, offset: u64, v0: u64) -> u64:
     mut v := v0
     if v == 0:
-        m[off] = 48
+        m[offset] = 48
         return 1
     mut scratch: u64 := 0
     while v > 0:
@@ -185,11 +185,11 @@ fn fmt_u64(m: slice<mut u8>, off: u64, v0: u64) -> u64:
         scratch = scratch + 1
     mut i: u64 := 0
     while i < tmp:
-        m[off + i] = m[NUM_OFF + scratch - 1 - i]
+        m[offset + i] = m[NUM_OFF + scratch - 1 - i]
         i = i + 1
     return scratch
 
-fn fail_at(m: slice<mut u8>, code: u64, line: u64, col: u64) -> u64:
+fn fail_at(m: slice<mut u8>, code: u64, line: u64, column: u64) -> u64:
     if g(m, S_ERR) != 0:
         return 1
     s(m, S_ERR, code)
@@ -208,7 +208,7 @@ fn fail_at(m: slice<mut u8>, code: u64, line: u64, col: u64) -> u64:
     p = p + fmt_u64(m, MSG_OFF + p, line)
     m[MSG_OFF + p] = 58
     p = p + 1
-    p = p + fmt_u64(m, MSG_OFF + p, col)
+    p = p + fmt_u64(m, MSG_OFF + p, column)
     m[MSG_OFF + p] = 10
     p = p + 1
     wr_err_bytes(m, MSG_OFF, p)
@@ -229,21 +229,21 @@ fn is_alnum(c: u64) -> u64:
         return 1
     return 0
 
-fn span_eq_w(m: slice<u8>, st: u64, ln: u64, w: u64) -> u64:
-    if ln > 8:
+fn span_eq_w(m: slice<u8>, st: u64, line: u64, w: u64) -> u64:
+    if line > 8:
         return 0
     mut v: u64 := 0
     mut i: u64 := 0
-    while i < ln:
+    while i < line:
         v = v | ((m[SRC_OFF + st + i] as u64) << (i * 8))
         i = i + 1
     if v == w:
         return 1
     return 0
 
-fn kw_kind(m: slice<u8>, st: u64, ln: u64) -> u64:
+fn kw_kind(m: slice<u8>, st: u64, line: u64) -> u64:
     # Packed little-endian ASCII constants
-    if ln == 2:
+    if line == 2:
         if span_eq_w(m, st, 2, 28262) == 1:
             return TK_FN
         if span_eq_w(m, st, 2, 26217) == 1:
@@ -252,7 +252,7 @@ fn kw_kind(m: slice<u8>, st: u64, ln: u64) -> u64:
             return TK_OR
         if span_eq_w(m, st, 2, 14453) == 1:
             return TK_U8
-    if ln == 3:
+    if line == 3:
         if span_eq_w(m, st, 3, 6452592) == 1:
             return TK_PUB
         if span_eq_w(m, st, 3, 7632237) == 1:
@@ -265,49 +265,49 @@ fn kw_kind(m: slice<u8>, st: u64, ln: u64) -> u64:
             return TK_U64
         if span_eq_w(m, st, 3, 3421801) == 1:
             return TK_I64
-    if ln == 4:
+    if line == 4:
         if span_eq_w(m, st, 4, 1702063205) == 1:
             return TK_ELSE
         if span_eq_w(m, st, 4, 1702195828) == 1:
             return TK_TRUE
         if span_eq_w(m, st, 4, 1819242338) == 1:
             return TK_BOOL
-    if ln == 5:
+    if line == 5:
         if span_eq_w(m, st, 5, 435610544247) == 1:
             return TK_WHILE
         if span_eq_w(m, st, 5, 435728179558) == 1:
             return TK_FALSE
-    if ln == 6:
+    if line == 6:
         if span_eq_w(m, st, 6, 121437875889522) == 1:
             return TK_RET
     return TK_ID
 
-fn tok_push(m: slice<mut u8>, kind: u64, line: u64, col: u64, st_ln: u64) -> u64:
+fn tok_push(m: slice<mut u8>, kind: u64, line: u64, column: u64, st_line: u64) -> u64:
     nt := g(m, S_NTOK)
     if nt >= TOK_MAX:
-        return fail_at(m, 90, line, col)
+        return fail_at(m, 90, line, column)
     o := TOK_OFF + nt * TOK_STRIDE
     wr32(m, o, kind | (line << 16))
-    wr32(m, o + 4, col)
-    wr32(m, o + 8, st_ln & 4294967295)
-    wr32(m, o + 12, st_ln >> 32)
+    wr32(m, o + 4, column)
+    wr32(m, o + 8, st_line & 4294967295)
+    wr32(m, o + 12, st_line >> 32)
     s(m, S_NTOK, nt + 1)
     return 0
 
-fn tok_kind(m: slice<u8>, idx: u64) -> u64:
-    return rd32(m, TOK_OFF + idx * TOK_STRIDE) & 65535
+fn tok_kind(m: slice<u8>, index: u64) -> u64:
+    return rd32(m, TOK_OFF + index * TOK_STRIDE) & 65535
 
-fn tok_line(m: slice<u8>, idx: u64) -> u64:
-    return (rd32(m, TOK_OFF + idx * TOK_STRIDE) >> 16) & 65535
+fn tok_line(m: slice<u8>, index: u64) -> u64:
+    return (rd32(m, TOK_OFF + index * TOK_STRIDE) >> 16) & 65535
 
-fn tok_col(m: slice<u8>, idx: u64) -> u64:
-    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 4)
+fn tok_col(m: slice<u8>, index: u64) -> u64:
+    return rd32(m, TOK_OFF + index * TOK_STRIDE + 4)
 
-fn tok_st(m: slice<u8>, idx: u64) -> u64:
-    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 8)
+fn tok_st(m: slice<u8>, index: u64) -> u64:
+    return rd32(m, TOK_OFF + index * TOK_STRIDE + 8)
 
-fn tok_ln(m: slice<u8>, idx: u64) -> u64:
-    return rd32(m, TOK_OFF + idx * TOK_STRIDE + 12)
+fn tok_ln(m: slice<u8>, index: u64) -> u64:
+    return rd32(m, TOK_OFF + index * TOK_STRIDE + 12)
 
 fn span_eq(m: slice<u8>, s1: u64, l1: u64, s2: u64, l2: u64) -> u64:
     if l1 != l2:
@@ -444,9 +444,9 @@ fn lex(m: slice<mut u8>) -> u64:
             while i < n and is_alnum(m[SRC_OFF + i] as u64) == 1:
                 i = i + 1
                 column = column + 1
-            ln := i - st
-            kk := kw_kind(m, st, ln)
-            if tok_push(m, kk, line, scol, st | (ln << 32)) != 0:
+            line_length := i - st
+            kk := kw_kind(m, st, line_length)
+            if tok_push(m, kk, line, scol, st | (line_length << 32)) != 0:
                 return 1
             continue
         if is_digit(c) == 1:
@@ -697,9 +697,9 @@ fn oe_ch(m: slice<mut u8>, c: u64) -> u64:
     s(m, S_OUT_LEN, ol + 1)
     return 0
 
-fn oe_span(m: slice<mut u8>, st: u64, ln: u64) -> u64:
+fn oe_span(m: slice<mut u8>, st: u64, line: u64) -> u64:
     mut i: u64 := 0
-    while i < ln:
+    while i < line:
         if oe_ch(m, m[SRC_OFF + st + i] as u64) != 0:
             return 1
         i = i + 1
@@ -1216,22 +1216,22 @@ fn adv(m: slice<mut u8>) -> u64:
     s(m, S_POS, p + 1)
     return p
 
-fn stdef_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+fn stdef_find(m: slice<u8>, st: u64, line: u64) -> u64:
     ns := g(m, S_NSTDEF)
     mut i: u64 := 0
     while i < ns:
         o := STDEF_OFF + i * STDEF_STRIDE
-        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+        if span_eq(m, st, line, rd32(m, o), rd32(m, o + 4)) == 1:
             return i
         i = i + 1
     return 9999
 
-fn stf_find(m: slice<u8>, si: u64, st: u64, ln: u64) -> u64:
+fn stf_find(m: slice<u8>, si: u64, st: u64, line: u64) -> u64:
     nf := rd32(m, STDEF_OFF + si * STDEF_STRIDE + 8)
     mut i: u64 := 0
     while i < nf and i < 8:
         o := STF_OFF + (si * 8 + i) * STF_STRIDE
-        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+        if span_eq(m, st, line, rd32(m, o), rd32(m, o + 4)) == 1:
             return i
         i = i + 1
     return 9999
@@ -1330,26 +1330,26 @@ fn parse_struct_or_enum(m: slice<mut u8>, is_enum: u64) -> u64:
         oe_w(m, 2619, 2)
     return 0
 
-fn fn_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+fn fn_find(m: slice<u8>, st: u64, line: u64) -> u64:
     nf := g(m, S_NFN)
     mut i: u64 := 0
     while i < nf:
         o := FN_OFF + i * FN_STRIDE
-        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+        if span_eq(m, st, line, rd32(m, o), rd32(m, o + 4)) == 1:
             return i
         i = i + 1
     return 9999
 
-fn sym_find(m: slice<u8>, st: u64, ln: u64) -> u64:
+fn sym_find(m: slice<u8>, st: u64, line: u64) -> u64:
     mut i: u64 := g(m, S_NSYM)
     while i > 0:
         i = i - 1
         o := SYM_OFF + i * SYM_STRIDE
-        if span_eq(m, st, ln, rd32(m, o), rd32(m, o + 4)) == 1:
+        if span_eq(m, st, line, rd32(m, o), rd32(m, o + 4)) == 1:
             return i
     return 9999
 
-fn parse_int_val(m: slice<u8>, st: u64, ln: u64, line: u64, col: u64) -> u64:
+fn parse_int_val(m: slice<u8>, st: u64, ln: u64, line: u64, column: u64) -> u64:
     if ln >= 3 and m[SRC_OFF + st] == 48 and (m[SRC_OFF + st + 1] == 120 or m[SRC_OFF + st + 1] == 88):
         mut v: u64 := 0
         mut i: u64 := 2
@@ -1568,11 +1568,11 @@ fn emit_receiver(m: slice<mut u8>, si: u64) -> u64:
         return oe_w(m, 6256168, 3)
     return oe_w(m, 1601578536, 4)
 
-fn global_constant(m: slice<u8>, st: u64, ln: u64) -> u64:
+fn global_constant(m: slice<u8>, st: u64, line: u64) -> u64:
     mut i: u64 := 0
     while i < g(m, S_CONST_COUNT):
         name := g(m, CONST_INDEX + i)
-        if span_eq(m, st, ln, tok_st(m, name), tok_ln(m, name)) == 1:
+        if span_eq(m, st, line, tok_st(m, name), tok_ln(m, name)) == 1:
             return name
         i = i + 1
     return 0
@@ -1634,10 +1634,10 @@ fn parse_primary(m: slice<mut u8>) -> u64:
     if k == TK_ID:
         adv(m)
         st := tok_st(m, p)
-        ln := tok_ln(m, p)
-        if peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_ID and tok_kind(m, g(m, S_POS) + 2) == TK_LP and sym_find(m, st, ln) == 9999:
+        token_length := tok_ln(m, p)
+        if peek(m) == 61 and tok_kind(m, g(m, S_POS) + 1) == TK_ID and tok_kind(m, g(m, S_POS) + 2) == TK_LP and sym_find(m, st, token_length) == 9999:
             # Builtin str.len / str.at / sb.write
-            if span_eq_w(m, st, ln, 7500915) == 1:
+            if span_eq_w(m, st, token_length, 7500915) == 1:
                 adv(m)
                 fp_s := adv(m)
                 adv(m)
@@ -2345,14 +2345,14 @@ fn parse_block(m: slice<mut u8>) -> u64:
     s(m, S_IND_DEPTH, g(m, S_IND_DEPTH) - 1)
     return 0
 
-fn sym_add(m: slice<mut u8>, st: u64, ln: u64, ty: u64, is_mut: u64) -> u64:
+fn sym_add(m: slice<mut u8>, st: u64, line: u64, type_kind: u64, is_mut: u64) -> u64:
     ns := g(m, S_NSYM)
     if ns >= SYM_MAX:
         return fail_at(m, 92, 0, 0)
     o := SYM_OFF + ns * SYM_STRIDE
     wr32(m, o, st)
-    wr32(m, o + 4, ln)
-    wr32(m, o + 8, ty)
+    wr32(m, o + 4, line)
+    wr32(m, o + 8, type_kind)
     wr32(m, o + 12, is_mut)
     wr32(m, o + 16, 0)
     s(m, S_NSYM, ns + 1)
@@ -2852,7 +2852,7 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
                 return fail_at(m, 34, tok_line(m, np), tok_col(m, np))
         adv(m)
         st := tok_st(m, np)
-        ln := tok_ln(m, np)
+        name_length := tok_ln(m, np)
         mut ann_type_kind: u64 := TY_NONE
         if peek(m) == TK_COL:
             adv(m)
@@ -2862,7 +2862,7 @@ fn parse_stmt(m: slice<mut u8>) -> u64:
         nk := peek(m)
         if nk == 61 and is_mut == 0:
             # Collection method statement: var.add(x) / var.insert(x) / var.put(k, v)
-            si := sym_find(m, st, ln)
+            si := sym_find(m, st, name_length)
             if si == 9999:
                 return fail_at(m, 24, line, column)
             sty := rd32(m, SYM_OFF + si * SYM_STRIDE + 8)
@@ -3451,17 +3451,17 @@ fn parse_fn(m: slice<mut u8>) -> u64:
     oe_w(m, 2685, 2)
     return 0
 
-fn read_mod_append(m: slice<mut u8>, m_st: u64, m_ln: u64) -> u64:
+fn read_mod_append(m: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
     # Build "<mod_dir><mod>.laras\0" at MOD_PATH_OFF
     dl := g(m, S_MOD_DIR_LEN)
-    if dl + m_ln + 7 > MOD_OFF - MOD_PATH_OFF:
+    if dl + m_line + 7 > MOD_OFF - MOD_PATH_OFF:
         return 1
     mut pl: u64 := 0
     while pl < dl:
         m[MOD_PATH_OFF + pl] = m[MOD_DIR_OFF + pl]
         pl = pl + 1
     mut mi: u64 := 0
-    while mi < m_ln:
+    while mi < m_line:
         m[MOD_PATH_OFF + pl] = m[SRC_OFF + m_st + mi]
         pl = pl + 1
         mi = mi + 1

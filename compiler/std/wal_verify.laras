@@ -61,28 +61,28 @@ fn set_bytes_log(b: slice<mut u8>) -> u64:
     b[24] = 103
     return 0
 
-fn run_wal(buf: slice<mut u8>, read_buf: slice<mut u8>, cbuf: slice<mut u8>, tmp: slice<mut u8>, path: slice<mut u8>) -> u64:
-    _t := set_bytes_tmp(tmp)
+fn run_wal(buffer: slice<mut u8>, read_buffer: slice<mut u8>, cbuf: slice<mut u8>, scratch: slice<mut u8>, path: slice<mut u8>) -> u64:
+    _t := set_bytes_tmp(scratch)
     _p := set_bytes_log(path)
     # 1. Encode: INIT stock=5 (op 1), PURCHASE 4 (op 2), DUP op 2, PURCHASE 4 (op 3 -> insufficient)
-    if wal.wal_encode_record(buf, 0, 1, 1, 5) != 0:
+    if wal.wal_encode_record(buffer, 0, 1, 1, 5) != 0:
         return 1
-    if wal.wal_encode_record(buf, 40, 2, 2, 4) != 0:
+    if wal.wal_encode_record(buffer, 40, 2, 2, 4) != 0:
         return 2
-    if wal.wal_encode_record(buf, 80, 2, 2, 4) != 0:
+    if wal.wal_encode_record(buffer, 80, 2, 2, 4) != 0:
         return 3
-    if wal.wal_encode_record(buf, 120, 3, 2, 4) != 0:
+    if wal.wal_encode_record(buffer, 120, 3, 2, 4) != 0:
         return 4
-    if wal.wal_write_atomic(tmp, path, buf, 160) != 0:
+    if wal.wal_write_atomic(scratch, path, buffer, 160) != 0:
         return 5
 
     # 2. Fresh replay from disk
-    nread := wal.wal_read_file(path, read_buf)
+    nread := wal.wal_read_file(path, read_buffer)
     if nread != 160:
         return 6
     mut seen: List<u64> := []
     mut state: List<u64> := []
-    if wal.wal_replay_buf(read_buf, nread, seen, state) != 0:
+    if wal.wal_replay_buf(read_buffer, nread, seen, state) != 0:
         return 7
     # stock=1, sales=1, valid=4, dup=1, rejected=1, corrupt=0
     if state.get(0).or(99) != 1 or state.get(1).or(99) != 1:
@@ -95,7 +95,7 @@ fn run_wal(buf: slice<mut u8>, read_buf: slice<mut u8>, cbuf: slice<mut u8>, tmp
     state.free()
 
     # 3. Simulate crash with truncated trailing bytes (175 bytes)
-    if wal.wal_write_atomic(tmp, path, buf, 175) != 0:
+    if wal.wal_write_atomic(scratch, path, buffer, 175) != 0:
         return 11
     cn := wal.wal_read_file(path, cbuf)
     mut cseen: List<u64> := []

@@ -22,18 +22,18 @@ const CONST_VAL_OFF: u64 = 274608
 const MAX_CONSTS: u64 = 32
 const SLOT_STRIDE: u64 = 64
 
-fn put_str(m: slice<mut u8>, off: u64, s: string) -> u64:
+fn put_str(m: slice<mut u8>, offset: u64, s: string) -> u64:
     n := str.len(s)
     mut i: u64 := 0
     while i < n:
-        m[off + i] = str.at(s, i) as u8
+        m[offset + i] = str.at(s, i) as u8
         i = i + 1
     return n
 
-fn write_out(m: slice<u8>, off: u64, n: u64) -> u64:
+fn write_out(m: slice<u8>, offset: u64, n: u64) -> u64:
     if n == 0:
         return 0
-    match linux.write_all(linux.stdout(), slice(m, off, n)):
+    match linux.write_all(linux.stdout(), slice(m, offset, n)):
         ok(w):
             return 0
         err(e):
@@ -59,18 +59,18 @@ fn is_ident_char(b: u64) -> u64:
         return 1
     return 0
 
-fn eq_slice_str(m: slice<u8>, off: u64, n: u64, s: string) -> u64:
+fn eq_slice_str(m: slice<u8>, offset: u64, n: u64, s: string) -> u64:
     if n != str.len(s):
         return 0
     mut i: u64 := 0
     while i < n:
-        if (m[off + i] as u64) != (str.at(s, i) as u64):
+        if (m[offset + i] as u64) != (str.at(s, i) as u64):
             return 0
         i = i + 1
     return 1
 
-fn eq_slices(m: slice<u8>, a: u64, alen: u64, b: u64, blen: u64) -> u64:
-    if alen != blen:
+fn eq_slices(m: slice<u8>, a: u64, alen: u64, b: u64, body_length: u64) -> u64:
+    if alen != body_length:
         return 0
     mut i: u64 := 0
     while i < alen:
@@ -133,38 +133,38 @@ fn wrap_mul64(a: u64, b: u64) -> u64:
         y = y >> 1
     return acc
 
-fn fnv1a_64(m: slice<u8>, off: u64, n: u64) -> u64:
+fn fnv1a_64(m: slice<u8>, offset: u64, n: u64) -> u64:
     mut h: u64 := 14695981039346656037
     mut i: u64 := 0
     while i < n:
-        h = h ^ (m[off + i] as u64)
+        h = h ^ (m[offset + i] as u64)
         h = wrap_mul64(h, 1099511628211)
         i = i + 1
     return h
 
-fn fmt_hex64(m: slice<mut u8>, off: u64, val: u64) -> u64:
+fn fmt_hex64(m: slice<mut u8>, offset: u64, value: u64) -> u64:
     mut i: u64 := 0
     while i < 16:
         shift := (15 - i) * 4
-        nib := (val >> shift) & 15
+        nib := (value >> shift) & 15
         if nib < 10:
-            m[off + i] = (48 + nib) as u8
+            m[offset + i] = (48 + nib) as u8
         else:
-            m[off + i] = (87 + nib) as u8
+            m[offset + i] = (87 + nib) as u8
         i = i + 1
     return 16
 
-fn store_const(m: slice<mut u8>, count: u64, name_off: u64, name_len: u64, val: u64) -> u64:
-    if count >= MAX_CONSTS or name_len >= SLOT_STRIDE - 1:
+fn store_const(m: slice<mut u8>, count: u64, name_offset: u64, name_length: u64, value: u64) -> u64:
+    if count >= MAX_CONSTS or name_length >= SLOT_STRIDE - 1:
         return count
     slot := CONST_NAME_OFF + count * SLOT_STRIDE
-    m[slot] = name_len as u8
+    m[slot] = name_length as u8
     mut i: u64 := 0
-    while i < name_len:
-        m[slot + 1 + i] = m[name_off + i]
+    while i < name_length:
+        m[slot + 1 + i] = m[name_offset + i]
         i = i + 1
     voff := CONST_VAL_OFF + count * 8
-    mut v: u64 := val
+    mut v: u64 := value
     mut j: u64 := 0
     while j < 8:
         m[voff + j] = (v & 255) as u8
@@ -172,18 +172,18 @@ fn store_const(m: slice<mut u8>, count: u64, name_off: u64, name_len: u64, val: 
         j = j + 1
     return count + 1
 
-fn lookup_const_idx(m: slice<u8>, count: u64, name_off: u64, name_len: u64) -> u64:
+fn lookup_const_idx(m: slice<u8>, count: u64, name_offset: u64, name_length: u64) -> u64:
     mut i: u64 := 0
     while i < count:
         slot := CONST_NAME_OFF + i * SLOT_STRIDE
         string_length := m[slot] as u64
-        if eq_slices(m, slot + 1, string_length, name_off, name_len) == 1:
+        if eq_slices(m, slot + 1, string_length, name_offset, name_length) == 1:
             return i
         i = i + 1
     return MAX_CONSTS
 
-fn get_const_val(m: slice<u8>, idx: u64) -> u64:
-    voff := CONST_VAL_OFF + idx * 8
+fn get_const_val(m: slice<u8>, index: u64) -> u64:
+    voff := CONST_VAL_OFF + index * 8
     mut v: u64 := 0
     mut j: u64 := 0
     while j < 8:
@@ -191,8 +191,8 @@ fn get_const_val(m: slice<u8>, idx: u64) -> u64:
         j = j + 1
     return v
 
-fn read_source(m: slice<mut u8>, path_len: u64) -> u64:
-    match linux.open_path(slice(m, PATH_OFF, path_len)):
+fn read_source(m: slice<mut u8>, path_length: u64) -> u64:
+    match linux.open_path(slice(m, PATH_OFF, path_length)):
         ok(fd):
             mut total: u64 := 0
             mut reading: u64 := 1
@@ -230,7 +230,7 @@ fn decimal_token(m: slice<u8>, start: u64, end: u64) -> u64:
         return 0
     return 1
 
-fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
+fn verify_source(m: slice<mut u8>, string_length: u64) -> u64:
     mut const_count: u64 := 0
     mut has_request: u64 := 0
     mut request_bound: u64 := 0
@@ -247,9 +247,9 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
     mut checked_contracts: u64 := 0
 
     mut position: u64 := 0
-    while position < slen:
+    while position < string_length:
         mut end: u64 := position
-        while end < slen and m[end] != 10:
+        while end < string_length and m[end] != 10:
             end = end + 1
         # 0. Source obligation: forbid literal tab indentation
         if position < end and m[position] == 9:
@@ -442,17 +442,17 @@ fn verify_source(m: slice<mut u8>, slen: u64) -> u64:
     print_msg(m, "PROOF_STATUS: VERIFIED (no contract violations; narrowing clean)\n")
     return 0
 
-fn copy_arg(m: slice<mut u8>, idx: u64, dst: u64, cap: u64) -> u64:
-    match linux.arg(idx):
+fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
+    match linux.arg(index):
         ok(d):
             alen := linux.len(d)
             if alen >= cap:
                 return 0
             mut i: u64 := 0
             while i < alen:
-                m[dst + i] = d[i]
+                m[destination + i] = d[i]
                 i = i + 1
-            m[dst + alen] = 0
+            m[destination + alen] = 0
             return alen
         err(e):
             return 0

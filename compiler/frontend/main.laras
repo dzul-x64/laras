@@ -29,17 +29,17 @@ fn nk_import() -> u64:
 fn nk_err() -> u64:
     return 9
 
-fn validate_string_escapes(src: string, st: u64, n: u64) -> u64:
+fn validate_string_escapes(source: string, st: u64, n: u64) -> u64:
     # Returns closing offset (> st) on valid string, or 0 on invalid escape / unterminated.
     mut i := st + 1
     while i < n:
-        c := str.at(src, i)
+        c := str.at(source, i)
         if c == 34:
             return i + 1
         if c == 92:
             if i + 1 >= n:
                 return 0
-            edge_count := str.at(src, i + 1)
+            edge_count := str.at(source, i + 1)
             # Allowed escapes: \n \r \t \\ \" \' \0
             if edge_count != 110 and edge_count != 114 and edge_count != 116 and edge_count != 92 and edge_count != 34 and edge_count != 39 and edge_count != 48:
                 return 0
@@ -50,18 +50,18 @@ fn validate_string_escapes(src: string, st: u64, n: u64) -> u64:
         i = i + 1
     return 0
 
-fn lex_s03(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>) -> u64:
+fn lex_s03(source: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>) -> u64:
     # Preserves comments (kind 95) with stable UTF-8 byte spans; returns 0 ok, 1 bad escape/unterm.
-    n := str.len(src)
+    n := str.len(source)
     mut i := 0
     while i < n:
-        c := str.at(src, i)
+        c := str.at(source, i)
         if c == 32 or c == 9 or c == 13 or c == 10:
             i = i + 1
             continue
         if c == 35:
             st := i
-            while i < n and str.at(src, i) != 10:
+            while i < n and str.at(source, i) != 10:
                 i = i + 1
             kinds.add(tk_comment())
             vals.add(0)
@@ -70,7 +70,7 @@ fn lex_s03(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List
             continue
         if c == 34:
             st := i
-            se := validate_string_escapes(src, st, n)
+            se := validate_string_escapes(source, st, n)
             if se == 0:
                 return 1
             kinds.add(60)
@@ -81,20 +81,20 @@ fn lex_s03(src: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List
             continue
         if tokens.is_digit(c) == 1:
             st := i
-            while i < n and tokens.is_digit(str.at(src, i)) == 1:
+            while i < n and tokens.is_digit(str.at(source, i)) == 1:
                 i = i + 1
             line := i - st
             kinds.add(11)
-            vals.add(consts.parse_uint(src, st, line))
+            vals.add(consts.parse_uint(source, st, line))
             sts.add(st)
             lens.add(line)
             continue
         if tokens.is_alpha(c) == 1 or c >= 128:
             st := i
-            while i < n and (tokens.is_ident_char(str.at(src, i)) == 1 or str.at(src, i) >= 128):
+            while i < n and (tokens.is_ident_char(str.at(source, i)) == 1 or str.at(source, i) >= 128):
                 i = i + 1
             line := i - st
-            kw := tokens.kw_code(src, st, line)
+            kw := tokens.kw_code(source, st, line)
             if kw != 0:
                 kinds.add(kw)
             else:
@@ -124,65 +124,65 @@ fn binop_prec(tk: u64) -> u64:
         return 20
     return 0
 
-fn new_node(mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, k: u64, v: u64, st: u64, ln: u64, l: u64, r: u64) -> u64:
+fn new_node(mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, k: u64, v: u64, st: u64, line: u64, l: u64, r: u64) -> u64:
     id := nk.len()
     nk.add(k)
     nval.add(v)
     nst.add(st)
-    nln.add(ln)
+    nln.add(line)
     nl.add(l)
     nr.add(r)
     return id
 
-fn parse_primary(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut cur: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
-    mut p := cur.get(cur.len() - 1).or(0)
+fn parse_primary(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut current: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
+    mut p := current.get(current.len() - 1).or(0)
     while p < kinds.len() and kinds.get(p).or(99) == tk_comment():
         p = p + 1
     tk := kinds.get(p).or(99)
     if tk == 11:
-        cur.add(p + 1)
+        current.add(p + 1)
         return new_node(nk, nval, nst, nln, nl, nr, nk_int(), vals.get(p).or(0), sts.get(p).or(0), lens.get(p).or(0), 0, 0)
     if tk == 10:
-        cur.add(p + 1)
+        current.add(p + 1)
         return new_node(nk, nval, nst, nln, nl, nr, nk_ident(), 0, sts.get(p).or(0), lens.get(p).or(0), 0, 0)
     if tk == 20:
         st := sts.get(p).or(0)
-        cur.add(p + 1)
-        inner := parse_expr(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr, 0)
-        mut p2 := cur.get(cur.len() - 1).or(0)
+        current.add(p + 1)
+        inner := parse_expr(kinds, vals, sts, lens, current, nk, nval, nst, nln, nl, nr, 0)
+        mut p2 := current.get(current.len() - 1).or(0)
         while p2 < kinds.len() and kinds.get(p2).or(99) == tk_comment():
             p2 = p2 + 1
         if kinds.get(p2).or(99) != 21:
             # Malformed nesting recovery: advance boundedly past unexpected token
             if p2 < kinds.len() and kinds.get(p2).or(99) != tk_eof():
-                cur.add(p2 + 1)
+                current.add(p2 + 1)
             else:
-                cur.add(p2)
+                current.add(p2)
             return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 1, st, 1, inner, 0)
-        cur.add(p2 + 1)
+        current.add(p2 + 1)
         return inner
     if p < kinds.len() and tk != tk_eof():
-        cur.add(p + 1)
+        current.add(p + 1)
     return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 2, sts.get(p).or(0), lens.get(p).or(0), 0, 0)
 
-fn parse_expr(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut cur: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, min_prec: u64) -> u64:
-    mut lhs := parse_primary(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr)
+fn parse_expr(kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut current: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>, min_prec: u64) -> u64:
+    mut lhs := parse_primary(kinds, vals, sts, lens, current, nk, nval, nst, nln, nl, nr)
     mut iters := 0
     while iters < 64:
         iters = iters + 1
-        mut p := cur.get(cur.len() - 1).or(0)
+        mut p := current.get(current.len() - 1).or(0)
         while p < kinds.len() and kinds.get(p).or(99) == tk_comment():
             p = p + 1
         opcode := kinds.get(p).or(99)
         prec := binop_prec(opcode)
         if prec == 0 or prec < min_prec:
             break
-        cur.add(p + 1)
-        rhs := parse_expr(kinds, vals, sts, lens, cur, nk, nval, nst, nln, nl, nr, prec + 1)
+        current.add(p + 1)
+        rhs := parse_expr(kinds, vals, sts, lens, current, nk, nval, nst, nln, nl, nr, prec + 1)
         lhs = new_node(nk, nval, nst, nln, nl, nr, nk_binop(), opcode, sts.get(p).or(0), lens.get(p).or(0), lhs, rhs)
     return lhs
 
-fn parse_import_stmt(src: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
+fn parse_import_stmt(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut nk: List<u64>, mut nval: List<u64>, mut nst: List<u64>, mut nln: List<u64>, mut nl: List<u64>, mut nr: List<u64>) -> u64:
     if kinds.get(0).or(99) != 67 or kinds.get(1).or(99) != 22 or kinds.get(2).or(99) != 10:
         return new_node(nk, nval, nst, nln, nl, nr, nk_err(), 3, 0, 0, 0, 0)
     st := sts.get(0).or(0)

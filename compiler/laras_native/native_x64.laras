@@ -31,27 +31,27 @@ const SYM_VALS_OFF: u64 = 46096
 const MAX_SYMS: u64 = 64
 const SYM_STRIDE: u64 = 64
 
-fn put_u16_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
-    m[off] = (v & 255) as u8
-    m[off + 1] = ((v >> 8) & 255) as u8
+fn put_u16_le(m: slice<mut u8>, offset: u64, v: u64) -> u64:
+    m[offset] = (v & 255) as u8
+    m[offset + 1] = ((v >> 8) & 255) as u8
     return 2
 
-fn put_u32_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
-    m[off] = (v & 255) as u8
-    m[off + 1] = ((v >> 8) & 255) as u8
-    m[off + 2] = ((v >> 16) & 255) as u8
-    m[off + 3] = ((v >> 24) & 255) as u8
+fn put_u32_le(m: slice<mut u8>, offset: u64, v: u64) -> u64:
+    m[offset] = (v & 255) as u8
+    m[offset + 1] = ((v >> 8) & 255) as u8
+    m[offset + 2] = ((v >> 16) & 255) as u8
+    m[offset + 3] = ((v >> 24) & 255) as u8
     return 4
 
-fn put_u64_le(m: slice<mut u8>, off: u64, v: u64) -> u64:
-    put_u32_le(m, off, v & 4294967295)
-    put_u32_le(m, off + 4, (v >> 32) & 4294967295)
+fn put_u64_le(m: slice<mut u8>, offset: u64, v: u64) -> u64:
+    put_u32_le(m, offset, v & 4294967295)
+    put_u32_le(m, offset + 4, (v >> 32) & 4294967295)
     return 8
 
-fn zero_buf(m: slice<mut u8>, off: u64, n: u64) -> u64:
+fn zero_buf(m: slice<mut u8>, offset: u64, n: u64) -> u64:
     mut i: u64 := 0
     while i < n:
-        m[off + i] = 0
+        m[offset + i] = 0
         i = i + 1
     return n
 
@@ -70,18 +70,18 @@ fn is_ident(b: u64) -> u64:
         return 1
     return 0
 
-fn eq_str(m: slice<u8>, off: u64, n: u64, s: string) -> u64:
+fn eq_str(m: slice<u8>, offset: u64, n: u64, s: string) -> u64:
     if n != str.len(s):
         return 0
     mut i: u64 := 0
     while i < n:
-        if (m[off + i] as u64) != (str.at(s, i) as u64):
+        if (m[offset + i] as u64) != (str.at(s, i) as u64):
             return 0
         i = i + 1
     return 1
 
-fn eq_mem(m: slice<u8>, a: u64, alen: u64, b: u64, blen: u64) -> u64:
-    if alen != blen:
+fn eq_mem(m: slice<u8>, a: u64, alen: u64, b: u64, body_length: u64) -> u64:
+    if alen != body_length:
         return 0
     mut i: u64 := 0
     while i < alen:
@@ -90,13 +90,13 @@ fn eq_mem(m: slice<u8>, a: u64, alen: u64, b: u64, blen: u64) -> u64:
         i = i + 1
     return 1
 
-fn parse_u64_dec(m: slice<u8>, off: u64, n: u64) -> u64:
+fn parse_u64_dec(m: slice<u8>, offset: u64, n: u64) -> u64:
     if n == 0:
         return 999
     mut v: u64 := 0
     mut i: u64 := 0
     while i < n:
-        b := m[off + i] as u64
+        b := m[offset + i] as u64
         if b < 48 or b > 57:
             return 999
         v = v * 10 + (b - 48)
@@ -131,31 +131,31 @@ fn skip_digits(m: slice<u8>, p: u64, end: u64) -> u64:
         i = i + 1
     return i
 
-fn store_sym(m: slice<mut u8>, cnt: u64, off: u64, nlen: u64, val: u64) -> u64:
-    if cnt >= MAX_SYMS or nlen >= SYM_STRIDE - 1:
-        return cnt
-    slot := SYM_NAMES_OFF + cnt * SYM_STRIDE
+fn store_sym(m: slice<mut u8>, count: u64, offset: u64, nlen: u64, value: u64) -> u64:
+    if count >= MAX_SYMS or nlen >= SYM_STRIDE - 1:
+        return count
+    slot := SYM_NAMES_OFF + count * SYM_STRIDE
     m[slot] = nlen as u8
     mut i: u64 := 0
     while i < nlen:
-        m[slot + 1 + i] = m[off + i]
+        m[slot + 1 + i] = m[offset + i]
         i = i + 1
-    voff := SYM_VALS_OFF + cnt * 8
-    put_u64_le(m, voff, val)
-    return cnt + 1
+    voff := SYM_VALS_OFF + count * 8
+    put_u64_le(m, voff, value)
+    return count + 1
 
-fn lookup_sym(m: slice<u8>, cnt: u64, off: u64, nlen: u64) -> u64:
+fn lookup_sym(m: slice<u8>, count: u64, offset: u64, nlen: u64) -> u64:
     mut i: u64 := 0
-    while i < cnt:
+    while i < count:
         slot := SYM_NAMES_OFF + i * SYM_STRIDE
         string_length := m[slot] as u64
-        if eq_mem(m, slot + 1, string_length, off, nlen) == 1:
+        if eq_mem(m, slot + 1, string_length, offset, nlen) == 1:
             return i
         i = i + 1
     return MAX_SYMS
 
-fn get_sym_val(m: slice<u8>, idx: u64) -> u64:
-    voff := SYM_VALS_OFF + idx * 8
+fn get_sym_val(m: slice<u8>, index: u64) -> u64:
+    voff := SYM_VALS_OFF + index * 8
     mut v: u64 := 0
     mut j: u64 := 0
     while j < 8:
@@ -163,22 +163,22 @@ fn get_sym_val(m: slice<u8>, idx: u64) -> u64:
         j = j + 1
     return v
 
-fn resolve_atom(m: slice<u8>, cnt: u64, p: u64, end: u64) -> u64:
+fn resolve_atom(m: slice<u8>, count: u64, p: u64, end: u64) -> u64:
     # Returns 0..2^63-1? Here we pack ok flag in second helper; return value via lookup.
     if p < end and is_digit(m[p] as u64) == 1:
         return parse_u64_any(m, p, end)
     ie := skip_ident(m, p, end)
-    index := lookup_sym(m, cnt, p, ie - p)
+    index := lookup_sym(m, count, p, ie - p)
     if index < MAX_SYMS:
         return get_sym_val(m, index)
     return 0
 
-fn atom_valid(m: slice<u8>, cnt: u64, p: u64, end: u64) -> u64:
+fn atom_valid(m: slice<u8>, count: u64, p: u64, end: u64) -> u64:
     if p < end and is_digit(m[p] as u64) == 1:
         return 1
     if p < end and is_ident(m[p] as u64) == 1:
         ie := skip_ident(m, p, end)
-        if lookup_sym(m, cnt, p, ie - p) < MAX_SYMS:
+        if lookup_sym(m, count, p, ie - p) < MAX_SYMS:
             return 1
     return 0
 
@@ -187,24 +187,24 @@ fn advance_atom(m: slice<u8>, p: u64, end: u64) -> u64:
         return skip_digits(m, p, end)
     return skip_ident(m, p, end)
 
-fn copy_arg(m: slice<mut u8>, idx: u64, dst: u64, cap: u64) -> u64:
-    match linux.arg(idx):
+fn copy_arg(m: slice<mut u8>, index: u64, destination: u64, cap: u64) -> u64:
+    match linux.arg(index):
         ok(d):
             alen := linux.len(d)
             if alen >= cap:
                 return 0
             mut i: u64 := 0
             while i < alen:
-                m[dst + i] = d[i]
+                m[destination + i] = d[i]
                 i = i + 1
-            m[dst + alen] = 0
+            m[destination + alen] = 0
             return alen
         err(e):
             return 0
     return 0
 
-fn read_src_file(m: slice<mut u8>, plen: u64) -> u64:
-    match linux.open_path(slice(m, IN_PATH_OFF, plen)):
+fn read_src_file(m: slice<mut u8>, path_length: u64) -> u64:
+    match linux.open_path(slice(m, IN_PATH_OFF, path_length)):
         ok(fd):
             mut total: u64 := 0
             mut reading: u64 := 1
@@ -260,37 +260,37 @@ fn emit_x64_call_and_exit(m: slice<mut u8>, base: u64, is_linux: u64) -> u64:
 # Emit x86-64 code computing `lhs <op> rhs` with checked overflow/div0/shift trap -> 136.
 # op: 0=const(lhs), 1=add, 2=sub, 3=mul, 4=div, 5=mod, 6=and, 7=or, 8=xor, 9=shl, 10=shr
 # is_linux: 1=sys_exit syscall, 0=return in eax (PE32+)
-fn emit_x64_expr(m: slice<mut u8>, base: u64, op: u64, lhs: u64, rhs: u64, is_linux: u64) -> u64:
+fn emit_x64_expr(m: slice<mut u8>, base: u64, opcode: u64, lhs: u64, rhs: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # mov eax, lhs (b8 imm32)
     m[c] = 184
     c = c + 1
     c = c + put_u32_le(m, c, lhs & 4294967295)
-    if op != 0:
+    if opcode != 0:
         # mov r8d, rhs (41 b8 imm32)
         m[c] = 65
         m[c + 1] = 184
         c = c + 2
         c = c + put_u32_le(m, c, rhs & 4294967295)
-        c = c + emit_x64_alu_r8(m, c, op)
+        c = c + emit_x64_alu_r8(m, c, opcode)
     c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
-fn inv_jcc_opcode(cmp_op: u64) -> u64:
+fn inv_jcc_opcode(cmp_opcode: u64) -> u64:
     # Returns short x86-64 jcc opcode to skip then-arm when condition is FALSE.
-    if cmp_op == 10:
+    if cmp_opcode == 10:
         return 117 # == -> jne (0x75)
-    if cmp_op == 11:
+    if cmp_opcode == 11:
         return 116 # != -> je  (0x74)
-    if cmp_op == 12:
+    if cmp_opcode == 12:
         return 115 # <  -> jae (0x73)
-    if cmp_op == 13:
+    if cmp_opcode == 13:
         return 119 # <= -> ja  (0x77)
-    if cmp_op == 14:
+    if cmp_opcode == 14:
         return 118 # >  -> jbe (0x76)
     return 114     # >= -> jb  (0x72)
 
-fn emit_x64_branch(m: slice<mut u8>, base: u64, cmp_op: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64, is_linux: u64) -> u64:
+fn emit_x64_branch(m: slice<mut u8>, base: u64, cmp_opcode: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # mov eax, lhs (b8 imm32)
     m[c] = 184
@@ -305,7 +305,7 @@ fn emit_x64_branch(m: slice<mut u8>, base: u64, cmp_op: u64, lhs: u64, rhs: u64,
     m[c + 1] = 200
     c = c + 2
     # jcc +7 (skip mov eax, then_v [5] + jmp +5 [2])
-    m[c] = inv_jcc_opcode(cmp_op) as u8
+    m[c] = inv_jcc_opcode(cmp_opcode) as u8
     m[c + 1] = 7
     c = c + 2
     # mov eax, then_v (b8 imm32)
@@ -387,21 +387,21 @@ fn write_pe32plus_hdr(m: slice<mut u8>) -> u64:
     put_u32_le(m, OUT_OFF + 364, 1610612768)
     return 1024
 
-fn emit_elf64_x64_branch(m: slice<mut u8>, cmp_op: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64) -> u64:
+fn emit_elf64_x64_branch(m: slice<mut u8>, cmp_opcode: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
-    code_length := emit_x64_branch(m, OUT_OFF + 120, cmp_op, lhs, rhs, then_v, else_v, 1)
+    code_length := emit_x64_branch(m, OUT_OFF + 120, cmp_opcode, lhs, rhs, then_v, else_v, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_branch(m: slice<mut u8>, cmp_op: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64) -> u64:
+fn emit_pe32plus_x64_branch(m: slice<mut u8>, cmp_opcode: u64, lhs: u64, rhs: u64, then_v: u64, else_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_branch(m, OUT_OFF + 512, cmp_op, lhs, rhs, then_v, else_v, 0)
+    emit_x64_branch(m, OUT_OFF + 512, cmp_opcode, lhs, rhs, then_v, else_v, 0)
     return 1024
 
 # Emit real x86-64 loop:
 #   acc=acc_init (eax), ctr=i_init (ecx), limit=lim (r8d), step=step_v (edx), inc=inc_v (r9d)
 #   add_ctr: 1 => acc = acc + ctr, 0 => acc = acc + step_v
-fn emit_x64_while(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, add_ctr: u64, step_v: u64, inc_v: u64, is_linux: u64) -> u64:
+fn emit_x64_while(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, limit: u64, add_ctr: u64, step_v: u64, inc_v: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # mov eax, acc_init (b8 imm32)
     m[c] = 184
@@ -419,7 +419,7 @@ fn emit_x64_while(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: 
     m[c] = 65
     m[c + 1] = 184
     c = c + 2
-    c = c + put_u32_le(m, c, lim & 4294967295)
+    c = c + put_u32_le(m, c, limit & 4294967295)
     # mov r9d, inc_v (41 b9 imm32)
     m[c] = 65
     m[c + 1] = 185
@@ -469,21 +469,21 @@ fn emit_x64_while(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: 
     c = c + emit_x64_exit(m, c, is_linux)
     return c - base
 
-fn emit_elf64_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, add_ctr: u64, step_v: u64, inc_v: u64) -> u64:
+fn emit_elf64_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, limit: u64, add_ctr: u64, step_v: u64, inc_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
-    code_length := emit_x64_while(m, OUT_OFF + 120, acc_init, i_init, lim, add_ctr, step_v, inc_v, 1)
+    code_length := emit_x64_while(m, OUT_OFF + 120, acc_init, i_init, limit, add_ctr, step_v, inc_v, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, add_ctr: u64, step_v: u64, inc_v: u64) -> u64:
+fn emit_pe32plus_x64_while(m: slice<mut u8>, acc_init: u64, i_init: u64, limit: u64, add_ctr: u64, step_v: u64, inc_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_while(m, OUT_OFF + 512, acc_init, i_init, lim, add_ctr, step_v, inc_v, 0)
+    emit_x64_while(m, OUT_OFF + 512, acc_init, i_init, limit, add_ctr, step_v, inc_v, 0)
     return 1024
 
 # Emit real x86-64 stack-frame `while` loop calling a 1-arg ABI subroutine:
 #   [rbp-8]=acc, [rbp-16]=i, [rbp-24]=lim, [rbp-32]=inc; sub rsp, 64 (Win64 shadow space).
 #   while i < lim: acc = checked_add(acc, helper(i)); i = checked_add(i, inc); return acc
-fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64, is_linux: u64) -> u64:
+fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64, limit: u64, inc_v: u64, function_opcode: u64, function_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # push rbp; mov rbp, rsp; sub rsp, 64
     m[c] = 85
@@ -512,7 +512,7 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     m[c + 1] = 69
     m[c + 2] = 232
     c = c + 3
-    c = c + put_u32_le(m, c, lim & 4294967295)
+    c = c + put_u32_le(m, c, limit & 4294967295)
     # mov dword [rbp-32], inc_v (c7 45 e0 imm32)
     m[c] = 199
     m[c + 1] = 69
@@ -664,30 +664,30 @@ fn emit_x64_while_call1(m: slice<mut u8>, base: u64, acc_init: u64, i_init: u64,
     else:
         m[c + 1] = 200 # mov eax, ecx
     c = c + 2
-    if fn_op != 0:
+    if function_opcode != 0:
         m[c] = 65
         m[c + 1] = 184
         c = c + 2
-        c = c + put_u32_le(m, c, fn_k & 4294967295)
-        c = c + emit_x64_alu_r8(m, c, fn_op)
+        c = c + put_u32_le(m, c, function_k & 4294967295)
+        c = c + emit_x64_alu_r8(m, c, function_opcode)
     m[c] = 195 # ret
     return (c + 1) - base
 
-fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
+fn emit_elf64_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, limit: u64, inc_v: u64, function_opcode: u64, function_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
     zero_buf(m, OUT_OFF, 512)
-    code_length := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 1)
+    code_length := emit_x64_while_call1(m, OUT_OFF + 120, acc_init, i_init, limit, inc_v, function_opcode, function_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, lim: u64, inc_v: u64, fn_op: u64, fn_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
+fn emit_pe32plus_x64_while_call1(m: slice<mut u8>, acc_init: u64, i_init: u64, limit: u64, inc_v: u64, function_opcode: u64, function_k: u64, has_if_g: u64, if_cmp: u64, if_rhs: u64, has_else_g: u64, else_step: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, lim, inc_v, fn_op, fn_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 0)
+    emit_x64_while_call1(m, OUT_OFF + 512, acc_init, i_init, limit, inc_v, function_opcode, function_k, has_if_g, if_cmp, if_rhs, has_else_g, else_step, 0)
     return 1024
 
 # Emit checked x86-64 ALU op `eax = eax <fn_op> r8d` (trap -> eax=136).
-fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
+fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, function_opcode: u64) -> u64:
     mut c: u64 := base
-    if fn_op == 1:
+    if function_opcode == 1:
         # add eax, r8d (44 01 c0); jnc +5; mov eax, 136
         m[c] = 68
         m[c + 1] = 1
@@ -699,7 +699,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c] = 184
         c = c + 1
         c = c + put_u32_le(m, c, 136)
-    if fn_op == 2:
+    if function_opcode == 2:
         # sub eax, r8d (44 29 c0); jnc +5; mov eax, 136
         m[c] = 68
         m[c + 1] = 41
@@ -711,7 +711,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c] = 184
         c = c + 1
         c = c + put_u32_le(m, c, 136)
-    if fn_op == 3:
+    if function_opcode == 3:
         # mul r8d (41 f7 e0); test edx, edx; jz +5; mov eax, 136
         m[c] = 65
         m[c + 1] = 247
@@ -726,7 +726,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c] = 184
         c = c + 1
         c = c + put_u32_le(m, c, 136)
-    if fn_op == 4:
+    if function_opcode == 4:
         # test r8d, r8d (45 85 c0); jnz +7; mov eax, 136; jmp +5; xor edx, edx; div r8d
         m[c] = 69
         m[c + 1] = 133
@@ -748,7 +748,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c + 1] = 247
         m[c + 2] = 240
         c = c + 3
-    if fn_op == 5:
+    if function_opcode == 5:
         # test r8d, r8d; jnz +7; mov eax, 136; jmp +7; xor edx, edx; div r8d; mov eax, edx
         m[c] = 69
         m[c + 1] = 133
@@ -773,25 +773,25 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c] = 137
         m[c + 1] = 208
         c = c + 2
-    if fn_op == 6:
+    if function_opcode == 6:
         # and eax, r8d (44 21 c0)
         m[c] = 68
         m[c + 1] = 33
         m[c + 2] = 192
         c = c + 3
-    if fn_op == 7:
+    if function_opcode == 7:
         # or eax, r8d (44 09 c0)
         m[c] = 68
         m[c + 1] = 9
         m[c + 2] = 192
         c = c + 3
-    if fn_op == 8:
+    if function_opcode == 8:
         # xor eax, r8d (44 31 c0)
         m[c] = 68
         m[c + 1] = 49
         m[c + 2] = 192
         c = c + 3
-    if fn_op == 9 or fn_op == 10:
+    if function_opcode == 9 or function_opcode == 10:
         # mov ecx, r8d (44 89 c1); cmp ecx, 32; jb +7; mov eax, 136; jmp +2; shl/shr eax, cl
         m[c] = 68
         m[c + 1] = 137
@@ -811,7 +811,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
         m[c + 1] = 2
         c = c + 2
         m[c] = 211
-        if fn_op == 9:
+        if function_opcode == 9:
             m[c + 1] = 224
         else:
             m[c + 1] = 232
@@ -821,7 +821,7 @@ fn emit_x64_alu_r8(m: slice<mut u8>, base: u64, fn_op: u64) -> u64:
 # Emit real x86-64 subroutine call (SysV edi / Win64 ecx):
 #   main: mov arg_reg, arg_v; call callee; exit/ret
 #   callee: mov eax, arg_reg; [op k with checked trap -> 136]; ret
-fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64, is_linux: u64) -> u64:
+fn emit_x64_call1(m: slice<mut u8>, base: u64, function_opcode: u64, function_k: u64, argument_v: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     # mov edi, arg_v (bf imm32) on Linux; mov ecx, arg_v (b9 imm32) on Win64
     if is_linux == 1:
@@ -829,7 +829,7 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
     else:
         m[c] = 185
     c = c + 1
-    c = c + put_u32_le(m, c, arg_v & 4294967295)
+    c = c + put_u32_le(m, c, argument_v & 4294967295)
     c = c + emit_x64_call_and_exit(m, c, is_linux)
     # callee:
     if is_linux == 1:
@@ -839,13 +839,13 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
         m[c] = 137 # mov eax, ecx (89 c8)
         m[c + 1] = 200
     c = c + 2
-    if fn_op != 0:
+    if function_opcode != 0:
         # mov r8d, fn_k (41 b8 imm32)
         m[c] = 65
         m[c + 1] = 184
         c = c + 2
-        c = c + put_u32_le(m, c, fn_k & 4294967295)
-        c = c + emit_x64_alu_r8(m, c, fn_op)
+        c = c + put_u32_le(m, c, function_k & 4294967295)
+        c = c + emit_x64_alu_r8(m, c, function_opcode)
     # ret (c3)
     m[c] = 195
     c = c + 1
@@ -853,7 +853,7 @@ fn emit_x64_call1(m: slice<mut u8>, base: u64, fn_op: u64, fn_k: u64, arg_v: u64
 
 
 # Emit real x86-64 2-arg subroutine call (SysV edi,esi / Win64 ecx,edx):
-fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64, is_linux: u64) -> u64:
+fn emit_x64_call2(m: slice<mut u8>, base: u64, function_opcode: u64, arg1: u64, arg2: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     if is_linux == 1:
         m[c] = 191 # mov edi, arg1
@@ -887,7 +887,7 @@ fn emit_x64_call2(m: slice<mut u8>, base: u64, fn_op: u64, arg1: u64, arg2: u64,
         m[c + 1] = 137
         m[c + 2] = 208
         c = c + 3
-    c = c + emit_x64_alu_r8(m, c, fn_op)
+    c = c + emit_x64_alu_r8(m, c, function_opcode)
     m[c] = 195 # ret
     c = c + 1
     return c - base
@@ -1165,12 +1165,12 @@ fn emit_x64_r8_range_ret(m: slice<mut u8>, base: u64, lo: u64, span: u64, ret_v:
     return (c + 1) - base
 
 # Emit `cmp r8d, val; jne +6; mov eax, ret_v; ret` (12 bytes).
-fn emit_x64_r8_eq_ret(m: slice<mut u8>, base: u64, val: u64, ret_v: u64) -> u64:
+fn emit_x64_r8_eq_ret(m: slice<mut u8>, base: u64, value: u64, ret_v: u64) -> u64:
     mut c: u64 := base
     m[c] = 65 # cmp r8d, val (41 83 f8 imm8)
     m[c + 1] = 131
     m[c + 2] = 248
-    m[c + 3] = (val & 255) as u8
+    m[c + 3] = (value & 255) as u8
     m[c + 4] = 117 # jne +6
     m[c + 5] = 6
     m[c + 6] = 184 # mov eax, ret_v
@@ -1181,14 +1181,14 @@ fn emit_x64_r8_eq_ret(m: slice<mut u8>, base: u64, val: u64, ret_v: u64) -> u64:
 
 # Emit real x86-64 `classify_ascii(b)` / `classify_lex_byte(b)` subroutine (SysV edi / Win64 ecx).
 # kind=0: token_classify.laras::classify_ascii; kind=1: laras_lexer.laras::classify_lex_byte.
-fn emit_x64_call1_classify(m: slice<mut u8>, base: u64, arg_v: u64, kind: u64, is_linux: u64) -> u64:
+fn emit_x64_call1_classify(m: slice<mut u8>, base: u64, argument_v: u64, kind: u64, is_linux: u64) -> u64:
     mut c: u64 := base
     if is_linux == 1:
         m[c] = 191 # mov edi, arg_v
     else:
         m[c] = 185 # mov ecx, arg_v
     c = c + 1
-    c = c + put_u32_le(m, c, arg_v & 4294967295)
+    c = c + put_u32_le(m, c, argument_v & 4294967295)
     c = c + emit_x64_call_and_exit(m, c, is_linux)
     m[c] = 65 # mov r8d, edi/ecx (41 89 f8/c8)
     m[c + 1] = 137
@@ -1235,15 +1235,15 @@ fn emit_x64_call1_classify(m: slice<mut u8>, base: u64, arg_v: u64, kind: u64, i
     m[c + 2] = 195 # ret
     return (c + 3) - base
 
-fn emit_elf64_x64_call1_classify(m: slice<mut u8>, arg_v: u64, kind: u64) -> u64:
+fn emit_elf64_x64_call1_classify(m: slice<mut u8>, argument_v: u64, kind: u64) -> u64:
     zero_buf(m, OUT_OFF, 512)
-    code_length := emit_x64_call1_classify(m, OUT_OFF + 120, arg_v, kind, 1)
+    code_length := emit_x64_call1_classify(m, OUT_OFF + 120, argument_v, kind, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_call1_classify(m: slice<mut u8>, arg_v: u64, kind: u64) -> u64:
+fn emit_pe32plus_x64_call1_classify(m: slice<mut u8>, argument_v: u64, kind: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_call1_classify(m, OUT_OFF + 512, arg_v, kind, 0)
+    emit_x64_call1_classify(m, OUT_OFF + 512, argument_v, kind, 0)
     return 1024
 
 fn emit_elf64_x64_call4(m: slice<mut u8>, k0: u64, k1: u64, k2: u64, k3: u64, then_v: u64, else_v: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64:
@@ -1268,41 +1268,41 @@ fn emit_pe32plus_x64_call3(m: slice<mut u8>, op1: u64, op2: u64, arg1: u64, arg2
     emit_x64_call3(m, OUT_OFF + 512, op1, op2, arg1, arg2, arg3, 0)
     return 1024
 
-fn emit_elf64_x64_call2(m: slice<mut u8>, fn_op: u64, arg1: u64, arg2: u64) -> u64:
+fn emit_elf64_x64_call2(m: slice<mut u8>, function_opcode: u64, arg1: u64, arg2: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
-    code_length := emit_x64_call2(m, OUT_OFF + 120, fn_op, arg1, arg2, 1)
+    code_length := emit_x64_call2(m, OUT_OFF + 120, function_opcode, arg1, arg2, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_call2(m: slice<mut u8>, fn_op: u64, arg1: u64, arg2: u64) -> u64:
+fn emit_pe32plus_x64_call2(m: slice<mut u8>, function_opcode: u64, arg1: u64, arg2: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_call2(m, OUT_OFF + 512, fn_op, arg1, arg2, 0)
+    emit_x64_call2(m, OUT_OFF + 512, function_opcode, arg1, arg2, 0)
     return 1024
 
-fn emit_elf64_x64_call1(m: slice<mut u8>, fn_op: u64, fn_k: u64, arg_v: u64) -> u64:
+fn emit_elf64_x64_call1(m: slice<mut u8>, function_opcode: u64, function_k: u64, argument_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
-    code_length := emit_x64_call1(m, OUT_OFF + 120, fn_op, fn_k, arg_v, 1)
+    code_length := emit_x64_call1(m, OUT_OFF + 120, function_opcode, function_k, argument_v, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_call1(m: slice<mut u8>, fn_op: u64, fn_k: u64, arg_v: u64) -> u64:
+fn emit_pe32plus_x64_call1(m: slice<mut u8>, function_opcode: u64, function_k: u64, argument_v: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_call1(m, OUT_OFF + 512, fn_op, fn_k, arg_v, 0)
+    emit_x64_call1(m, OUT_OFF + 512, function_opcode, function_k, argument_v, 0)
     return 1024
 
-fn emit_elf64_x64_expr(m: slice<mut u8>, op: u64, lhs: u64, rhs: u64) -> u64:
+fn emit_elf64_x64_expr(m: slice<mut u8>, opcode: u64, lhs: u64, rhs: u64) -> u64:
     zero_buf(m, OUT_OFF, 256)
-    code_length := emit_x64_expr(m, OUT_OFF + 120, op, lhs, rhs, 1)
+    code_length := emit_x64_expr(m, OUT_OFF + 120, opcode, lhs, rhs, 1)
     return write_elf64_hdr(m, 120 + code_length)
 
-fn emit_pe32plus_x64_expr(m: slice<mut u8>, op: u64, lhs: u64, rhs: u64) -> u64:
+fn emit_pe32plus_x64_expr(m: slice<mut u8>, opcode: u64, lhs: u64, rhs: u64) -> u64:
     zero_buf(m, OUT_OFF, 1024)
     write_pe32plus_hdr(m)
-    emit_x64_expr(m, OUT_OFF + 512, op, lhs, rhs, 0)
+    emit_x64_expr(m, OUT_OFF + 512, opcode, lhs, rhs, 0)
     return 1024
 
-fn write_out_file(m: slice<u8>, plen: u64, nbytes: u64) -> u64:
-    match linux.create_file(slice(m, PATH_OFF, plen)):
+fn write_out_file(m: slice<u8>, path_length: u64, nbytes: u64) -> u64:
+    match linux.create_file(slice(m, PATH_OFF, path_length)):
         ok(wf):
             match linux.write_all(wf, slice(m, OUT_OFF, nbytes)):
                 ok(w):
@@ -1349,50 +1349,50 @@ fn parse_binop_at(m: slice<u8>, p: u64, end: u64) -> u64:
         return parse_op_byte(m[p] as u64)
     return 0
 
-fn binop_width(op: u64) -> u64:
-    if op == 9 or op == 10:
+fn binop_width(opcode: u64) -> u64:
+    if opcode == 9 or opcode == 10:
         return 2
     return 1
 
-fn eval_u32_checked(op: u64, lhs: u64, rhs: u64) -> u64:
+fn eval_u32_checked(opcode: u64, lhs: u64, rhs: u64) -> u64:
     # Returns 0..4294967295 on success, 4294967296 on overflow/div0 trap.
-    if op == 0:
+    if opcode == 0:
         if lhs > 4294967295:
             return 4294967296
         return lhs
-    if op == 1:
+    if opcode == 1:
         if lhs > 4294967295 or rhs > 4294967295 - lhs:
             return 4294967296
         return lhs + rhs
-    if op == 2:
+    if opcode == 2:
         if rhs > lhs or lhs > 4294967295:
             return 4294967296
         return lhs - rhs
-    if op == 3:
+    if opcode == 3:
         if lhs > 4294967295 or rhs > 4294967295:
             return 4294967296
         if lhs > 0 and rhs > 4294967295 / lhs:
             return 4294967296
         return lhs * rhs
-    if op == 4:
+    if opcode == 4:
         if rhs == 0 or lhs > 4294967295:
             return 4294967296
         return lhs / rhs
-    if op == 5:
+    if opcode == 5:
         if rhs == 0 or lhs > 4294967295:
             return 4294967296
         return lhs % rhs
-    if op == 6:
+    if opcode == 6:
         return (lhs & rhs) & 4294967295
-    if op == 7:
+    if opcode == 7:
         return (lhs | rhs) & 4294967295
-    if op == 8:
+    if opcode == 8:
         return (lhs ^ rhs) & 4294967295
-    if op == 9:
+    if opcode == 9:
         if rhs >= 32:
             return 4294967296
         return (lhs << rhs) & 4294967295
-    if op == 10:
+    if opcode == 10:
         if rhs >= 32:
             return 4294967296
         return (lhs >> rhs) & 4294967295
@@ -1413,12 +1413,12 @@ fn parse_cmp_op(m: slice<u8>, p: u64, end: u64) -> u64:
         return 14 # >
     return 0
 
-fn cmp_op_width(cmp_op: u64) -> u64:
-    if cmp_op == 12 or cmp_op == 14:
+fn cmp_op_width(cmp_opcode: u64) -> u64:
+    if cmp_opcode == 12 or cmp_opcode == 14:
         return 1
     return 2
 
-fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
+fn compile_source_to_bin(m: slice<mut u8>, string_length: u64, is_linux: u64) -> u64:
     mut sym_count: u64 := 0
     mut in_main: u64 := 0
     mut saw_ret: u64 := 0
@@ -1468,7 +1468,7 @@ fn compile_source_to_bin(m: slice<mut u8>, slen: u64, is_linux: u64) -> u64:
     mut lhs: u64 := 0
     mut rhs: u64 := 0
     mut position: u64 := SRC_OFF
-    source_end := SRC_OFF + slen
+    source_end := SRC_OFF + string_length
     while position < source_end:
         mut end: u64 := position
         while end < source_end and m[end] != 10:

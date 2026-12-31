@@ -34,127 +34,127 @@ const MAX_EDGES: u64 = 128
 const NODES_OFF: u64 = 64
 const EDGES_OFF: u64 = 2112
 
-pub fn init(m: slice<mut u8>, base: u64) -> u64:
-    schema.set_u64_le(m, base, 0)
-    schema.set_u64_le(m, base + 8, 0)
-    schema.set_u64_le(m, base + 16, 0)
-    schema.set_u64_le(m, base + 24, 0)
+pub fn init(arena: slice<mut u8>, base: u64) -> u64:
+    schema.set_u64_le(arena, base, 0)
+    schema.set_u64_le(arena, base + 8, 0)
+    schema.set_u64_le(arena, base + 16, 0)
+    schema.set_u64_le(arena, base + 24, 0)
     return RX_OK
 
 fn node_off(base: u64, id: u64) -> u64:
     return base + NODES_OFF + id * 32
 
-fn edge_off(base: u64, idx: u64) -> u64:
-    return base + EDGES_OFF + idx * 16
+fn edge_off(base: u64, index: u64) -> u64:
+    return base + EDGES_OFF + index * 16
 
-pub fn create_node(m: slice<mut u8>, base: u64, kind: u64, initial: u64) -> u64:
-    count := schema.get_u64_le(m, base)
+pub fn create_node(arena: slice<mut u8>, base: u64, kind: u64, initial: u64) -> u64:
+    count := schema.get_u64_le(arena, base)
     if count >= MAX_NODES:
         return 999999
     node_address := node_off(base, count)
-    schema.set_u64_le(m, node_address, kind)
-    schema.set_u64_le(m, node_address + 8, initial)
-    schema.set_u64_le(m, node_address + 16, 0)
-    schema.set_u64_le(m, node_address + 24, 0)
-    schema.set_u64_le(m, base, count + 1)
+    schema.set_u64_le(arena, node_address, kind)
+    schema.set_u64_le(arena, node_address + 8, initial)
+    schema.set_u64_le(arena, node_address + 16, 0)
+    schema.set_u64_le(arena, node_address + 24, 0)
+    schema.set_u64_le(arena, base, count + 1)
     return count
 
-pub fn get_value(m: slice<u8>, base: u64, id: u64) -> u64:
-    return schema.get_u64_le(m, node_off(base, id) + 8)
+pub fn get_value(arena: slice<u8>, base: u64, id: u64) -> u64:
+    return schema.get_u64_le(arena, node_off(base, id) + 8)
 
-pub fn get_version(m: slice<u8>, base: u64, id: u64) -> u64:
-    return schema.get_u64_le(m, node_off(base, id) + 24)
+pub fn get_version(arena: slice<u8>, base: u64, id: u64) -> u64:
+    return schema.get_u64_le(arena, node_off(base, id) + 24)
 
-pub fn get_eval_count(m: slice<u8>, base: u64) -> u64:
-    return schema.get_u64_le(m, base + 24)
+pub fn get_eval_count(arena: slice<u8>, base: u64) -> u64:
+    return schema.get_u64_le(arena, base + 24)
 
-pub fn is_dirty(m: slice<u8>, base: u64, id: u64) -> u64:
-    return schema.get_u64_le(m, node_off(base, id) + 16)
+pub fn is_dirty(arena: slice<u8>, base: u64, id: u64) -> u64:
+    return schema.get_u64_le(arena, node_off(base, id) + 16)
 
-fn has_path(m: slice<u8>, base: u64, start: u64, target: u64, depth: u64) -> u64:
+fn has_path(arena: slice<u8>, base: u64, start: u64, target: u64, depth: u64) -> u64:
     if start == target:
         return 1
     if depth >= MAX_NODES:
         return 0
-    edge_count := schema.get_u64_le(m, base + 8)
-    mut i: u64 := 0
-    while i < edge_count:
-        edge_address := edge_off(base, i)
-        if schema.get_u64_le(m, edge_address) == start:
-            next_node := schema.get_u64_le(m, edge_address + 8)
-            if has_path(m, base, next_node, target, depth + 1) == 1:
+    edge_count := schema.get_u64_le(arena, base + 8)
+    mut edge_index: u64 := 0
+    while edge_index < edge_count:
+        edge_address := edge_off(base, edge_index)
+        if schema.get_u64_le(arena, edge_address) == start:
+            next_node := schema.get_u64_le(arena, edge_address + 8)
+            if has_path(arena, base, next_node, target, depth + 1) == 1:
                 return 1
-        i = i + 1
+        edge_index = edge_index + 1
     return 0
 
 ## Connect `from_id -> to_id`, rejecting instant cycles (D22).
-pub fn connect(m: slice<mut u8>, base: u64, from_id: u64, to_id: u64) -> u64:
+pub fn connect(arena: slice<mut u8>, base: u64, from_id: u64, to_id: u64) -> u64:
     if from_id == to_id:
         return RX_ERR_CYCLE
-    edge_count := schema.get_u64_le(m, base + 8)
+    edge_count := schema.get_u64_le(arena, base + 8)
     if edge_count >= MAX_EDGES:
         return RX_ERR_CAPACITY
-    if has_path(m, base, to_id, from_id, 0) == 1:
+    if has_path(arena, base, to_id, from_id, 0) == 1:
         return RX_ERR_CYCLE
     edge_address := edge_off(base, edge_count)
-    schema.set_u64_le(m, edge_address, from_id)
-    schema.set_u64_le(m, edge_address + 8, to_id)
-    schema.set_u64_le(m, base + 8, edge_count + 1)
+    schema.set_u64_le(arena, edge_address, from_id)
+    schema.set_u64_le(arena, edge_address + 8, to_id)
+    schema.set_u64_le(arena, base + 8, edge_count + 1)
     return RX_OK
 
-fn mark_dependents_dirty(m: slice<mut u8>, base: u64, src_id: u64) -> u64:
-    edge_count := schema.get_u64_le(m, base + 8)
-    mut i: u64 := 0
-    while i < edge_count:
-        edge_address := edge_off(base, i)
-        if schema.get_u64_le(m, edge_address) == src_id:
-            destination := schema.get_u64_le(m, edge_address + 8)
-            schema.set_u64_le(m, node_off(base, destination) + 16, 1)
-        i = i + 1
+fn mark_dependents_dirty(arena: slice<mut u8>, base: u64, source_id: u64) -> u64:
+    edge_count := schema.get_u64_le(arena, base + 8)
+    mut edge_index: u64 := 0
+    while edge_index < edge_count:
+        edge_address := edge_off(base, edge_index)
+        if schema.get_u64_le(arena, edge_address) == source_id:
+            destination := schema.get_u64_le(arena, edge_address + 8)
+            schema.set_u64_le(arena, node_off(base, destination) + 16, 1)
+        edge_index = edge_index + 1
     return 0
 
 ## Assign a mutable source value. Rejects derived nodes (`RX_ERR_READONLY`)
 ## and stops propagation when the new value equals the current value.
-pub fn set_source(m: slice<mut u8>, base: u64, id: u64, new_val: u64) -> u64:
+pub fn set_source(arena: slice<mut u8>, base: u64, id: u64, new_value: u64) -> u64:
     node_address := node_off(base, id)
-    if schema.get_u64_le(m, node_address) != NODE_SOURCE:
+    if schema.get_u64_le(arena, node_address) != NODE_SOURCE:
         return RX_ERR_READONLY
-    old_value := schema.get_u64_le(m, node_address + 8)
-    if old_value == new_val:
+    old_value := schema.get_u64_le(arena, node_address + 8)
+    if old_value == new_value:
         return RX_OK
-    schema.set_u64_le(m, node_address + 8, new_val)
-    version := schema.get_u64_le(m, node_address + 24)
-    schema.set_u64_le(m, node_address + 24, version + 1)
-    mark_dependents_dirty(m, base, id)
+    schema.set_u64_le(arena, node_address + 8, new_value)
+    version := schema.get_u64_le(arena, node_address + 24)
+    schema.set_u64_le(arena, node_address + 24, version + 1)
+    mark_dependents_dirty(arena, base, id)
     return RX_OK
 
 ## Commit a derived value if dirty, clearing the dirty bit and incrementing eval_count.
 ## Stops downstream propagation when computed value equals previous value.
-pub fn update_derived(m: slice<mut u8>, base: u64, id: u64, computed: u64) -> u64:
+pub fn update_derived(arena: slice<mut u8>, base: u64, id: u64, computed: u64) -> u64:
     node_address := node_off(base, id)
-    if schema.get_u64_le(m, node_address + 16) == 0:
+    if schema.get_u64_le(arena, node_address + 16) == 0:
         return RX_OK
-    schema.set_u64_le(m, node_address + 16, 0)
-    edge_count := schema.get_u64_le(m, base + 24)
-    schema.set_u64_le(m, base + 24, edge_count + 1)
-    old_value := schema.get_u64_le(m, node_address + 8)
+    schema.set_u64_le(arena, node_address + 16, 0)
+    evaluation_count := schema.get_u64_le(arena, base + 24)
+    schema.set_u64_le(arena, base + 24, evaluation_count + 1)
+    old_value := schema.get_u64_le(arena, node_address + 8)
     if old_value == computed:
         return RX_OK
-    schema.set_u64_le(m, node_address + 8, computed)
-    version := schema.get_u64_le(m, node_address + 24)
-    schema.set_u64_le(m, node_address + 24, version + 1)
-    mark_dependents_dirty(m, base, id)
+    schema.set_u64_le(arena, node_address + 8, computed)
+    version := schema.get_u64_le(arena, node_address + 24)
+    schema.set_u64_le(arena, node_address + 24, version + 1)
+    mark_dependents_dirty(arena, base, id)
     return RX_OK
 
 ## Begin/end explicit batch scope (D22 `batch updates`).
-pub fn batch_begin(m: slice<mut u8>, base: u64) -> u64:
-    d := schema.get_u64_le(m, base + 16)
-    schema.set_u64_le(m, base + 16, d + 1)
-    return d + 1
+pub fn batch_begin(arena: slice<mut u8>, base: u64) -> u64:
+    batch_depth := schema.get_u64_le(arena, base + 16)
+    schema.set_u64_le(arena, base + 16, batch_depth + 1)
+    return batch_depth + 1
 
-pub fn batch_end(m: slice<mut u8>, base: u64) -> u64:
-    d := schema.get_u64_le(m, base + 16)
-    if d > 0:
-        schema.set_u64_le(m, base + 16, d - 1)
-        return d - 1
+pub fn batch_end(arena: slice<mut u8>, base: u64) -> u64:
+    batch_depth := schema.get_u64_le(arena, base + 16)
+    if batch_depth > 0:
+        schema.set_u64_le(arena, base + 16, batch_depth - 1)
+        return batch_depth - 1
     return 0

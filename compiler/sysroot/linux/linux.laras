@@ -65,12 +65,12 @@ pub fn arg(i: u64) -> Result<slice<u8>, u64>:
         n = n + 1
     return machine.ok(machine.make_slice(p, n))
 
-pub fn read(h: ReadHandle, buf: slice<mut u8>) -> Result<u64, u64>:
-    length := machine.slice_len(buf)
+pub fn read(h: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
+    length := machine.slice_len(buffer)
     if length == 0:
         return machine.ok(0)
     fd := machine.unwrap_read_fd(h)
-    pointer := machine.slice_ptr(buf)
+    pointer := machine.slice_ptr(buffer)
     while true:
         raw := machine.syscall(SYS_READ, fd, pointer, length, 0, 0, 0)
         if raw >= ERRNO_MIN_RAW:
@@ -81,12 +81,12 @@ pub fn read(h: ReadHandle, buf: slice<mut u8>) -> Result<u64, u64>:
         return machine.ok(raw)
     return machine.err(ERR_EIO)
 
-pub fn write_all(h: WriteHandle, buf: slice<u8>) -> Result<u64, u64>:
-    total := machine.slice_len(buf)
+pub fn write_all(h: WriteHandle, buffer: slice<u8>) -> Result<u64, u64>:
+    total := machine.slice_len(buffer)
     if total == 0:
         return machine.ok(0)
     fd := machine.unwrap_write_fd(h)
-    base := machine.slice_ptr(buf)
+    base := machine.slice_ptr(buffer)
     mut sent: u64 := 0
     mut remaining: u64 := total
     while remaining > 0:
@@ -397,37 +397,37 @@ pub fn argc() -> u64:
 # buf[scratch_off .. scratch_off+scratch_len] holds the NUL-terminated path,
 # the argv vector and the envp vector and must be at least path_len + 32
 # bytes. Offsets are checked against the buffer before any access.
-pub fn run(buf: slice<mut u8>, path_off: u64, path_len: u64) -> Result<u64, u64>:
-    body_length := machine.slice_len(buf)
-    if path_len == 0 or path_len > 255:
+pub fn run(buffer: slice<mut u8>, path_offset: u64, path_length: u64) -> Result<u64, u64>:
+    body_length := machine.slice_len(buffer)
+    if path_length == 0 or path_length > 255:
         return machine.err(ERR_EINVAL)
-    if path_off > body_length or path_len > body_length - path_off:
+    if path_offset > body_length or path_length > body_length - path_offset:
         return machine.err(ERR_EINVAL)
-    scratch_offset := path_off + path_len
+    scratch_offset := path_offset + path_length
     if scratch_offset > body_length:
         return machine.err(ERR_EINVAL)
     scratch_length := body_length - scratch_offset
-    if scratch_length < path_len + 32:
+    if scratch_length < path_length + 32:
         return machine.err(ERR_EINVAL)
     mut i: u64 := 0
-    while i < path_len:
-        c := buf[path_off + i]
+    while i < path_length:
+        c := buffer[path_offset + i]
         if c == 0:
             return machine.err(ERR_EINVAL)
-        buf[scratch_offset + i] = c
+        buffer[scratch_offset + i] = c
         i = i + 1
-    sp := machine.slice_ptr(buf) + scratch_offset
-    buf[scratch_offset + path_len] = 0
+    sp := machine.slice_ptr(buffer) + scratch_offset
+    buffer[scratch_offset + path_length] = 0
     mut k: u64 := 0
     while k < 8:
-        buf[scratch_offset + path_len + 8 + k] = ((sp >> (k * 8)) % 256) as u8
+        buffer[scratch_offset + path_length + 8 + k] = ((sp >> (k * 8)) % 256) as u8
         k = k + 1
     k = 0
     while k < 16:
-        buf[scratch_offset + path_len + 16 + k] = 0
+        buffer[scratch_offset + path_length + 16 + k] = 0
         k = k + 1
-    aa := sp + path_len + 8
-    ea := sp + path_len + 24
+    aa := sp + path_length + 8
+    ea := sp + path_length + 24
     raw := machine.syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
@@ -448,14 +448,14 @@ pub fn run(buf: slice<mut u8>, path_off: u64, path_len: u64) -> Result<u64, u64>
 # Launch a verified executable without a path-swap race: open the path,
 # compare the open handle's identity/size/type against `want` (compact stat
 # layout), then execute that same open descriptor with execveat(AT_EMPTY_PATH).
-pub fn run_checked(buf: slice<mut u8>, path_off: u64, path_len: u64, want: slice<u8>) -> Result<u64, u64>:
-    body_length := machine.slice_len(buf)
-    if path_len == 0 or path_len > 255 or path_off > body_length or path_len > body_length - path_off:
+pub fn run_checked(buffer: slice<mut u8>, path_offset: u64, path_length: u64, want: slice<u8>) -> Result<u64, u64>:
+    body_length := machine.slice_len(buffer)
+    if path_length == 0 or path_length > 255 or path_offset > body_length or path_length > body_length - path_offset:
         return machine.err(ERR_EINVAL)
-    scratch_offset := path_off + path_len
-    if machine.slice_len(want) < 64 or body_length - scratch_offset < path_len + 32:
+    scratch_offset := path_offset + path_length
+    if machine.slice_len(want) < 64 or body_length - scratch_offset < path_length + 32:
         return machine.err(ERR_EINVAL)
-    match open_at(AT_FDCWD, slice(buf, path_off, path_len), 1):
+    match open_at(AT_FDCWD, slice(buffer, path_offset, path_length), 1):
         ok(f):
             mut bad: u64 := 0
             mut self_st: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -475,21 +475,21 @@ pub fn run_checked(buf: slice<mut u8>, path_off: u64, path_len: u64, want: slice
                     err(e):
                         return machine.err(ERR_EINVAL)
             mut i2: u64 := 0
-            while i2 < path_len:
-                buf[scratch_offset + i2] = buf[path_off + i2]
+            while i2 < path_length:
+                buffer[scratch_offset + i2] = buffer[path_offset + i2]
                 i2 = i2 + 1
-            sp := machine.slice_ptr(buf) + scratch_offset
-            buf[scratch_offset + path_len] = 0
+            sp := machine.slice_ptr(buffer) + scratch_offset
+            buffer[scratch_offset + path_length] = 0
             mut k: u64 := 0
             while k < 8:
-                buf[scratch_offset + path_len + 8 + k] = ((sp >> (k * 8)) % 256) as u8
+                buffer[scratch_offset + path_length + 8 + k] = ((sp >> (k * 8)) % 256) as u8
                 k = k + 1
             k = 0
             while k < 16:
-                buf[scratch_offset + path_len + 16 + k] = 0
+                buffer[scratch_offset + path_length + 16 + k] = 0
                 k = k + 1
-            aa := sp + path_len + 8
-            ea := sp + path_len + 24
+            aa := sp + path_length + 8
+            ea := sp + path_length + 24
             fd := machine.unwrap_read_fd(f)
             mut ep: [u8; 1] := [0]
             raw := machine.syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
@@ -524,20 +524,20 @@ pub fn run_checked(buf: slice<mut u8>, path_off: u64, path_len: u64, want: slice
 # Run a shell command (NUL-terminated bytes at buf[cmd_off .. cmd_off+cmd_len],
 # last byte must be 0). Returns child exit code. Transition helper for R05.
 # Uses virtual syscall 400 handled by the C prelude (Windows and Linux).
-pub fn run_cmd(buf: slice<mut u8>, cmd_off: u64, cmd_len: u64) -> Result<u64, u64>:
-    body_length := machine.slice_len(buf)
-    if cmd_len == 0 or cmd_len > 32768:
+pub fn run_cmd(buffer: slice<mut u8>, command_offset: u64, command_length: u64) -> Result<u64, u64>:
+    body_length := machine.slice_len(buffer)
+    if command_length == 0 or command_length > 32768:
         return machine.err(ERR_EINVAL)
-    if cmd_off > body_length or cmd_len > body_length - cmd_off:
+    if command_offset > body_length or command_length > body_length - command_offset:
         return machine.err(ERR_EINVAL)
-    if buf[cmd_off + cmd_len - 1] != 0:
+    if buffer[command_offset + command_length - 1] != 0:
         return machine.err(ERR_EINVAL)
     mut i: u64 := 0
-    while i < cmd_len - 1:
-        if buf[cmd_off + i] == 0:
+    while i < command_length - 1:
+        if buffer[command_offset + i] == 0:
             return machine.err(ERR_EINVAL)
         i = i + 1
-    raw := machine.syscall(400, machine.slice_ptr(buf) + cmd_off, 0, 0, 0, 0, 0)
+    raw := machine.syscall(400, machine.slice_ptr(buffer) + command_offset, 0, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(raw)
@@ -570,8 +570,8 @@ pub fn free(h: HeapOwner) -> Result<u64, u64>:
         return machine.err(machine.wrap_sub(0, raw))
     return machine.ok(0)
 
-pub fn host_op(op: u64, a1: u64, a2: u64, a3: u64) -> u64:
-    return machine.syscall(op, a1, a2, a3, 0, 0, 0)
+pub fn host_op(opcode: u64, a1: u64, a2: u64, a3: u64) -> u64:
+    return machine.syscall(opcode, a1, a2, a3, 0, 0, 0)
 
-pub fn buf_addr(buf: slice<mut u8>) -> u64:
-    return machine.slice_ptr(buf)
+pub fn buf_addr(buffer: slice<mut u8>) -> u64:
+    return machine.slice_ptr(buffer)
