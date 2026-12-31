@@ -66,7 +66,7 @@ Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../../
 | 26 | Dev Intelligence | `examples/l1_toolchain/dev_intel` | `DONE` (3/3) |
 | 27 | i18n | `examples/l5_app_ux/i18n` | `DONE` (3/3) |
 | 28 | Accessibility | `examples/l5_app_ux/accessibility` | `DONE` (3/3) |
-| 29 | Simulation | `examples/l4_numeric_formal/simulation` | `DONE` (2/2) |
+| 29 | Simulation | `examples/l4_numeric_formal/simulation` | `DONE` (3/3) |
 | 30 | Workflow | `examples/l5_app_ux/workflow` | `DONE` (3/3) |
 
 ## Gelombang 4 — Kontrak Formal, Bahasa & Produk Flagship (D31–D37)
@@ -76,7 +76,7 @@ Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../../
 | 32 | Serialization | `examples/l3_data_infra/serialization` | `DONE` (5/5) |
 | 33 | Spatial | `examples/l4_numeric_formal/spatial` | `DONE` (3/3) |
 | 34 | Formal Math | `examples/l4_numeric_formal/formal_math` | `DONE` (3/3) |
-| 35 | Syntax | `examples/l1_toolchain/syntax` | `DONE` (2/2) |
+| 35 | Syntax | `examples/l1_toolchain/syntax` | `DONE` (3/3) |
 | 36 | **CVN** *(flagship)* | `examples/l4_numeric_formal/cvn_mean` | `KEEP` |
 | 37 | **TERSE** *(flagship)* | `examples/l1_toolchain/terse_cli` | `KEEP` |
 
