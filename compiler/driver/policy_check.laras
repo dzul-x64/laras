@@ -4,6 +4,46 @@
 const POLICY_OK: u64 = 0
 const POLICY_WARN_ALLOC_RAW: u64 = 1
 const POLICY_ERR_D22_CYCLE: u64 = 2
+const POLICY_HINT_NAME_ABBR: u64 = 4
+
+fn equals_ascii(bytes: slice<u8>, offset: u64, length: u64, pattern: string) -> u64:
+    pattern_length := str.len(pattern)
+    if length != pattern_length:
+        return 0
+    return has_prefix(bytes, offset, offset + length, pattern)
+
+fn is_forbidden_token(bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    if equals_ascii(bytes, offset, length, "ctx") == 1 or equals_ascii(bytes, offset, length, "idx") == 1 or equals_ascii(bytes, offset, length, "len") == 1 or equals_ascii(bytes, offset, length, "rem") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "val") == 1 or equals_ascii(bytes, offset, length, "tmp") == 1 or equals_ascii(bytes, offset, length, "res") == 1 or equals_ascii(bytes, offset, length, "cfg") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "mgr") == 1 or equals_ascii(bytes, offset, length, "ver") == 1 or equals_ascii(bytes, offset, length, "cur") == 1 or equals_ascii(bytes, offset, length, "err") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "num") == 1 or equals_ascii(bytes, offset, length, "str") == 1 or equals_ascii(bytes, offset, length, "buf") == 1 or equals_ascii(bytes, offset, length, "req") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "resp") == 1 or equals_ascii(bytes, offset, length, "off") == 1 or equals_ascii(bytes, offset, length, "nxt") == 1 or equals_ascii(bytes, offset, length, "src") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "dst") == 1 or equals_ascii(bytes, offset, length, "msg") == 1 or equals_ascii(bytes, offset, length, "pat") == 1 or equals_ascii(bytes, offset, length, "lim") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "cls") == 1 or equals_ascii(bytes, offset, length, "qty") == 1 or equals_ascii(bytes, offset, length, "pos") == 1 or equals_ascii(bytes, offset, length, "lbl") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "addr") == 1 or equals_ascii(bytes, offset, length, "sz") == 1 or equals_ascii(bytes, offset, length, "cnt") == 1 or equals_ascii(bytes, offset, length, "tok") == 1:
+        return 1
+    if equals_ascii(bytes, offset, length, "ln") == 1 or equals_ascii(bytes, offset, length, "col") == 1 or equals_ascii(bytes, offset, length, "ch") == 1 or equals_ascii(bytes, offset, length, "ty") == 1:
+        return 1
+    return 0
+
+fn has_forbidden_abbrev_segment(bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    mut segment_start: u64 := offset
+    end := offset + length
+    while segment_start < end:
+        mut segment_end: u64 := segment_start
+        while segment_end < end and bytes[segment_end] != 95:
+            segment_end = segment_end + 1
+        if segment_end > segment_start and is_forbidden_token(bytes, segment_start, segment_end - segment_start) == 1:
+            return 1
+        segment_start = segment_end + 1
+    return 0
 
 fn has_prefix(bytes: slice<u8>, offset: u64, limit: u64, pattern: string) -> u64:
     pattern_length := str.len(pattern)
@@ -128,6 +168,55 @@ pub fn check_source_policies(bytes: slice<u8>, text_offset: u64, text_length: u6
                     result = result | POLICY_ERR_D22_CYCLE
                     println("POLICY_ERR D22_CYCLE line \(line_number): reactive node cannot connect to itself")
             d22_scan = d22_scan + 1
+        mut trim_start: u64 := line_start
+        while trim_start < code_end and ((bytes[trim_start] as u64) == 32 or (bytes[trim_start] as u64) == 9):
+            trim_start = trim_start + 1
+        if trim_start < code_end:
+            if has_prefix(bytes, trim_start, code_end, "fn ") == 1 or has_prefix(bytes, trim_start, code_end, "pub fn ") == 1:
+                mut paren_position: u64 := trim_start
+                while paren_position < code_end and (bytes[paren_position] as u64) != 40:
+                    paren_position = paren_position + 1
+                mut parameter_scan: u64 := paren_position + 1
+                while parameter_scan < code_end and (bytes[parameter_scan] as u64) != 41:
+                    while parameter_scan < code_end and ((bytes[parameter_scan] as u64) == 32 or (bytes[parameter_scan] as u64) == 9 or (bytes[parameter_scan] as u64) == 44):
+                        parameter_scan = parameter_scan + 1
+                    if has_prefix(bytes, parameter_scan, code_end, "mut ") == 1:
+                        parameter_scan = parameter_scan + 4
+                    parameter_start := parameter_scan
+                    while parameter_scan < code_end and is_ident_byte(bytes[parameter_scan] as u64) == 1:
+                        parameter_scan = parameter_scan + 1
+                    parameter_end := parameter_scan
+                    while parameter_scan < code_end and ((bytes[parameter_scan] as u64) == 32 or (bytes[parameter_scan] as u64) == 9):
+                        parameter_scan = parameter_scan + 1
+                    if parameter_end > parameter_start and parameter_scan < code_end and (bytes[parameter_scan] as u64) == 58:
+                        if has_forbidden_abbrev_segment(bytes, parameter_start, parameter_end - parameter_start) == 1:
+                            result = result | POLICY_HINT_NAME_ABBR
+                            println("POLICY_HINT NAME_ABBR line \(line_number): avoid abbreviated parameter segments; use full words")
+                    while parameter_scan < code_end and (bytes[parameter_scan] as u64) != 44 and (bytes[parameter_scan] as u64) != 41:
+                        parameter_scan = parameter_scan + 1
+            else:
+                mut name_start: u64 := trim_start
+                if has_prefix(bytes, name_start, code_end, "mut ") == 1:
+                    name_start = name_start + 4
+                mut name_end: u64 := name_start
+                while name_end < code_end and is_ident_byte(bytes[name_end] as u64) == 1:
+                    name_end = name_end + 1
+                mut after: u64 := name_end
+                while after < code_end and ((bytes[after] as u64) == 32 or (bytes[after] as u64) == 9):
+                    after = after + 1
+                mut is_declaration: u64 := 0
+                if name_end > name_start and has_prefix(bytes, after, code_end, ":=") == 1:
+                    is_declaration = 1
+                elif name_end > name_start and after < code_end and (bytes[after] as u64) == 58:
+                    mut equal_scan: u64 := after + 1
+                    while equal_scan + 1 < code_end:
+                        if (bytes[equal_scan] as u64) == 58 and (bytes[equal_scan + 1] as u64) == 61:
+                            is_declaration = 1
+                            break
+                        equal_scan = equal_scan + 1
+                if is_declaration == 1 and has_forbidden_abbrev_segment(bytes, name_start, name_end - name_start) == 1:
+                    result = result | POLICY_HINT_NAME_ABBR
+                    println("POLICY_HINT NAME_ABBR line \(line_number): avoid abbreviated variable segments; use full words")
         line_number = line_number + 1
         cursor = line_end + 1
     return result

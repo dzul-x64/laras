@@ -13,102 +13,102 @@ pub const BODY_CAP: u64 = 65536
 pub const MAX_BODY_BYTES: u64 = 8192
 
 ## Check whether slice `m[off .. off + n)` equals ASCII literal `lit`.
-pub fn eq_str(m: slice<u8>, off: u64, n: u64, lit: string) -> u64:
+pub fn eq_str(arena: slice<u8>, offset: u64, n: u64, lit: string) -> u64:
     line := str.len(lit)
     if n != line:
         return 0
     mut i: u64 := 0
     while i < line:
-        if (m[off + i] as u64) != str.at(lit, i):
+        if (arena[offset + i] as u64) != str.at(lit, i):
             return 0
         i = i + 1
     return 1
 
 ## Reject path traversal sequences (`..`).
-pub fn has_traversal(m: slice<u8>, off: u64, n: u64) -> u64:
+pub fn has_traversal(arena: slice<u8>, offset: u64, n: u64) -> u64:
     mut i: u64 := 0
     while i + 1 < n:
-        if m[off + i] == 46 and m[off + i + 1] == 46:
+        if arena[offset + i] == 46 and arena[offset + i + 1] == 46:
             return 1
         i = i + 1
     return 0
 
 ## Send an HTTP/1.1 status + headers + body from `m[body_off .. body_off + body_len)`.
-pub fn send_response(fd: u64, m: slice<mut u8>, status_line: string, content_type: string, body_off: u64, body_len: u64) -> u64:
+pub fn send_response(fd: u64, arena: slice<mut u8>, status_line: string, content_type: string, body_offset: u64, body_length: u64) -> u64:
     mut p: u64 := HDR_OFF
-    p = p + schema.put_str(m, p, "HTTP/1.1 ")
-    p = p + schema.put_str(m, p, status_line)
-    p = p + schema.put_str(m, p, "\r\nContent-Type: ")
-    p = p + schema.put_str(m, p, content_type)
-    p = p + schema.put_str(m, p, "\r\nContent-Length: ")
-    p = p + schema.put_u64(m, p, body_len)
-    p = p + schema.put_str(m, p, "\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n")
-    send_error := net.send_bytes(fd, slice(m, HDR_OFF, p - HDR_OFF))
+    p = p + schema.put_str(arena, p, "HTTP/1.1 ")
+    p = p + schema.put_str(arena, p, status_line)
+    p = p + schema.put_str(arena, p, "\r\nContent-Type: ")
+    p = p + schema.put_str(arena, p, content_type)
+    p = p + schema.put_str(arena, p, "\r\nContent-Length: ")
+    p = p + schema.put_u64(arena, p, body_length)
+    p = p + schema.put_str(arena, p, "\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n")
+    send_error := net.send_bytes(fd, slice(arena, HDR_OFF, p - HDR_OFF))
     if send_error != 0:
         return send_error
-    if body_len > 0:
-        return net.send_bytes(fd, slice(m, body_off, body_len))
+    if body_length > 0:
+        return net.send_bytes(fd, slice(arena, body_offset, body_length))
     return 0
 
 ## Send a structured JSON API error response.
-pub fn send_error(fd: u64, m: slice<mut u8>, status: u64, status_line: string, code: string, msg: string) -> u64:
-    n := schema.emit_api_error(m, BODY_OFF, status, code, msg)
-    return send_response(fd, m, status_line, "application/json; charset=utf-8", BODY_OFF, n)
+pub fn send_error(fd: u64, arena: slice<mut u8>, status: u64, status_line: string, code: string, message: string) -> u64:
+    n := schema.emit_api_error(arena, BODY_OFF, status, code, message)
+    return send_response(fd, arena, status_line, "application/json; charset=utf-8", BODY_OFF, n)
 
 ## Parse HTTP method at `m[0..]`. Returns 1=GET, 2=POST, 0=unsupported.
-pub fn parse_method(m: slice<u8>, got: u64) -> u64:
-    if got >= 4 and m[0] == 71 and m[1] == 69 and m[2] == 84 and m[3] == 32:
+pub fn parse_method(arena: slice<u8>, got: u64) -> u64:
+    if got >= 4 and arena[0] == 71 and arena[1] == 69 and arena[2] == 84 and arena[3] == 32:
         return 1
-    if got >= 5 and m[0] == 80 and m[1] == 79 and m[2] == 83 and m[3] == 84 and m[4] == 32:
+    if got >= 5 and arena[0] == 80 and arena[1] == 79 and arena[2] == 83 and arena[3] == 84 and arena[4] == 32:
         return 2
     return 0
 
 ## Find request path end offset (stops at space, `?`, CR, or LF).
-pub fn parse_path_end(m: slice<u8>, start: u64, got: u64) -> u64:
+pub fn parse_path_end(arena: slice<u8>, start: u64, got: u64) -> u64:
     mut path_end: u64 := start
-    while path_end < got and m[path_end] != 32 and m[path_end] != 63 and m[path_end] != 13 and m[path_end] != 10:
+    while path_end < got and arena[path_end] != 32 and arena[path_end] != 63 and arena[path_end] != 13 and arena[path_end] != 10:
         path_end = path_end + 1
     return path_end
 
 ## Read a full HTTP request (handles POST header/body split across 2 TCP segments).
-pub fn receive_request(fd: u64, m: slice<mut u8>, req_off: u64, req_cap: u64) -> u64:
-    mut request_length := net.receive_bytes(fd, slice(m, req_off, req_cap))
+pub fn receive_request(fd: u64, arena: slice<mut u8>, request_offset: u64, request_cap: u64) -> u64:
+    mut request_length := net.receive_bytes(fd, slice(arena, request_offset, request_cap))
     if net.net_error(request_length) != 0 or request_length < 5:
         return 0
-    if parse_method(m, request_length) == 2:
-        bstart := find_body_start(m, req_off, request_length)
-        if bstart >= request_length and request_length < req_cap:
-            more := net.receive_bytes(fd, slice(m, req_off + request_length, req_cap - request_length))
+    if parse_method(arena, request_length) == 2:
+        bstart := find_body_start(arena, request_offset, request_length)
+        if bstart >= request_length and request_length < request_cap:
+            more := net.receive_bytes(fd, slice(arena, request_offset + request_length, request_cap - request_length))
             if net.net_error(more) == 0 and more > 0:
                 request_length = request_length + more
     return request_length
 
 ## Locate the start of the HTTP request body after `\r\n\r\n`. Returns `req_len` if absent.
-pub fn find_body_start(m: slice<u8>, req_off: u64, req_len: u64) -> u64:
+pub fn find_body_start(arena: slice<u8>, request_offset: u64, request_length: u64) -> u64:
     mut i: u64 := 0
-    while i + 3 < req_len:
-        if m[req_off + i] == 13 and m[req_off + i + 1] == 10 and m[req_off + i + 2] == 13 and m[req_off + i + 3] == 10:
+    while i + 3 < request_length:
+        if arena[request_offset + i] == 13 and arena[request_offset + i + 1] == 10 and arena[request_offset + i + 2] == 13 and arena[request_offset + i + 3] == 10:
             return i + 4
         i = i + 1
-    return req_len
+    return request_length
 
 ## Serve a local file (without NUL terminator!) into `m[file_off .. file_off + file_cap)`.
-pub fn serve_file(fd: u64, m: slice<mut u8>, rel_path: string, content_type: string, file_off: u64, file_cap: u64) -> u64:
-    path_length := schema.put_str(m, HDR_OFF + 4096, rel_path)
+pub fn serve_file(fd: u64, arena: slice<mut u8>, rel_path: string, content_type: string, file_offset: u64, file_cap: u64) -> u64:
+    path_length := schema.put_str(arena, HDR_OFF + 4096, rel_path)
     mut opened: u64 := 0
     mut file_fd: u64 := 0
-    match linux.open_path(slice(m, HDR_OFF + 4096, path_length)):
+    match linux.open_path(slice(arena, HDR_OFF + 4096, path_length)):
         ok(f):
             opened = 1
             file_fd = f
         err(e):
             opened = 0
     if opened == 0:
-        return send_error(fd, m, 404, "404 Not Found", "not_found", "file not found")
+        return send_error(fd, arena, 404, "404 Not Found", "not_found", "file not found")
     mut total: u64 := 0
     mut reading: u64 := 1
     while reading == 1 and total < file_cap:
-        match linux.read(file_fd, slice(m, file_off + total, file_cap - total)):
+        match linux.read(file_fd, slice(arena, file_offset + total, file_cap - total)):
             ok(n):
                 if n == 0:
                     reading = 0
@@ -121,17 +121,17 @@ pub fn serve_file(fd: u64, m: slice<mut u8>, rel_path: string, content_type: str
             opened = 0
         err(e):
             opened = 0
-    return send_response(fd, m, "200 OK", content_type, file_off, total)
+    return send_response(fd, arena, "200 OK", content_type, file_offset, total)
 
 # ---------------------------------------------------------------------------
 # Concise response helpers for declarative route handlers.
 # ---------------------------------------------------------------------------
 
-pub fn ok_html(fd: u64, m: slice<mut u8>, body_len: u64) -> u64:
-    return send_response(fd, m, "200 OK", "text/html; charset=utf-8", BODY_OFF, body_len)
+pub fn ok_html(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
+    return send_response(fd, arena, "200 OK", "text/html; charset=utf-8", BODY_OFF, body_length)
 
-pub fn ok_css(fd: u64, m: slice<mut u8>, body_len: u64) -> u64:
-    return send_response(fd, m, "200 OK", "text/css; charset=utf-8", BODY_OFF, body_len)
+pub fn ok_css(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
+    return send_response(fd, arena, "200 OK", "text/css; charset=utf-8", BODY_OFF, body_length)
 
-pub fn ok_json(fd: u64, m: slice<mut u8>, body_len: u64) -> u64:
-    return send_response(fd, m, "200 OK", "application/json; charset=utf-8", BODY_OFF, body_len)
+pub fn ok_json(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
+    return send_response(fd, arena, "200 OK", "application/json; charset=utf-8", BODY_OFF, body_length)
