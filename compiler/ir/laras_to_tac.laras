@@ -3683,17 +3683,6 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                         c_val2 = a1s.get(d_idx2).or(0)
                 crc2 := tac.emit_copy_checked(ops, dsts, a1s, a2s, tys, sv, ev, destination_type_kind, source_ty2, is_c2, c_val2)
                 if crc2 != 0:
-                    # List-to-List move: transfer ownership instead of copy.
-                    # Source is invalidated (moved), destination takes ownership.
-                    if crc2 == rules.error_type_mismatch() and (destination_type_kind == rules.type_mut_list() or destination_type_kind == rules.type_list()) and (source_ty2 == rules.type_mut_list() or source_ty2 == rules.type_list()):
-                        mut source_bi := find_binding_by_reg(sym_h, sym_v, ev)
-                        if source_bi != 999999:
-                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_copy(), sv, ev, 0, destination_type_kind)
-                            # Mark source binding as moved (released) so it is not cleaned up.
-                            sym_v.set(source_bi, sym_v.get(source_bi).or(0) | 2)
-                            # Destination now owns the List: clear released flag.
-                            sym_v.set(binding_index(sym_h, nh), bflags - (bflags & 2))
-                            continue
                     tac_state.st_set(st_buffer, 0, ap + 1)
                     tac_state.st_set(st_buffer, 3, crc2)
                     return 0
@@ -4703,7 +4692,15 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         count_stk.free()
         if tac_state.st_get(st_buffer, 3) == 0 and tac_state.tk_at(kinds, tac_state.st_get(st_buffer, 0)) == 92:
             tac_state.st_set(st_buffer, 0, tac_state.st_get(st_buffer, 0) + 1)
-        if tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
+        # Synthesize `return 0` only for void-style headers (`fn name(...):`).
+        # Explicit `-> Type` functions must return on every reachable path (LARAS_95).
+        mut header_colon := pp
+        while header_colon > 0 and tac_state.tk_at(kinds, header_colon) != 22:
+            header_colon = header_colon - 1
+        mut is_void_header: u64 := 0
+        if header_colon > 0 and tac_state.tk_at(kinds, header_colon - 1) == 21:
+            is_void_header = 1
+        if is_void_header == 1 and tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
             zv := tac_state.fresh_vreg(st_buffer)
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.type_u64())
             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, rules.type_u64())
