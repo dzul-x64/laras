@@ -1,0 +1,299 @@
+#! Wave 3 service & product contracts absorbed into Laras stdlib:
+#!   - Go: bounded channel with explicit deadline timeout and backpressure
+#!   - Erlang/Elixir: supervision restart budget & idempotent event replay
+#!   - Kotlin: structured coroutine cancellation propagation
+#!   - Java: provider contract compatibility registry
+#!   - C#: bounded single-pass LINQ-style query pipeline (filter/map/sum)
+#!   - Python: UTF-8 codepoint validation/counting & literal argv check
+#!   - D: explicit precondition/postcondition/invariant contract helpers
+#! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
+
+const SERVICE_STATUS_OK: u64 = 0
+const SERVICE_STATUS_FULL: u64 = 1
+const SERVICE_STATUS_EMPTY: u64 = 2
+const SERVICE_STATUS_TIMEOUT: u64 = 3
+const SERVICE_STATUS_DUPLICATE_IGNORED: u64 = 4
+const SERVICE_STATUS_ESCALATED: u64 = 5
+const SERVICE_STATUS_CANCELLED: u64 = 6
+const SERVICE_STATUS_INCOMPATIBLE: u64 = 7
+const SERVICE_STATUS_NOT_FOUND: u64 = 8
+const SERVICE_STATUS_OVERFLOW: u64 = 9
+const SERVICE_STATUS_INVALID_UTF8: u64 = 10
+const SERVICE_STATUS_CONTRACT_VIOLATION: u64 = 11
+
+const MAXIMUM_UINT64: u64 = 18446744073709551615
+
+pub fn status_ok() -> u64:
+    return SERVICE_STATUS_OK
+
+pub fn status_full() -> u64:
+    return SERVICE_STATUS_FULL
+
+pub fn status_empty() -> u64:
+    return SERVICE_STATUS_EMPTY
+
+pub fn status_timeout() -> u64:
+    return SERVICE_STATUS_TIMEOUT
+
+pub fn status_duplicate_ignored() -> u64:
+    return SERVICE_STATUS_DUPLICATE_IGNORED
+
+pub fn status_escalated() -> u64:
+    return SERVICE_STATUS_ESCALATED
+
+pub fn status_cancelled() -> u64:
+    return SERVICE_STATUS_CANCELLED
+
+pub fn status_incompatible() -> u64:
+    return SERVICE_STATUS_INCOMPATIBLE
+
+pub fn status_not_found() -> u64:
+    return SERVICE_STATUS_NOT_FOUND
+
+pub fn status_overflow() -> u64:
+    return SERVICE_STATUS_OVERFLOW
+
+pub fn status_invalid_utf8() -> u64:
+    return SERVICE_STATUS_INVALID_UTF8
+
+pub fn status_contract_violation() -> u64:
+    return SERVICE_STATUS_CONTRACT_VIOLATION
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+# --- Go: Bounded Channel with Explicit Deadline Timeout ---
+# Layout at base_offset:
+#   [0..7]   capacity
+#   [8..15]  head_index
+#   [16..23] count
+#   [24..]   u64 ring entries
+
+pub fn channel_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u64:
+    _ := write_word(memory, base_offset, capacity)
+    _ := write_word(memory, base_offset + 8, 0)
+    _ := write_word(memory, base_offset + 16, 0)
+    return SERVICE_STATUS_OK
+
+pub fn channel_send(memory: slice<mut u8>, base_offset: u64, item_value: u64) -> u64:
+    capacity := read_word(memory, base_offset)
+    head_index := read_word(memory, base_offset + 8)
+    count := read_word(memory, base_offset + 16)
+    if count >= capacity:
+        return SERVICE_STATUS_FULL
+    tail_index := (head_index + count) % capacity
+    _ := write_word(memory, base_offset + 24 + tail_index * 8, item_value)
+    _ := write_word(memory, base_offset + 16, count + 1)
+    return SERVICE_STATUS_OK
+
+## Receive one item from the channel, breaking wait with SERVICE_STATUS_TIMEOUT
+## when empty and current_tick >= deadline_tick.
+pub fn channel_receive_with_deadline(memory: slice<mut u8>, base_offset: u64, current_tick: u64, deadline_tick: u64, out_offset: u64) -> u64:
+    capacity := read_word(memory, base_offset)
+    head_index := read_word(memory, base_offset + 8)
+    count := read_word(memory, base_offset + 16)
+    if count == 0:
+        if current_tick >= deadline_tick:
+            return SERVICE_STATUS_TIMEOUT
+        return SERVICE_STATUS_EMPTY
+    item_value := read_word(memory, base_offset + 24 + head_index * 8)
+    _ := write_word(memory, out_offset, item_value)
+    _ := write_word(memory, base_offset + 8, (head_index + 1) % capacity)
+    _ := write_word(memory, base_offset + 16, count - 1)
+    return SERVICE_STATUS_OK
+
+# --- Erlang/Elixir: Supervision Restart Budget & Idempotent Replay ---
+# Layout at base_offset:
+#   [0..7]   restart_count
+#   [8..15]  maximum_restarts
+#   [16..23] escalated_flag
+#   [24..31] last_event_key
+#   [32..39] applied_events
+
+pub fn supervisor_init(memory: slice<mut u8>, base_offset: u64, maximum_restarts: u64) -> u64:
+    _ := write_word(memory, base_offset, 0)
+    _ := write_word(memory, base_offset + 8, maximum_restarts)
+    _ := write_word(memory, base_offset + 16, 0)
+    _ := write_word(memory, base_offset + 24, 0)
+    _ := write_word(memory, base_offset + 32, 0)
+    return SERVICE_STATUS_OK
+
+pub fn supervisor_record_crash(memory: slice<mut u8>, base_offset: u64) -> u64:
+    if read_word(memory, base_offset + 16) != 0:
+        return SERVICE_STATUS_ESCALATED
+    restart_count := read_word(memory, base_offset) + 1
+    maximum_restarts := read_word(memory, base_offset + 8)
+    _ := write_word(memory, base_offset, restart_count)
+    if restart_count > maximum_restarts:
+        _ := write_word(memory, base_offset + 16, 1)
+        return SERVICE_STATUS_ESCALATED
+    return SERVICE_STATUS_OK
+
+## Apply a restart/recovery event idempotently: repeated event_key values are ignored.
+pub fn supervisor_apply_event(memory: slice<mut u8>, base_offset: u64, event_key: u64) -> u64:
+    last_event_key := read_word(memory, base_offset + 24)
+    if event_key != 0 and event_key == last_event_key:
+        return SERVICE_STATUS_DUPLICATE_IGNORED
+    _ := write_word(memory, base_offset + 24, event_key)
+    applied_events := read_word(memory, base_offset + 32)
+    _ := write_word(memory, base_offset + 32, applied_events + 1)
+    return SERVICE_STATUS_OK
+
+pub fn supervisor_applied_events(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 32)
+
+# --- Kotlin: Structured Coroutine Cancellation Scope ---
+# Parent-child cancellation propagation: cancelling parent cancels child steps immediately.
+
+pub fn scope_cancel_init(memory: slice<mut u8>, base_offset: u64, parent_offset: u64) -> u64:
+    _ := write_word(memory, base_offset, 0)
+    _ := write_word(memory, base_offset + 8, parent_offset)
+    return SERVICE_STATUS_OK
+
+pub fn scope_cancel_trigger(memory: slice<mut u8>, base_offset: u64) -> u64:
+    _ := write_word(memory, base_offset, 1)
+    return SERVICE_STATUS_OK
+
+pub fn scope_cancel_is_cancelled(memory: slice<u8>, base_offset: u64) -> u64:
+    if read_word(memory, base_offset) != 0:
+        return 1
+    parent_offset := read_word(memory, base_offset + 8)
+    if parent_offset != 0 and read_word(memory, parent_offset) != 0:
+        return 1
+    return 0
+
+pub fn coroutine_await_step(memory: slice<u8>, scope_offset: u64) -> u64:
+    if scope_cancel_is_cancelled(memory, scope_offset) != 0:
+        return SERVICE_STATUS_CANCELLED
+    return SERVICE_STATUS_OK
+
+# --- Java: Provider Contract Compatibility Registry ---
+# Entry layout (32 bytes each):
+#   [0..7]   interface_identifier
+#   [8..15]  major_version
+#   [16..23] minor_version
+#   [24..31] capability_mask
+
+pub fn provider_register(memory: slice<mut u8>, base_offset: u64, entry_index: u64, interface_identifier: u64, major_version: u64, minor_version: u64, capability_mask: u64) -> u64:
+    entry_offset := base_offset + entry_index * 32
+    _ := write_word(memory, entry_offset, interface_identifier)
+    _ := write_word(memory, entry_offset + 8, major_version)
+    _ := write_word(memory, entry_offset + 16, minor_version)
+    _ := write_word(memory, entry_offset + 24, capability_mask)
+    return SERVICE_STATUS_OK
+
+## Select the highest-minor compatible provider matching major version and required capabilities.
+pub fn provider_select(memory: slice<mut u8>, base_offset: u64, entry_count: u64, interface_identifier: u64, required_major: u64, required_capabilities: u64, out_offset: u64) -> u64:
+    mut found: u64 := 0
+    mut best_index: u64 := 0
+    mut best_minor: u64 := 0
+    mut saw_interface: u64 := 0
+    mut entry_index: u64 := 0
+    while entry_index < entry_count:
+        entry_offset := base_offset + entry_index * 32
+        if read_word(memory, entry_offset) == interface_identifier:
+            saw_interface = 1
+            major_version := read_word(memory, entry_offset + 8)
+            minor_version := read_word(memory, entry_offset + 16)
+            capability_mask := read_word(memory, entry_offset + 24)
+            if major_version == required_major and (capability_mask & required_capabilities) == required_capabilities:
+                if found == 0 or minor_version > best_minor:
+                    found = 1
+                    best_index = entry_index
+                    best_minor = minor_version
+        entry_index = entry_index + 1
+    if found == 1:
+        _ := write_word(memory, out_offset, best_index)
+        return SERVICE_STATUS_OK
+    if saw_interface == 1:
+        return SERVICE_STATUS_INCOMPATIBLE
+    return SERVICE_STATUS_NOT_FOUND
+
+# --- C#: Bounded Single-Pass Query Pipeline (filter / map / sum) ---
+
+## Filter values in [minimum_value, maximum_value], multiply by scale_factor,
+## and sum with explicit overflow checking.
+pub fn query_filter_scale_sum(memory: slice<mut u8>, items_offset: u64, item_count: u64, minimum_value: u64, maximum_value: u64, scale_factor: u64, out_offset: u64) -> u64:
+    mut total: u64 := 0
+    mut item_index: u64 := 0
+    while item_index < item_count:
+        item_value := read_word(memory, items_offset + item_index * 8)
+        if item_value >= minimum_value and item_value <= maximum_value:
+            if scale_factor != 0 and MAXIMUM_UINT64 / scale_factor < item_value:
+                return SERVICE_STATUS_OVERFLOW
+            scaled := item_value * scale_factor
+            if MAXIMUM_UINT64 - total < scaled:
+                return SERVICE_STATUS_OVERFLOW
+            total = total + scaled
+        item_index = item_index + 1
+    _ := write_word(memory, out_offset, total)
+    return SERVICE_STATUS_OK
+
+# --- Python: UTF-8 Codepoint Count & Literal Argv Preservation Check ---
+
+## Validate UTF-8 byte sequences and write the exact codepoint count to out_offset.
+pub fn utf8_codepoint_count(text: string, memory: slice<mut u8>, out_offset: u64) -> u64:
+    byte_length := str.len(text)
+    mut cursor: u64 := 0
+    mut codepoints: u64 := 0
+    while cursor < byte_length:
+        lead := str.at(text, cursor) & 255
+        if lead < 128:
+            cursor = cursor + 1
+        elif (lead & 224) == 192:
+            if cursor + 1 >= byte_length or ((str.at(text, cursor + 1) & 192) != 128):
+                return SERVICE_STATUS_INVALID_UTF8
+            cursor = cursor + 2
+        elif (lead & 240) == 224:
+            if cursor + 2 >= byte_length or ((str.at(text, cursor + 1) & 192) != 128) or ((str.at(text, cursor + 2) & 192) != 128):
+                return SERVICE_STATUS_INVALID_UTF8
+            cursor = cursor + 3
+        elif (lead & 248) == 240:
+            if cursor + 3 >= byte_length or ((str.at(text, cursor + 1) & 192) != 128) or ((str.at(text, cursor + 2) & 192) != 128) or ((str.at(text, cursor + 3) & 192) != 128):
+                return SERVICE_STATUS_INVALID_UTF8
+            cursor = cursor + 4
+        else:
+            return SERVICE_STATUS_INVALID_UTF8
+        codepoints = codepoints + 1
+    _ := write_word(memory, out_offset, codepoints)
+    return SERVICE_STATUS_OK
+
+## Check that a literal argument contains zero NUL bytes and preserves exact byte length
+## (no shell splitting or interpolation).
+pub fn argv_literal_roundtrip_check(argument: string) -> u64:
+    byte_length := str.len(argument)
+    mut byte_index: u64 := 0
+    while byte_index < byte_length:
+        if (str.at(argument, byte_index) & 255) == 0:
+            return SERVICE_STATUS_CONTRACT_VIOLATION
+        byte_index = byte_index + 1
+    return SERVICE_STATUS_OK
+
+# --- D: Precondition / Postcondition / Invariant Contract Helpers ---
+
+pub fn contract_require(condition: u64) -> u64:
+    if condition == 0:
+        return SERVICE_STATUS_CONTRACT_VIOLATION
+    return SERVICE_STATUS_OK
+
+pub fn contract_ensure(condition: u64) -> u64:
+    if condition == 0:
+        return SERVICE_STATUS_CONTRACT_VIOLATION
+    return SERVICE_STATUS_OK
+
+pub fn contract_invariant(condition: u64) -> u64:
+    if condition == 0:
+        return SERVICE_STATUS_CONTRACT_VIOLATION
+    return SERVICE_STATUS_OK

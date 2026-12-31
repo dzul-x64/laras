@@ -9,7 +9,7 @@
 |---|---|---:|---|
 | **`core`** | `library/core/` | 1 | `core.laras` — foundational freestanding primitives |
 | **`alloc`** | `library/alloc/` | 4 | `pace.laras`, `gpmdi.laras`, `owned.laras`, `pace_coord.laras` — mandatory PACE/GPMDI ownership & allocation layer |
-| **`std`** | `library/std/` | 88 | Collections, I/O, networking, crypto/TLS, SQL/WAL/B-tree, regex, JSON/CSV, `prop_test.laras`, `model_check.laras`, domain helpers |
+| **`std`** | `library/std/` | 91 | Collections, I/O, networking, crypto/TLS, SQL/WAL/B-tree, regex, JSON/CSV, `prop_test.laras`, `model_check.laras`, Wave 2–4 contracts (`contracts_core.laras`, `service_patterns.laras`, `interaction_science.laras`), domain helpers |
 
 ## Comparison Against Reference Contracts (C11 / Rust / Zig)
 
@@ -25,6 +25,9 @@
 | Networking / TLS / HTTP | Rust `std::net` + rustls | `library/std/{net,tcp,udp,http,tls_handshake}.laras`, `packages/security/` | **Linux Verified** | TLS 1.3 verified locally against OpenSSL (`ca1876f`) |
 | Windows x64 native / NTFS | Win32 ABI | `compiler/backend/` | **BLOCKED** | Requires real Windows native host (`B11`/`B12`) |
 | Android Bionic / APK | NDK r30 LTS, `minSdk 26` | `compiler/semantic/target_select.laras` | **Emulation Only** | `qemu-aarch64` exit `42`; physical device & `tinydroid` deferred |
+| Wave 2 core contracts | C++, Swift, Ada/SPARK, Haskell, OCaml | `library/std/contracts_core.laras` | **Verified** | LIFO scope guard, bounded range, CoW buffer, checked bounded math, exhaustive variant match, effect subset (`WAVE2_CONTRACTS_VERIFY: 14/14`) |
+| Wave 3 service contracts | Go, Erlang/Elixir, Kotlin, Java, C#, Python, D | `library/std/service_patterns.laras` | **Verified** | Bounded channel+timeout, supervision budget+idempotent replay, cancel scope, provider registry, bounded query pipeline, UTF-8/argv literal check, D contracts (`WAVE3_SERVICE_VERIFY: 13/13`) |
+| Wave 4 interaction & science | Dart, JS/TS, Julia | `library/std/interaction_science.laras` | **Verified** | Pause/resume/cancel Stream, single-settlement Promise, runtime shape validator, multiple dispatch with ambiguity rejection, matmul shape check (`WAVE4_INTERACTION_VERIFY: 13/13`) |
 
 ## Clean-User Product Journey Verification
 

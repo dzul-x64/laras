@@ -1,0 +1,100 @@
+#! Deterministic verification suite for Wave 2 core contracts (C++, Swift, Ada/SPARK, Haskell, OCaml).
+
+use:
+    gpmdi
+    contracts_core
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 8192)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 4096, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. C++ RAII early-exit reverse LIFO cleanup + empty/double-release rejection
+    _ := contracts_core.scope_init(arena, 0, 3)
+    if contracts_core.scope_push(arena, 0, 101) == contracts_core.status_ok() and contracts_core.scope_push(arena, 0, 202) == contracts_core.status_ok() and contracts_core.scope_push(arena, 0, 303) == contracts_core.status_ok():
+        passed = passed + 1
+    if contracts_core.scope_push(arena, 0, 404) == contracts_core.status_full():
+        passed = passed + 1
+    released_total := contracts_core.scope_release_all_reverse(arena, 0, 256)
+    if released_total == 3 and read_word(arena, 256) == 303 and read_word(arena, 264) == 202 and read_word(arena, 272) == 101:
+        passed = passed + 1
+    if contracts_core.scope_release_top(arena, 0, 280) == contracts_core.status_empty():
+        passed = passed + 1
+
+    # 2. C++ Bounded range iterator (valid step + zero step rejected)
+    if contracts_core.range_init(arena, 512, 0, 10, 0) == contracts_core.status_invalid_step():
+        passed = passed + 1
+    _ := contracts_core.range_init(arena, 512, 2, 7, 2)
+    if contracts_core.range_next(arena, 512, 544) == contracts_core.status_ok() and read_word(arena, 544) == 2 and contracts_core.range_next(arena, 512, 544) == contracts_core.status_ok() and read_word(arena, 544) == 4 and contracts_core.range_next(arena, 512, 544) == contracts_core.status_ok() and read_word(arena, 544) == 6 and contracts_core.range_next(arena, 512, 544) == contracts_core.status_empty():
+        passed = passed + 1
+
+    # 3. Swift Copy-on-Write buffer: mutating shared clone leaves original intact
+    arena[1024] = 65 as u8
+    arena[1025] = 66 as u8
+    arena[1026] = 67 as u8
+    _ := contracts_core.cow_pool_init(arena, 1088, 4, 16)
+    if contracts_core.cow_create(arena, 1088, arena, 1024, 3, 1408) == contracts_core.status_ok():
+        original_slot := read_word(arena, 1408)
+        _ := contracts_core.cow_share(arena, 1088, original_slot)
+        if contracts_core.cow_mutate_byte(arena, 1088, original_slot, 1, 90, 1416) == contracts_core.status_ok():
+            cloned_slot := read_word(arena, 1416)
+            if cloned_slot != original_slot and contracts_core.cow_read_byte(arena, 1088, original_slot, 1) == 66 and contracts_core.cow_read_byte(arena, 1088, cloned_slot, 1) == 90:
+                passed = passed + 1
+
+    # 4. Ada/SPARK bounded subtype checked addition
+    if contracts_core.bounded_add_checked(20, 30, 0, 100, 1504, arena) == contracts_core.status_ok() and read_word(arena, 1504) == 50:
+        passed = passed + 1
+    if contracts_core.bounded_add_checked(80, 30, 0, 100, 1504, arena) == contracts_core.status_out_of_range():
+        passed = passed + 1
+
+    # 5. Haskell/OCaml exhaustive variant check (complete, missing, duplicate)
+    _ := write_word(arena, 1600, 0)
+    _ := write_word(arena, 1608, 1)
+    _ := write_word(arena, 1616, 2)
+    if contracts_core.variant_check_exhaustive(arena, 1664, 1600, 3, 3) == contracts_core.status_ok():
+        passed = passed + 1
+    if contracts_core.variant_check_exhaustive(arena, 1664, 1600, 2, 3) == contracts_core.status_missing_variant():
+        passed = passed + 1
+    _ := write_word(arena, 1616, 1)
+    if contracts_core.variant_check_exhaustive(arena, 1664, 1600, 3, 3) == contracts_core.status_duplicate_arm():
+        passed = passed + 1
+
+    # 6. Haskell/OCaml monotonic effect capability subset
+    if contracts_core.effect_check_subset(contracts_core.effect_read(), contracts_core.effect_read() | contracts_core.effect_write()) == contracts_core.status_ok():
+        passed = passed + 1
+    if contracts_core.effect_check_subset(contracts_core.effect_network(), contracts_core.effect_read() | contracts_core.effect_write()) == contracts_core.status_effect_denied():
+        passed = passed + 1
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+
+    println("WAVE2_CONTRACTS_VERIFY: \(passed)/14")
+    if passed == 14:
+        return 0
+    return 1

@@ -1,0 +1,230 @@
+#! Wave 4 interaction & scientific contracts absorbed into Laras stdlib:
+#!   - Dart: backpressured Stream with pause / resume / cancel lifecycle
+#!   - JS/TS: single-settlement Promise state machine & runtime record shape validator
+#!   - Julia: multiple dispatch with ambiguity detection & tensor shape checker
+#! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
+
+const INTERACTION_STATUS_OK: u64 = 0
+const INTERACTION_STATUS_PAUSED: u64 = 1
+const INTERACTION_STATUS_FULL: u64 = 2
+const INTERACTION_STATUS_EMPTY: u64 = 3
+const INTERACTION_STATUS_CANCELLED: u64 = 4
+const INTERACTION_STATUS_ALREADY_SETTLED: u64 = 5
+const INTERACTION_STATUS_INVALID_SHAPE: u64 = 6
+const INTERACTION_STATUS_MISSING_FIELD: u64 = 7
+const INTERACTION_STATUS_DISPATCH_NOT_FOUND: u64 = 8
+const INTERACTION_STATUS_DISPATCH_AMBIGUOUS: u64 = 9
+const INTERACTION_STATUS_OVERFLOW: u64 = 10
+
+const STREAM_STATE_ACTIVE: u64 = 0
+const STREAM_STATE_PAUSED: u64 = 1
+const STREAM_STATE_CANCELLED: u64 = 2
+
+const PROMISE_STATE_PENDING: u64 = 0
+const PROMISE_STATE_FULFILLED: u64 = 1
+const PROMISE_STATE_REJECTED: u64 = 2
+
+const MAXIMUM_UINT64: u64 = 18446744073709551615
+
+pub fn status_ok() -> u64:
+    return INTERACTION_STATUS_OK
+
+pub fn status_paused() -> u64:
+    return INTERACTION_STATUS_PAUSED
+
+pub fn status_full() -> u64:
+    return INTERACTION_STATUS_FULL
+
+pub fn status_empty() -> u64:
+    return INTERACTION_STATUS_EMPTY
+
+pub fn status_cancelled() -> u64:
+    return INTERACTION_STATUS_CANCELLED
+
+pub fn status_already_settled() -> u64:
+    return INTERACTION_STATUS_ALREADY_SETTLED
+
+pub fn status_invalid_shape() -> u64:
+    return INTERACTION_STATUS_INVALID_SHAPE
+
+pub fn status_missing_field() -> u64:
+    return INTERACTION_STATUS_MISSING_FIELD
+
+pub fn status_dispatch_not_found() -> u64:
+    return INTERACTION_STATUS_DISPATCH_NOT_FOUND
+
+pub fn status_dispatch_ambiguous() -> u64:
+    return INTERACTION_STATUS_DISPATCH_AMBIGUOUS
+
+pub fn status_overflow() -> u64:
+    return INTERACTION_STATUS_OVERFLOW
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+# --- Dart: Backpressured Stream with Pause / Resume / Cancel ---
+# Layout at base_offset:
+#   [0..7]   capacity
+#   [8..15]  head_index
+#   [16..23] count
+#   [24..31] stream_state (0=active, 1=paused, 2=cancelled)
+#   [32..]   u64 buffered items
+
+pub fn stream_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u64:
+    _ := write_word(memory, base_offset, capacity)
+    _ := write_word(memory, base_offset + 8, 0)
+    _ := write_word(memory, base_offset + 16, 0)
+    _ := write_word(memory, base_offset + 24, STREAM_STATE_ACTIVE)
+    return INTERACTION_STATUS_OK
+
+pub fn stream_pause(memory: slice<mut u8>, base_offset: u64) -> u64:
+    if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
+        return INTERACTION_STATUS_CANCELLED
+    _ := write_word(memory, base_offset + 24, STREAM_STATE_PAUSED)
+    return INTERACTION_STATUS_OK
+
+pub fn stream_resume(memory: slice<mut u8>, base_offset: u64) -> u64:
+    if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
+        return INTERACTION_STATUS_CANCELLED
+    _ := write_word(memory, base_offset + 24, STREAM_STATE_ACTIVE)
+    return INTERACTION_STATUS_OK
+
+pub fn stream_cancel(memory: slice<mut u8>, base_offset: u64) -> u64:
+    _ := write_word(memory, base_offset + 24, STREAM_STATE_CANCELLED)
+    _ := write_word(memory, base_offset + 8, 0)
+    _ := write_word(memory, base_offset + 16, 0)
+    return INTERACTION_STATUS_OK
+
+pub fn stream_push(memory: slice<mut u8>, base_offset: u64, item_value: u64) -> u64:
+    if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
+        return INTERACTION_STATUS_CANCELLED
+    capacity := read_word(memory, base_offset)
+    head_index := read_word(memory, base_offset + 8)
+    count := read_word(memory, base_offset + 16)
+    if count >= capacity:
+        return INTERACTION_STATUS_FULL
+    tail_index := (head_index + count) % capacity
+    _ := write_word(memory, base_offset + 32 + tail_index * 8, item_value)
+    _ := write_word(memory, base_offset + 16, count + 1)
+    return INTERACTION_STATUS_OK
+
+## Deliver the next buffered item when active; holds items intact while paused.
+pub fn stream_poll(memory: slice<mut u8>, base_offset: u64, out_offset: u64) -> u64:
+    state := read_word(memory, base_offset + 24)
+    if state == STREAM_STATE_CANCELLED:
+        return INTERACTION_STATUS_CANCELLED
+    if state == STREAM_STATE_PAUSED:
+        return INTERACTION_STATUS_PAUSED
+    capacity := read_word(memory, base_offset)
+    head_index := read_word(memory, base_offset + 8)
+    count := read_word(memory, base_offset + 16)
+    if count == 0:
+        return INTERACTION_STATUS_EMPTY
+    item_value := read_word(memory, base_offset + 32 + head_index * 8)
+    _ := write_word(memory, out_offset, item_value)
+    _ := write_word(memory, base_offset + 8, (head_index + 1) % capacity)
+    _ := write_word(memory, base_offset + 16, count - 1)
+    return INTERACTION_STATUS_OK
+
+pub fn stream_buffered_count(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 16)
+
+# --- JS/TS: Single-Settlement Promise & Runtime Schema Validator ---
+# Layout at base_offset:
+#   [0..7]  promise_state (0=pending, 1=fulfilled, 2=rejected)
+#   [8..15] settled_value_or_error
+
+pub fn promise_init(memory: slice<mut u8>, base_offset: u64) -> u64:
+    _ := write_word(memory, base_offset, PROMISE_STATE_PENDING)
+    _ := write_word(memory, base_offset + 8, 0)
+    return INTERACTION_STATUS_OK
+
+pub fn promise_fulfill(memory: slice<mut u8>, base_offset: u64, value: u64) -> u64:
+    if read_word(memory, base_offset) != PROMISE_STATE_PENDING:
+        return INTERACTION_STATUS_ALREADY_SETTLED
+    _ := write_word(memory, base_offset, PROMISE_STATE_FULFILLED)
+    _ := write_word(memory, base_offset + 8, value)
+    return INTERACTION_STATUS_OK
+
+pub fn promise_reject(memory: slice<mut u8>, base_offset: u64, error_code: u64) -> u64:
+    if read_word(memory, base_offset) != PROMISE_STATE_PENDING:
+        return INTERACTION_STATUS_ALREADY_SETTLED
+    _ := write_word(memory, base_offset, PROMISE_STATE_REJECTED)
+    _ := write_word(memory, base_offset + 8, error_code)
+    return INTERACTION_STATUS_OK
+
+pub fn promise_state(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset)
+
+## Validate required fields and closed numeric bounds at a runtime boundary.
+pub fn validate_record_shape(required_mask: u64, present_mask: u64, numeric_value: u64, minimum_value: u64, maximum_value: u64) -> u64:
+    if (required_mask & present_mask) != required_mask:
+        return INTERACTION_STATUS_MISSING_FIELD
+    if numeric_value < minimum_value or numeric_value > maximum_value:
+        return INTERACTION_STATUS_INVALID_SHAPE
+    return INTERACTION_STATUS_OK
+
+# --- Julia: Multiple Dispatch with Ambiguity Detection & Tensor Shape Check ---
+# Entry layout (32 bytes each):
+#   [0..7]   method_identifier
+#   [8..15]  first_type_mask
+#   [16..23] second_type_mask
+#   [24..31] specificity_rank (higher = more specific)
+
+pub fn dispatch_register(memory: slice<mut u8>, base_offset: u64, entry_index: u64, method_identifier: u64, first_type_mask: u64, second_type_mask: u64, specificity_rank: u64) -> u64:
+    entry_offset := base_offset + entry_index * 32
+    _ := write_word(memory, entry_offset, method_identifier)
+    _ := write_word(memory, entry_offset + 8, first_type_mask)
+    _ := write_word(memory, entry_offset + 16, second_type_mask)
+    _ := write_word(memory, entry_offset + 24, specificity_rank)
+    return INTERACTION_STATUS_OK
+
+## Resolve the unique most-specific candidate matching (first_argument_type, second_argument_type).
+## Returns INTERACTION_STATUS_DISPATCH_AMBIGUOUS when two or more matching methods tie on rank.
+pub fn dispatch_resolve(memory: slice<mut u8>, base_offset: u64, entry_count: u64, first_argument_type: u64, second_argument_type: u64, out_method_offset: u64) -> u64:
+    mut found: u64 := 0
+    mut ambiguous: u64 := 0
+    mut best_rank: u64 := 0
+    mut best_method: u64 := 0
+    mut entry_index: u64 := 0
+    while entry_index < entry_count:
+        entry_offset := base_offset + entry_index * 32
+        first_mask := read_word(memory, entry_offset + 8)
+        second_mask := read_word(memory, entry_offset + 16)
+        if (first_mask & first_argument_type) != 0 and (second_mask & second_argument_type) != 0:
+            rank := read_word(memory, entry_offset + 24)
+            if found == 0 or rank > best_rank:
+                found = 1
+                ambiguous = 0
+                best_rank = rank
+                best_method = read_word(memory, entry_offset)
+            elif rank == best_rank:
+                ambiguous = 1
+        entry_index = entry_index + 1
+    if found == 0:
+        return INTERACTION_STATUS_DISPATCH_NOT_FOUND
+    if ambiguous == 1:
+        return INTERACTION_STATUS_DISPATCH_AMBIGUOUS
+    _ := write_word(memory, out_method_offset, best_method)
+    return INTERACTION_STATUS_OK
+
+## Validate matrix multiplication dimensions (left_cols == right_rows) and output overflow.
+pub fn shape_matmul_check(left_rows: u64, left_columns: u64, right_rows: u64, right_columns: u64, out_elements_offset: u64, memory: slice<mut u8>) -> u64:
+    if left_columns != right_rows or left_rows == 0 or right_columns == 0:
+        return INTERACTION_STATUS_INVALID_SHAPE
+    if MAXIMUM_UINT64 / right_columns < left_rows:
+        return INTERACTION_STATUS_OVERFLOW
+    _ := write_word(memory, out_elements_offset, left_rows * right_columns)
+    return INTERACTION_STATUS_OK

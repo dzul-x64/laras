@@ -1,0 +1,356 @@
+#! Wave 2 core language contracts absorbed into Laras stdlib:
+#!   - C++: deterministic LIFO scope cleanup guard & bounded range iterator
+#!   - Swift: copy-on-write value buffer semantics for safe mutation
+#!   - Ada/SPARK: bounded integer subtype contracts with checked arithmetic
+#!   - Haskell/OCaml: exhaustive ADT variant verification & monotonic effect mask
+#! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
+
+const CONTRACT_STATUS_OK: u64 = 0
+const CONTRACT_STATUS_FULL: u64 = 1
+const CONTRACT_STATUS_EMPTY: u64 = 2
+const CONTRACT_STATUS_ALREADY_RELEASED: u64 = 3
+const CONTRACT_STATUS_INVALID_STEP: u64 = 4
+const CONTRACT_STATUS_OUT_OF_RANGE: u64 = 5
+const CONTRACT_STATUS_OVERFLOW: u64 = 6
+const CONTRACT_STATUS_MISSING_VARIANT: u64 = 7
+const CONTRACT_STATUS_DUPLICATE_ARM: u64 = 8
+const CONTRACT_STATUS_EFFECT_DENIED: u64 = 9
+const CONTRACT_STATUS_INVALID_SLOT: u64 = 10
+
+const MAXIMUM_UINT64: u64 = 18446744073709551615
+
+const EFFECT_FLAG_PURE: u64 = 0
+const EFFECT_FLAG_READ: u64 = 1
+const EFFECT_FLAG_WRITE: u64 = 2
+const EFFECT_FLAG_NETWORK: u64 = 4
+const EFFECT_FLAG_SPAWN: u64 = 8
+
+pub fn status_ok() -> u64:
+    return CONTRACT_STATUS_OK
+
+pub fn status_full() -> u64:
+    return CONTRACT_STATUS_FULL
+
+pub fn status_empty() -> u64:
+    return CONTRACT_STATUS_EMPTY
+
+pub fn status_already_released() -> u64:
+    return CONTRACT_STATUS_ALREADY_RELEASED
+
+pub fn status_invalid_step() -> u64:
+    return CONTRACT_STATUS_INVALID_STEP
+
+pub fn status_out_of_range() -> u64:
+    return CONTRACT_STATUS_OUT_OF_RANGE
+
+pub fn status_overflow() -> u64:
+    return CONTRACT_STATUS_OVERFLOW
+
+pub fn status_missing_variant() -> u64:
+    return CONTRACT_STATUS_MISSING_VARIANT
+
+pub fn status_duplicate_arm() -> u64:
+    return CONTRACT_STATUS_DUPLICATE_ARM
+
+pub fn status_effect_denied() -> u64:
+    return CONTRACT_STATUS_EFFECT_DENIED
+
+pub fn effect_pure() -> u64:
+    return EFFECT_FLAG_PURE
+
+pub fn effect_read() -> u64:
+    return EFFECT_FLAG_READ
+
+pub fn effect_write() -> u64:
+    return EFFECT_FLAG_WRITE
+
+pub fn effect_network() -> u64:
+    return EFFECT_FLAG_NETWORK
+
+pub fn effect_spawn() -> u64:
+    return EFFECT_FLAG_SPAWN
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+# --- C++: Deterministic LIFO Scope Guard Stack ---
+# Layout at base_offset:
+#   [0..7]   capacity
+#   [8..15]  active_count
+#   [16..23] released_count
+#   [24 + slot * 16]     resource_identifier
+#   [24 + slot * 16 + 8] released_flag (0 = active, 1 = released)
+
+## Initialize a bounded LIFO scope-guard stack inside caller-owned memory.
+pub fn scope_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u64:
+    _ := write_word(memory, base_offset, capacity)
+    _ := write_word(memory, base_offset + 8, 0)
+    _ := write_word(memory, base_offset + 16, 0)
+    return CONTRACT_STATUS_OK
+
+## Register a newly acquired resource onto the scope-guard stack.
+pub fn scope_push(memory: slice<mut u8>, base_offset: u64, resource_identifier: u64) -> u64:
+    capacity := read_word(memory, base_offset)
+    active_count := read_word(memory, base_offset + 8)
+    if active_count >= capacity:
+        return CONTRACT_STATUS_FULL
+    entry_offset := base_offset + 24 + active_count * 16
+    _ := write_word(memory, entry_offset, resource_identifier)
+    _ := write_word(memory, entry_offset + 8, 0)
+    _ := write_word(memory, base_offset + 8, active_count + 1)
+    return CONTRACT_STATUS_OK
+
+## Release the top active resource once; returns CONTRACT_STATUS_EMPTY when none remain.
+pub fn scope_release_top(memory: slice<mut u8>, base_offset: u64, out_offset: u64) -> u64:
+    active_count := read_word(memory, base_offset + 8)
+    if active_count == 0:
+        return CONTRACT_STATUS_EMPTY
+    slot := active_count - 1
+    entry_offset := base_offset + 24 + slot * 16
+    if read_word(memory, entry_offset + 8) != 0:
+        return CONTRACT_STATUS_ALREADY_RELEASED
+    resource_identifier := read_word(memory, entry_offset)
+    _ := write_word(memory, entry_offset + 8, 1)
+    _ := write_word(memory, base_offset + 8, slot)
+    released_count := read_word(memory, base_offset + 16)
+    _ := write_word(memory, base_offset + 16, released_count + 1)
+    _ := write_word(memory, out_offset, resource_identifier)
+    return CONTRACT_STATUS_OK
+
+## Explicitly release all active resources in strict reverse (LIFO) order,
+## writing the released resource identifiers into trace_offset.
+pub fn scope_release_all_reverse(memory: slice<mut u8>, base_offset: u64, trace_offset: u64) -> u64:
+    mut released_now: u64 := 0
+    mut done: u64 := 0
+    while done == 0:
+        active_count := read_word(memory, base_offset + 8)
+        if active_count == 0:
+            done = 1
+        else:
+            status := scope_release_top(memory, base_offset, trace_offset + released_now * 8)
+            if status != CONTRACT_STATUS_OK:
+                return status
+            released_now = released_now + 1
+    return released_now
+
+pub fn scope_active_count(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 8)
+
+pub fn scope_released_count(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 16)
+
+# --- C++: Bounded Range Iterator ---
+# Layout at base_offset:
+#   [0..7]   current_value
+#   [8..15]  end_exclusive
+#   [16..23] step_value
+
+## Initialize a bounded half-open range [start_value, end_exclusive) with positive step.
+pub fn range_init(memory: slice<mut u8>, base_offset: u64, start_value: u64, end_exclusive: u64, step_value: u64) -> u64:
+    if step_value == 0:
+        return CONTRACT_STATUS_INVALID_STEP
+    _ := write_word(memory, base_offset, start_value)
+    _ := write_word(memory, base_offset + 8, end_exclusive)
+    _ := write_word(memory, base_offset + 16, step_value)
+    return CONTRACT_STATUS_OK
+
+## Advance the range iterator by one step, storing the yielded item at out_offset.
+pub fn range_next(memory: slice<mut u8>, base_offset: u64, out_offset: u64) -> u64:
+    current_value := read_word(memory, base_offset)
+    end_exclusive := read_word(memory, base_offset + 8)
+    step_value := read_word(memory, base_offset + 16)
+    if step_value == 0:
+        return CONTRACT_STATUS_INVALID_STEP
+    if current_value >= end_exclusive:
+        return CONTRACT_STATUS_EMPTY
+    _ := write_word(memory, out_offset, current_value)
+    if MAXIMUM_UINT64 - current_value < step_value:
+        _ := write_word(memory, base_offset, end_exclusive)
+    else:
+        _ := write_word(memory, base_offset, current_value + step_value)
+    return CONTRACT_STATUS_OK
+
+# --- Swift: Copy-on-Write Value Buffer Semantics ---
+# Pool layout at base_offset (slots of fixed payload size):
+#   [0..7]   slot_capacity
+#   [8..15]  payload_bytes
+#   [16..23] next_slot_index
+# Each slot occupies (24 + payload_bytes) bytes:
+#   [0..7]   reference_count (0 = free)
+#   [8..15]  data_length
+#   [16..23] generation
+#   [24..]   payload bytes
+
+fn cow_slot_offset(base_offset: u64, payload_bytes: u64, slot_index: u64) -> u64:
+    return base_offset + 24 + slot_index * (24 + payload_bytes)
+
+## Initialize a copy-on-write buffer pool inside caller-owned memory.
+pub fn cow_pool_init(memory: slice<mut u8>, base_offset: u64, slot_capacity: u64, payload_bytes: u64) -> u64:
+    _ := write_word(memory, base_offset, slot_capacity)
+    _ := write_word(memory, base_offset + 8, payload_bytes)
+    _ := write_word(memory, base_offset + 16, 0)
+    mut slot_index: u64 := 0
+    while slot_index < slot_capacity:
+        slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+        _ := write_word(memory, slot_offset, 0)
+        _ := write_word(memory, slot_offset + 8, 0)
+        _ := write_word(memory, slot_offset + 16, 0)
+        slot_index = slot_index + 1
+    return CONTRACT_STATUS_OK
+
+fn cow_allocate_slot(memory: slice<mut u8>, base_offset: u64) -> u64:
+    slot_capacity := read_word(memory, base_offset)
+    payload_bytes := read_word(memory, base_offset + 8)
+    mut slot_index: u64 := 0
+    while slot_index < slot_capacity:
+        slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+        if read_word(memory, slot_offset) == 0:
+            return slot_index
+        slot_index = slot_index + 1
+    return slot_capacity
+
+## Create a unique copy-on-write buffer initialized with data_length bytes copied from source.
+pub fn cow_create(memory: slice<mut u8>, base_offset: u64, source: slice<u8>, source_offset: u64, data_length: u64, out_slot_offset: u64) -> u64:
+    slot_capacity := read_word(memory, base_offset)
+    payload_bytes := read_word(memory, base_offset + 8)
+    if data_length > payload_bytes:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    slot_index := cow_allocate_slot(memory, base_offset)
+    if slot_index >= slot_capacity:
+        return CONTRACT_STATUS_FULL
+    slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+    _ := write_word(memory, slot_offset, 1)
+    _ := write_word(memory, slot_offset + 8, data_length)
+    _ := write_word(memory, slot_offset + 16, 1)
+    mut byte_index: u64 := 0
+    while byte_index < data_length:
+        memory[slot_offset + 24 + byte_index] = source[source_offset + byte_index]
+        byte_index = byte_index + 1
+    _ := write_word(memory, out_slot_offset, slot_index)
+    return CONTRACT_STATUS_OK
+
+## Share an existing copy-on-write buffer by incrementing its reference count.
+pub fn cow_share(memory: slice<mut u8>, base_offset: u64, slot_index: u64) -> u64:
+    slot_capacity := read_word(memory, base_offset)
+    payload_bytes := read_word(memory, base_offset + 8)
+    if slot_index >= slot_capacity:
+        return CONTRACT_STATUS_INVALID_SLOT
+    slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+    reference_count := read_word(memory, slot_offset)
+    if reference_count == 0:
+        return CONTRACT_STATUS_INVALID_SLOT
+    _ := write_word(memory, slot_offset, reference_count + 1)
+    return CONTRACT_STATUS_OK
+
+## Mutate one byte safely: clones into a new unique slot when shared (ref_count > 1)
+## so other owners observing the original snapshot remain completely unchanged.
+pub fn cow_mutate_byte(memory: slice<mut u8>, base_offset: u64, slot_index: u64, byte_position: u64, byte_value: u64, out_slot_offset: u64) -> u64:
+    slot_capacity := read_word(memory, base_offset)
+    payload_bytes := read_word(memory, base_offset + 8)
+    if slot_index >= slot_capacity:
+        return CONTRACT_STATUS_INVALID_SLOT
+    slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+    reference_count := read_word(memory, slot_offset)
+    if reference_count == 0:
+        return CONTRACT_STATUS_INVALID_SLOT
+    data_length := read_word(memory, slot_offset + 8)
+    if byte_position >= data_length:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    if reference_count == 1:
+        memory[slot_offset + 24 + byte_position] = (byte_value & 255) as u8
+        generation := read_word(memory, slot_offset + 16)
+        _ := write_word(memory, slot_offset + 16, generation + 1)
+        _ := write_word(memory, out_slot_offset, slot_index)
+        return CONTRACT_STATUS_OK
+    new_slot_index := cow_allocate_slot(memory, base_offset)
+    if new_slot_index >= slot_capacity:
+        return CONTRACT_STATUS_FULL
+    new_slot_offset := cow_slot_offset(base_offset, payload_bytes, new_slot_index)
+    _ := write_word(memory, slot_offset, reference_count - 1)
+    _ := write_word(memory, new_slot_offset, 1)
+    _ := write_word(memory, new_slot_offset + 8, data_length)
+    _ := write_word(memory, new_slot_offset + 16, 1)
+    mut byte_index: u64 := 0
+    while byte_index < data_length:
+        memory[new_slot_offset + 24 + byte_index] = memory[slot_offset + 24 + byte_index]
+        byte_index = byte_index + 1
+    memory[new_slot_offset + 24 + byte_position] = (byte_value & 255) as u8
+    _ := write_word(memory, out_slot_offset, new_slot_index)
+    return CONTRACT_STATUS_OK
+
+pub fn cow_read_byte(memory: slice<u8>, base_offset: u64, slot_index: u64, byte_position: u64) -> u64:
+    payload_bytes := read_word(memory, base_offset + 8)
+    slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+    return memory[slot_offset + 24 + byte_position] as u64
+
+pub fn cow_reference_count(memory: slice<u8>, base_offset: u64, slot_index: u64) -> u64:
+    payload_bytes := read_word(memory, base_offset + 8)
+    slot_offset := cow_slot_offset(base_offset, payload_bytes, slot_index)
+    return read_word(memory, slot_offset)
+
+# --- Ada/SPARK: Bounded Subtype Range Contracts ---
+
+## Validate that a value lies strictly inside the closed interval [lower_bound, upper_bound].
+pub fn bounded_check(value: u64, lower_bound: u64, upper_bound: u64) -> u64:
+    if lower_bound > upper_bound:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    if value < lower_bound or value > upper_bound:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    return CONTRACT_STATUS_OK
+
+## Add two bounded values with explicit overflow and subtype range checking.
+pub fn bounded_add_checked(first_value: u64, second_value: u64, lower_bound: u64, upper_bound: u64, out_offset: u64, memory: slice<mut u8>) -> u64:
+    if bounded_check(first_value, lower_bound, upper_bound) != CONTRACT_STATUS_OK:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    if bounded_check(second_value, lower_bound, upper_bound) != CONTRACT_STATUS_OK:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    if MAXIMUM_UINT64 - first_value < second_value:
+        return CONTRACT_STATUS_OVERFLOW
+    sum_value := first_value + second_value
+    if sum_value < lower_bound or sum_value > upper_bound:
+        return CONTRACT_STATUS_OUT_OF_RANGE
+    _ := write_word(memory, out_offset, sum_value)
+    return CONTRACT_STATUS_OK
+
+# --- Haskell / OCaml: Exhaustive Variant Match & Effect Capability Subset ---
+
+## Verify that a match arm table covers every variant tag in [0, variant_count)
+## exactly once. Rejects missing variants and duplicate arms explicitly.
+pub fn variant_check_exhaustive(memory: slice<mut u8>, seen_offset: u64, arms_offset: u64, arm_count: u64, variant_count: u64) -> u64:
+    mut variant_index: u64 := 0
+    while variant_index < variant_count:
+        memory[seen_offset + variant_index] = 0 as u8
+        variant_index = variant_index + 1
+    mut arm_index: u64 := 0
+    while arm_index < arm_count:
+        tag := read_word(memory, arms_offset + arm_index * 8)
+        if tag >= variant_count:
+            return CONTRACT_STATUS_OUT_OF_RANGE
+        if (memory[seen_offset + tag] as u64) != 0:
+            return CONTRACT_STATUS_DUPLICATE_ARM
+        memory[seen_offset + tag] = 1 as u8
+        arm_index = arm_index + 1
+    variant_index = 0
+    while variant_index < variant_count:
+        if (memory[seen_offset + variant_index] as u64) == 0:
+            return CONTRACT_STATUS_MISSING_VARIANT
+        variant_index = variant_index + 1
+    return CONTRACT_STATUS_OK
+
+## Check that every required effect flag is authorized by allowed_effects.
+pub fn effect_check_subset(required_effects: u64, allowed_effects: u64) -> u64:
+    if (required_effects & allowed_effects) == required_effects:
+        return CONTRACT_STATUS_OK
+    return CONTRACT_STATUS_EFFECT_DENIED
