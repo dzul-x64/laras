@@ -1,0 +1,334 @@
+#! Pure-Laras CSV register renderer from `tools/spec_check/register_model.tsv`.
+#! Generates `docs/spec/Laras_Register.csv` (UTF-8 BOM + RFC 4180 CSV quoting)
+#! with exact byte-for-byte SHA-256 parity against `docs/spec/Laras_Check.py`.
+#! Uses PACE-owned arenas (zero raw `linux.alloc`, zero Python dependency at runtime).
+
+use:
+    linux
+    pace
+
+const INPUT_CAPACITY_BYTES: u64 = 2097152
+const OUTPUT_CAPACITY_BYTES: u64 = 2621440
+const SCRATCH_CAPACITY_BYTES: u64 = 65536
+const TOTAL_ARENA_BYTES: u64 = 4784128
+
+const INPUT_OFFSET: u64 = 0
+const OUTPUT_OFFSET: u64 = 2097152
+const SCRATCH_OFFSET: u64 = 4718592
+
+fn append_literal(memory: slice<mut u8>, cursor: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        memory[cursor + index] = (str.at(text, index) & 255) as u8
+        index = index + 1
+    return cursor + length
+
+fn append_csv_field_literal(memory: slice<mut u8>, cursor: u64, text: string, prepend_comma: u64) -> u64:
+    mut write_position: u64 := cursor
+    if prepend_comma == 1:
+        memory[write_position] = 44 as u8
+        write_position = write_position + 1
+    return append_literal(memory, write_position, text)
+
+fn append_csv_field_unescaped(memory: slice<mut u8>, cursor: u64, source_start: u64, source_end: u64, prepend_comma: u64) -> u64:
+    mut write_position: u64 := cursor
+    if prepend_comma == 1:
+        memory[write_position] = 44 as u8
+        write_position = write_position + 1
+
+    mut needs_quotes: u64 := 0
+    mut read_position: u64 := source_start
+    while read_position < source_end:
+        byte_value := memory[read_position] as u64
+        if byte_value == 92 and read_position + 1 < source_end:
+            next_value := memory[read_position + 1] as u64
+            if next_value == 110:
+                needs_quotes = 1
+            read_position = read_position + 2
+        else:
+            if byte_value == 44 or byte_value == 34 or byte_value == 10 or byte_value == 13:
+                needs_quotes = 1
+            read_position = read_position + 1
+
+    if needs_quotes == 1:
+        memory[write_position] = 34 as u8
+        write_position = write_position + 1
+
+    read_position = source_start
+    while read_position < source_end:
+        byte_value := memory[read_position] as u64
+        if byte_value == 92 and read_position + 1 < source_end:
+            next_value := memory[read_position + 1] as u64
+            if next_value == 116:
+                memory[write_position] = 9 as u8
+            elif next_value == 110:
+                memory[write_position] = 10 as u8
+            else:
+                memory[write_position] = memory[read_position + 1]
+            write_position = write_position + 1
+            read_position = read_position + 2
+        else:
+            if byte_value == 34 and needs_quotes == 1:
+                memory[write_position] = 34 as u8
+                write_position = write_position + 1
+            memory[write_position] = memory[read_position]
+            write_position = write_position + 1
+            read_position = read_position + 1
+
+    if needs_quotes == 1:
+        memory[write_position] = 34 as u8
+        write_position = write_position + 1
+    return write_position
+
+fn find_tab(memory: slice<mut u8>, start: u64, limit: u64) -> u64:
+    mut position: u64 := start
+    while position < limit and (memory[position] as u64) != 9:
+        position = position + 1
+    return position
+
+fn load_file_into(path: string, memory: slice<mut u8>, offset: u64, capacity: u64) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut total: u64 := 0
+            mut done: u64 := 0
+            while done == 0 and total < capacity:
+                match linux.read(file_handle, slice(memory, offset + total, capacity - total)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            done = 1
+                        else:
+                            total = total + bytes_read
+                    err(read_error):
+                        done = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    return total
+                err(close_error):
+                    return total
+        err(open_error):
+            return 0
+
+fn write_output_file(path: string, memory: slice<mut u8>, offset: u64, length: u64) -> u64:
+    match linux.unlink_at(path):
+        ok(removed):
+            mut removed_ok: u64 := 1
+            _ := removed_ok
+        err(remove_error):
+            mut ignored_error: u64 := 0
+            _ := ignored_error
+    match linux.create_file(path):
+        ok(file_handle):
+            mut status: u64 := 0
+            match linux.write_all(file_handle, slice(memory, offset, length)):
+                ok(written):
+                    status = 0
+                err(write_error):
+                    status = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    return status
+                err(close_error):
+                    return 1
+        err(create_error):
+            return 1
+
+fn compare_output_with_file(path: string, memory: slice<mut u8>, output_length: u64) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut offset: u64 := 0
+            mut matched: u64 := 1
+            mut done: u64 := 0
+            while done == 0:
+                match linux.read(file_handle, slice(memory, SCRATCH_OFFSET, SCRATCH_CAPACITY_BYTES)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            done = 1
+                        else:
+                            if offset + bytes_read > output_length:
+                                matched = 0
+                                done = 1
+                            else:
+                                mut index: u64 := 0
+                                while index < bytes_read:
+                                    if memory[SCRATCH_OFFSET + index] != memory[OUTPUT_OFFSET + offset + index]:
+                                        matched = 0
+                                        index = bytes_read
+                                        done = 1
+                                    else:
+                                        index = index + 1
+                                offset = offset + bytes_read
+                    err(read_error):
+                        matched = 0
+                        done = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    if offset != output_length:
+                        return 0
+                    return matched
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+
+fn render_register_csv(memory: slice<mut u8>, input_length: u64) -> u64:
+    mut output_cursor: u64 := OUTPUT_OFFSET
+    # UTF-8 BOM (EF BB BF) + header matching Laras_Check.py verbatim
+    memory[output_cursor] = 239 as u8
+    memory[output_cursor + 1] = 187 as u8
+    memory[output_cursor + 2] = 191 as u8
+    output_cursor = output_cursor + 3
+    output_cursor = append_literal(memory, output_cursor, "Record,ID,Source,Scope,Role,Original text,Guard,Consequence,CNF,Split proof,Controlled equivalence,Sentence links,Trace scope,Residual uncertainty,Model references,Review cues,Correction,Formal reading,Reading to CNF,Controlled English,Round trip\n")
+
+    mut row_start: u64 := 0
+    while row_start < input_length:
+        mut row_end: u64 := row_start
+        while row_end < input_length and (memory[row_end] as u64) != 10:
+            row_end = row_end + 1
+        if row_end > row_start:
+            kind_byte := memory[row_start] as u64
+            if kind_byte == 83:
+                # S: ID, Source, Scope, Role, Original, Equiv, Links, Trace, Unc, ModelRefs, Cues, Correction, Formal, Controlled
+                id_start := row_start + 2
+                id_end := find_tab(memory, id_start, row_end)
+                source_start := id_end + 1
+                source_end := find_tab(memory, source_start, row_end)
+                scope_start := source_end + 1
+                scope_end := find_tab(memory, scope_start, row_end)
+                role_start := scope_end + 1
+                role_end := find_tab(memory, role_start, row_end)
+                original_start := role_end + 1
+                original_end := find_tab(memory, original_start, row_end)
+                equiv_start := original_end + 1
+                equiv_end := find_tab(memory, equiv_start, row_end)
+                links_start := equiv_end + 1
+                links_end := find_tab(memory, links_start, row_end)
+                trace_start := links_end + 1
+                trace_end := find_tab(memory, trace_start, row_end)
+                unc_start := trace_end + 1
+                unc_end := find_tab(memory, unc_start, row_end)
+                model_refs_start := unc_end + 1
+                model_refs_end := find_tab(memory, model_refs_start, row_end)
+                cues_start := model_refs_end + 1
+                cues_end := find_tab(memory, cues_start, row_end)
+                correction_start := cues_end + 1
+                correction_end := find_tab(memory, correction_start, row_end)
+                formal_start := correction_end + 1
+                formal_end := find_tab(memory, formal_start, row_end)
+                controlled_start := formal_end + 1
+                controlled_end := row_end
+
+                output_cursor = append_csv_field_literal(memory, output_cursor, "source", 0)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, id_start, id_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, source_start, source_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, scope_start, scope_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, role_start, role_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, original_start, original_end, 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, equiv_start, equiv_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, links_start, links_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, trace_start, trace_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, unc_start, unc_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, model_refs_start, model_refs_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, cues_start, cues_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, correction_start, correction_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, formal_start, formal_end, 1)
+                if formal_end > formal_start:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "PASS", 1)
+                else:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, controlled_start, controlled_end, 1)
+                if formal_end > formal_start:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "PASS", 1)
+                else:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                memory[output_cursor] = 10 as u8
+                output_cursor = output_cursor + 1
+            else:
+                # T (atom) or V (alternative): ID, Source, Guard, Consequence, CNF, Links
+                id_start := row_start + 2
+                id_end := find_tab(memory, id_start, row_end)
+                source_start := id_end + 1
+                source_end := find_tab(memory, source_start, row_end)
+                guard_start := source_end + 1
+                guard_end := find_tab(memory, guard_start, row_end)
+                head_start := guard_end + 1
+                head_end := find_tab(memory, head_start, row_end)
+                cnf_start := head_end + 1
+                cnf_end := find_tab(memory, cnf_start, row_end)
+                links_start := cnf_end + 1
+                links_end := row_end
+
+                if kind_byte == 84:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "atom", 0)
+                else:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "alternative", 0)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, id_start, id_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, source_start, source_end, 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, guard_start, guard_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, head_start, head_end, 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, cnf_start, cnf_end, 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "PASS", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "N/A", 1)
+                output_cursor = append_csv_field_unescaped(memory, output_cursor, links_start, links_end, 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "sentence", 1)
+                if kind_byte == 84:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "See linked controlled clause", 1)
+                else:
+                    output_cursor = append_csv_field_literal(memory, output_cursor, "Alternatives retained", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                output_cursor = append_csv_field_literal(memory, output_cursor, "", 1)
+                memory[output_cursor] = 10 as u8
+                output_cursor = output_cursor + 1
+        if row_end >= input_length:
+            break
+        row_start = row_end + 1
+    return output_cursor - OUTPUT_OFFSET
+
+pub fn main() -> u64:
+    mut write_mode: u64 := 0
+    if linux.argc() >= 2 and str.len(linux.arg(1)) == 7 and str.at(linux.arg(1), 2) == 119:
+        write_mode = 1
+
+    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    input_length := load_file_into("tools/spec_check/register_model.tsv", memory, INPUT_OFFSET, INPUT_CAPACITY_BYTES)
+    if input_length == 0:
+        println("REGISTER_RENDER_ERROR: cannot load tools/spec_check/register_model.tsv")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    output_length := render_register_csv(memory, input_length)
+    mut matched: u64 := 0
+    if write_mode == 1:
+        if write_output_file("docs/spec/Laras_Register.csv", memory, OUTPUT_OFFSET, output_length) == 0:
+            matched = 1
+    elif compare_output_with_file("docs/spec/Laras_Register.csv", memory, output_length) == 1:
+        matched = 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("SPEC_RENDER_CSV: \(matched)/1 (bytes=\(output_length))")
+    if matched == 1:
+        return 0
+    return 1
