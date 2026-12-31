@@ -1,0 +1,44 @@
+#! Deployment preflight and release configuration helpers (`packages/ops/`).
+#! Enforces D11 invariants: capability gate, no embedded secrets, and rollback safety.
+
+pub const CLOUD_OK: u64 = 0
+pub const CLOUD_ERROR_CAPABILITY: u64 = 1
+pub const CLOUD_ERROR_SECRET: u64 = 2
+pub const CLOUD_ERROR_HEALTH: u64 = 3
+pub const CLOUD_ERROR_PORT: u64 = 4
+
+pub const DEFAULT_BUILD_ID: u64 = 2026123101
+pub const MINIMUM_PORT: u64 = 1
+pub const MAXIMUM_PORT: u64 = 65535
+
+pub fn default_build_id() -> u64:
+    return DEFAULT_BUILD_ID
+
+pub fn cloud_ok() -> u64:
+    return CLOUD_OK
+
+## Validate listening port, capability gate, and absence of embedded secrets.
+pub fn validate_preflight(port: u64, has_capability: u64, has_embedded_secret: u64) -> u64:
+    if has_capability == 0:
+        return CLOUD_ERROR_CAPABILITY
+    if has_embedded_secret == 1:
+        return CLOUD_ERROR_SECRET
+    if port < MINIMUM_PORT or port > MAXIMUM_PORT:
+        return CLOUD_ERROR_PORT
+    return CLOUD_OK
+
+## Evaluate rollout readiness; returns CLOUD_ERROR_HEALTH when caller must roll back.
+pub fn evaluate_rollout(previous_build_id: u64, desired_build_id: u64, healthy: u64) -> u64:
+    if desired_build_id == 0:
+        return CLOUD_ERROR_HEALTH
+    if healthy == 0:
+        return CLOUD_ERROR_HEALTH
+    if previous_build_id > 0 and desired_build_id == previous_build_id:
+        return CLOUD_OK
+    return CLOUD_OK
+
+## Choose the active build identifier after checking rollout health.
+pub fn select_active_build(previous_build_id: u64, desired_build_id: u64, healthy: u64) -> u64:
+    if evaluate_rollout(previous_build_id, desired_build_id, healthy) != CLOUD_OK:
+        return previous_build_id
+    return desired_build_id

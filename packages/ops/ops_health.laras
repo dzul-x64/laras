@@ -1,0 +1,67 @@
+#! Health probes and D12 span-to-build correlation helpers (`packages/ops/`).
+
+pub const OBSERVABILITY_OK: u64 = 0
+pub const OBSERVABILITY_ERROR_STALE_MAP: u64 = 1
+pub const OBSERVABILITY_UNKNOWN: u64 = 2
+
+pub fn status_stale_map() -> u64:
+    return OBSERVABILITY_ERROR_STALE_MAP
+
+pub fn status_unknown() -> u64:
+    return OBSERVABILITY_UNKNOWN
+
+fn write_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    text_length := str.len(text)
+    mut index: u64 := 0
+    while index < text_length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return text_length
+
+fn write_decimal(arena: slice<mut u8>, offset: u64, number: u64) -> u64:
+    if number == 0:
+        arena[offset] = 48
+        return 1
+    mut divisor: u64 := 1
+    mut probe: u64 := number
+    while probe >= 10:
+        probe = probe / 10
+        divisor = divisor * 10
+    mut remaining: u64 := number
+    mut index: u64 := 0
+    while divisor > 0:
+        digit := remaining / divisor
+        arena[offset + index] = (48 + digit) as u8
+        remaining = remaining % divisor
+        divisor = divisor / 10
+        index = index + 1
+    return index
+
+## Verify span linkage against active build identifier (D12 invariant).
+pub fn resolve_event(build_identifier: u64, map_build_identifier: u64, sampled: u64, span_identifier: u64) -> u64:
+    if build_identifier != map_build_identifier:
+        return OBSERVABILITY_ERROR_STALE_MAP
+    if sampled == 0:
+        return OBSERVABILITY_UNKNOWN
+    if span_identifier == 0:
+        return OBSERVABILITY_UNKNOWN
+    return OBSERVABILITY_OK
+
+## Write JSON payload for `GET /health/live` into `arena[output_offset..]`.
+pub fn write_liveness_json(arena: slice<mut u8>, output_offset: u64, build_identifier: u64) -> u64:
+    mut cursor: u64 := output_offset
+    cursor = cursor + write_text(arena, cursor, "{\"status\":\"live\",\"build_id\":")
+    cursor = cursor + write_decimal(arena, cursor, build_identifier)
+    cursor = cursor + write_text(arena, cursor, "}")
+    return cursor - output_offset
+
+## Write JSON payload for `GET /health/ready` into `arena[output_offset..]`.
+pub fn write_readiness_json(arena: slice<mut u8>, output_offset: u64, build_identifier: u64, ready_flag: u64) -> u64:
+    mut cursor: u64 := output_offset
+    if ready_flag == 1:
+        cursor = cursor + write_text(arena, cursor, "{\"status\":\"ready\",\"build_id\":")
+    else:
+        cursor = cursor + write_text(arena, cursor, "{\"status\":\"not_ready\",\"build_id\":")
+    cursor = cursor + write_decimal(arena, cursor, build_identifier)
+    cursor = cursor + write_text(arena, cursor, "}")
+    return cursor - output_offset

@@ -1,0 +1,217 @@
+#! Bounded observability metrics stored inside a PACE-backed GPMDI arena (`packages/ops/`).
+#! Enforces D12 cardinality cap (`METRICS_ERROR_DROPPED`) and exposes Prometheus text output.
+
+pub const METRICS_OK: u64 = 0
+pub const METRICS_ERROR_DROPPED: u64 = 1
+
+const SLOT_HTTP_REQUESTS_TOTAL: u64 = 0
+const SLOT_HTTP_ERRORS_TOTAL: u64 = 8
+const SLOT_HTTP_REJECTED_BODY_TOTAL: u64 = 16
+const SLOT_SERIES_ACTIVE: u64 = 24
+const SLOT_SERIES_CAPACITY: u64 = 32
+const SLOT_METRICS_DROPPED_TOTAL: u64 = 40
+const SLOT_STALE_MAP_TOTAL: u64 = 48
+const SLOT_UNSAMPLED_TOTAL: u64 = 56
+const SLOT_AETHELGARD_WAL_BYTES: u64 = 64
+const SLOT_AETHELGARD_VLOG_BYTES: u64 = 72
+const SLOT_AETHELGARD_MEMTABLE_BYTES: u64 = 80
+const SLOT_AETHELGARD_COMPACTIONS: u64 = 88
+const SLOT_AETHELGARD_CACHE_HITS: u64 = 96
+const SLOT_AETHELGARD_OLDEST_SNAPSHOT: u64 = 104
+const SLOT_READY_FLAG: u64 = 112
+const SLOT_BUILD_IDENTIFIER: u64 = 120
+const SLOT_LAST_TRACE_IDENTIFIER: u64 = 128
+
+const SERIES_TABLE_OFFSET: u64 = 256
+const DEFAULT_SERIES_CAPACITY: u64 = 16
+
+fn read_word(arena: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+fn write_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    text_length := str.len(text)
+    mut index: u64 := 0
+    while index < text_length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return text_length
+
+fn write_decimal(arena: slice<mut u8>, offset: u64, number: u64) -> u64:
+    if number == 0:
+        arena[offset] = 48
+        return 1
+    mut divisor: u64 := 1
+    mut probe: u64 := number
+    while probe >= 10:
+        probe = probe / 10
+        divisor = divisor * 10
+    mut remaining: u64 := number
+    mut index: u64 := 0
+    while divisor > 0:
+        digit := remaining / divisor
+        arena[offset + index] = (48 + digit) as u8
+        remaining = remaining % divisor
+        divisor = divisor / 10
+        index = index + 1
+    return index
+
+fn append_metric_line(arena: slice<mut u8>, cursor: u64, metric_name: string, metric_value: u64) -> u64:
+    mut next_cursor: u64 := cursor
+    next_cursor = next_cursor + write_text(arena, next_cursor, metric_name)
+    next_cursor = next_cursor + write_text(arena, next_cursor, " ")
+    next_cursor = next_cursor + write_decimal(arena, next_cursor, metric_value)
+    next_cursor = next_cursor + write_text(arena, next_cursor, "\n")
+    return next_cursor
+
+## Initialize fixed-capacity metrics block inside the GPMDI arena.
+pub fn init(arena: slice<mut u8>, base_offset: u64, build_identifier: u64, series_capacity: u64) -> u64:
+    mut effective_capacity: u64 := series_capacity
+    if effective_capacity == 0:
+        effective_capacity = DEFAULT_SERIES_CAPACITY
+    write_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_HTTP_ERRORS_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_HTTP_REJECTED_BODY_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_SERIES_ACTIVE, 0)
+    write_word(arena, base_offset + SLOT_SERIES_CAPACITY, effective_capacity)
+    write_word(arena, base_offset + SLOT_METRICS_DROPPED_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_STALE_MAP_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_WAL_BYTES, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_VLOG_BYTES, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_MEMTABLE_BYTES, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_COMPACTIONS, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_CACHE_HITS, 0)
+    write_word(arena, base_offset + SLOT_AETHELGARD_OLDEST_SNAPSHOT, 0)
+    write_word(arena, base_offset + SLOT_READY_FLAG, 1)
+    write_word(arena, base_offset + SLOT_BUILD_IDENTIFIER, build_identifier)
+    write_word(arena, base_offset + SLOT_LAST_TRACE_IDENTIFIER, 0)
+    mut slot_index: u64 := 0
+    while slot_index < effective_capacity:
+        entry_offset := base_offset + SERIES_TABLE_OFFSET + slot_index * 16
+        write_word(arena, entry_offset, 0)
+        write_word(arena, entry_offset + 8, 0)
+        slot_index = slot_index + 1
+    return METRICS_OK
+
+pub fn set_ready(arena: slice<mut u8>, base_offset: u64, ready_flag: u64) -> u64:
+    return write_word(arena, base_offset + SLOT_READY_FLAG, ready_flag)
+
+pub fn is_ready(arena: slice<u8>, base_offset: u64) -> u64:
+    return read_word(arena, base_offset + SLOT_READY_FLAG)
+
+pub fn get_build_identifier(arena: slice<u8>, base_offset: u64) -> u64:
+    return read_word(arena, base_offset + SLOT_BUILD_IDENTIFIER)
+
+pub fn next_trace_identifier(arena: slice<mut u8>, base_offset: u64) -> u64:
+    current := read_word(arena, base_offset + SLOT_LAST_TRACE_IDENTIFIER)
+    next_identifier := current + 1
+    write_word(arena, base_offset + SLOT_LAST_TRACE_IDENTIFIER, next_identifier)
+    return next_identifier
+
+pub fn record_request(arena: slice<mut u8>, base_offset: u64, status_code: u64) -> u64:
+    requests := read_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL)
+    write_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL, requests + 1)
+    if status_code >= 400:
+        errors := read_word(arena, base_offset + SLOT_HTTP_ERRORS_TOTAL)
+        write_word(arena, base_offset + SLOT_HTTP_ERRORS_TOTAL, errors + 1)
+    if status_code == 413:
+        rejected := read_word(arena, base_offset + SLOT_HTTP_REJECTED_BODY_TOTAL)
+        write_word(arena, base_offset + SLOT_HTTP_REJECTED_BODY_TOTAL, rejected + 1)
+    return METRICS_OK
+
+pub fn record_stale_map(arena: slice<mut u8>, base_offset: u64) -> u64:
+    stale_count := read_word(arena, base_offset + SLOT_STALE_MAP_TOTAL)
+    return write_word(arena, base_offset + SLOT_STALE_MAP_TOTAL, stale_count + 1)
+
+pub fn record_unsampled(arena: slice<mut u8>, base_offset: u64) -> u64:
+    unsampled_count := read_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL)
+    return write_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL, unsampled_count + 1)
+
+## Record a bounded metric series by numeric identifier. Drops when cardinality cap is reached.
+pub fn increment_series(arena: slice<mut u8>, base_offset: u64, series_identifier: u64) -> u64:
+    if series_identifier == 0:
+        return METRICS_ERROR_DROPPED
+    capacity := read_word(arena, base_offset + SLOT_SERIES_CAPACITY)
+    active_count := read_word(arena, base_offset + SLOT_SERIES_ACTIVE)
+    mut slot_index: u64 := 0
+    while slot_index < active_count:
+        entry_offset := base_offset + SERIES_TABLE_OFFSET + slot_index * 16
+        existing_identifier := read_word(arena, entry_offset)
+        if existing_identifier == series_identifier:
+            existing_count := read_word(arena, entry_offset + 8)
+            write_word(arena, entry_offset + 8, existing_count + 1)
+            return METRICS_OK
+        slot_index = slot_index + 1
+    if active_count >= capacity:
+        dropped := read_word(arena, base_offset + SLOT_METRICS_DROPPED_TOTAL)
+        write_word(arena, base_offset + SLOT_METRICS_DROPPED_TOTAL, dropped + 1)
+        return METRICS_ERROR_DROPPED
+    new_entry_offset := base_offset + SERIES_TABLE_OFFSET + active_count * 16
+    write_word(arena, new_entry_offset, series_identifier)
+    write_word(arena, new_entry_offset + 8, 1)
+    write_word(arena, base_offset + SLOT_SERIES_ACTIVE, active_count + 1)
+    return METRICS_OK
+
+## Update Aethelgard storage metrics hooks without coupling to storage crate internals.
+pub fn update_storage_metrics(
+    arena: slice<mut u8>,
+    base_offset: u64,
+    wal_bytes: u64,
+    vlog_bytes: u64,
+    memtable_bytes: u64,
+    compaction_count: u64,
+    cache_hits: u64,
+    oldest_snapshot_sequence: u64,
+) -> u64:
+    write_word(arena, base_offset + SLOT_AETHELGARD_WAL_BYTES, wal_bytes)
+    write_word(arena, base_offset + SLOT_AETHELGARD_VLOG_BYTES, vlog_bytes)
+    write_word(arena, base_offset + SLOT_AETHELGARD_MEMTABLE_BYTES, memtable_bytes)
+    write_word(arena, base_offset + SLOT_AETHELGARD_COMPACTIONS, compaction_count)
+    write_word(arena, base_offset + SLOT_AETHELGARD_CACHE_HITS, cache_hits)
+    write_word(arena, base_offset + SLOT_AETHELGARD_OLDEST_SNAPSHOT, oldest_snapshot_sequence)
+    return METRICS_OK
+
+## Render Prometheus / OpenMetrics text exposition into `arena[output_offset..]`.
+pub fn write_prometheus(arena: slice<mut u8>, base_offset: u64, output_offset: u64) -> u64:
+    mut cursor: u64 := output_offset
+    cursor = cursor + write_text(arena, cursor, "# TYPE http_requests_total counter\n")
+    cursor = append_metric_line(arena, cursor, "http_requests_total", read_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE http_request_errors_total counter\n")
+    cursor = append_metric_line(arena, cursor, "http_request_errors_total", read_word(arena, base_offset + SLOT_HTTP_ERRORS_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE http_rejected_body_total counter\n")
+    cursor = append_metric_line(arena, cursor, "http_rejected_body_total", read_word(arena, base_offset + SLOT_HTTP_REJECTED_BODY_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE obs_metrics_series_active gauge\n")
+    cursor = append_metric_line(arena, cursor, "obs_metrics_series_active", read_word(arena, base_offset + SLOT_SERIES_ACTIVE))
+    cursor = cursor + write_text(arena, cursor, "# TYPE obs_metrics_series_cap gauge\n")
+    cursor = append_metric_line(arena, cursor, "obs_metrics_series_cap", read_word(arena, base_offset + SLOT_SERIES_CAPACITY))
+    cursor = cursor + write_text(arena, cursor, "# TYPE obs_metrics_dropped_total counter\n")
+    cursor = append_metric_line(arena, cursor, "obs_metrics_dropped_total", read_word(arena, base_offset + SLOT_METRICS_DROPPED_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE obs_stale_map_total counter\n")
+    cursor = append_metric_line(arena, cursor, "obs_stale_map_total", read_word(arena, base_offset + SLOT_STALE_MAP_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE obs_unsampled_total counter\n")
+    cursor = append_metric_line(arena, cursor, "obs_unsampled_total", read_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_wal_bytes gauge\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_wal_bytes", read_word(arena, base_offset + SLOT_AETHELGARD_WAL_BYTES))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_vlog_bytes gauge\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_vlog_bytes", read_word(arena, base_offset + SLOT_AETHELGARD_VLOG_BYTES))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_memtable_bytes gauge\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_memtable_bytes", read_word(arena, base_offset + SLOT_AETHELGARD_MEMTABLE_BYTES))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_compaction_count counter\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_compaction_count", read_word(arena, base_offset + SLOT_AETHELGARD_COMPACTIONS))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_cache_hits_total counter\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_cache_hits_total", read_word(arena, base_offset + SLOT_AETHELGARD_CACHE_HITS))
+    cursor = cursor + write_text(arena, cursor, "# TYPE aethelgard_oldest_snapshot_sequence gauge\n")
+    cursor = append_metric_line(arena, cursor, "aethelgard_oldest_snapshot_sequence", read_word(arena, base_offset + SLOT_AETHELGARD_OLDEST_SNAPSHOT))
+    return cursor - output_offset

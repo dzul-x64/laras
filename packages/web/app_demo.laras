@@ -9,6 +9,10 @@ use:
     css
     ui
     server
+    ops_config
+    ops_metrics
+    ops_logger
+    ops_health
 
 const APP_PORT: u64 = 8090
 const METHOD_GET: u64 = 1
@@ -19,6 +23,8 @@ const REQ_CAP: u64 = 16384
 const SIGNALS_OFFSET: u64 = 120000
 const STOCK_OFFSET: u64 = 128000
 const QUANTITY_SCRATCH_OFFSET: u64 = 128008
+const OPS_STATE_OFFSET: u64 = 128512
+const OPS_SERIES_CAPACITY: u64 = 16
 const MAX_BODY_BYTES: u64 = 8192
 const FILE_OFFSET: u64 = 131072
 const FILE_CAP: u64 = 8388608
@@ -111,6 +117,9 @@ fn api_spec(arena: slice<mut u8>) -> u64:
     schema.w_advance(arena, schema.openapi_begin(arena: arena, offset: schema.w_cur(arena), title: "Laras Full-Stack Demo API", version: "0.3.0", port: APP_PORT))
     schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 0, method: METHOD_GET, path: "/", tag: "UI", summary: "Serve declarative HTML landing page", content_type: "text/html"))
     schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_GET, path: "/health", tag: "System", summary: "Service health check", content_type: "application/json"))
+    schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_GET, path: "/health/live", tag: "System", summary: "Process liveness probe with build identifier", content_type: "application/json"))
+    schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_GET, path: "/health/ready", tag: "System", summary: "Readiness probe reflecting startup and memory state", content_type: "application/json"))
+    schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_GET, path: "/metrics", tag: "System", summary: "Bounded Prometheus metrics exposition", content_type: "text/plain"))
     schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_GET, path: "/api/state", tag: "State", summary: "Read D22 reactive counter, derived value, and stock", content_type: "application/json"))
     schema.w_advance(arena, schema.openapi_route(arena: arena, offset: schema.w_cur(arena), comma: 1, method: METHOD_POST, path: "/api/inc", tag: "State", summary: "Increment reactive counter and recompute derived node", content_type: "application/json"))
     schema.w_advance(arena, schema.openapi_sales_route(arena: arena, offset: schema.w_cur(arena), comma: 1))
@@ -168,26 +177,60 @@ fn handle_client(fd: u64, arena: slice<mut u8>) -> u64:
     doubled := signals.get_value(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED)
     evals := signals.get_eval_count(arena, SIGNALS_OFFSET)
     stock := schema.get_u64_le(arena, STOCK_OFFSET)
+    build_identifier := ops_metrics.get_build_identifier(arena, OPS_STATE_OFFSET)
+    trace_identifier := ops_metrics.next_trace_identifier(arena, OPS_STATE_OFFSET)
+    event_status := ops_health.resolve_event(build_identifier, ops_config.default_build_id(), 1, trace_identifier)
+    if event_status == ops_health.status_stale_map():
+        ops_metrics.record_stale_map(arena, OPS_STATE_OFFSET)
+    elif event_status == ops_health.status_unknown():
+        ops_metrics.record_unsampled(arena, OPS_STATE_OFFSET)
 
     if method == METHOD_GET:
         if server.eq_str(arena, path_start, path_length, "/") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+            ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "GET", 200, 1)
             return server.ok_html(fd, arena, home_page(arena, counter, doubled, stock))
         if server.eq_str(arena, path_start, path_length, "/styles.css") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.ok_css(fd, arena, app_styles(arena))
         if server.eq_str(arena, path_start, path_length, "/bridge.js") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.serve_file(fd: fd, arena: arena, rel_path: "packages/web/bridge.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFFSET, file_cap: FILE_CAP)
         if server.eq_str(arena, path_start, path_length, "/openapi.json") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.ok_json(fd, arena, api_spec(arena))
         if server.eq_str(arena, path_start, path_length, "/api-docs/") == 1 or server.eq_str(arena, path_start, path_length, "/api-docs") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.ok_html(fd, arena, scalar_page(arena))
         if server.eq_str(arena, path_start, path_length, "/scalar.js") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.serve_file(fd: fd, arena: arena, rel_path: "docs/reference/api/vendor/scalar-api-reference.js", content_type: "application/javascript; charset=utf-8", file_offset: FILE_OFFSET, file_cap: FILE_CAP)
         if server.eq_str(arena, path_start, path_length, "/health") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             schema.w_begin(arena, BODY_OFF)
             schema.w_str(arena, "{\"status\":\"ok\"}")
             return server.ok_json(fd, arena, schema.w_finish(arena))
+        if server.eq_str(arena, path_start, path_length, "/health/live") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+            liveness_length := ops_health.write_liveness_json(arena, BODY_OFF, build_identifier)
+            return server.ok_json(fd, arena, liveness_length)
+        if server.eq_str(arena, path_start, path_length, "/health/ready") == 1:
+            ready_flag := ops_metrics.is_ready(arena, OPS_STATE_OFFSET)
+            readiness_length := ops_health.write_readiness_json(arena, BODY_OFF, build_identifier, ready_flag)
+            if ready_flag == 1:
+                ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+                return server.ok_json(fd, arena, readiness_length)
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 503)
+            return server.send_response(fd, arena, "503 Service Unavailable", "application/json; charset=utf-8", BODY_OFF, readiness_length)
+        if server.eq_str(arena, path_start, path_length, "/metrics") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+            metrics_length := ops_metrics.write_prometheus(arena, OPS_STATE_OFFSET, BODY_OFF)
+            return server.send_response(fd, arena, "200 OK", "text/plain; version=0.0.4; charset=utf-8", BODY_OFF, metrics_length)
         if server.eq_str(arena, path_start, path_length, "/api/state") == 1:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
             return server.ok_json(fd, arena, state_json(arena, counter, doubled, stock, evals))
+        ops_metrics.record_request(arena, OPS_STATE_OFFSET, 404)
+        ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "GET", 404, 1)
         return server.send_error(fd: fd, arena: arena, status: 404, status_line: "404 Not Found", code: "not_found", message: "route not found")
 
     bstart := server.find_body_start(arena, REQ_OFF, request_length)
@@ -195,47 +238,63 @@ fn handle_client(fd: u64, arena: slice<mut u8>) -> u64:
     if request_length > bstart:
         body_length = request_length - bstart
     if body_length > MAX_BODY_BYTES:
+        ops_metrics.record_request(arena, OPS_STATE_OFFSET, 413)
+        ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 413, 1)
         return server.send_error(fd: fd, arena: arena, status: 413, status_line: "413 Payload Too Large", code: "payload_too_large", message: "request body exceeds limit")
 
     if server.eq_str(arena, path_start, path_length, "/api/inc") == 1:
         next_count := counter + 1
         signals.set_source(arena, SIGNALS_OFFSET, SIGNATURE_COUNT, next_count)
         signals.update_derived(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED, next_count * 2)
+        ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+        ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 200, 1)
         return server.ok_json(fd, arena, state_json(arena, next_count, signals.get_value(arena, SIGNALS_OFFSET, SIGNATURE_DOUBLED), stock, signals.get_eval_count(arena, SIGNALS_OFFSET)))
 
     if server.eq_str(arena, path_start, path_length, "/api/sales") == 1:
         ok_quantity := schema.json_find_u64(arena: arena, body_offset: REQ_OFF + bstart, body_length: body_length, key: "qty", out_offset: QUANTITY_SCRATCH_OFFSET)
         quantity := schema.get_u64_le(arena, QUANTITY_SCRATCH_OFFSET)
         if ok_quantity == 0 or quantity == 0:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 400)
+            ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 400, 1)
             return server.send_error(fd: fd, arena: arena, status: 400, status_line: "400 Bad Request", code: "invalid_qty", message: "qty must be a positive integer")
         if quantity > stock:
+            ops_metrics.record_request(arena, OPS_STATE_OFFSET, 409)
+            ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 409, 1)
             return server.send_error(fd: fd, arena: arena, status: 409, status_line: "409 Conflict", code: "insufficient_stock", message: "requested qty exceeds available stock")
         remaining_stock := stock - quantity
         schema.set_u64_le(arena, STOCK_OFFSET, remaining_stock)
+        ops_metrics.record_request(arena, OPS_STATE_OFFSET, 200)
+        ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 200, 1)
         return server.ok_json(fd, arena, sale_json(arena, quantity, remaining_stock))
 
+    ops_metrics.record_request(arena, OPS_STATE_OFFSET, 404)
+    ops_logger.log_access(build_identifier, trace_identifier, trace_identifier, "POST", 404, 1)
     return server.send_error(fd: fd, arena: arena, status: 404, status_line: "404 Not Found", code: "not_found", message: "route not found")
 
 fn main() -> u64:
     port := APP_PORT
+    preflight_status := ops_config.validate_preflight(port, 1, 0)
+    if preflight_status != ops_config.cloud_ok():
+        ops_logger.log_error(ops_config.default_build_id(), "preflight_failed", preflight_status)
+        return 1
     listener := net.listen_localhost(port)
     if net.net_error(listener) != 0:
-        println("ERROR: failed to bind 127.0.0.1:\(port)")
+        ops_logger.log_error(ops_config.default_build_id(), "bind_failed", port)
         return 1
     owner := gpmdi.open_store(budget_bytes: STORE_BUDGET_BYTES)
     if owner == 0:
-        println("ERROR: failed to open PACE-backed GPMDI store")
+        ops_logger.log_error(ops_config.default_build_id(), "gpmdi_open_failed", STORE_BUDGET_BYTES)
         return 1
     ticket := gpmdi.acquire_region(owner: owner, size_bytes: ARENA_SIZE, alignment: 8)
     if ticket == 0:
         gpmdi.close_store(owner)
-        println("ERROR: failed to acquire GPMDI server region")
+        ops_logger.log_error(ops_config.default_build_id(), "gpmdi_acquire_failed", ARENA_SIZE)
         return 1
     payload := gpmdi.borrow_region(owner, ticket)
     if payload == 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
-        println("ERROR: failed to borrow GPMDI server region")
+        ops_logger.log_error(ops_config.default_build_id(), "gpmdi_borrow_failed", ARENA_SIZE)
         return 1
     arena := gpmdi.bytes(payload)
     signals.init(arena, SIGNALS_OFFSET)
@@ -244,14 +303,15 @@ fn main() -> u64:
     signals.connect(arena, SIGNALS_OFFSET, counter_node_id, derived_node_id)
     schema.set_u64_le(arena, STOCK_OFFSET, 5)
     schema.set_u64_le(arena, QUANTITY_SCRATCH_OFFSET, 0)
-    println("Laras full-stack demo listening at http://127.0.0.1:\(port)/")
-    println("API Docs (Scalar offline): http://127.0.0.1:\(port)/api-docs/")
-    println("OpenAPI 3.1 JSON: http://127.0.0.1:\(port)/openapi.json")
+    ops_metrics.init(arena, OPS_STATE_OFFSET, ops_config.default_build_id(), OPS_SERIES_CAPACITY)
+    ops_logger.log_lifecycle(ops_config.default_build_id(), "server_started", port)
     while 1 == 1:
         client := net.accept_stream(listener)
         if net.net_error(client) == 0:
             handle_client(client, arena)
             net.close_stream(client)
+    ops_metrics.set_ready(arena, OPS_STATE_OFFSET, 0)
+    ops_logger.log_lifecycle(ops_config.default_build_id(), "server_stopped", port)
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return 0
