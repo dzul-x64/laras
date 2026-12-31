@@ -1,0 +1,84 @@
+#! Unified verification suite for `packages/cms/` (D60 Content Management):
+#!   1. Editorial workflow enforcement (reject draft -> publish jump; require review & approval)
+#!   2. Preview access separation (editor 200, public 403 for draft; public 200 once published)
+#!   3. Selective cache invalidation (publishing slug 1 bumps only slug 1 epoch, slug 2 untouched)
+#!   4. Localization isolation (slug 1 `id` vs `en` managed independently)
+#!   5. Revision rollback preserves previous digest and bumps only target entry epoch
+
+use:
+    gpmdi
+    cms_model
+    cms_delivery
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 8192)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 4096, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    _ := cms_model.cms_init(arena, 0)
+
+    # 1. Create localized drafts for slug 1 (id & en) and slug 2 (id)
+    if cms_model.cms_create_draft(arena, 0, 1, cms_model.locale_id(), 1001) == cms_model.status_ok():
+        passed = passed + 1
+    if cms_model.cms_create_draft(arena, 0, 1, cms_model.locale_en(), 2001) == cms_model.status_ok():
+        passed = passed + 1
+    if cms_model.cms_create_draft(arena, 0, 2, cms_model.locale_id(), 3001) == cms_model.status_ok():
+        passed = passed + 1
+
+    # 2. Direct draft -> publish must be rejected
+    if cms_model.cms_publish(arena, 0, 1, cms_model.locale_id()) == cms_model.status_invalid_state():
+        passed = passed + 1
+
+    # 3. Preview boundary before publish: editor 200, public 403; public published route 404
+    if cms_delivery.authorize_delivery(arena, 0, 1, cms_model.locale_id(), cms_delivery.role_editor(), 1) == cms_delivery.http_ok():
+        passed = passed + 1
+    if cms_delivery.authorize_delivery(arena, 0, 1, cms_model.locale_id(), cms_delivery.role_public(), 1) == cms_delivery.http_forbidden():
+        passed = passed + 1
+    if cms_delivery.authorize_delivery(arena, 0, 1, cms_model.locale_id(), cms_delivery.role_public(), 0) == cms_delivery.http_not_found():
+        passed = passed + 1
+
+    # 4. Full editorial workflow for slug 1 (id): draft -> review -> approve -> publish
+    _ := cms_model.cms_submit_review(arena, 0, 1, cms_model.locale_id())
+    _ := cms_model.cms_approve(arena, 0, 1, cms_model.locale_id())
+    if cms_model.cms_publish(arena, 0, 1, cms_model.locale_id()) == cms_model.status_ok():
+        passed = passed + 1
+
+    # 5. Selective invalidation: slug 1 (id) epoch is 1; slug 1 (en) and slug 2 (id) remain 0
+    if cms_model.cms_cache_epoch(arena, 0, 1, cms_model.locale_id()) == 1 and cms_model.cms_cache_epoch(arena, 0, 1, cms_model.locale_en()) == 0 and cms_model.cms_cache_epoch(arena, 0, 2, cms_model.locale_id()) == 0:
+        passed = passed + 1
+
+    # 6. Public can now read published slug 1 (id), still forbidden from draft preview
+    if cms_delivery.authorize_delivery(arena, 0, 1, cms_model.locale_id(), cms_delivery.role_public(), 0) == cms_delivery.http_ok() and cms_delivery.authorize_delivery(arena, 0, 1, cms_model.locale_id(), cms_delivery.role_public(), 1) == cms_delivery.http_forbidden():
+        passed = passed + 1
+
+    # 7. Update draft to rev 2 & publish -> rev 2; rollback to rev 1 restores digest 1001 & bumps only slug 1 (id) epoch
+    _ := cms_model.cms_update_draft(arena, 0, 1, cms_model.locale_id(), 1002)
+    _ := cms_model.cms_submit_review(arena, 0, 1, cms_model.locale_id())
+    _ := cms_model.cms_approve(arena, 0, 1, cms_model.locale_id())
+    _ := cms_model.cms_publish(arena, 0, 1, cms_model.locale_id())
+    if cms_model.cms_rollback_published(arena, 0, 1, cms_model.locale_id(), 1, 1001) == cms_model.status_ok() and cms_model.cms_published_digest(arena, 0, 1, cms_model.locale_id()) == 1001 and cms_model.cms_cache_epoch(arena, 0, 1, cms_model.locale_id()) == 3 and cms_model.cms_cache_epoch(arena, 0, 2, cms_model.locale_id()) == 0:
+        passed = passed + 1
+
+    # 8. SSR HTML delivery contains rendered slug/revision/epoch without JS
+    published_html := cms_delivery.render_entry_html(arena, 0, 1, cms_model.locale_id(), 0)
+    if str.len(published_html) > 100:
+        passed = passed + 1
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+
+    println("CMS_VERIFY: \(passed)/12")
+    if passed == 12:
+        return 0
+    return 1

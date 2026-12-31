@@ -1,0 +1,54 @@
+#! Preview vs public delivery boundary (D60.06 / D60.08) guarded by defensive HTTP
+#! headers from `packages/security/security_headers.laras`.
+
+use:
+    security_headers
+    cms_model
+
+const ROLE_PUBLIC: u64 = 0
+const ROLE_EDITOR: u64 = 1
+
+const HTTP_OK: u64 = 200
+const HTTP_FORBIDDEN: u64 = 403
+const HTTP_NOT_FOUND: u64 = 404
+
+pub fn role_public() -> u64:
+    return ROLE_PUBLIC
+
+pub fn role_editor() -> u64:
+    return ROLE_EDITOR
+
+pub fn http_ok() -> u64:
+    return HTTP_OK
+
+pub fn http_forbidden() -> u64:
+    return HTTP_FORBIDDEN
+
+pub fn http_not_found() -> u64:
+    return HTTP_NOT_FOUND
+
+pub fn response_security_headers() -> string:
+    return security_headers.defensive_response_headers()
+
+## Check HTTP status for serving either a draft preview (`request_preview == 1`)
+## or the published page (`request_preview == 0`).
+pub fn authorize_delivery(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64, role: u64, request_preview: u64) -> u64:
+    if request_preview == 1:
+        if role != ROLE_EDITOR:
+            return HTTP_FORBIDDEN
+        if cms_model.cms_workflow_state(memory, base_offset, slug_identifier, locale_code) == 0:
+            return HTTP_NOT_FOUND
+        return HTTP_OK
+    if cms_model.cms_published_revision(memory, base_offset, slug_identifier, locale_code) == 0:
+        return HTTP_NOT_FOUND
+    return HTTP_OK
+
+## Render progressive-enhancement SSR HTML for a published page or authorized draft preview.
+pub fn render_entry_html(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64, is_preview: u64) -> string:
+    epoch := cms_model.cms_cache_epoch(memory, base_offset, slug_identifier, locale_code)
+    if is_preview == 1:
+        digest := cms_model.cms_draft_digest(memory, base_offset, slug_identifier, locale_code)
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Pratinjau CMS</title></head><body><article data-mode=\"preview\" data-slug=\"\(slug_identifier)\" data-locale=\"\(locale_code)\" data-digest=\"\(digest)\"></article></body></html>"
+    revision := cms_model.cms_published_revision(memory, base_offset, slug_identifier, locale_code)
+    digest := cms_model.cms_published_digest(memory, base_offset, slug_identifier, locale_code)
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Halaman CMS</title></head><body><article data-mode=\"published\" data-slug=\"\(slug_identifier)\" data-locale=\"\(locale_code)\" data-revision=\"\(revision)\" data-epoch=\"\(epoch)\" data-digest=\"\(digest)\"></article></body></html>"

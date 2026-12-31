@@ -1,0 +1,212 @@
+#! Core editorial content model, revisions, workflow, localization, and selective
+#! cache invalidation for D60 (Content Management).
+#! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
+
+const CMS_OK: u64 = 0
+const CMS_ERROR_INVALID_STATE: u64 = 1
+const CMS_ERROR_NOT_FOUND: u64 = 2
+const CMS_ERROR_FULL: u64 = 3
+const CMS_ERROR_UNAUTHORIZED: u64 = 4
+const CMS_ERROR_INVALID_INPUT: u64 = 5
+
+const STATE_DRAFT: u64 = 1
+const STATE_IN_REVIEW: u64 = 2
+const STATE_APPROVED: u64 = 3
+const STATE_PUBLISHED: u64 = 4
+
+const LOCALE_ID: u64 = 1
+const LOCALE_EN: u64 = 2
+
+const MAXIMUM_ENTRIES: u64 = 8
+const ENTRY_BYTES: u64 = 64
+
+pub fn status_ok() -> u64:
+    return CMS_OK
+
+pub fn status_invalid_state() -> u64:
+    return CMS_ERROR_INVALID_STATE
+
+pub fn status_not_found() -> u64:
+    return CMS_ERROR_NOT_FOUND
+
+pub fn status_full() -> u64:
+    return CMS_ERROR_FULL
+
+pub fn status_unauthorized() -> u64:
+    return CMS_ERROR_UNAUTHORIZED
+
+pub fn status_invalid_input() -> u64:
+    return CMS_ERROR_INVALID_INPUT
+
+pub fn state_draft() -> u64:
+    return STATE_DRAFT
+
+pub fn state_in_review() -> u64:
+    return STATE_IN_REVIEW
+
+pub fn state_approved() -> u64:
+    return STATE_APPROVED
+
+pub fn state_published() -> u64:
+    return STATE_PUBLISHED
+
+pub fn locale_id() -> u64:
+    return LOCALE_ID
+
+pub fn locale_en() -> u64:
+    return LOCALE_EN
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+# Header layout at base_offset (32 bytes):
+#   [0..7]   entry_count
+#   [8..15]  global_publish_count
+# Entry layout (64 bytes each starting at base_offset + 32):
+#   [0..7]   slug_identifier
+#   [8..15]  locale_code (1=id, 2=en)
+#   [16..23] workflow_state
+#   [24..31] draft_revision
+#   [32..39] draft_body_digest
+#   [40..47] published_revision (0 if never published)
+#   [48..55] published_body_digest
+#   [56..63] cache_invalidation_epoch (incremented ONLY when this entry publishes/rolls back)
+
+pub fn cms_init(memory: slice<mut u8>, base_offset: u64) -> u64:
+    _ := write_word(memory, base_offset, 0)
+    _ := write_word(memory, base_offset + 8, 0)
+    return CMS_OK
+
+fn find_entry_offset(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_count := read_word(memory, base_offset)
+    mut entry_index: u64 := 0
+    while entry_index < entry_count:
+        entry_offset := base_offset + 32 + entry_index * ENTRY_BYTES
+        if read_word(memory, entry_offset) == slug_identifier and read_word(memory, entry_offset + 8) == locale_code:
+            return entry_offset
+        entry_index = entry_index + 1
+    return 0
+
+## Create a new localized content draft (D60.01 / D60.05).
+pub fn cms_create_draft(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64, body_digest: u64) -> u64:
+    if slug_identifier == 0 or (locale_code != LOCALE_ID and locale_code != LOCALE_EN):
+        return CMS_ERROR_INVALID_INPUT
+    if find_entry_offset(memory, base_offset, slug_identifier, locale_code) != 0:
+        return CMS_ERROR_INVALID_STATE
+    entry_count := read_word(memory, base_offset)
+    if entry_count >= MAXIMUM_ENTRIES:
+        return CMS_ERROR_FULL
+    entry_offset := base_offset + 32 + entry_count * ENTRY_BYTES
+    _ := write_word(memory, entry_offset, slug_identifier)
+    _ := write_word(memory, entry_offset + 8, locale_code)
+    _ := write_word(memory, entry_offset + 16, STATE_DRAFT)
+    _ := write_word(memory, entry_offset + 24, 1)
+    _ := write_word(memory, entry_offset + 32, body_digest)
+    _ := write_word(memory, entry_offset + 40, 0)
+    _ := write_word(memory, entry_offset + 48, 0)
+    _ := write_word(memory, entry_offset + 56, 0)
+    _ := write_word(memory, base_offset, entry_count + 1)
+    return CMS_OK
+
+## Save a new draft revision without mutating the currently published version (D60.03).
+pub fn cms_update_draft(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64, new_body_digest: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return CMS_ERROR_NOT_FOUND
+    next_revision := read_word(memory, entry_offset + 24) + 1
+    _ := write_word(memory, entry_offset + 24, next_revision)
+    _ := write_word(memory, entry_offset + 32, new_body_digest)
+    _ := write_word(memory, entry_offset + 16, STATE_DRAFT)
+    return CMS_OK
+
+## Advance editorial workflow: DRAFT -> IN_REVIEW (D60.04).
+pub fn cms_submit_review(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return CMS_ERROR_NOT_FOUND
+    if read_word(memory, entry_offset + 16) != STATE_DRAFT:
+        return CMS_ERROR_INVALID_STATE
+    _ := write_word(memory, entry_offset + 16, STATE_IN_REVIEW)
+    return CMS_OK
+
+## Approve reviewed revision: IN_REVIEW -> APPROVED (D60.04).
+pub fn cms_approve(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return CMS_ERROR_NOT_FOUND
+    if read_word(memory, entry_offset + 16) != STATE_IN_REVIEW:
+        return CMS_ERROR_INVALID_STATE
+    _ := write_word(memory, entry_offset + 16, STATE_APPROVED)
+    return CMS_OK
+
+## Publish an approved revision and invalidate ONLY this slug/locale cache epoch (D60.07).
+pub fn cms_publish(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return CMS_ERROR_NOT_FOUND
+    if read_word(memory, entry_offset + 16) != STATE_APPROVED:
+        return CMS_ERROR_INVALID_STATE
+    draft_revision := read_word(memory, entry_offset + 24)
+    draft_digest := read_word(memory, entry_offset + 32)
+    next_epoch := read_word(memory, entry_offset + 56) + 1
+    _ := write_word(memory, entry_offset + 40, draft_revision)
+    _ := write_word(memory, entry_offset + 48, draft_digest)
+    _ := write_word(memory, entry_offset + 16, STATE_PUBLISHED)
+    _ := write_word(memory, entry_offset + 56, next_epoch)
+    _ := write_word(memory, base_offset + 8, read_word(memory, base_offset + 8) + 1)
+    return CMS_OK
+
+## Roll back the published revision to an earlier version and bump ONLY this entry's epoch (D60.03 / D60.07).
+pub fn cms_rollback_published(memory: slice<mut u8>, base_offset: u64, slug_identifier: u64, locale_code: u64, target_revision: u64, target_digest: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return CMS_ERROR_NOT_FOUND
+    if read_word(memory, entry_offset + 40) == 0 or target_revision == 0:
+        return CMS_ERROR_INVALID_STATE
+    next_epoch := read_word(memory, entry_offset + 56) + 1
+    _ := write_word(memory, entry_offset + 40, target_revision)
+    _ := write_word(memory, entry_offset + 48, target_digest)
+    _ := write_word(memory, entry_offset + 56, next_epoch)
+    return CMS_OK
+
+pub fn cms_workflow_state(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return 0
+    return read_word(memory, entry_offset + 16)
+
+pub fn cms_draft_digest(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return 0
+    return read_word(memory, entry_offset + 32)
+
+pub fn cms_published_revision(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return 0
+    return read_word(memory, entry_offset + 40)
+
+pub fn cms_published_digest(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return 0
+    return read_word(memory, entry_offset + 48)
+
+pub fn cms_cache_epoch(memory: slice<u8>, base_offset: u64, slug_identifier: u64, locale_code: u64) -> u64:
+    entry_offset := find_entry_offset(memory, base_offset, slug_identifier, locale_code)
+    if entry_offset == 0:
+        return 0
+    return read_word(memory, entry_offset + 56)
