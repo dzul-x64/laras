@@ -29,16 +29,14 @@ No pre-built signed release archive is published yet. Install locally from sourc
 Prerequisites: `bash`, `gcc`, GNU `coreutils`, `diffutils`.
 
 ```sh
-# Build the native bootstrap tool once from a trusted seed (or use an existing laras binary)
-laras build tools/bootstrap/laras_bootstrap.laras /tmp/laras-bootstrap
-
-# Path A: From an existing trusted native seed executable
-/tmp/laras-bootstrap install /path/to/laras-native "$HOME/.local/opt/laras"
-
-# Path B: Offline disaster recovery from pinned C11 snapshot (bootstrap/C/)
-/tmp/laras-bootstrap recover "$HOME/.local/opt/laras"
-# Or run the single minimal C cold-recovery launcher directly:
+# Path A: Clean machine with NO Laras installed yet (pinned C11 cold recovery, bootstrap/C/)
 bash bootstrap/C/bootstrap.sh "$HOME/.local/opt/laras"
+
+# Path B: From an existing trusted Laras binary / native seed executable
+laras build tools/bootstrap/laras_bootstrap.laras /tmp/laras-bootstrap
+/tmp/laras-bootstrap install /path/to/laras-native "$HOME/.local/opt/laras"
+# Optional C11 recovery wrapper once laras-bootstrap is built:
+/tmp/laras-bootstrap recover "$HOME/.local/opt/laras"
 
 export PATH="$HOME/.local/opt/laras:$PATH"
 laras --version
