@@ -1,0 +1,131 @@
+#! Pure-Laras Capability Inventory & Contract-Surface Report (Domain 00).
+#! Scans `tools/harness/layers_manifest.tsv` to derive runnable vs blocked obligations
+#! and cross-checks every referenced source path on disk (zero second semantic DB).
+
+use:
+    linux
+    pace
+
+const MANIFEST_OFFSET: u64 = 0
+const MANIFEST_CAPACITY: u64 = 16384
+const PATH_OFFSET: u64 = 16384
+const TOTAL_ARENA_BYTES: u64 = 32768
+
+fn write_text(memory: slice<mut u8>, start: u64, text_value: string) -> u64:
+    count := str.len(text_value)
+    mut index: u64 := 0
+    while index < count:
+        memory[start + index] = str.at(text_value, index) as u8
+        index = index + 1
+    return start + count
+
+fn find_byte(memory: slice<u8>, start: u64, limit: u64, target: u64) -> u64:
+    mut index := start
+    while index < limit:
+        if (memory[index] as u64) == target:
+            return index
+        index = index + 1
+    return limit
+
+fn load_file(memory: slice<mut u8>, path: string) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut total: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and total < MANIFEST_CAPACITY:
+                match linux.read(file_handle, slice(memory, MANIFEST_OFFSET + total, MANIFEST_CAPACITY - total)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            reading = 0
+                        else:
+                            total = total + bytes_read
+                    err(read_error):
+                        reading = 0
+            match linux.close(file_handle):
+                ok(closed):
+                    return total
+                err(close_error):
+                    return total
+        err(open_error):
+            return 0
+
+fn path_exists_range(memory: slice<mut u8>, start: u64, limit: u64) -> u64:
+    length := limit - start
+    mut index: u64 := 0
+    while index < length:
+        memory[PATH_OFFSET + index] = memory[start + index]
+        index = index + 1
+    match linux.open_path(slice(memory, PATH_OFFSET, length)):
+        ok(file_handle):
+            match linux.close(file_handle):
+                ok(closed):
+                    return 1
+                err(close_error):
+                    return 1
+        err(open_error):
+            return 0
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
+    if pace_owner == 0:
+        println("INVENTORY_ERR: pace open failed")
+        return 1
+    ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        println("INVENTORY_ERR: pace acquire failed")
+        return 1
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    manifest_length := load_file(memory, "tools/harness/layers_manifest.tsv")
+    if manifest_length == 0:
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        println("INVENTORY_ERR: manifest missing or empty")
+        return 1
+
+    mut runnable_count: u64 := 0
+    mut blocked_count: u64 := 0
+    mut sim_count: u64 := 0
+    mut missing_paths: u64 := 0
+    mut dep_links: u64 := 0
+    mut missing_deps: u64 := 0
+
+    mut row_start: u64 := 0
+    while row_start < manifest_length:
+        row_end := find_byte(memory, row_start, manifest_length, 10)
+        if row_end > row_start:
+            kind := memory[row_start] as u64
+            if kind == 82:
+                # R<tab>layer<tab>id<tab>path<tab>marker<tab>is_sim<tab>deps
+                tab1 := find_byte(memory, row_start, row_end, 9)
+                tab2 := find_byte(memory, tab1 + 1, row_end, 9)
+                tab3 := find_byte(memory, tab2 + 1, row_end, 9)
+                tab4 := find_byte(memory, tab3 + 1, row_end, 9)
+                tab5 := find_byte(memory, tab4 + 1, row_end, 9)
+                tab6 := find_byte(memory, tab5 + 1, row_end, 9)
+                if tab3 < tab4 and tab5 < tab6:
+                    runnable_count = runnable_count + 1
+                    if path_exists_range(memory, tab3 + 1, tab4) == 0:
+                        missing_paths = missing_paths + 1
+                    if (memory[tab5 + 1] as u64) == 49:
+                        sim_count = sim_count + 1
+                    if tab6 + 1 < row_end and (memory[tab6 + 1] as u64) != 45:
+                        dep_links = dep_links + 1
+                        if path_exists_range(memory, tab6 + 1, row_end) == 0:
+                            missing_deps = missing_deps + 1
+            elif kind == 66:
+                blocked_count = blocked_count + 1
+        if row_end >= manifest_length:
+            break
+        row_start = row_end + 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("CAPABILITY_INVENTORY: runnable=\(runnable_count) sim=\(sim_count) blocked=\(blocked_count) missing_paths=\(missing_paths) dep_links=\(dep_links) missing_deps=\(missing_deps)")
+    if runnable_count == 35 and blocked_count == 4 and missing_paths == 0 and missing_deps == 0:
+        println("CAPABILITY_INVENTORY: PASS")
+        return 0
+    println("CAPABILITY_INVENTORY: FAIL")
+    return 1

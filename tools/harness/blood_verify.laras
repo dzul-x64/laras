@@ -1,0 +1,124 @@
+#! Blood P1 Verifier — exercises `library/std/prop_test.laras` and `library/std/model_check.laras`.
+#! Pure Laras, zero raw `linux.alloc`, zero external dependencies.
+
+use:
+    prop_test
+    model_check
+
+fn invariant_under_threshold(candidate: u64, threshold: u64) -> u64:
+    if candidate < threshold:
+        return 1
+    return 0
+
+fn shrink_counterexample(initial_value: u64, threshold: u64, mut steps_out: List<u64>) -> u64:
+    mut current := initial_value
+    mut steps: u64 := 0
+    while steps < 64:
+        next_candidate := prop_test.shrink_toward(current, 0)
+        if next_candidate == current:
+            break
+        if invariant_under_threshold(next_candidate, threshold) == 0:
+            current = next_candidate
+            steps = steps + 1
+        else:
+            mut probe := next_candidate + 1
+            mut found_smaller: u64 := 0
+            while probe < current:
+                if invariant_under_threshold(probe, threshold) == 0:
+                    current = probe
+                    steps = steps + 1
+                    found_smaller = 1
+                    break
+                probe = probe + 1
+            if found_smaller == 0:
+                break
+    steps_out.set(0, steps)
+    return current
+
+fn run_bounded_bfs(max_state: u64, invariant_limit: u64, budget: u64, step_jump: u64, mut summary: List<u64>) -> u64:
+    mut visited := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut queue := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut meta := [0, 0, 0]
+    capacity: u64 := 16
+    if max_state >= capacity or budget == 0:
+        return model_check.record_summary(summary, 3, 0, 0, 0, budget)
+    _ := model_check.mark_visited(visited, 0, capacity)
+    _ := model_check.enqueue_state(queue, meta, 0, capacity)
+    mut explored: u64 := 0
+    mut transitions: u64 := 0
+    while model_check.dequeue_state(queue, meta) == 0:
+        state_value := meta.get(2).or(0)
+        explored = explored + 1
+        if state_value > invariant_limit:
+            return model_check.record_summary(summary, 1, explored, transitions, state_value, budget)
+        if explored >= budget:
+            return model_check.record_summary(summary, 2, explored, transitions, 0, budget)
+        next_state := state_value + step_jump
+        if next_state <= max_state:
+            transitions = transitions + 1
+            if model_check.mark_visited(visited, next_state, capacity) == 1:
+                _ := model_check.enqueue_state(queue, meta, next_state, capacity)
+    return model_check.record_summary(summary, 0, explored, transitions, 0, budget)
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # 1. Deterministic PRNG replay
+    first_seed := prop_test.next_seed(1337)
+    replay_seed := prop_test.next_seed(1337)
+    if first_seed != 0 and first_seed == replay_seed:
+        passed = passed + 1
+
+    # 2. Range bound invariant across 25 generated samples
+    mut sample_seed: u64 := 4242
+    mut all_in_range: u64 := 1
+    mut sample_index: u64 := 0
+    while sample_index < 25:
+        sample_seed = prop_test.next_seed(sample_seed)
+        generated := prop_test.generate_range(sample_seed, 10, 90)
+        if generated < 10 or generated > 90:
+            all_in_range = 0
+        sample_index = sample_index + 1
+    if all_in_range == 1:
+        passed = passed + 1
+
+    # 3. Property failure + shrinking to minimal counterexample (37)
+    threshold: u64 := 37
+    mut search_seed: u64 := 9001
+    mut initial_failure: u64 := 0
+    mut failing_seed: u64 := 0
+    mut attempt: u64 := 0
+    while attempt < 50:
+        search_seed = prop_test.next_seed(search_seed)
+        candidate := prop_test.generate_range(search_seed, 0, 200)
+        if invariant_under_threshold(candidate, threshold) == 0:
+            initial_failure = candidate
+            failing_seed = search_seed
+            break
+        attempt = attempt + 1
+    mut shrink_steps := [0]
+    minimal_failure := shrink_counterexample(initial_failure, threshold, shrink_steps)
+    mut report := [0, 0, 0, 0, 0]
+    _ := prop_test.record_property_result(report, 1, initial_failure, minimal_failure, shrink_steps.get(0).or(0), failing_seed)
+    if initial_failure >= threshold and minimal_failure == threshold and failing_seed != 0:
+        passed = passed + 1
+
+    # 4. Model checker: MODEL_OK (0)
+    mut summary_ok := [0, 0, 0, 0, 0]
+    if run_bounded_bfs(3, 3, 10, 1, summary_ok) == 0 and summary_ok.get(1).or(0) == 4:
+        passed = passed + 1
+
+    # 5. Model checker: MODEL_VIOLATION (1) with witness state 5
+    mut summary_viol := [0, 0, 0, 0, 0]
+    if run_bounded_bfs(6, 3, 10, 5, summary_viol) == 1 and summary_viol.get(3).or(0) == 5:
+        passed = passed + 1
+
+    # 6. Model checker: MODEL_INCONCLUSIVE (2) when budget exhausted
+    mut summary_inc := [0, 0, 0, 0, 0]
+    if run_bounded_bfs(10, 10, 4, 1, summary_inc) == 2 and summary_inc.get(1).or(0) == 4:
+        passed = passed + 1
+
+    println("BLOOD_VERIFY: \(passed)/6 (prop_init=\(initial_failure), prop_min=\(minimal_failure), shrink_steps=\(shrink_steps.get(0).or(0)), seed=\(failing_seed), ok_states=\(summary_ok.get(1).or(0)), witness=\(summary_viol.get(3).or(0)), inc_budget=\(summary_inc.get(1).or(0)))")
+    if passed == 6:
+        return 0
+    return 1

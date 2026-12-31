@@ -1,6 +1,8 @@
 #! Pure Laras Layer Harness Runner (L1-L5, D01-D35).
-#! Zero Python, zero Bash, zero external dependencies.
-#! Usage: laras run tools/harness/run_layers.laras
+#! Reads obligations from `tools/harness/layers_manifest.tsv` (single source of truth).
+#! Supports `--incremental` (transitive file+dep+manifest hash cache), `--reset-cache`,
+#! `--strict` (exit non-zero when BLOCKED>0), and `--impact <token>` (selective trace).
+#! Zero Python, zero raw `linux.alloc`, PACE-owned memory.
 
 use:
     linux
@@ -12,14 +14,22 @@ const CACHE_BUFFER_OFFSET: u64 = 73728
 const CACHE_BUFFER_SIZE: u64 = 16384
 const HASH_READ_OFFSET: u64 = 90112
 const HASH_READ_SIZE: u64 = 16384
-const BLOCKED_OBLIGATIONS_COUNT: u64 = 4
+const MANIFEST_OFFSET: u64 = 106496
+const MANIFEST_CAPACITY: u64 = 16384
+const CACHE_OUT_OFFSET: u64 = 122880
+const CACHE_OUT_CAPACITY: u64 = 8192
+const SCRATCH_PATH_OFFSET: u64 = 69632
+const TOTAL_ARENA_BYTES: u64 = 131072
 const CACHE_MAGIC_LENGTH: u64 = 11
 
 fn cache_file_path() -> string:
     return "/tmp/laras_layer_harness_cache.tsv"
 
 fn cache_magic() -> string:
-    return "LH_CACHE_V1"
+    return "LH_CACHE_V2"
+
+fn manifest_file_path() -> string:
+    return "tools/harness/layers_manifest.tsv"
 
 fn put_text(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
     count := str.len(text_value)
@@ -28,6 +38,14 @@ fn put_text(memory: slice<mut u8>, position: u64, text_value: string) -> u64:
         memory[position + index] = str.at(text_value, index) as u8
         index = index + 1
     return position + count
+
+fn copy_range(memory: slice<mut u8>, destination: u64, source_start: u64, source_end: u64) -> u64:
+    length := source_end - source_start
+    mut index: u64 := 0
+    while index < length:
+        memory[destination + index] = memory[source_start + index]
+        index = index + 1
+    return destination + length
 
 fn put_decimal(memory: slice<mut u8>, position: u64, value: u64) -> u64:
     if value == 0:
@@ -57,12 +75,32 @@ fn parse_decimal_slice(memory: slice<u8>, start: u64, limit: u64) -> u64:
         index = index + 1
     return result
 
-fn compute_file_hash(memory: slice<mut u8>, path: string) -> u64:
+fn find_byte(memory: slice<u8>, start: u64, limit: u64, target: u64) -> u64:
+    mut index := start
+    while index < limit:
+        if (memory[index] as u64) == target:
+            return index
+        index = index + 1
+    return limit
+
+fn hash_bytes_into(memory: slice<u8>, start: u64, length: u64, mut hash_state: List<u64>):
+    mut hash_high := hash_state.get(0).or(5381)
+    mut hash_low := hash_state.get(1).or(2166136261)
+    mut byte_total := hash_state.get(2).or(0)
+    mut index: u64 := 0
+    while index < length:
+        byte_value := memory[start + index] as u64
+        hash_high = ((hash_high & 16777215) * 33) ^ byte_value
+        hash_low = ((hash_low & 16777215) * 131) + byte_value
+        byte_total = byte_total + 1
+        index = index + 1
+    hash_state.set(0, hash_high)
+    hash_state.set(1, hash_low)
+    hash_state.set(2, byte_total)
+
+fn hash_file_into(memory: slice<mut u8>, path: slice<u8>, mut hash_state: List<u64>) -> u64:
     match linux.open_path(path):
         ok(file_handle):
-            mut hash_high: u64 := 5381
-            mut hash_low: u64 := 2166136261
-            mut byte_total: u64 := 0
             mut reading: u64 := 1
             while reading == 1:
                 match linux.read(file_handle, slice(memory, HASH_READ_OFFSET, HASH_READ_SIZE)):
@@ -70,21 +108,49 @@ fn compute_file_hash(memory: slice<mut u8>, path: string) -> u64:
                         if bytes_read == 0:
                             reading = 0
                         else:
-                            mut index: u64 := 0
-                            while index < bytes_read:
-                                byte_value := memory[HASH_READ_OFFSET + index] as u64
-                                hash_high = ((hash_high & 16777215) * 33) ^ byte_value
-                                hash_low = ((hash_low & 16777215) * 131) + byte_value
-                                byte_total = byte_total + 1
-                                index = index + 1
+                            hash_bytes_into(memory, HASH_READ_OFFSET, bytes_read, hash_state)
                     err(read_error):
                         reading = 0
-            combined := ((hash_high & 4294967295) << 32) | ((hash_low + byte_total) & 4294967295)
             match linux.close(file_handle):
                 ok(closed):
-                    return combined
+                    return 1
                 err(close_error):
-                    return combined
+                    return 1
+        err(open_error):
+            return 0
+
+fn compute_transitive_hash(memory: slice<mut u8>, path_start: u64, path_end: u64, dep_start: u64, dep_end: u64, manifest_hash: u64) -> u64:
+    mut hash_state := [5381, 2166136261, 0]
+    _ := copy_range(memory, SCRATCH_PATH_OFFSET, path_start, path_end)
+    if hash_file_into(memory, slice(memory, SCRATCH_PATH_OFFSET, path_end - path_start), hash_state) == 0:
+        return 0
+    if dep_end > dep_start and (memory[dep_start] as u64) != 45:
+        _ := copy_range(memory, SCRATCH_PATH_OFFSET, dep_start, dep_end)
+        if hash_file_into(memory, slice(memory, SCRATCH_PATH_OFFSET, dep_end - dep_start), hash_state) == 0:
+            return 0
+    high_part := (hash_state.get(0).or(0) ^ (manifest_hash >> 32)) & 4294967295
+    low_part := (hash_state.get(1).or(0) + hash_state.get(2).or(0) + (manifest_hash & 4294967295)) & 4294967295
+    return (high_part << 32) | low_part
+
+fn load_manifest(memory: slice<mut u8>) -> u64:
+    match linux.open_path(manifest_file_path()):
+        ok(file_handle):
+            mut total: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1 and total < MANIFEST_CAPACITY:
+                match linux.read(file_handle, slice(memory, MANIFEST_OFFSET + total, MANIFEST_CAPACITY - total)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            reading = 0
+                        else:
+                            total = total + bytes_read
+                    err(read_error):
+                        reading = 0
+            match linux.close(file_handle):
+                ok(closed):
+                    return total
+                err(close_error):
+                    return total
         err(open_error):
             return 0
 
@@ -115,20 +181,18 @@ fn load_cache(memory: slice<mut u8>) -> u64:
         err(open_error):
             return 0
 
-fn cache_has_entry(memory: slice<u8>, cache_length: u64, identifier: string, expected_hash: u64) -> u64:
+fn cache_has_entry_range(memory: slice<u8>, cache_length: u64, id_start: u64, id_end: u64, expected_hash: u64) -> u64:
     if cache_length == 0 or expected_hash == 0:
         return 0
-    id_length := str.len(identifier)
+    id_length := id_end - id_start
     mut cursor: u64 := CACHE_MAGIC_LENGTH + 1
     while cursor < cache_length:
-        mut line_end := cursor
-        while line_end < cache_length and (memory[CACHE_BUFFER_OFFSET + line_end] as u64) != 10:
-            line_end = line_end + 1
+        line_end := find_byte(memory, CACHE_BUFFER_OFFSET + cursor, CACHE_BUFFER_OFFSET + cache_length, 10) - CACHE_BUFFER_OFFSET
         if line_end - cursor > id_length + 1:
             mut id_match: u64 := 1
             mut index: u64 := 0
             while index < id_length:
-                if (memory[CACHE_BUFFER_OFFSET + cursor + index] as u64) != str.at(identifier, index):
+                if memory[CACHE_BUFFER_OFFSET + cursor + index] != memory[id_start + index]:
                     id_match = 0
                     break
                 index = index + 1
@@ -148,7 +212,7 @@ fn save_cache(memory: slice<mut u8>, cache_length: u64) -> u64:
     match linux.create_file(cache_file_path()):
         ok(file_handle):
             mut write_ok: u64 := 1
-            match linux.write_all(file_handle, slice(memory, CACHE_BUFFER_OFFSET, cache_length)):
+            match linux.write_all(file_handle, slice(memory, CACHE_OUT_OFFSET, cache_length)):
                 ok(written):
                     write_ok = 1
                 err(write_error):
@@ -161,69 +225,54 @@ fn save_cache(memory: slice<mut u8>, cache_length: u64) -> u64:
         err(create_error):
             return 0
 
-fn buffer_contains(memory: slice<u8>, offset: u64, count: u64, pattern: string) -> u64:
-    pn := str.len(pattern)
-    if pn == 0:
+fn range_contains_pattern(memory: slice<u8>, start: u64, limit: u64, pattern: string) -> u64:
+    pattern_length := str.len(pattern)
+    if pattern_length == 0:
         return 1
-    if count < pn:
+    if limit - start < pattern_length:
         return 0
-    limit := count - pn
-    mut index: u64 := 0
-    while index <= limit:
-        mut ok_m: u64 := 1
-        mut inner_index: u64 := 0
-        while inner_index < pn:
-            if memory[offset + index + inner_index] != (str.at(pattern, inner_index) as u8):
-                ok_m = 0
+    last_start := limit - pattern_length
+    mut index := start
+    while index <= last_start:
+        mut matched: u64 := 1
+        mut inner: u64 := 0
+        while inner < pattern_length:
+            if (memory[index + inner] as u64) != str.at(pattern, inner):
+                matched = 0
                 break
-            inner_index = inner_index + 1
-        if ok_m == 1:
+            inner = inner + 1
+        if matched == 1:
             return 1
         index = index + 1
     return 0
 
-fn run_one(memory: slice<mut u8>, layer: string, id: string, path: string, marker: string, is_sim: u64, mut stats: List<u64>, incremental_mode: u64, cache_length: u64) -> u64:
-    current_hash := compute_file_hash(memory, path)
-    if incremental_mode == 1 and cache_has_entry(memory, cache_length, id, current_hash) == 1:
-        println("[\(layer)] REUSED     \(id) -> \(path)")
-        stats.set(3, stats.get(3).or(0) + 1)
-        return current_hash
-    mut cursor := put_text(memory, 0, "/bin/sh -c \"laras run ")
-    cursor = put_text(memory, cursor, path)
-    memory[cursor] = 34 as u8
-    memory[cursor + 1] = 0 as u8
-    memory[4096] = 0 as u8
-    rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, cursor + 2)), linux.buf_addr(slice(memory, 4096, 1)), 0)
-    mut cap_n := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 65535)), 65535, 0)
-    if cap_n > 65535:
-        cap_n = 0
-    has_marker := buffer_contains(memory, 8192, cap_n, marker)
-    if rc == 0 and has_marker == 1:
-        if is_sim == 1:
-            println("[\(layer)] PASS (SIM) \(id) -> \(path)")
-            stats.set(1, stats.get(1).or(0) + 1)
-        else:
-            println("[\(layer)] PASS       \(id) -> \(path)")
-            stats.set(0, stats.get(0).or(0) + 1)
-        return current_hash
-    println("[\(layer)] FAIL       \(id) -> \(path) (rc=\(rc), marker_ok=\(has_marker))")
-    stats.set(2, stats.get(2).or(0) + 1)
+fn range_contains_slice(memory: slice<u8>, start: u64, limit: u64, pattern_start: u64, pattern_end: u64) -> u64:
+    pattern_length := pattern_end - pattern_start
+    if pattern_length == 0:
+        return 1
+    if limit - start < pattern_length:
+        return 0
+    last_start := limit - pattern_length
+    mut index := start
+    while index <= last_start:
+        mut matched: u64 := 1
+        mut inner: u64 := 0
+        while inner < pattern_length:
+            if memory[index + inner] != memory[pattern_start + inner]:
+                matched = 0
+                break
+            inner = inner + 1
+        if matched == 1:
+            return 1
+        index = index + 1
     return 0
-
-fn append_cache_line(memory: slice<mut u8>, cursor: u64, identifier: string, file_hash: u64) -> u64:
-    if file_hash == 0:
-        return cursor
-    mut next_cursor := put_text(memory, cursor, identifier)
-    memory[next_cursor] = 9 as u8
-    next_cursor = next_cursor + 1
-    next_cursor = put_decimal(memory, next_cursor, file_hash)
-    memory[next_cursor] = 10 as u8
-    return next_cursor + 1
 
 pub fn main() -> u64:
     mut strict_mode: u64 := 0
     mut incremental_mode: u64 := 0
     mut reset_cache_mode: u64 := 0
+    mut impact_mode: u64 := 0
+    mut impact_token := ""
     mut argument_index: u64 := 1
     while argument_index < linux.argc():
         argument_value := linux.arg(argument_index)
@@ -234,6 +283,11 @@ pub fn main() -> u64:
             incremental_mode = 1
         elif argument_length == 13 and str.at(argument_value, 2) == 114:
             reset_cache_mode = 1
+        elif argument_length == 8 and str.at(argument_value, 2) == 105:
+            impact_mode = 1
+            if argument_index + 1 < linux.argc():
+                impact_token = linux.arg(argument_index + 1)
+                argument_index = argument_index + 1
         argument_index = argument_index + 1
 
     if reset_cache_mode == 1:
@@ -244,12 +298,11 @@ pub fn main() -> u64:
                 println("LAYER_HARNESS_CACHE: EMPTY")
         return 0
 
-    mut stats := [0, 0, 0, 0]
-    pace_owner := pace.pace_open(131072)
+    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
     if pace_owner == 0:
         println("HARNESS_ERR: pace open failed")
         return 1
-    pace_ticket := pace.pace_acquire(pace_owner, 131072, 8)
+    pace_ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
     if pace_ticket == 0:
         _ := pace.pace_close(pace_owner)
         println("HARNESS_ERR: pace acquire failed")
@@ -261,84 +314,122 @@ pub fn main() -> u64:
         println("HARNESS_ERR: pace borrow failed")
         return 1
     memory := linux.bytes(memory_handle)
+
+    manifest_length := load_manifest(memory)
+    if manifest_length == 0:
+        _ := pace.pace_drop(pace_owner, pace_ticket)
+        _ := pace.pace_close(pace_owner)
+        println("HARNESS_ERR: manifest missing or empty")
+        return 1
+    manifest_end := MANIFEST_OFFSET + manifest_length
+
+    mut manifest_hash_state := [5381, 2166136261, 0]
+    hash_bytes_into(memory, MANIFEST_OFFSET, manifest_length, manifest_hash_state)
+    manifest_hash := ((manifest_hash_state.get(0).or(0) & 4294967295) << 32) | ((manifest_hash_state.get(1).or(0) + manifest_hash_state.get(2).or(0)) & 4294967295)
+
     mut existing_cache_length: u64 := 0
-    if incremental_mode == 1:
+    if incremental_mode == 1 and impact_mode == 0:
         existing_cache_length = load_cache(memory)
         if existing_cache_length == 0:
             println("LAYER_HARNESS_CACHE: MISS (full run)")
         else:
             println("LAYER_HARNESS_CACHE: LOADED (bytes=\(existing_cache_length))")
-    mut write_cursor: u64 := put_text(memory, CACHE_BUFFER_OFFSET + 8192, cache_magic())
+
+    mut write_cursor: u64 := put_text(memory, CACHE_OUT_OFFSET, cache_magic())
     memory[write_cursor] = 10 as u8
     write_cursor = write_cursor + 1
 
-    println("=== L1: Toolchain & Dev Tooling ===")
-    write_cursor = append_cache_line(memory, write_cursor, "D15", run_one(memory, "L1", "D15", "examples/l1_toolchain/ecosystem/src/main.laras", "D15_ECOSYSTEM_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D17", run_one(memory, "L1", "D17", "examples/l1_toolchain/docs/src/main.laras", "D17_DOCINFRA_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D19", run_one(memory, "L1", "D19", "examples/l1_toolchain/interop/src/main.laras", "D19_INTEROP_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D20", run_one(memory, "L1", "D20", "examples/l1_toolchain/packages/src/main.laras", "D20_PACKAGE_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D25", run_one(memory, "L1", "D25", "examples/l1_toolchain/plugins/src/main.laras", "D25_PLUGIN_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D26", run_one(memory, "L1", "D26", "examples/l1_toolchain/dev_intel/src/main.laras", "D26_DEVINTEL_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D31", run_one(memory, "L1", "D31", "examples/l1_toolchain/versioning/src/main.laras", "D31_VERSIONING_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D35", run_one(memory, "L1", "D35", "examples/l1_toolchain/syntax/src/main.laras", "D35_SYNTAX_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
+    mut passed_count: u64 := 0
+    mut simulated_count: u64 := 0
+    mut failed_count: u64 := 0
+    mut reused_count: u64 := 0
+    mut blocked_count: u64 := 0
+    mut impact_selected: u64 := 0
 
-    println("=== L2: OS, Hardware & Runtime Inti ===")
-    write_cursor = append_cache_line(memory, write_cursor, "D01", run_one(memory, "L2", "D01", "examples/l2_runtime_os/compute/src/main.laras", "D01_COMPUTE_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D07", run_one(memory, "L2", "D07", "examples/l2_runtime_os/multimedia/src/main.laras", "D07_MULTIMEDIA_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D08", run_one(memory, "L2", "D08", "examples/l2_runtime_os/gamedev/src/main.laras", "D08_GAMEDEV_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D09", run_one(memory, "L2", "D09", "examples/l2_runtime_os/os_kernel/src/main.laras", "D09_OS_VERIFY: PASS", 1, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D10", run_one(memory, "L2", "D10", "examples/l2_runtime_os/embedded/src/main.laras", "D10_EMBEDDED_VERIFY: PASS", 1, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D18", run_one(memory, "L2", "D18", "examples/l2_runtime_os/realtime/src/main.laras", "D18_REALTIME_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D23", run_one(memory, "L2", "D23", "examples/l2_runtime_os/concurrency/src/main.laras", "D23_CONCURRENCY_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
+    mut row_start := MANIFEST_OFFSET
+    while row_start < manifest_end:
+        row_end := find_byte(memory, row_start, manifest_end, 10)
+        if row_end > row_start:
+            kind := memory[row_start] as u64
+            if kind == 82:
+                # R<tab>layer<tab>id<tab>path<tab>marker<tab>is_sim<tab>deps
+                tab1 := find_byte(memory, row_start, row_end, 9)
+                tab2 := find_byte(memory, tab1 + 1, row_end, 9)
+                tab3 := find_byte(memory, tab2 + 1, row_end, 9)
+                tab4 := find_byte(memory, tab3 + 1, row_end, 9)
+                tab5 := find_byte(memory, tab4 + 1, row_end, 9)
+                tab6 := find_byte(memory, tab5 + 1, row_end, 9)
+                layer_start := tab1 + 1
+                layer_end := tab2
+                id_start := tab2 + 1
+                id_end := tab3
+                path_start := tab3 + 1
+                path_end := tab4
+                marker_start := tab4 + 1
+                marker_end := tab5
+                is_sim_flag := (memory[tab5 + 1] as u64) - 48
+                dep_start := tab6 + 1
+                dep_end := row_end
 
-    println("=== L3: Data, Storage & Infrastruktur ===")
-    write_cursor = append_cache_line(memory, write_cursor, "D03", run_one(memory, "L3", "D03", "examples/l3_data_infra/database/src/main.laras", "D03_DATABASE_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D04", run_one(memory, "L3", "D04", "examples/l3_data_infra/networking/src/main.laras", "D04_NETWORKING_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D05", run_one(memory, "L3", "D05", "examples/l3_data_infra/distributed/src/main.laras", "D05_DISTRIBUTED_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D06", run_one(memory, "L3", "D06", "examples/l3_data_infra/security/src/main.laras", "D06_SECURITY_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D11", run_one(memory, "L3", "D11", "examples/l3_data_infra/cloud/src/main.laras", "D11_CLOUD_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D12", run_one(memory, "L3", "D12", "examples/l3_data_infra/observability/src/main.laras", "D12_OBSERVABILITY_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D14", run_one(memory, "L3", "D14", "examples/l3_data_infra/data_eng/src/main.laras", "D14_DATAENG_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D21", run_one(memory, "L3", "D21", "examples/l3_data_infra/db_abstraction/src/main.laras", "D21_DB_ABSTRACTION_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D24", run_one(memory, "L3", "D24", "examples/l3_data_infra/search/src/main.laras", "D24_SEARCH_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D32", run_one(memory, "L3", "D32", "examples/l3_data_infra/serialization/src/main.laras", "D32_SERIALIZATION_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
+                mut selected: u64 := 1
+                if impact_mode == 1:
+                    selected = range_contains_pattern(memory, row_start, row_end, impact_token)
+                if selected == 1:
+                    if impact_mode == 1:
+                        impact_selected = impact_selected + 1
+                    current_hash := compute_transitive_hash(memory, path_start, path_end, dep_start, dep_end, manifest_hash)
+                    if incremental_mode == 1 and impact_mode == 0 and cache_has_entry_range(memory, existing_cache_length, id_start, id_end, current_hash) == 1:
+                        reused_count = reused_count + 1
+                        write_cursor = copy_range(memory, write_cursor, id_start, id_end)
+                        memory[write_cursor] = 9 as u8
+                        write_cursor = write_cursor + 1
+                        write_cursor = put_decimal(memory, write_cursor, current_hash)
+                        memory[write_cursor] = 10 as u8
+                        write_cursor = write_cursor + 1
+                    else:
+                        mut cmd_cursor := put_text(memory, 0, "/bin/sh -c \"laras run ")
+                        cmd_cursor = copy_range(memory, cmd_cursor, path_start, path_end)
+                        memory[cmd_cursor] = 34 as u8
+                        memory[cmd_cursor + 1] = 0 as u8
+                        memory[4096] = 0 as u8
+                        rc := linux.host_op(OP_RUN_STDIN_CAPTURE, linux.buf_addr(slice(memory, 0, cmd_cursor + 2)), linux.buf_addr(slice(memory, 4096, 1)), 0)
+                        mut capture_length := linux.host_op(OP_READ_CAPTURE, linux.buf_addr(slice(memory, 8192, 61440)), 61440, 0)
+                        if capture_length > 61440:
+                            capture_length = 0
+                        has_marker := range_contains_slice(memory, 8192, 8192 + capture_length, marker_start, marker_end)
+                        if rc == 0 and has_marker == 1:
+                            if is_sim_flag == 1:
+                                simulated_count = simulated_count + 1
+                            else:
+                                passed_count = passed_count + 1
+                            if current_hash != 0 and write_cursor + 48 < CACHE_OUT_OFFSET + CACHE_OUT_CAPACITY:
+                                write_cursor = copy_range(memory, write_cursor, id_start, id_end)
+                                memory[write_cursor] = 9 as u8
+                                write_cursor = write_cursor + 1
+                                write_cursor = put_decimal(memory, write_cursor, current_hash)
+                                memory[write_cursor] = 10 as u8
+                                write_cursor = write_cursor + 1
+                        else:
+                            failed_count = failed_count + 1
+                            println("FAIL rc=\(rc) marker_ok=\(has_marker)")
+            elif kind == 66:
+                blocked_count = blocked_count + 1
+        if row_end >= manifest_end:
+            break
+        row_start = row_end + 1
 
-    println("=== L4: Komputasi Numerik, Sains & Formal ===")
-    write_cursor = append_cache_line(memory, write_cursor, "D02", run_one(memory, "L4", "D02", "examples/l4_numeric_formal/ml/src/main.laras", "D02_ML_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D13", run_one(memory, "L4", "D13", "examples/l4_numeric_formal/scientific/src/main.laras", "D13_SCICOMP_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D29", run_one(memory, "L4", "D29", "examples/l4_numeric_formal/simulation/src/main.laras", "D29_SIMULATION_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D33", run_one(memory, "L4", "D33", "examples/l4_numeric_formal/spatial/src/main.laras", "D33_SPATIAL_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D34", run_one(memory, "L4", "D34", "examples/l4_numeric_formal/formal_math/src/main.laras", "D34_FORMAL_MATH_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-
-    println("=== L5: Aplikasi Pengguna, UX & Workflow ===")
-    write_cursor = append_cache_line(memory, write_cursor, "D16", run_one(memory, "L5", "D16", "examples/l5_app_ux/automation/src/main.laras", "D16_AUTOMATION_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D22", run_one(memory, "L5", "D22", "examples/l5_app_ux/reactive/src/main.laras", "D22_REACTIVE_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D27", run_one(memory, "L5", "D27", "examples/l5_app_ux/i18n/src/main.laras", "D27_I18N_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D28", run_one(memory, "L5", "D28", "examples/l5_app_ux/accessibility/src/main.laras", "D28_ACCESSIBILITY_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-    write_cursor = append_cache_line(memory, write_cursor, "D30", run_one(memory, "L5", "D30", "examples/l5_app_ux/workflow/src/main.laras", "D30_WORKFLOW_VERIFY: PASS", 0, stats, incremental_mode, existing_cache_length))
-
-    println("=== BLOCKED (butuh host/UI/hardware lain) ===")
-    println("[L1] BLOCKED    ZED-UI / VSIX-PKG / WINDOWS-NATIVE")
-    println("[L2] BLOCKED    BARE-METAL-BOARD (D09/D10 hardware)")
-    println("[L3] BLOCKED    WINDOWS-NTFS-B12 (inventory native NTFS)")
-    println("[L5] BLOCKED    GUI-BROWSER (examples/l5_app_ux/gui_sim/index.html)")
-
-    new_cache_length := write_cursor - (CACHE_BUFFER_OFFSET + 8192)
-    mut copy_index: u64 := 0
-    while copy_index < new_cache_length:
-        memory[CACHE_BUFFER_OFFSET + copy_index] = memory[CACHE_BUFFER_OFFSET + 8192 + copy_index]
-        copy_index = copy_index + 1
-    if incremental_mode == 1:
-        _ := save_cache(memory, new_cache_length)
+    if incremental_mode == 1 and impact_mode == 0:
+        _ := save_cache(memory, write_cursor - CACHE_OUT_OFFSET)
 
     _ := pace.pace_drop(pace_owner, pace_ticket)
     _ := pace.pace_close(pace_owner)
 
-    passed_count := stats.get(0).or(0)
-    simulated_count := stats.get(1).or(0)
-    failed_count := stats.get(2).or(0)
-    reused_count := stats.get(3).or(0)
-    blocked_count := BLOCKED_OBLIGATIONS_COUNT
+    if impact_mode == 1:
+        println("LAYER_HARNESS_IMPACT: selected=\(impact_selected) token=\(impact_token) pass=\(passed_count) sim=\(simulated_count) fail=\(failed_count)")
+        if failed_count > 0:
+            return 1
+        return 0
+
     println("=== SUMMARY: PASS=\(passed_count) PASS_SIM=\(simulated_count) REUSED=\(reused_count) FAIL=\(failed_count) BLOCKED=\(blocked_count) ===")
     if failed_count > 0:
         println("LAYER_HARNESS: FAIL")
