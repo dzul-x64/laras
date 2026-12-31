@@ -1,0 +1,427 @@
+#! Pure-Laras Markdown specification renderer from `tools/spec_check/model_entries.tsv`.
+#! Renders `AGENTS.md`, `docs/spec/Laras_Philosophy.md`, and `docs/spec/Laras_Roadmap.md`
+#! with exact byte-for-byte SHA-256 parity against `docs/spec/Laras_Check.py`.
+#! Uses PACE-owned arenas (zero raw `linux.alloc`, zero Python dependency at runtime).
+
+use:
+    linux
+    pace
+
+const TSV_CAPACITY_BYTES: u64 = 524288
+const OUTPUT_CAPACITY_BYTES: u64 = 524288
+const LINE_CAPACITY_BYTES: u64 = 16384
+const TOTAL_ARENA_BYTES: u64 = 1179648
+
+const TSV_OFFSET: u64 = 0
+const OUTPUT_OFFSET: u64 = 524288
+const SCRATCH_OFFSET: u64 = 1048576
+
+fn append_literal(memory: slice<mut u8>, cursor: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        memory[cursor + index] = (str.at(text, index) & 255) as u8
+        index = index + 1
+    return cursor + length
+
+fn append_slice_range(memory: slice<mut u8>, cursor: u64, source_start: u64, source_end: u64) -> u64:
+    mut write_position: u64 := cursor
+    mut read_position: u64 := source_start
+    while read_position < source_end:
+        memory[write_position] = memory[read_position]
+        write_position = write_position + 1
+        read_position = read_position + 1
+    return write_position
+
+fn append_unescaped(memory: slice<mut u8>, cursor: u64, source_start: u64, source_end: u64) -> u64:
+    mut write_position: u64 := cursor
+    mut read_position: u64 := source_start
+    while read_position < source_end:
+        byte_value := memory[read_position] as u64
+        if byte_value == 92 and read_position + 1 < source_end:
+            next_value := memory[read_position + 1] as u64
+            if next_value == 116:
+                memory[write_position] = 9 as u8
+            elif next_value == 110:
+                memory[write_position] = 10 as u8
+            else:
+                memory[write_position] = memory[read_position + 1]
+            read_position = read_position + 2
+        else:
+            memory[write_position] = memory[read_position]
+            read_position = read_position + 1
+        write_position = write_position + 1
+    return write_position
+
+fn append_term(memory: slice<mut u8>, cursor: u64, start: u64, finish: u64) -> u64:
+    mut write_position: u64 := cursor
+    mut read_position: u64 := start
+    if read_position < finish and (memory[read_position] as u64) == 33:
+        write_position = append_literal(memory, write_position, "not ")
+        read_position = read_position + 1
+    memory[write_position] = 96 as u8
+    write_position = write_position + 1
+    while read_position < finish:
+        byte_value := memory[read_position] as u64
+        if byte_value == 95:
+            memory[write_position] = 32 as u8
+        else:
+            memory[write_position] = memory[read_position]
+        write_position = write_position + 1
+        read_position = read_position + 1
+    memory[write_position] = 96 as u8
+    return write_position + 1
+
+fn append_formula(memory: slice<mut u8>, cursor: u64, line_id_start: u64, line_id_end: u64, formula_start: u64, formula_end: u64) -> u64:
+    mut write_position: u64 := cursor
+    mut clause_start: u64 := formula_start
+    mut first_clause: u64 := 1
+    while clause_start <= formula_end:
+        mut clause_end: u64 := clause_start
+        while clause_end < formula_end and (memory[clause_end] as u64) != 47:
+            clause_end = clause_end + 1
+        if first_clause == 0:
+            memory[write_position] = 32 as u8
+            write_position = write_position + 1
+        first_clause = 0
+
+        mut colon_position: u64 := clause_start
+        while colon_position < clause_end and (memory[colon_position] as u64) != 58:
+            colon_position = colon_position + 1
+
+        guard_start := clause_start
+        guard_end := colon_position
+        heads_start := colon_position + 1
+        heads_end := clause_end
+
+        mut is_scope_guard: u64 := 0
+        line_id_length := line_id_end - line_id_start
+        if guard_end - guard_start == 6 + line_id_length:
+            if (memory[guard_start] as u64) == 115 and (memory[guard_start + 1] as u64) == 99 and (memory[guard_start + 2] as u64) == 111 and (memory[guard_start + 3] as u64) == 112 and (memory[guard_start + 4] as u64) == 101 and (memory[guard_start + 5] as u64) == 95:
+                mut matched: u64 := 1
+                mut offset: u64 := 0
+                while offset < line_id_length:
+                    if memory[guard_start + 6 + offset] != memory[line_id_start + offset]:
+                        matched = 0
+                    offset = offset + 1
+                is_scope_guard = matched
+
+        if is_scope_guard == 1:
+            write_position = append_literal(memory, write_position, "Require ")
+        else:
+            write_position = append_literal(memory, write_position, "When ")
+            mut token_start: u64 := guard_start
+            mut first_token: u64 := 1
+            while token_start < guard_end:
+                mut token_end: u64 := token_start
+                while token_end < guard_end and (memory[token_end] as u64) != 32:
+                    token_end = token_end + 1
+                if first_token == 0:
+                    write_position = append_literal(memory, write_position, " and ")
+                first_token = 0
+                write_position = append_term(memory, write_position, token_start, token_end)
+                token_start = token_end + 1
+            write_position = append_literal(memory, write_position, ", require ")
+
+        if heads_start < heads_end and (memory[heads_start] as u64) == 40:
+            write_position = append_literal(memory, write_position, "at least one of ")
+            mut inner_start: u64 := heads_start + 1
+            inner_limit := heads_end - 1
+            mut first_choice: u64 := 1
+            while inner_start < inner_limit:
+                mut inner_end: u64 := inner_start
+                while inner_end + 3 < inner_limit:
+                    if (memory[inner_end] as u64) == 32 and (memory[inner_end + 1] as u64) == 79 and (memory[inner_end + 2] as u64) == 82 and (memory[inner_end + 3] as u64) == 32:
+                        break
+                    inner_end = inner_end + 1
+                if inner_end + 3 >= inner_limit:
+                    inner_end = inner_limit
+                if first_choice == 0:
+                    write_position = append_literal(memory, write_position, " or ")
+                first_choice = 0
+                write_position = append_term(memory, write_position, inner_start, inner_end)
+                inner_start = inner_end + 4
+        else:
+            mut head_start: u64 := heads_start
+            mut first_head: u64 := 1
+            while head_start < heads_end:
+                mut head_end: u64 := head_start
+                while head_end < heads_end and (memory[head_end] as u64) != 32:
+                    head_end = head_end + 1
+                if first_head == 0:
+                    write_position = append_literal(memory, write_position, " and ")
+                first_head = 0
+                write_position = append_term(memory, write_position, head_start, head_end)
+                head_start = head_end + 1
+        memory[write_position] = 46 as u8
+        write_position = write_position + 1
+        if clause_end >= formula_end:
+            break
+        clause_start = clause_end + 1
+    return write_position
+
+fn load_file_into(path: string, memory: slice<mut u8>, offset: u64, capacity: u64) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut total: u64 := 0
+            mut done: u64 := 0
+            while done == 0 and total < capacity:
+                match linux.read(file_handle, slice(memory, offset + total, capacity - total)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            done = 1
+                        else:
+                            total = total + bytes_read
+                    err(read_error):
+                        done = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    return total
+                err(close_error):
+                    return total
+        err(open_error):
+            return 0
+
+fn write_output_file(path: string, memory: slice<mut u8>, offset: u64, length: u64) -> u64:
+    match linux.create_file(path):
+        ok(file_handle):
+            mut status: u64 := 0
+            match linux.write_all(file_handle, slice(memory, offset, length)):
+                ok(written):
+                    status = 0
+                err(write_error):
+                    status = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    return status
+                err(close_error):
+                    return 1
+        err(create_error):
+            return 1
+
+fn find_tab(memory: slice<mut u8>, start: u64, limit: u64) -> u64:
+    mut position: u64 := start
+    while position < limit and (memory[position] as u64) != 9:
+        position = position + 1
+    return position
+
+fn find_dot_in_id(memory: slice<mut u8>, start: u64, limit: u64) -> u64:
+    mut position: u64 := start
+    while position < limit and (memory[position] as u64) != 46:
+        position = position + 1
+    return position
+
+fn same_range(memory: slice<mut u8>, first_start: u64, first_end: u64, second_start: u64, second_end: u64) -> u64:
+    first_length := first_end - first_start
+    if first_length != second_end - second_start:
+        return 0
+    mut offset: u64 := 0
+    while offset < first_length:
+        if memory[first_start + offset] != memory[second_start + offset]:
+            return 0
+        offset = offset + 1
+    return 1
+
+fn render_markdown_document(memory: slice<mut u8>, tsv_length: u64, target_prefix: u64) -> u64:
+    mut output_cursor: u64 := OUTPUT_OFFSET
+    mut line_index: u64 := 0
+    mut row_start: u64 := 0
+
+    while row_start < tsv_length:
+        mut row_end: u64 := row_start
+        while row_end < tsv_length and (memory[row_end] as u64) != 10:
+            row_end = row_end + 1
+        if row_end > row_start:
+            kind_byte := memory[row_start] as u64
+            id_start := row_start + 2
+            id_end := find_tab(memory, id_start, row_end)
+            if (memory[id_start] as u64) == target_prefix:
+                if kind_byte == 76:
+                    if line_index > 0:
+                        memory[output_cursor] = 10 as u8
+                        output_cursor = output_cursor + 1
+                    output_cursor = append_unescaped(memory, output_cursor, id_end + 1, row_end)
+                    if line_index == 0:
+                        output_cursor = append_literal(memory, output_cursor, "\n\n")
+                        if target_prefix == 65:
+                            output_cursor = append_literal(memory, output_cursor, "> **Reading rules** · Each quoted term names one condition or result. “Require” applies in the current scope. “When” adds a condition. “Not” excludes a result. “At least one” allows either or both. Notes explain terms and retain examples. Historical rules describe past cases only.")
+                        else:
+                            output_cursor = append_literal(memory, output_cursor, "> **Cara baca** · Setiap istilah dalam tanda kode menyatakan satu kondisi atau hasil. “Require” berlaku dalam lingkup setempat. “When” menambahkan syarat. “Not” melarang hasil tersebut. “At least one” mengizinkan satu atau keduanya. “Note” menjelaskan istilah dan mempertahankan contoh. Aturan historis hanya berlaku pada kasus lama.")
+                    line_index = line_index + 1
+                else:
+                    group_line_id_end := find_dot_in_id(memory, id_start, id_end)
+                    mut group_end_row: u64 := row_end
+                    mut first_pre_start: u64 := 0
+                    mut first_pre_end: u64 := 0
+                    mut last_post_start: u64 := 0
+                    mut last_post_end: u64 := 0
+                    mut rules_cursor: u64 := SCRATCH_OFFSET
+                    mut body_cursor: u64 := SCRATCH_OFFSET + 32768
+                    mut scan_start: u64 := row_start
+                    mut group_count: u64 := 0
+
+                    while scan_start < tsv_length:
+                        mut scan_end: u64 := scan_start
+                        while scan_end < tsv_length and (memory[scan_end] as u64) != 10:
+                            scan_end = scan_end + 1
+                        if scan_end <= scan_start or (memory[scan_start] as u64) != 67:
+                            break
+                        scan_id_start := scan_start + 2
+                        scan_id_end := find_tab(memory, scan_id_start, scan_end)
+                        scan_line_id_end := find_dot_in_id(memory, scan_id_start, scan_id_end)
+                        if same_range(memory, id_start, group_line_id_end, scan_id_start, scan_line_id_end) == 0:
+                            break
+
+                        formula_start := scan_id_end + 1
+                        formula_end := find_tab(memory, formula_start, scan_end)
+                        text_start := formula_end + 1
+                        text_end := find_tab(memory, text_start, scan_end)
+                        prefix_start := text_end + 1
+                        prefix_end := find_tab(memory, prefix_start, scan_end)
+                        suffix_start := prefix_end + 1
+                        suffix_end := scan_end
+
+                        if group_count == 0:
+                            first_pre_start = prefix_start
+                            first_pre_end = prefix_end
+                        else:
+                            rules_cursor = append_literal(memory, rules_cursor, " <br> ")
+                        last_post_start = suffix_start
+                        last_post_end = suffix_end
+
+                        rules_cursor = append_formula(memory, rules_cursor, id_start, group_line_id_end, formula_start, formula_end)
+                        body_cursor = append_unescaped(memory, body_cursor, prefix_start, prefix_end)
+                        body_cursor = append_unescaped(memory, body_cursor, text_start, text_end)
+                        body_cursor = append_unescaped(memory, body_cursor, suffix_start, suffix_end)
+
+                        group_count = group_count + 1
+                        group_end_row = scan_end
+                        if scan_end >= tsv_length:
+                            break
+                        scan_start = scan_end + 1
+
+                    if line_index > 0:
+                        memory[output_cursor] = 10 as u8
+                        output_cursor = output_cursor + 1
+
+                    pre_out_start := SCRATCH_OFFSET + 65536
+                    pre_out_end := append_unescaped(memory, pre_out_start, first_pre_start, first_pre_end)
+                    post_out_start := SCRATCH_OFFSET + 66048
+                    post_out_end := append_unescaped(memory, post_out_start, last_post_start, last_post_end)
+                    pre_length := pre_out_end - pre_out_start
+                    post_length := post_out_end - post_out_start
+
+                    mut body_inner_start: u64 := SCRATCH_OFFSET + 32768 + pre_length
+                    body_inner_end := body_cursor - post_length
+                    mut has_bullet: u64 := 0
+                    if pre_length == 0 and body_inner_end - body_inner_start >= 2:
+                        if (memory[body_inner_start] as u64) == 45 and (memory[body_inner_start + 1] as u64) == 32:
+                            has_bullet = 1
+
+                    output_cursor = append_slice_range(memory, output_cursor, pre_out_start, pre_out_end)
+                    if has_bullet == 1:
+                        output_cursor = append_literal(memory, output_cursor, "- ")
+                        body_inner_start = body_inner_start + 2
+                    output_cursor = append_slice_range(memory, output_cursor, SCRATCH_OFFSET, rules_cursor)
+                    output_cursor = append_literal(memory, output_cursor, " <br> **Note** — ")
+                    output_cursor = append_slice_range(memory, output_cursor, body_inner_start, body_inner_end)
+                    output_cursor = append_slice_range(memory, output_cursor, post_out_start, post_out_end)
+
+                    line_index = line_index + 1
+                    row_end = group_end_row
+        if row_end >= tsv_length:
+            break
+        row_start = row_end + 1
+
+    output_cursor = append_literal(memory, output_cursor, "\n<!-- Generated from Laras_Check.py MODEL. -->\n")
+    return output_cursor - OUTPUT_OFFSET
+
+fn compare_output_with_file(path: string, memory: slice<mut u8>, output_length: u64) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut offset: u64 := 0
+            mut matched: u64 := 1
+            mut done: u64 := 0
+            while done == 0:
+                match linux.read(file_handle, slice(memory, SCRATCH_OFFSET, LINE_CAPACITY_BYTES)):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            done = 1
+                        else:
+                            if offset + bytes_read > output_length:
+                                matched = 0
+                                done = 1
+                            else:
+                                mut index: u64 := 0
+                                while index < bytes_read:
+                                    if memory[SCRATCH_OFFSET + index] != memory[OUTPUT_OFFSET + offset + index]:
+                                        matched = 0
+                                        index = bytes_read
+                                        done = 1
+                                    else:
+                                        index = index + 1
+                                offset = offset + bytes_read
+                    err(read_error):
+                        matched = 0
+                        done = 1
+            match linux.close(file_handle):
+                ok(closed):
+                    if offset != output_length:
+                        return 0
+                    return matched
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+
+pub fn main() -> u64:
+    mut write_mode: u64 := 0
+    if linux.argc() >= 2 and str.len(linux.arg(1)) == 7 and str.at(linux.arg(1), 2) == 119:
+        write_mode = 1
+
+    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    memory := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    tsv_length := load_file_into("tools/spec_check/model_entries.tsv", memory, TSV_OFFSET, TSV_CAPACITY_BYTES)
+    if tsv_length == 0:
+        println("SPEC_RENDER_ERROR: cannot load tools/spec_check/model_entries.tsv")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    mut passed: u64 := 0
+
+    philosophy_length := render_markdown_document(memory, tsv_length, 80)
+    if write_mode == 1:
+        if write_output_file("docs/spec/Laras_Philosophy.md", memory, OUTPUT_OFFSET, philosophy_length) == 0:
+            passed = passed + 1
+    elif compare_output_with_file("docs/spec/Laras_Philosophy.md", memory, philosophy_length) == 1:
+        passed = passed + 1
+
+    roadmap_length := render_markdown_document(memory, tsv_length, 82)
+    if write_mode == 1:
+        if write_output_file("docs/spec/Laras_Roadmap.md", memory, OUTPUT_OFFSET, roadmap_length) == 0:
+            passed = passed + 1
+    elif compare_output_with_file("docs/spec/Laras_Roadmap.md", memory, roadmap_length) == 1:
+        passed = passed + 1
+
+    agents_length := render_markdown_document(memory, tsv_length, 65)
+    if write_mode == 1:
+        if write_output_file("AGENTS.md", memory, OUTPUT_OFFSET, agents_length) == 0:
+            passed = passed + 1
+    elif compare_output_with_file("AGENTS.md", memory, agents_length) == 1:
+        passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("SPEC_RENDER_MD: \(passed)/3 (philosophy=\(philosophy_length), roadmap=\(roadmap_length), agents=\(agents_length))")
+    if passed == 3:
+        return 0
+    return 1
