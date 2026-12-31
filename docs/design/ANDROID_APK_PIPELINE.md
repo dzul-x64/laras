@@ -51,9 +51,11 @@ Never conflate these three verification tiers:
 | Tier | What it proves | Label required |
 | :--- | :--- | :--- |
 | Tier 1: `qemu-aarch64` CLI smoke | Linux/Android AArch64 ELF emission & instruction execution under user-mode emulation | `EMULATION (qemu-aarch64)` |
+| Tier 1.5: `tinydroid` APK smoke | Lightweight single-process Android 11 compatibility layer ([zhinea/tinydroid](https://github.com/zhinea/tinydroid)) running an `.apk` without a full VM/AVD (~50 MB RAM, similar to Wine for Windows) | `COMPATIBILITY_LAYER (tinydroid)` |
 | Tier 2: `adb shell` CLI | Real Bionic loader, SELinux context, and hardware execution on Android device/AVD | `ADB_CLI (device/AVD model + API level)` |
 | Tier 3: Signed APK install & launch | `aapt2` + `zipalign -P 16` + `apksigner` + Android PackageManager + Activity launch | `PHYSICAL_APK (device model + API level + signature digest)` |
 
 Current Linux host status:
 - **Tier 1 (`EMULATION (qemu-aarch64)`): PASS** — `laras build app.laras app_arm64 --target android-arm64` emitted `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header`; `qemu-aarch64 app_arm64` exited `42`.
+- **Tier 1.5 (`COMPATIBILITY_LAYER (tinydroid)`):** planned option for lightweight local `.apk` smoke checks; never substitutes for Tier 2/3 physical Android evidence.
 - **Tiers 2 & 3:** **external / unverified** (`adb devices -l` attached: none; `aapt2`, `zipalign`, `apksigner` not installed on this host).
