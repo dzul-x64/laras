@@ -17,11 +17,11 @@
 #  11: idem_k1_qty
 
 const BIZ_OK: u64 = 0
-const BIZ_ERR_INVALID_QTY: u64 = 1
-const BIZ_ERR_NO_STOCK: u64 = 2
-const BIZ_ERR_PAYMENT_FAILED: u64 = 3
-const BIZ_ERR_IDEM_CONFLICT: u64 = 4
-const BIZ_ERR_ILLEGAL_STATE: u64 = 5
+const BIZ_ERROR_INVALID_QUANTITY: u64 = 1
+const BIZ_ERROR_NO_STOCK: u64 = 2
+const BIZ_ERROR_PAYMENT_FAILED: u64 = 3
+const BIZ_ERROR_IDEM_CONFLICT: u64 = 4
+const BIZ_ERROR_ILLEGAL_STATE: u64 = 5
 
 const ORD_NONE: u64 = 0
 const ORD_PAID: u64 = 1
@@ -47,10 +47,10 @@ pub fn biz_set(text_value: slice<mut u8>, slot: u64, item_value: u64) -> u64:
 
 ## Reset a 96-byte state with the specified stock and unit price in rupiah.
 pub fn biz_init(text_value: slice<mut u8>, init_stock: u64, unit_price_idr: u64) -> u64:
-    mut i: u64 := 0
-    while i < 12:
-        biz_set(text_value, i, 0)
-        i = i + 1
+    mut index: u64 := 0
+    while index < 12:
+        biz_set(text_value, index, 0)
+        index = index + 1
     biz_set(text_value, 0, init_stock)
     biz_set(text_value, 1, unit_price_idr)
     return BIZ_OK
@@ -59,28 +59,28 @@ pub fn biz_init(text_value: slice<mut u8>, init_stock: u64, unit_price_idr: u64)
 ## Check stock and every counter before publishing any part of the sale.
 pub fn biz_place_and_pay(text_value: slice<mut u8>, request_key: u64, quantity: u64, fail_payment: u64) -> u64:
     if quantity == 0:
-        return BIZ_ERR_INVALID_QTY
+        return BIZ_ERROR_INVALID_QUANTITY
     # Idempotency check
     if biz_get(text_value, 9) == 1 and biz_get(text_value, 10) == request_key:
         if biz_get(text_value, 11) == quantity:
             return BIZ_OK
-        return BIZ_ERR_IDEM_CONFLICT
+        return BIZ_ERROR_IDEM_CONFLICT
     stock_before := biz_get(text_value, 0)
     if stock_before < quantity:
-        return BIZ_ERR_NO_STOCK
+        return BIZ_ERROR_NO_STOCK
     if fail_payment == 1:
-        return BIZ_ERR_PAYMENT_FAILED
+        return BIZ_ERROR_PAYMENT_FAILED
     price := biz_get(text_value, 1)
     max_u64 := 18446744073709551615
     if price != 0:
         if quantity > max_u64 / price:
-            return BIZ_ERR_INVALID_QTY
+            return BIZ_ERROR_INVALID_QUANTITY
     amount := quantity * price
     if biz_get(text_value, 2) == max_u64:
-        return BIZ_ERR_INVALID_QTY
+        return BIZ_ERROR_INVALID_QUANTITY
     room := max_u64 - amount
     if biz_get(text_value, 3) > room or biz_get(text_value, 4) > room or biz_get(text_value, 5) > room:
-        return BIZ_ERR_INVALID_QTY
+        return BIZ_ERROR_INVALID_QUANTITY
     biz_set(text_value, 0, stock_before - quantity)
     biz_set(text_value, 2, biz_get(text_value, 2) + 1)
     biz_set(text_value, 3, biz_get(text_value, 3) + amount)
@@ -97,6 +97,6 @@ pub fn biz_place_and_pay(text_value: slice<mut u8>, request_key: u64, quantity: 
 ## Ship the paid order without charging stock again. Reject repeated shipment.
 pub fn biz_ship(text_value: slice<mut u8>) -> u64:
     if biz_get(text_value, 6) != ORD_PAID:
-        return BIZ_ERR_ILLEGAL_STATE
+        return BIZ_ERROR_ILLEGAL_STATE
     biz_set(text_value, 6, ORD_SHIPPED)
     return BIZ_OK

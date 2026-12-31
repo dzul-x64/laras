@@ -13,14 +13,14 @@ fn emit_u64(item_value: u64) -> u64:
         sb.byte(48)
         return 0
     mut buffer := List<u64>()
-    mut x := item_value
-    while x > 0:
-        buffer.add(48 + (x % 10))
-        x = x / 10
-    mut i := buffer.len()
-    while i > 0:
-        i = i - 1
-        sb.byte(buffer.get(i).or(48))
+    mut first_value := item_value
+    while first_value > 0:
+        buffer.add(48 + (first_value % 10))
+        first_value = first_value / 10
+    mut index := buffer.len()
+    while index > 0:
+        index = index - 1
+        sb.byte(buffer.get(index).or(48))
     return 0
 
 fn is_supported_opcode(opcode: u64) -> u64:
@@ -36,9 +36,9 @@ fn is_supported_opcode(opcode: u64) -> u64:
         return 1
     if opcode == tac.op_fn_begin() or opcode == tac.op_fn_end() or opcode == tac.op_print_u64():
         return 1
-    if opcode == tac.op_list_new() or opcode == tac.op_list_add() or opcode == tac.op_list_len() or opcode == tac.op_list_get() or opcode == tac.op_list_set() or opcode == tac.op_list_sum() or opcode == tac.op_list_free():
+    if opcode == tac.op_list_new() or opcode == tac.op_list_add() or opcode == tac.op_list_length() or opcode == tac.op_list_get() or opcode == tac.op_list_set() or opcode == tac.op_list_sum() or opcode == tac.op_list_free():
         return 1
-    if opcode == tac.op_str_lit() or opcode == tac.op_print_str() or opcode == tac.op_print_str_val() or opcode == tac.op_str_len() or opcode == tac.op_str_at():
+    if opcode == tac.op_string_lit() or opcode == tac.op_print_string() or opcode == tac.op_print_string_value() or opcode == tac.op_string_length() or opcode == tac.op_string_at():
         return 1
     return 0
 
@@ -153,7 +153,7 @@ fn emit_c11_cmp(digit_value: u64, a1: u64, a2: u64, sym: string) -> u64:
     return 0
 
 fn emit_c11_opcode(opcode: u64, digit_value: u64, a1: u64, a2: u64, mut pending_arguments: List<u64>, mut pending_state: List<u64>) -> u64:
-    if opcode == tac.op_iconst() or opcode == tac.op_str_lit():
+    if opcode == tac.op_iconst() or opcode == tac.op_string_lit():
         sb.str("    v")
         emit_u64(digit_value)
         sb.str(" = UINT64_C(")
@@ -257,21 +257,21 @@ fn emit_c11_opcode(opcode: u64, digit_value: u64, a1: u64, a2: u64, mut pending_
         sb.str("    printf(\"%\" PRIu64 \"\\n\", v")
         emit_u64(a1)
         sb.str(");\n")
-    elif opcode == tac.op_print_str():
+    elif opcode == tac.op_print_string():
         sb.str("    laras_c_print_str(UINT64_C(")
         emit_u64(digit_value)
         sb.str("));\n")
-    elif opcode == tac.op_print_str_val():
+    elif opcode == tac.op_print_string_value():
         sb.str("    laras_c_print_str(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif opcode == tac.op_str_len():
+    elif opcode == tac.op_string_length():
         sb.str("    v")
         emit_u64(digit_value)
         sb.str(" = laras_c_str_len(v")
         emit_u64(a1)
         sb.str(");\n")
-    elif opcode == tac.op_str_at():
+    elif opcode == tac.op_string_at():
         sb.str("    v")
         emit_u64(digit_value)
         sb.str(" = laras_c_str_at(v")
@@ -289,7 +289,7 @@ fn emit_c11_opcode(opcode: u64, digit_value: u64, a1: u64, a2: u64, mut pending_
         sb.str(", v")
         emit_u64(a1)
         sb.str(");\n")
-    elif opcode == tac.op_list_len():
+    elif opcode == tac.op_list_length():
         sb.str("    v")
         emit_u64(digit_value)
         sb.str(" = laras_list_len(v")
@@ -333,10 +333,10 @@ pub fn emit_c11(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List
     mut empty_b := List<u64>()
     mut empty_o := List<u64>()
     mut empty_l := List<u64>()
-    return emit_c11_str(out_entry, ops, dsts, a1s, a2s, tys, empty_b, empty_o, empty_l)
+    return emit_c11_string(out_entry, ops, dsts, a1s, a2s, tys, empty_b, empty_o, empty_l)
 
 ## Emit standalone C11 source including interned string literals.
-pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
+pub fn emit_c11_string(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
     count := ops.len()
     if count == 0:
         return 99
@@ -356,12 +356,12 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
     mut function_maxv := List<u64>()
     mut in_function: u64 := 0
     mut current_mx: u64 := 0
-    mut i: u64 := 0
-    while i < count:
-        opcode := ops.get(i).or(0)
-        digit_value := dsts.get(i).or(0)
-        a1 := a1s.get(i).or(0)
-        a2 := a2s.get(i).or(0)
+    mut index: u64 := 0
+    while index < count:
+        opcode := ops.get(index).or(0)
+        digit_value := dsts.get(index).or(0)
+        a1 := a1s.get(index).or(0)
+        a2 := a2s.get(index).or(0)
         if is_supported_opcode(opcode) == 0:
             return opcode
         if opcode == tac.op_div():
@@ -374,7 +374,7 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
         if opcode == tac.op_list_add():
             flags.set(2, 1)
             flags.set(4, 1)
-        if opcode == tac.op_list_len():
+        if opcode == tac.op_list_length():
             flags.set(2, 1)
             flags.set(5, 1)
         if opcode == tac.op_list_get():
@@ -389,22 +389,22 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
         if opcode == tac.op_list_free():
             flags.set(2, 1)
             flags.set(9, 1)
-        if opcode == tac.op_str_lit() or opcode == tac.op_print_str() or opcode == tac.op_print_str_val() or opcode == tac.op_str_len() or opcode == tac.op_str_at():
+        if opcode == tac.op_string_lit() or opcode == tac.op_print_string() or opcode == tac.op_print_string_value() or opcode == tac.op_string_length() or opcode == tac.op_string_at():
             uses_text = 1
-        if opcode == tac.op_str_len():
+        if opcode == tac.op_string_length():
             uses_text_length = 1
-        if opcode == tac.op_str_at():
+        if opcode == tac.op_string_at():
             uses_text_at = 1
-        if opcode == tac.op_print_str() or opcode == tac.op_print_str_val():
+        if opcode == tac.op_print_string() or opcode == tac.op_print_string_value():
             uses_print_text = 1
         if opcode == tac.op_fn_begin():
             in_function = 1
             current_mx = a1
             function_ids.add(digit_value)
             function_argcs.add(a1)
-            function_starts.add(i + 1)
+            function_starts.add(index + 1)
         elif opcode == tac.op_fn_end():
-            function_ends.add(i)
+            function_ends.add(index)
             function_maxv.add(current_mx)
             in_function = 0
         elif in_function == 1:
@@ -417,7 +417,7 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
             if opcode == tac.op_add() or opcode == tac.op_sub() or opcode == tac.op_mul() or opcode == tac.op_div() or opcode == tac.op_mod() or opcode == tac.op_bit_and() or opcode == tac.op_bit_or() or opcode == tac.op_bit_xor() or opcode == tac.op_shl() or opcode == tac.op_shr() or opcode == tac.op_cmp_lt() or opcode == tac.op_cmp_eq() or opcode == tac.op_cmp_ne() or opcode == tac.op_cmp_le() or opcode == tac.op_cmp_gt() or opcode == tac.op_cmp_ge() or opcode == tac.op_list_get() or opcode == tac.op_list_set():
                 if a2 > current_mx:
                     current_mx = a2
-        i = i + 1
+        index = index + 1
 
     if function_ids.len() == 0:
         function_ids.add(0)
@@ -425,16 +425,16 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
         function_starts.add(0)
         function_ends.add(count)
         mut mx0: u64 := 0
-        i = 0
-        while i < count:
-            opcode := ops.get(i).or(0)
+        index = 0
+        while index < count:
+            opcode := ops.get(index).or(0)
             if opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_br_false() and opcode != tac.op_param() and opcode != tac.op_ret() and opcode != tac.op_print_u64() and opcode != tac.op_list_free() and opcode != tac.op_list_add() and opcode != tac.op_list_set():
-                if dsts.get(i).or(0) > mx0:
-                    mx0 = dsts.get(i).or(0)
+                if dsts.get(index).or(0) > mx0:
+                    mx0 = dsts.get(index).or(0)
             if opcode != tac.op_iconst() and opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_list_new():
-                if a1s.get(i).or(0) > mx0:
-                    mx0 = a1s.get(i).or(0)
-            i = i + 1
+                if a1s.get(index).or(0) > mx0:
+                    mx0 = a1s.get(index).or(0)
+            index = index + 1
         function_maxv.add(mx0)
 
     nfn := function_ids.len()
@@ -473,10 +473,10 @@ pub fn emit_c11_str(out_entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: 
         mut pending_arguments := List<u64>()
         mut pending_state := List<u64>()
         pending_state.add(0)
-        i = fst
-        while i < fend:
-            emit_c11_opcode(ops.get(i).or(0), dsts.get(i).or(0), a1s.get(i).or(0), a2s.get(i).or(0), pending_arguments, pending_state)
-            i = i + 1
+        index = fst
+        while index < fend:
+            emit_c11_opcode(ops.get(index).or(0), dsts.get(index).or(0), a1s.get(index).or(0), a2s.get(index).or(0), pending_arguments, pending_state)
+            index = index + 1
         sb.str("    return 0;\n}\n\n")
         fi = fi + 1
 

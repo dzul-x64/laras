@@ -21,12 +21,12 @@
 - [Migration](migration/README.md)
 - [Reference](reference/README.md)
 
-## Root Specifications
-- [Language Specification](../Laras_Language_Specification.md)
-- [Compiler Architecture](../Laras_Compiler_Architecture.md)
-- [API Guidelines](../Laras_API_Guidelines.md)
-- [Roadmap](../Laras_Roadmap.md)
-- [Philosophy](../Laras_Philosophy.md)
+## Specifications (`docs/spec/`)
+- [Language Specification](spec/Laras_Language_Specification.md)
+- [Compiler Architecture](spec/Laras_Compiler_Architecture.md)
+- [API Guidelines](spec/Laras_API_Guidelines.md)
+- [Roadmap](spec/Laras_Roadmap.md)
+- [Philosophy](spec/Laras_Philosophy.md)
 
 ## Archive
 Historical milestone records and audit ledgers are stored under `docs/archive/`.

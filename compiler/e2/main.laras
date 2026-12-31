@@ -20,15 +20,15 @@ use:
 const ARENA_SIZE: u64 = 2121728
 # The source occupies the unused arena tail after the token table.
 const SOURCE_OFFSET: u64 = 1671168
-const SOURCE_CAP: u64 = 376832
-const OUT_OFFSET: u64 = 196608
+const SOURCE_CAPACITY: u64 = 376832
+const OUTPUT_OFFSET: u64 = 196608
 const OUT_CAP: u64 = 294912
-const EXPRESSION_OFFSET: u64 = 491520
-const EXPRESSION_CAP: u64 = 32768
+const EXPR_OFFSET: u64 = 491520
+const EXPR_CAP: u64 = 32768
 const TOKEN_OFFSET: u64 = 622592
 const TOKEN_MAX: u64 = 65536
 const TOKEN_STRIDE: u64 = 16
-const FUNCTION_OFFSET: u64 = 524288
+const FN_OFFSET: u64 = 524288
 const FN_MAX: u64 = 192
 const FN_STRIDE: u64 = 24
 const SYM_OFFSET: u64 = 584912
@@ -45,7 +45,7 @@ const CALL_OFFSET: u64 = 540672
 
 # State word indices at ST_OFF + idx * 8
 const S_SOURCE_LENGTH: u64 = 0
-const S_OUT_LENGTH: u64 = 1
+const S_OUTPUT_LENGTH: u64 = 1
 const S_NTOK: u64 = 2
 const S_POSITION: u64 = 3
 const S_NFN: u64 = 4
@@ -53,30 +53,30 @@ const S_NSYM: u64 = 5
 const S_ERROR: u64 = 6
 const S_IND_TOP: u64 = 7
 const S_MODE_EMIT: u64 = 8
-const S_CURRENT_FUNCTION_RET: u64 = 9
+const S_CURRENT_FN_RET: u64 = 9
 const S_EXP_LENGTH: u64 = 10
-const S_LAST_TYPE_KIND: u64 = 11
+const S_LAST_TYPE: u64 = 11
 const S_LAST_VALUE: u64 = 12
 const S_LAST_CONST: u64 = 13
 const S_IND_DEPTH: u64 = 14
 const S_HAS_MAIN: u64 = 15
 const S_NSTDEF: u64 = 16
-const S_CURRENT_FUNCTION: u64 = 17
+const S_CURRENT_FN: u64 = 17
 const S_ENS_HAS: u64 = 18
 const S_ENS_ADD: u64 = 19
-const S_MOD_DIRECTORY_LENGTH: u64 = 20
+const S_MOD_DIR_LENGTH: u64 = 20
 const S_NMOD: u64 = 21
 const S_IS_PUB_MOD: u64 = 22
 const S_CAP_ACTIVE: u64 = 23
 const S_CAP_N: u64 = 24
 # Nested calls keep their argument ranges separate from function metadata.
-const S_ARGUMENT_TOP: u64 = 25
+const S_ARG_TOP: u64 = 25
 const S_CONST_COUNT: u64 = 26
 const CONST_WORD: u64 = 500152823651
 const CONST_INDEX: u64 = 32
-const ARGUMENT_END: u64 = 196608
+const ARG_END: u64 = 196608
 const PARAM_LIMIT: u64 = 16
-const MOD_DIRECTORY_OFFSET: u64 = 570448
+const MOD_DIR_OFFSET: u64 = 570448
 const MOD_PATH_OFFSET: u64 = 571472
 const MOD_OFFSET: u64 = 572496
 const MOD_STRIDE: u64 = 16
@@ -95,9 +95,9 @@ const TK_DEDENT: u64 = 3
 const TK_ID: u64 = 10
 const TK_INT: u64 = 11
 const TK_CHAR: u64 = 12
-const TK_TEXT: u64 = 13
+const TK_STRING: u64 = 13
 const TK_PUB: u64 = 20
-const TK_FUNCTION: u64 = 21
+const TK_FN: u64 = 21
 const TK_RET: u64 = 22
 const TK_IF: u64 = 23
 const TK_ELSE: u64 = 24
@@ -133,61 +133,61 @@ const TK_COM: u64 = 57
 const TK_XOR: u64 = 68
 
 # Type tags
-const TYPE_KIND_NONE: u64 = 0
-const TY_U64: u64 = 1
-const TYPE_KIND_U8: u64 = 2
-const TY_I64: u64 = 3
-const TY_BOOL: u64 = 4
-const TYPE_KIND_CHAR: u64 = 5
+const TYPE_NONE: u64 = 0
+const TYPE_U64: u64 = 1
+const TYPE_U8: u64 = 2
+const TYPE_I64: u64 = 3
+const TYPE_BOOL: u64 = 4
+const TYPE_CHAR: u64 = 5
 
-fn g(memory: slice<u8>, key_item: u64) -> u64:
-    output_offset := ST_OFFSET + key_item * 8
-    return (memory[output_offset] as u64) | ((memory[output_offset + 1] as u64) << 8) | ((memory[output_offset + 2] as u64) << 16) | ((memory[output_offset + 3] as u64) << 24) | ((memory[output_offset + 4] as u64) << 32) | ((memory[output_offset + 5] as u64) << 40) | ((memory[output_offset + 6] as u64) << 48) | ((memory[output_offset + 7] as u64) << 56)
+fn g(memory: slice<u8>, key_value: u64) -> u64:
+    offset_position := ST_OFFSET + key_value * 8
+    return (memory[offset_position] as u64) | ((memory[offset_position + 1] as u64) << 8) | ((memory[offset_position + 2] as u64) << 16) | ((memory[offset_position + 3] as u64) << 24) | ((memory[offset_position + 4] as u64) << 32) | ((memory[offset_position + 5] as u64) << 40) | ((memory[offset_position + 6] as u64) << 48) | ((memory[offset_position + 7] as u64) << 56)
 
-fn s(memory: slice<mut u8>, key_item: u64, item_value: u64) -> u64:
-    output_offset := ST_OFFSET + key_item * 8
-    memory[output_offset] = (item_value & 255) as u8
-    memory[output_offset + 1] = ((item_value >> 8) & 255) as u8
-    memory[output_offset + 2] = ((item_value >> 16) & 255) as u8
-    memory[output_offset + 3] = ((item_value >> 24) & 255) as u8
-    memory[output_offset + 4] = ((item_value >> 32) & 255) as u8
-    memory[output_offset + 5] = ((item_value >> 40) & 255) as u8
-    memory[output_offset + 6] = ((item_value >> 48) & 255) as u8
-    memory[output_offset + 7] = ((item_value >> 56) & 255) as u8
-    return item_value
+fn s(memory: slice<mut u8>, key_value: u64, entry_value: u64) -> u64:
+    offset_position := ST_OFFSET + key_value * 8
+    memory[offset_position] = (entry_value & 255) as u8
+    memory[offset_position + 1] = ((entry_value >> 8) & 255) as u8
+    memory[offset_position + 2] = ((entry_value >> 16) & 255) as u8
+    memory[offset_position + 3] = ((entry_value >> 24) & 255) as u8
+    memory[offset_position + 4] = ((entry_value >> 32) & 255) as u8
+    memory[offset_position + 5] = ((entry_value >> 40) & 255) as u8
+    memory[offset_position + 6] = ((entry_value >> 48) & 255) as u8
+    memory[offset_position + 7] = ((entry_value >> 56) & 255) as u8
+    return entry_value
 
-fn rd32(memory: slice<u8>, output_offset: u64) -> u64:
-    return (memory[output_offset] as u64) | ((memory[output_offset + 1] as u64) << 8) | ((memory[output_offset + 2] as u64) << 16) | ((memory[output_offset + 3] as u64) << 24)
+fn rd32(memory: slice<u8>, offset_value: u64) -> u64:
+    return (memory[offset_value] as u64) | ((memory[offset_value + 1] as u64) << 8) | ((memory[offset_value + 2] as u64) << 16) | ((memory[offset_value + 3] as u64) << 24)
 
-fn wr32(memory: slice<mut u8>, output_offset: u64, item_value: u64) -> u64:
-    memory[output_offset] = (item_value & 255) as u8
-    memory[output_offset + 1] = ((item_value >> 8) & 255) as u8
-    memory[output_offset + 2] = ((item_value >> 16) & 255) as u8
-    memory[output_offset + 3] = ((item_value >> 24) & 255) as u8
-    return item_value
+fn wr32(memory: slice<mut u8>, offset_value: u64, entry_value: u64) -> u64:
+    memory[offset_value] = (entry_value & 255) as u8
+    memory[offset_value + 1] = ((entry_value >> 8) & 255) as u8
+    memory[offset_value + 2] = ((entry_value >> 16) & 255) as u8
+    memory[offset_value + 3] = ((entry_value >> 24) & 255) as u8
+    return entry_value
 
-fn wr_error_bytes(memory: slice<mut u8>, offset: u64, count: u64) -> u64:
-    match linux.write_all(linux.stderr(), slice(memory, offset, count)):
+fn write_error_bytes(memory: slice<mut u8>, offset: u64, count_value: u64) -> u64:
+    match linux.write_all(linux.stderr(), slice(memory, offset, count_value)):
         ok(z):
             return z
         err(e):
             return 0
 
-fn format_u64(memory: slice<mut u8>, offset: u64, v0: u64) -> u64:
-    mut item_value := v0
-    if item_value == 0:
+fn fmt_u64(memory: slice<mut u8>, offset: u64, v0: u64) -> u64:
+    mut entry_value := v0
+    if entry_value == 0:
         memory[offset] = 48
         return 1
-    mut scratch: u64 := 0
-    while item_value > 0:
-        memory[NUMBER_OFFSET + scratch] = (48 + (item_value % 10)) as u8
-        item_value = item_value / 10
-        scratch = scratch + 1
-    mut i: u64 := 0
-    while i < tmp:
-        memory[offset + i] = memory[NUMBER_OFFSET + scratch - 1 - i]
-        i = i + 1
-    return scratch
+    mut temporary: u64 := 0
+    while entry_value > 0:
+        memory[NUMBER_OFFSET + temporary] = (48 + (entry_value % 10)) as u8
+        entry_value = entry_value / 10
+        temporary = temporary + 1
+    mut index: u64 := 0
+    while index < temporary:
+        memory[offset + index] = memory[NUMBER_OFFSET + temporary - 1 - index]
+        index = index + 1
+    return temporary
 
 fn fail_at(memory: slice<mut u8>, code: u64, line: u64, column: u64) -> u64:
     if g(memory, S_ERROR) != 0:
@@ -201,58 +201,58 @@ fn fail_at(memory: slice<mut u8>, code: u64, line: u64, column: u64) -> u64:
     memory[MESSAGE_OFFSET + 4] = 82
     memory[MESSAGE_OFFSET + 5] = 82
     memory[MESSAGE_OFFSET + 6] = 32
-    mut cursor: u64 := 7
-    cursor = cursor + format_u64(memory, MESSAGE_OFFSET + cursor, code)
-    memory[MESSAGE_OFFSET + cursor] = 32
-    cursor = cursor + 1
-    cursor = cursor + format_u64(memory, MESSAGE_OFFSET + cursor, line)
-    memory[MESSAGE_OFFSET + cursor] = 58
-    cursor = cursor + 1
-    cursor = cursor + format_u64(memory, MESSAGE_OFFSET + cursor, column)
-    memory[MESSAGE_OFFSET + cursor] = 10
-    cursor = cursor + 1
-    wr_error_bytes(memory, MESSAGE_OFFSET, cursor)
+    mut cursor_position: u64 := 7
+    cursor_position = cursor_position + fmt_u64(memory, MESSAGE_OFFSET + cursor_position, code)
+    memory[MESSAGE_OFFSET + cursor_position] = 32
+    cursor_position = cursor_position + 1
+    cursor_position = cursor_position + fmt_u64(memory, MESSAGE_OFFSET + cursor_position, line)
+    memory[MESSAGE_OFFSET + cursor_position] = 58
+    cursor_position = cursor_position + 1
+    cursor_position = cursor_position + fmt_u64(memory, MESSAGE_OFFSET + cursor_position, column)
+    memory[MESSAGE_OFFSET + cursor_position] = 10
+    cursor_position = cursor_position + 1
+    write_error_bytes(memory, MESSAGE_OFFSET, cursor_position)
     return 1
 
-fn is_alpha(character_code: u64) -> u64:
-    if (character_code >= 65 and character_code <= 90) or (character_code >= 97 and character_code <= 122) or character_code == 95:
+fn is_alpha(character_value: u64) -> u64:
+    if (character_value >= 65 and character_value <= 90) or (character_value >= 97 and character_value <= 122) or character_value == 95:
         return 1
     return 0
 
-fn is_digit(character_code: u64) -> u64:
-    if character_code >= 48 and character_code <= 57:
+fn is_digit(character_value: u64) -> u64:
+    if character_value >= 48 and character_value <= 57:
         return 1
     return 0
 
-fn is_alnum(character_code: u64) -> u64:
-    if is_alpha(character_code) == 1 or is_digit(character_code) == 1:
+fn is_alnum(character_value: u64) -> u64:
+    if is_alpha(character_value) == 1 or is_digit(character_value) == 1:
         return 1
     return 0
 
-fn span_eq_w(memory: slice<u8>, st: u64, line: u64, word_value: u64) -> u64:
-    if line > 8:
+fn span_eq_w(memory: slice<u8>, st: u64, length: u64, width_value: u64) -> u64:
+    if length > 8:
         return 0
-    mut item_value: u64 := 0
-    mut i: u64 := 0
-    while i < line:
-        item_value = item_value | ((memory[SOURCE_OFFSET + st + i] as u64) << (i * 8))
-        i = i + 1
-    if item_value == word_value:
+    mut entry_value: u64 := 0
+    mut index: u64 := 0
+    while index < length:
+        entry_value = entry_value | ((memory[SOURCE_OFFSET + st + index] as u64) << (index * 8))
+        index = index + 1
+    if entry_value == width_value:
         return 1
     return 0
 
-fn kw_kind(memory: slice<u8>, st: u64, line: u64) -> u64:
+fn kw_kind(memory: slice<u8>, st: u64, length: u64) -> u64:
     # Packed little-endian ASCII constants
-    if line == 2:
+    if length == 2:
         if span_eq_w(memory, st, 2, 28262) == 1:
-            return TK_FUNCTION
+            return TK_FN
         if span_eq_w(memory, st, 2, 26217) == 1:
             return TK_IF
         if span_eq_w(memory, st, 2, 29295) == 1:
             return TK_OR
         if span_eq_w(memory, st, 2, 14453) == 1:
             return TK_U8
-    if line == 3:
+    if length == 3:
         if span_eq_w(memory, st, 3, 6452592) == 1:
             return TK_PUB
         if span_eq_w(memory, st, 3, 7632237) == 1:
@@ -265,32 +265,32 @@ fn kw_kind(memory: slice<u8>, st: u64, line: u64) -> u64:
             return TK_U64
         if span_eq_w(memory, st, 3, 3421801) == 1:
             return TK_I64
-    if line == 4:
+    if length == 4:
         if span_eq_w(memory, st, 4, 1702063205) == 1:
             return TK_ELSE
         if span_eq_w(memory, st, 4, 1702195828) == 1:
             return TK_TRUE
         if span_eq_w(memory, st, 4, 1819242338) == 1:
             return TK_BOOL
-    if line == 5:
+    if length == 5:
         if span_eq_w(memory, st, 5, 435610544247) == 1:
             return TK_WHILE
         if span_eq_w(memory, st, 5, 435728179558) == 1:
             return TK_FALSE
-    if line == 6:
+    if length == 6:
         if span_eq_w(memory, st, 6, 121437875889522) == 1:
             return TK_RET
     return TK_ID
 
-fn token_push(memory: slice<mut u8>, kind: u64, line: u64, column: u64, st_line: u64) -> u64:
+fn token_push(memory: slice<mut u8>, kind: u64, line: u64, column: u64, start_length: u64) -> u64:
     nt := g(memory, S_NTOK)
     if nt >= TOKEN_MAX:
         return fail_at(memory, 90, line, column)
-    output_offset := TOKEN_OFFSET + nt * TOKEN_STRIDE
-    wr32(memory, output_offset, kind | (line << 16))
-    wr32(memory, output_offset + 4, column)
-    wr32(memory, output_offset + 8, st_line & 4294967295)
-    wr32(memory, output_offset + 12, st_line >> 32)
+    offset_position := TOKEN_OFFSET + nt * TOKEN_STRIDE
+    wr32(memory, offset_position, kind | (line << 16))
+    wr32(memory, offset_position + 4, column)
+    wr32(memory, offset_position + 8, start_length & 4294967295)
+    wr32(memory, offset_position + 12, start_length >> 32)
     s(memory, S_NTOK, nt + 1)
     return 0
 
@@ -303,111 +303,111 @@ fn token_line(memory: slice<u8>, index: u64) -> u64:
 fn token_column(memory: slice<u8>, index: u64) -> u64:
     return rd32(memory, TOKEN_OFFSET + index * TOKEN_STRIDE + 4)
 
-fn token_st(memory: slice<u8>, index: u64) -> u64:
+fn token_start(memory: slice<u8>, index: u64) -> u64:
     return rd32(memory, TOKEN_OFFSET + index * TOKEN_STRIDE + 8)
 
-fn tok_ln(memory: slice<u8>, index: u64) -> u64:
+fn token_length(memory: slice<u8>, index: u64) -> u64:
     return rd32(memory, TOKEN_OFFSET + index * TOKEN_STRIDE + 12)
 
 fn span_eq(memory: slice<u8>, s1: u64, l1: u64, s2: u64, l2: u64) -> u64:
     if l1 != l2:
         return 0
-    mut i: u64 := 0
-    while i < l1:
-        if memory[SOURCE_OFFSET + s1 + i] != memory[SOURCE_OFFSET + s2 + i]:
+    mut index: u64 := 0
+    while index < l1:
+        if memory[SOURCE_OFFSET + s1 + index] != memory[SOURCE_OFFSET + s2 + index]:
             return 0
-        i = i + 1
+        index = index + 1
     return 1
 
-fn hex_value(character_code: u64) -> u64:
-    if character_code >= 48 and character_code <= 57:
-        return character_code - 48
-    if character_code >= 65 and character_code <= 70:
-        return character_code - 55
-    if character_code >= 97 and character_code <= 102:
-        return character_code - 87
+fn token_hex_value(character_value: u64) -> u64:
+    if character_value >= 48 and character_value <= 57:
+        return character_value - 48
+    if character_value >= 65 and character_value <= 70:
+        return character_value - 55
+    if character_value >= 97 and character_value <= 102:
+        return character_value - 87
     return 99
 
-fn utf8_check(memory: slice<u8>, count: u64) -> u64:
-    mut i: u64 := 0
+fn utf8_check(memory: slice<u8>, count_value: u64) -> u64:
+    mut index: u64 := 0
     mut line: u64 := 1
     mut column: u64 := 1
-    while i < count:
-        byte_item := memory[SOURCE_OFFSET + i] as u64
-        if byte_item < 128:
-            if byte_item == 10:
+    while index < count_value:
+        second_item := memory[SOURCE_OFFSET + index] as u64
+        if second_item < 128:
+            if second_item == 10:
                 line = line + 1
                 column = 1
             else:
                 column = column + 1
-            i = i + 1
+            index = index + 1
         else:
-            if byte_item >= 194 and byte_item <= 223:
-                if i + 1 >= count:
+            if second_item >= 194 and second_item <= 223:
+                if index + 1 >= count_value:
                     return fail_at(memory, 11, line, column)
-                b1 := memory[SOURCE_OFFSET + i + 1] as u64
+                b1 := memory[SOURCE_OFFSET + index + 1] as u64
                 if b1 < 128 or b1 > 191:
                     return fail_at(memory, 11, line, column)
-                i = i + 2
+                index = index + 2
                 column = column + 1
             else:
-                if byte_item >= 224 and byte_item <= 239:
-                    if i + 2 >= count:
+                if second_item >= 224 and second_item <= 239:
+                    if index + 2 >= count_value:
                         return fail_at(memory, 11, line, column)
-                    b1 := memory[SOURCE_OFFSET + i + 1] as u64
-                    b2 := memory[SOURCE_OFFSET + i + 2] as u64
+                    b1 := memory[SOURCE_OFFSET + index + 1] as u64
+                    b2 := memory[SOURCE_OFFSET + index + 2] as u64
                     if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191:
                         return fail_at(memory, 11, line, column)
-                    if byte_item == 224 and b1 < 160:
+                    if second_item == 224 and b1 < 160:
                         return fail_at(memory, 11, line, column)
-                    if byte_item == 237 and b1 >= 160:
+                    if second_item == 237 and b1 >= 160:
                         return fail_at(memory, 11, line, column)
-                    i = i + 3
+                    index = index + 3
                     column = column + 1
                 else:
                     return fail_at(memory, 11, line, column)
     return 0
 
 fn lex(memory: slice<mut u8>) -> u64:
-    count := g(memory, S_SOURCE_LENGTH)
-    if utf8_check(memory, count) != 0:
+    count_value := g(memory, S_SOURCE_LENGTH)
+    if utf8_check(memory, count_value) != 0:
         return 1
     s(memory, S_NTOK, 0)
     s(memory, S_IND_TOP, 0)
     wr32(memory, IND_OFFSET, 0)
-    mut i: u64 := 0
+    mut index: u64 := 0
     mut line: u64 := 1
     mut column: u64 := 1
     mut bol: u64 := 1
-    while i < count:
+    while index < count_value:
         if bol == 1:
             mut ind: u64 := 0
-            while i < count and (memory[SOURCE_OFFSET + i] == 32 or memory[SOURCE_OFFSET + i] == 9):
-                if memory[SOURCE_OFFSET + i] == 9:
+            while index < count_value and (memory[SOURCE_OFFSET + index] == 32 or memory[SOURCE_OFFSET + index] == 9):
+                if memory[SOURCE_OFFSET + index] == 9:
                     ind = ind + 4
                 else:
                     ind = ind + 1
-                i = i + 1
+                index = index + 1
                 column = column + 1
-            if i >= count:
+            if index >= count_value:
                 break
-            c0 := memory[SOURCE_OFFSET + i] as u64
+            c0 := memory[SOURCE_OFFSET + index] as u64
             if c0 == 13 or c0 == 10:
                 if c0 == 13:
-                    i = i + 1
-                if i < count and memory[SOURCE_OFFSET + i] == 10:
-                    i = i + 1
+                    index = index + 1
+                if index < count_value and memory[SOURCE_OFFSET + index] == 10:
+                    index = index + 1
                 line = line + 1
                 column = 1
                 continue
             if c0 == 35:
-                while i < count and memory[SOURCE_OFFSET + i] != 10:
-                    i = i + 1
+                while index < count_value and memory[SOURCE_OFFSET + index] != 10:
+                    index = index + 1
                 continue
             bol = 0
             top := g(memory, S_IND_TOP)
-            current_ind := rd32(memory, IND_OFFSET + top * 4)
-            if ind > current_ind:
+            current_indent := rd32(memory, IND_OFFSET + top * 4)
+            if ind > current_indent:
                 if top + 1 >= IND_MAX:
                     return fail_at(memory, 12, line, column)
                 s(memory, S_IND_TOP, top + 1)
@@ -421,262 +421,262 @@ fn lex(memory: slice<mut u8>) -> u64:
                         return 1
                 if ind != rd32(memory, IND_OFFSET + g(memory, S_IND_TOP) * 4):
                     return fail_at(memory, 12, line, column)
-        character_code := memory[SOURCE_OFFSET + i] as u64
-        if character_code == 32 or character_code == 9 or character_code == 13:
-            i = i + 1
+        character_value := memory[SOURCE_OFFSET + index] as u64
+        if character_value == 32 or character_value == 9 or character_value == 13:
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 10:
+        if character_value == 10:
             if token_push(memory, TK_NL, line, column, 0) != 0:
                 return 1
-            i = i + 1
+            index = index + 1
             line = line + 1
             column = 1
             bol = 1
             continue
-        if character_code == 35:
-            while i < count and memory[SOURCE_OFFSET + i] != 10:
-                i = i + 1
+        if character_value == 35:
+            while index < count_value and memory[SOURCE_OFFSET + index] != 10:
+                index = index + 1
             continue
-        if is_alpha(character_code) == 1:
-            st := i
+        if is_alpha(character_value) == 1:
+            st := index
             scol := column
-            while i < count and is_alnum(memory[SOURCE_OFFSET + i] as u64) == 1:
-                i = i + 1
+            while index < count_value and is_alnum(memory[SOURCE_OFFSET + index] as u64) == 1:
+                index = index + 1
                 column = column + 1
-            line_length := i - st
-            kk := kw_kind(memory, st, line_length)
-            if token_push(memory, kk, line, scol, st | (line_length << 32)) != 0:
+            length := index - st
+            kk := kw_kind(memory, st, length)
+            if token_push(memory, kk, line, scol, st | (length << 32)) != 0:
                 return 1
             continue
-        if is_digit(character_code) == 1:
-            st := i
+        if is_digit(character_value) == 1:
+            st := index
             scol := column
-            if character_code == 48 and i + 1 < count and (memory[SOURCE_OFFSET + i + 1] == 120 or memory[SOURCE_OFFSET + i + 1] == 88):
-                i = i + 2
+            if character_value == 48 and index + 1 < count_value and (memory[SOURCE_OFFSET + index + 1] == 120 or memory[SOURCE_OFFSET + index + 1] == 88):
+                index = index + 2
                 column = column + 2
-                if i >= count or hex_value(memory[SOURCE_OFFSET + i] as u64) == 99:
+                if index >= count_value or token_hex_value(memory[SOURCE_OFFSET + index] as u64) == 99:
                     return fail_at(memory, 13, line, scol)
-                while i < count and hex_value(memory[SOURCE_OFFSET + i] as u64) != 99:
-                    i = i + 1
+                while index < count_value and token_hex_value(memory[SOURCE_OFFSET + index] as u64) != 99:
+                    index = index + 1
                     column = column + 1
             else:
-                if character_code == 48 and i + 1 < count and (memory[SOURCE_OFFSET + i + 1] == 98 or memory[SOURCE_OFFSET + i + 1] == 66):
-                    i = i + 2
+                if character_value == 48 and index + 1 < count_value and (memory[SOURCE_OFFSET + index + 1] == 98 or memory[SOURCE_OFFSET + index + 1] == 66):
+                    index = index + 2
                     column = column + 2
-                    if i >= count or (memory[SOURCE_OFFSET + i] != 48 and memory[SOURCE_OFFSET + i] != 49):
+                    if index >= count_value or (memory[SOURCE_OFFSET + index] != 48 and memory[SOURCE_OFFSET + index] != 49):
                         return fail_at(memory, 13, line, scol)
-                    while i < count and (memory[SOURCE_OFFSET + i] == 48 or memory[SOURCE_OFFSET + i] == 49):
-                        i = i + 1
+                    while index < count_value and (memory[SOURCE_OFFSET + index] == 48 or memory[SOURCE_OFFSET + index] == 49):
+                        index = index + 1
                         column = column + 1
                 else:
-                    while i < count and is_digit(memory[SOURCE_OFFSET + i] as u64) == 1:
-                        i = i + 1
+                    while index < count_value and is_digit(memory[SOURCE_OFFSET + index] as u64) == 1:
+                        index = index + 1
                         column = column + 1
-            if token_push(memory, TK_INT, line, scol, st | ((i - st) << 32)) != 0:
+            if token_push(memory, TK_INT, line, scol, st | ((index - st) << 32)) != 0:
                 return 1
             continue
-        if character_code == 34:
+        if character_value == 34:
             # String literal
-            st := i
+            st := index
             scol := column
-            i = i + 1
+            index = index + 1
             column = column + 1
             mut closed: u64 := 0
-            while i < count:
-                character := memory[SOURCE_OFFSET + i] as u64
+            while index < count_value:
+                character := memory[SOURCE_OFFSET + index] as u64
                 if character == 92:
-                    if i + 1 >= count:
+                    if index + 1 >= count_value:
                         return fail_at(memory, 14, line, scol)
-                    edge_count := memory[SOURCE_OFFSET + i + 1] as u64
-                    if edge_count != 34 and edge_count != 92 and edge_count != 110 and edge_count != 114 and edge_count != 116 and edge_count != 48 and edge_count != 39:
+                    ec := memory[SOURCE_OFFSET + index + 1] as u64
+                    if ec != 34 and ec != 92 and ec != 110 and ec != 114 and ec != 116 and ec != 48 and ec != 39:
                         return fail_at(memory, 14, line, column)
-                    i = i + 2
+                    index = index + 2
                     column = column + 2
                     continue
                 if character == 34:
-                    i = i + 1
+                    index = index + 1
                     column = column + 1
                     closed = 1
                     break
                 if character == 10:
                     return fail_at(memory, 14, line, scol)
-                i = i + 1
+                index = index + 1
                 column = column + 1
             if closed == 0:
                 return fail_at(memory, 14, line, scol)
-            if token_push(memory, TK_TEXT, line, scol, st | ((i - st) << 32)) != 0:
+            if token_push(memory, TK_STRING, line, scol, st | ((index - st) << 32)) != 0:
                 return 1
             continue
-        if character_code == 39:
+        if character_value == 39:
             # Char literal
-            st := i
+            st := index
             scol := column
-            i = i + 1
+            index = index + 1
             column = column + 1
-            if i >= count:
+            if index >= count_value:
                 return fail_at(memory, 15, line, scol)
-            if memory[SOURCE_OFFSET + i] == 92:
-                i = i + 2
+            if memory[SOURCE_OFFSET + index] == 92:
+                index = index + 2
                 column = column + 2
             else:
-                i = i + 1
+                index = index + 1
                 column = column + 1
-            if i >= count or memory[SOURCE_OFFSET + i] != 39:
+            if index >= count_value or memory[SOURCE_OFFSET + index] != 39:
                 return fail_at(memory, 15, line, scol)
-            i = i + 1
+            index = index + 1
             column = column + 1
-            if token_push(memory, TK_CHAR, line, scol, st | ((i - st) << 32)) != 0:
+            if token_push(memory, TK_CHAR, line, scol, st | ((index - st) << 32)) != 0:
                 return 1
             continue
         # Punctuation / operators
         mut next: u64 := 0
-        if i + 1 < count:
-            next = memory[SOURCE_OFFSET + i + 1] as u64
+        if index + 1 < count_value:
+            next = memory[SOURCE_OFFSET + index + 1] as u64
         scol := column
-        if character_code == 61 and next == 61:
+        if character_value == 61 and next == 61:
             token_push(memory, TK_EQEQ, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 33 and next == 61:
+        if character_value == 33 and next == 61:
             token_push(memory, TK_NE, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 60 and next == 60:
+        if character_value == 60 and next == 60:
             token_push(memory, 66, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 62 and next == 62:
+        if character_value == 62 and next == 62:
             token_push(memory, 67, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 94:
+        if character_value == 94:
             token_push(memory, TK_XOR, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 124:
+        if character_value == 124:
             token_push(memory, 64, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 38:
+        if character_value == 38:
             token_push(memory, 65, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 60 and next == 61:
+        if character_value == 60 and next == 61:
             token_push(memory, TK_LE, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 62 and next == 61:
+        if character_value == 62 and next == 61:
             token_push(memory, TK_GE, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 58 and next == 61:
+        if character_value == 58 and next == 61:
             token_push(memory, TK_CEQ, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 45 and next == 62:
+        if character_value == 45 and next == 62:
             token_push(memory, TK_ARROW, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 43:
+        if character_value == 43:
             token_push(memory, TK_PLUS, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 45:
+        if character_value == 45:
             token_push(memory, TK_MINUS, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 42:
+        if character_value == 42:
             token_push(memory, TK_STAR, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 47:
+        if character_value == 47:
             token_push(memory, TK_SLASH, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 37:
+        if character_value == 37:
             token_push(memory, TK_PCT, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 61 and next == 62:
+        if character_value == 61 and next == 62:
             token_push(memory, 63, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 46 and next == 46:
+        if character_value == 46 and next == 46:
             token_push(memory, 62, line, scol, 0)
-            i = i + 2
+            index = index + 2
             column = column + 2
             continue
-        if character_code == 61:
+        if character_value == 61:
             token_push(memory, TK_EQ, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 60:
+        if character_value == 60:
             token_push(memory, TK_LT, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 62:
+        if character_value == 62:
             token_push(memory, TK_GT, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 58:
+        if character_value == 58:
             token_push(memory, TK_COLUMN, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 40:
+        if character_value == 40:
             token_push(memory, TK_LP, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 41:
+        if character_value == 41:
             token_push(memory, TK_RP, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 44:
+        if character_value == 44:
             token_push(memory, TK_COM, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 91:
+        if character_value == 91:
             token_push(memory, 58, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 93:
+        if character_value == 93:
             token_push(memory, 59, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 59:
+        if character_value == 59:
             token_push(memory, 60, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
-        if character_code == 46:
+        if character_value == 46:
             token_push(memory, 61, line, scol, 0)
-            i = i + 1
+            index = index + 1
             column = column + 1
             continue
         return fail_at(memory, 16, line, scol)
@@ -689,53 +689,53 @@ fn lex(memory: slice<mut u8>) -> u64:
     return 0
 
 # Output emitters (OUT buffer and EXPR buffer)
-fn oe_character(memory: slice<mut u8>, character_code: u64) -> u64:
-    ol := g(memory, S_OUT_LENGTH)
+fn oe_character(memory: slice<mut u8>, character_value: u64) -> u64:
+    ol := g(memory, S_OUTPUT_LENGTH)
     if ol + 1 >= OUT_CAP:
         return fail_at(memory, 91, 0, 0)
-    memory[OUT_OFFSET + ol] = character_code as u8
-    s(memory, S_OUT_LENGTH, ol + 1)
+    memory[OUTPUT_OFFSET + ol] = character_value as u8
+    s(memory, S_OUTPUT_LENGTH, ol + 1)
     return 0
 
-fn oe_span(memory: slice<mut u8>, st: u64, line: u64) -> u64:
-    mut i: u64 := 0
-    while i < line:
-        if oe_character(memory, memory[SOURCE_OFFSET + st + i] as u64) != 0:
+fn oe_span(memory: slice<mut u8>, st: u64, length: u64) -> u64:
+    mut index: u64 := 0
+    while index < length:
+        if oe_character(memory, memory[SOURCE_OFFSET + st + index] as u64) != 0:
             return 1
-        i = i + 1
+        index = index + 1
     return 0
 
-fn oe_u64(memory: slice<mut u8>, item_value: u64) -> u64:
-    dn := format_u64(memory, MESSAGE_OFFSET, item_value)
-    mut i: u64 := 0
-    while i < dn:
-        oe_character(memory, memory[MESSAGE_OFFSET + i] as u64)
-        i = i + 1
+fn oe_u64(memory: slice<mut u8>, entry_value: u64) -> u64:
+    dn := fmt_u64(memory, MESSAGE_OFFSET, entry_value)
+    mut index: u64 := 0
+    while index < dn:
+        oe_character(memory, memory[MESSAGE_OFFSET + index] as u64)
+        index = index + 1
     return 0
 
 fn oe_indent(memory: slice<mut u8>) -> u64:
-    mut key_item: u64 := g(memory, S_IND_DEPTH) * 4
-    while key_item > 0:
+    mut key_index: u64 := g(memory, S_IND_DEPTH) * 4
+    while key_index > 0:
         oe_character(memory, 32)
-        key_item = key_item - 1
+        key_index = key_index - 1
     return 0
 
-fn oe_kw(memory: slice<mut u8>, left_operand: u64, byte_item: u64, character_code: u64, digit_value: u64, count: u64) -> u64:
-    if count >= 1:
-        oe_character(memory, left_operand)
-    if count >= 2:
-        oe_character(memory, byte_item)
-    if count >= 3:
-        oe_character(memory, character_code)
-    if count >= 4:
-        oe_character(memory, digit_value)
+fn oe_kw(memory: slice<mut u8>, first_item: u64, second_item: u64, character_value: u64, delta_value: u64, count_value: u64) -> u64:
+    if count_value >= 1:
+        oe_character(memory, first_item)
+    if count_value >= 2:
+        oe_character(memory, second_item)
+    if count_value >= 3:
+        oe_character(memory, character_value)
+    if count_value >= 4:
+        oe_character(memory, delta_value)
     return 0
 
-fn oe_w(memory: slice<mut u8>, word_value: u64, count: u64) -> u64:
-    mut i: u64 := 0
-    while i < count:
-        oe_character(memory, (word_value >> (i * 8)) & 255)
-        i = i + 1
+fn oe_w(memory: slice<mut u8>, width_value: u64, count_value: u64) -> u64:
+    mut index: u64 := 0
+    while index < count_value:
+        oe_character(memory, (width_value >> (index * 8)) & 255)
+        index = index + 1
     return 0
 
 fn oe_preamble(memory: slice<mut u8>) -> u64:
@@ -751,12 +751,12 @@ fn oe_preamble(memory: slice<mut u8>) -> u64:
     oe_w(memory, 7306093603886885155, 8)
     oe_w(memory, 3346008928330923040, 8)
     oe_w(memory, 671336, 3)
-    # static char l_fs_buf[262144];\n
+    # static char l_fs_buf[1048576];\n
     oe_w(memory, 7142818313584866419, 8)
     oe_w(memory, 8315438679991673192, 8)
-    oe_w(memory, 3618134718781153887, 8)
-    oe_w(memory, 11250083050545, 6)
-    # static int l_fs_read(const char* p){FILE* f=fopen(p,"rb");if(!f)return 0;size_t n=fread(l_fs_buf,1,262143,f);l_fs_buf[n]=0;fclose(f);return 1;}\n
+    oe_w(memory, 3760559957485118047, 8)
+    oe_w(memory, 2880021294691640, 7)
+    # static int l_fs_read(const char* p){FILE* f=fopen(p,"rb");if(!f)return 0;size_t n=fread(l_fs_buf,1,1048575,f);l_fs_buf[n]=0;fclose(f);return 1;}\n
     oe_w(memory, 7575163877812434035, 8)
     oe_w(memory, 6877953615946871918, 8)
     oe_w(memory, 7957688091720902002, 8)
@@ -769,12 +769,13 @@ fn oe_preamble(memory: slice<mut u8>) -> u64:
     oe_w(memory, 2338598995962196795, 8)
     oe_w(memory, 2910558347527077230, 8)
     oe_w(memory, 7382915326241300332, 8)
-    oe_w(memory, 3760842372182454572, 8)
-    oe_w(memory, 7376733716009593907, 8)
-    oe_w(memory, 6732418988579643251, 8)
-    oe_w(memory, 8317986210949312573, 8)
-    oe_w(memory, 8387235479470614629, 8)
-    oe_w(memory, 755825394651656821, 8)
+    oe_w(memory, 3834872464294031660, 8)
+    oe_w(memory, 6875935780081775927, 8)
+    oe_w(memory, 7952062221400372070, 8)
+    oe_w(memory, 8028901526425582941, 8)
+    oe_w(memory, 7309970194169357683, 8)
+    oe_w(memory, 9023860293728630132, 8)
+    oe_w(memory, 10, 1)
     # static uint64_t l_div(uint64_t a,uint64_t b){if(!b)exit(136);return a/b;}\n
     oe_w(memory, 8439855006267569267, 8)
     oe_w(memory, 2338598784368668265, 8)
@@ -1091,14 +1092,14 @@ fn oe_collections(memory: slice<mut u8>) -> u64:
     return 0
 
 fn oe_sb_runtime(memory: slice<mut u8>) -> u64:
-    # static char l_sb[524288];static uint64_t l_sb_n=0;
+    # static char l_sb[4194304];static uint64_t l_sb_n=0;
     oe_w(memory, 7142818313584866419, 8)
     oe_w(memory, 7094118756044136808, 8)
-    oe_w(memory, 6717180632498320731, 8)
-    oe_w(memory, 2333824980480193339, 8)
-    oe_w(memory, 8385478439673424245, 8)
-    oe_w(memory, 4426580360198843424, 8)
-    oe_w(memory, 670512, 3)
+    oe_w(memory, 3760561988245206107, 8)
+    oe_w(memory, 7163384644223843165, 8)
+    oe_w(memory, 6860168006088619296, 8)
+    oe_w(memory, 7953183714621268084, 8)
+    oe_w(memory, 171651133, 4)
     # static void l_sb_reset(void){l_sb_n=0;l_sb[0]=0;}
     oe_w(memory, 8511912600305497203, 8)
     oe_w(memory, 7094118756043221359, 8)
@@ -1212,28 +1213,28 @@ fn peek(memory: slice<u8>) -> u64:
     return token_kind(memory, g(memory, S_POSITION))
 
 fn adv(memory: slice<mut u8>) -> u64:
-    cursor := g(memory, S_POSITION)
-    s(memory, S_POSITION, cursor + 1)
-    return cursor
+    cursor_position := g(memory, S_POSITION)
+    s(memory, S_POSITION, cursor_position + 1)
+    return cursor_position
 
-fn stdef_find(memory: slice<u8>, st: u64, line: u64) -> u64:
+fn stdef_find(memory: slice<u8>, st: u64, length: u64) -> u64:
     ns := g(memory, S_NSTDEF)
-    mut i: u64 := 0
-    while i < ns:
-        output_offset := STDEF_OFFSET + i * STDEF_STRIDE
-        if span_eq(memory, st, line, rd32(memory, output_offset), rd32(memory, output_offset + 4)) == 1:
-            return i
-        i = i + 1
+    mut index: u64 := 0
+    while index < ns:
+        offset_position := STDEF_OFFSET + index * STDEF_STRIDE
+        if span_eq(memory, st, length, rd32(memory, offset_position), rd32(memory, offset_position + 4)) == 1:
+            return index
+        index = index + 1
     return 9999
 
-fn stf_find(memory: slice<u8>, si: u64, st: u64, line: u64) -> u64:
+fn stf_find(memory: slice<u8>, si: u64, st: u64, length: u64) -> u64:
     nf := rd32(memory, STDEF_OFFSET + si * STDEF_STRIDE + 8)
-    mut i: u64 := 0
-    while i < nf and i < 8:
-        output_offset := STF_OFFSET + (si * 8 + i) * STF_STRIDE
-        if span_eq(memory, st, line, rd32(memory, output_offset), rd32(memory, output_offset + 4)) == 1:
-            return i
-        i = i + 1
+    mut index: u64 := 0
+    while index < nf and index < 8:
+        offset_position := STF_OFFSET + (si * 8 + index) * STF_STRIDE
+        if span_eq(memory, st, length, rd32(memory, offset_position), rd32(memory, offset_position + 4)) == 1:
+            return index
+        index = index + 1
     return 9999
 
 fn parse_struct_or_enum(memory: slice<mut u8>, is_enum: u64) -> u64:
@@ -1242,8 +1243,8 @@ fn parse_struct_or_enum(memory: slice<mut u8>, is_enum: u64) -> u64:
     if token_kind(memory, np) != TK_ID:
         return fail_at(memory, 51, token_line(memory, np), token_column(memory, np))
     adv(memory)
-    nst := token_st(memory, np)
-    nln := tok_ln(memory, np)
+    nst := token_start(memory, np)
+    nln := token_length(memory, np)
     if peek(memory) != TK_COLUMN:
         cp := g(memory, S_POSITION)
         return fail_at(memory, 33, token_line(memory, cp), token_column(memory, cp))
@@ -1289,8 +1290,8 @@ fn parse_struct_or_enum(memory: slice<mut u8>, is_enum: u64) -> u64:
                 has_pay = 1
         if nf < 8:
             fo := STF_OFFSET + (si * 8 + nf) * STF_STRIDE
-            wr32(memory, fo, token_st(memory, fp))
-            wr32(memory, fo + 4, tok_ln(memory, fp))
+            wr32(memory, fo, token_start(memory, fp))
+            wr32(memory, fo + 4, token_length(memory, fp))
             wr32(memory, fo + 8, has_pay)
         nf = nf + 1
         expect_eol(memory)
@@ -1330,87 +1331,87 @@ fn parse_struct_or_enum(memory: slice<mut u8>, is_enum: u64) -> u64:
         oe_w(memory, 2619, 2)
     return 0
 
-fn function_find(memory: slice<u8>, st: u64, line: u64) -> u64:
+fn fn_find(memory: slice<u8>, st: u64, length: u64) -> u64:
     nf := g(memory, S_NFN)
-    mut i: u64 := 0
-    while i < nf:
-        output_offset := FUNCTION_OFFSET + i * FN_STRIDE
-        if span_eq(memory, st, line, rd32(memory, output_offset), rd32(memory, output_offset + 4)) == 1:
-            return i
-        i = i + 1
+    mut index: u64 := 0
+    while index < nf:
+        offset_position := FN_OFFSET + index * FN_STRIDE
+        if span_eq(memory, st, length, rd32(memory, offset_position), rd32(memory, offset_position + 4)) == 1:
+            return index
+        index = index + 1
     return 9999
 
-fn sym_find(memory: slice<u8>, st: u64, line: u64) -> u64:
-    mut i: u64 := g(memory, S_NSYM)
-    while i > 0:
-        i = i - 1
-        output_offset := SYM_OFFSET + i * SYM_STRIDE
-        if span_eq(memory, st, line, rd32(memory, output_offset), rd32(memory, output_offset + 4)) == 1:
-            return i
+fn sym_find(memory: slice<u8>, st: u64, length: u64) -> u64:
+    mut index: u64 := g(memory, S_NSYM)
+    while index > 0:
+        index = index - 1
+        offset_position := SYM_OFFSET + index * SYM_STRIDE
+        if span_eq(memory, st, length, rd32(memory, offset_position), rd32(memory, offset_position + 4)) == 1:
+            return index
     return 9999
 
-fn parse_int_value(memory: slice<u8>, st: u64, length_bytes: u64, line: u64, column: u64) -> u64:
-    if length_bytes >= 3 and memory[SOURCE_OFFSET + st] == 48 and (memory[SOURCE_OFFSET + st + 1] == 120 or memory[SOURCE_OFFSET + st + 1] == 88):
-        mut item_value: u64 := 0
-        mut i: u64 := 2
-        while i < length_bytes:
-            digit_value := hex_value(memory[SOURCE_OFFSET + st + i] as u64)
-            item_value = item_value * 16 + digit_value
-            i = i + 1
-        return item_value
-    if length_bytes >= 3 and memory[SOURCE_OFFSET + st] == 48 and (memory[SOURCE_OFFSET + st + 1] == 98 or memory[SOURCE_OFFSET + st + 1] == 66):
-        mut item_value: u64 := 0
-        mut i: u64 := 2
-        while i < length_bytes:
-            item_value = item_value * 2 + ((memory[SOURCE_OFFSET + st + i] as u64) - 48)
-            i = i + 1
-        return item_value
-    mut item_value: u64 := 0
-    mut i: u64 := 0
-    while i < length_bytes:
-        digit_value := (memory[SOURCE_OFFSET + st + i] as u64) - 48
-        item_value = item_value * 10 + digit_value
-        i = i + 1
-    return item_value
+fn parse_int_value(memory: slice<u8>, st: u64, length: u64, line: u64, column: u64) -> u64:
+    if length >= 3 and memory[SOURCE_OFFSET + st] == 48 and (memory[SOURCE_OFFSET + st + 1] == 120 or memory[SOURCE_OFFSET + st + 1] == 88):
+        mut entry_value: u64 := 0
+        mut index: u64 := 2
+        while index < length:
+            delta_value := token_hex_value(memory[SOURCE_OFFSET + st + index] as u64)
+            entry_value = entry_value * 16 + delta_value
+            index = index + 1
+        return entry_value
+    if length >= 3 and memory[SOURCE_OFFSET + st] == 48 and (memory[SOURCE_OFFSET + st + 1] == 98 or memory[SOURCE_OFFSET + st + 1] == 66):
+        mut entry_value: u64 := 0
+        mut index: u64 := 2
+        while index < length:
+            entry_value = entry_value * 2 + ((memory[SOURCE_OFFSET + st + index] as u64) - 48)
+            index = index + 1
+        return entry_value
+    mut entry_value: u64 := 0
+    mut index: u64 := 0
+    while index < length:
+        delta_value := (memory[SOURCE_OFFSET + st + index] as u64) - 48
+        entry_value = entry_value * 10 + delta_value
+        index = index + 1
+    return entry_value
 
 fn parse_char_value(memory: slice<u8>, st: u64) -> u64:
-    character_code := memory[SOURCE_OFFSET + st + 1] as u64
-    if character_code == 92:
-        error_code := memory[SOURCE_OFFSET + st + 2] as u64
-        if error_code == 110:
+    character_value := memory[SOURCE_OFFSET + st + 1] as u64
+    if character_value == 92:
+        element_value := memory[SOURCE_OFFSET + st + 2] as u64
+        if element_value == 110:
             return 10
-        if error_code == 116:
+        if element_value == 116:
             return 9
-        return error_code
-    return character_code
+        return element_value
+    return character_value
 
 fn parse_type(memory: slice<mut u8>) -> u64:
-    key_item := peek(memory)
-    if key_item == TK_U64:
+    key_index := peek(memory)
+    if key_index == TK_U64:
         adv(memory)
-        return TY_U64
-    if key_item == TK_U8:
+        return TYPE_U64
+    if key_index == TK_U8:
         adv(memory)
-        return TYPE_KIND_U8
-    if key_item == TK_I64:
+        return TYPE_U8
+    if key_index == TK_I64:
         adv(memory)
-        return TY_I64
-    if key_item == TK_BOOL:
+        return TYPE_I64
+    if key_index == TK_BOOL:
         adv(memory)
-        return TY_BOOL
-    if key_item == TK_ID:
+        return TYPE_BOOL
+    if key_index == TK_ID:
         sp := g(memory, S_POSITION)
-        if span_eq_w(memory, token_st(memory, sp), tok_ln(memory, sp), 113723913172083) == 1:
+        if span_eq_w(memory, token_start(memory, sp), token_length(memory, sp), 113723913172083) == 1:
             adv(memory)
             return 6
-        if span_eq_w(memory, token_st(memory, sp), tok_ln(memory, sp), 1953720652) == 1:
+        if span_eq_w(memory, token_start(memory, sp), token_length(memory, sp), 1953720652) == 1:
             if sp + 3 >= g(memory, S_NTOK) or token_kind(memory, sp + 1) != TK_LT or token_kind(memory, sp + 2) != TK_U64 or token_kind(memory, sp + 3) != TK_GT:
                 fail_at(memory, 20, token_line(memory, sp), token_column(memory, sp))
-                return TYPE_KIND_NONE
+                return TYPE_NONE
             s(memory, S_POSITION, sp + 4)
             return 10
         # slice<u64> return/param annotation
-        if span_eq_w(memory, token_st(memory, sp), tok_ln(memory, sp), 435459550323) == 1:
+        if span_eq_w(memory, token_start(memory, sp), token_length(memory, sp), 435459550323) == 1:
             adv(memory)
             if peek(memory) == TK_LT:
                 adv(memory)
@@ -1418,61 +1419,61 @@ fn parse_type(memory: slice<mut u8>) -> u64:
                 if peek(memory) == TK_GT:
                     adv(memory)
             return 8
-    if key_item == 58:
+    if key_index == 58:
         adv(memory)
         ek := peek(memory)
         if ek != TK_U64 and ek != TK_U8 and ek != TK_I64 and ek != TK_BOOL:
-            cursor := g(memory, S_POSITION)
-            fail_at(memory, 20, token_line(memory, cursor), token_column(memory, cursor))
-            return TYPE_KIND_NONE
+            cursor_position := g(memory, S_POSITION)
+            fail_at(memory, 20, token_line(memory, cursor_position), token_column(memory, cursor_position))
+            return TYPE_NONE
         adv(memory)
         if peek(memory) != 60:
-            cursor := g(memory, S_POSITION)
-            fail_at(memory, 20, token_line(memory, cursor), token_column(memory, cursor))
-            return TYPE_KIND_NONE
+            cursor_position := g(memory, S_POSITION)
+            fail_at(memory, 20, token_line(memory, cursor_position), token_column(memory, cursor_position))
+            return TYPE_NONE
         adv(memory)
         if peek(memory) != TK_INT:
-            cursor := g(memory, S_POSITION)
-            fail_at(memory, 20, token_line(memory, cursor), token_column(memory, cursor))
-            return TYPE_KIND_NONE
+            cursor_position := g(memory, S_POSITION)
+            fail_at(memory, 20, token_line(memory, cursor_position), token_column(memory, cursor_position))
+            return TYPE_NONE
         adv(memory)
         if peek(memory) != 59:
-            cursor := g(memory, S_POSITION)
-            fail_at(memory, 20, token_line(memory, cursor), token_column(memory, cursor))
-            return TYPE_KIND_NONE
+            cursor_position := g(memory, S_POSITION)
+            fail_at(memory, 20, token_line(memory, cursor_position), token_column(memory, cursor_position))
+            return TYPE_NONE
         adv(memory)
         return 7
-    cursor := g(memory, S_POSITION)
-    fail_at(memory, 20, token_line(memory, cursor), token_column(memory, cursor))
-    return TYPE_KIND_NONE
+    cursor_position := g(memory, S_POSITION)
+    fail_at(memory, 20, token_line(memory, cursor_position), token_column(memory, cursor_position))
+    return TYPE_NONE
 
 # Keep nested call operands in a local frame until parameter order is known.
-fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length_bytes: u64, token: u64) -> u64:
+fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length: u64, token: u64) -> u64:
     line := token_line(memory, token)
     column := token_column(memory, token)
-    need := rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 8)
+    need := rd32(memory, FN_OFFSET + fi * FN_STRIDE + 8)
     mut slot_used: u64 := 0
     mut ac: u64 := 0
-    frame := g(memory, S_ARGUMENT_TOP)
-    if need > PARAM_LIMIT or frame > ARGUMENT_END - need * 8:
+    frame := g(memory, S_ARG_TOP)
+    if need > PARAM_LIMIT or frame > ARG_END - need * 8:
         return fail_at(memory, 90, line, column)
-    s(memory, S_ARGUMENT_TOP, frame + need * 8)
+    s(memory, S_ARG_TOP, frame + need * 8)
     mut named: u64 := 0
     while peek(memory) != TK_RP and peek(memory) != TK_EOF:
         mut target_index := ac
         if peek(memory) == TK_ID and (token_kind(memory, g(memory, S_POSITION) + 1) == TK_COLUMN or token_kind(memory, g(memory, S_POSITION) + 1) == TK_EQ):
             named = 1
-            np_token := adv(memory)
+            next_param_token := adv(memory)
             adv(memory)
             mut found: u64 := 99
             mut pi: u64 := 0
             while pi < need:
                 po := FP_OFFSET + (fi * PARAM_LIMIT + pi) * FP_STRIDE
-                if span_eq(memory, token_st(memory, np_token), tok_ln(memory, np_token), rd32(memory, po), rd32(memory, po + 4)) == 1:
+                if span_eq(memory, token_start(memory, next_param_token), token_length(memory, next_param_token), rd32(memory, po), rd32(memory, po + 4)) == 1:
                     found = pi
                 pi = pi + 1
             if found == 99:
-                return fail_at(memory, 24, token_line(memory, np_token), token_column(memory, np_token))
+                return fail_at(memory, 24, token_line(memory, next_param_token), token_column(memory, next_param_token))
             target_index = found
         else:
             if named == 1:
@@ -1481,14 +1482,14 @@ fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length_bytes: u64, token:
             return fail_at(memory, 23, line, column)
         if (slot_used & (1 << target_index)) != 0:
             return fail_at(memory, 23, line, column)
-        a_start := g(memory, S_OUT_LENGTH)
+        a_start := g(memory, S_OUTPUT_LENGTH)
         parameter := FP_OFFSET + (fi * PARAM_LIMIT + target_index) * FP_STRIDE
         list_mode := rd32(memory, parameter + 20)
         if list_mode != 0:
-            argument := g(memory, S_POSITION)
+            arg := g(memory, S_POSITION)
             if peek(memory) != TK_ID:
                 return fail_at(memory, 50, line, column)
-            source := sym_find(memory, token_st(memory, argument), tok_ln(memory, argument))
+            source := sym_find(memory, token_start(memory, arg), token_length(memory, arg))
             if source == 9999:
                 return fail_at(memory, 24, line, column)
             symbol := SYM_OFFSET + source * SYM_STRIDE
@@ -1501,29 +1502,29 @@ fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length_bytes: u64, token:
             if rd32(memory, symbol + 16) == 1:
                 oe_character(memory, 42)
             oe_w(memory, 24438, 2)
-            oe_span(memory, token_st(memory, argument), tok_ln(memory, argument))
+            oe_span(memory, token_start(memory, arg), token_length(memory, arg))
             adv(memory)
         else:
             if parse_or(memory) != 0:
                 return 1
-            if g(memory, S_LAST_TYPE_KIND) == 10:
+            if g(memory, S_LAST_TYPE) == 10:
                 return fail_at(memory, 50, line, column)
-        if target_index == 0 and rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 16) == 1 and g(memory, S_LAST_CONST) == 1:
-            if g(memory, S_LAST_VALUE) >= rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 20):
+        if target_index == 0 and rd32(memory, FN_OFFSET + fi * FN_STRIDE + 16) == 1 and g(memory, S_LAST_CONST) == 1:
+            if g(memory, S_LAST_VALUE) >= rd32(memory, FN_OFFSET + fi * FN_STRIDE + 20):
                 return fail_at(memory, 63, line, column)
-        a_length := g(memory, S_OUT_LENGTH) - a_start
-        s(memory, S_OUT_LENGTH, a_start)
-        storage := g(memory, S_ARGUMENT_TOP)
-        if a_length > ARGUMENT_END - storage:
+        argument_length := g(memory, S_OUTPUT_LENGTH) - a_start
+        s(memory, S_OUTPUT_LENGTH, a_start)
+        storage := g(memory, S_ARG_TOP)
+        if argument_length > ARG_END - storage:
             return fail_at(memory, 90, line, column)
         mut ci: u64 := 0
-        while ci < a_length:
-            memory[storage + ci] = memory[OUT_OFFSET + a_start + ci]
+        while ci < argument_length:
+            memory[storage + ci] = memory[OUTPUT_OFFSET + a_start + ci]
             ci = ci + 1
         descriptor := frame + target_index * 8
         wr32(memory, descriptor, storage)
-        wr32(memory, descriptor + 4, a_length)
-        s(memory, S_ARGUMENT_TOP, storage + a_length)
+        wr32(memory, descriptor + 4, argument_length)
+        s(memory, S_ARG_TOP, storage + argument_length)
         slot_used = slot_used | (1 << target_index)
         ac = ac + 1
         if peek(memory) == TK_COM:
@@ -1536,7 +1537,7 @@ fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length_bytes: u64, token:
     adv(memory)
     # fn_<name>(args...)
     oe_w(memory, 6254182, 3)
-    oe_span(memory, st, length_bytes)
+    oe_span(memory, st, length)
     oe_character(memory, 40)
     mut pi2: u64 := 0
     while pi2 < need:
@@ -1558,8 +1559,8 @@ fn parse_call(memory: slice<mut u8>, fi: u64, st: u64, length_bytes: u64, token:
                 return fail_at(memory, 23, line, column)
         pi2 = pi2 + 1
     oe_character(memory, 41)
-    s(memory, S_ARGUMENT_TOP, frame)
-    s(memory, S_LAST_TYPE_KIND, rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 12))
+    s(memory, S_ARG_TOP, frame)
+    s(memory, S_LAST_TYPE, rd32(memory, FN_OFFSET + fi * FN_STRIDE + 12))
     s(memory, S_LAST_CONST, 0)
     return 0
 
@@ -1568,59 +1569,59 @@ fn emit_receiver(memory: slice<mut u8>, si: u64) -> u64:
         return oe_w(memory, 6256168, 3)
     return oe_w(memory, 1601578536, 4)
 
-fn global_constant(memory: slice<u8>, st: u64, line: u64) -> u64:
-    mut i: u64 := 0
-    while i < g(memory, S_CONST_COUNT):
-        name := g(memory, CONST_INDEX + i)
-        if span_eq(memory, st, line, token_st(memory, name), tok_ln(memory, name)) == 1:
+fn global_constant(memory: slice<u8>, st: u64, length: u64) -> u64:
+    mut index: u64 := 0
+    while index < g(memory, S_CONST_COUNT):
+        name := g(memory, CONST_INDEX + index)
+        if span_eq(memory, st, length, token_start(memory, name), token_length(memory, name)) == 1:
             return name
-        i = i + 1
+        index = index + 1
     return 0
 
 fn parse_primary(memory: slice<mut u8>) -> u64:
-    cursor := g(memory, S_POSITION)
-    key_item := token_kind(memory, cursor)
-    line := token_line(memory, cursor)
-    column := token_column(memory, cursor)
-    if key_item == TK_INT:
+    cursor_position := g(memory, S_POSITION)
+    key_index := token_kind(memory, cursor_position)
+    line := token_line(memory, cursor_position)
+    column := token_column(memory, cursor_position)
+    if key_index == TK_INT:
         adv(memory)
-        item_value := parse_int_value(memory, token_st(memory, cursor), tok_ln(memory, cursor), line, column)
-        oe_u64(memory, item_value)
+        entry_value := parse_int_value(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), line, column)
+        oe_u64(memory, entry_value)
         oe_w(memory, 19541, 2)
-        s(memory, S_LAST_TYPE_KIND, TY_U64)
-        s(memory, S_LAST_VALUE, item_value)
+        s(memory, S_LAST_TYPE, TYPE_U64)
+        s(memory, S_LAST_VALUE, entry_value)
         s(memory, S_LAST_CONST, 1)
         return 0
-    if key_item == TK_CHAR:
+    if key_index == TK_CHAR:
         adv(memory)
-        item_value := parse_char_value(memory, token_st(memory, cursor))
-        oe_u64(memory, item_value)
+        entry_value := parse_char_value(memory, token_start(memory, cursor_position))
+        oe_u64(memory, entry_value)
         oe_w(memory, 19541, 2)
-        s(memory, S_LAST_TYPE_KIND, TYPE_KIND_CHAR)
-        s(memory, S_LAST_VALUE, item_value)
+        s(memory, S_LAST_TYPE, TYPE_CHAR)
+        s(memory, S_LAST_VALUE, entry_value)
         s(memory, S_LAST_CONST, 1)
         return 0
-    if key_item == TK_TEXT:
+    if key_index == TK_STRING:
         adv(memory)
-        oe_span(memory, token_st(memory, cursor), tok_ln(memory, cursor))
-        s(memory, S_LAST_TYPE_KIND, 6)
+        oe_span(memory, token_start(memory, cursor_position), token_length(memory, cursor_position))
+        s(memory, S_LAST_TYPE, 6)
         s(memory, S_LAST_CONST, 0)
         return 0
-    if key_item == TK_TRUE:
+    if key_index == TK_TRUE:
         adv(memory)
         oe_character(memory, 49)
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_VALUE, 1)
         s(memory, S_LAST_CONST, 1)
         return 0
-    if key_item == TK_FALSE:
+    if key_index == TK_FALSE:
         adv(memory)
         oe_character(memory, 48)
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_VALUE, 0)
         s(memory, S_LAST_CONST, 1)
         return 0
-    if key_item == TK_LP:
+    if key_index == TK_LP:
         adv(memory)
         oe_character(memory, 40)
         if parse_or(memory) != 0:
@@ -1631,17 +1632,17 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
         adv(memory)
         oe_character(memory, 41)
         return 0
-    if key_item == TK_ID:
+    if key_index == TK_ID:
         adv(memory)
-        st := token_st(memory, cursor)
-        token_length := tok_ln(memory, cursor)
-        if peek(memory) == 61 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_ID and token_kind(memory, g(memory, S_POSITION) + 2) == TK_LP and sym_find(memory, st, token_length) == 9999:
+        st := token_start(memory, cursor_position)
+        length := token_length(memory, cursor_position)
+        if peek(memory) == 61 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_ID and token_kind(memory, g(memory, S_POSITION) + 2) == TK_LP and sym_find(memory, st, length) == 9999:
             # Builtin str.len / str.at / sb.write
-            if span_eq_w(memory, st, token_length, 7500915) == 1:
+            if span_eq_w(memory, st, length, 7500915) == 1:
                 adv(memory)
                 fp_s := adv(memory)
                 adv(memory)
-                if span_eq_w(memory, token_st(memory, fp_s), tok_ln(memory, fp_s), 7234924) == 1:
+                if span_eq_w(memory, token_start(memory, fp_s), token_length(memory, fp_s), 7234924) == 1:
                     oe_w(memory, 7308321240500100972, 8)
                     oe_w(memory, 10350, 2)
                     if parse_or(memory) != 0:
@@ -1650,10 +1651,10 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 21, line, column)
                     adv(memory)
                     oe_character(memory, 41)
-                    s(memory, S_LAST_TYPE_KIND, TY_U64)
+                    s(memory, S_LAST_TYPE, TYPE_U64)
                     s(memory, S_LAST_CONST, 0)
                     return 0
-                if span_eq_w(memory, token_st(memory, fp_s), tok_ln(memory, fp_s), 29793) == 1:
+                if span_eq_w(memory, token_start(memory, fp_s), token_length(memory, fp_s), 29793) == 1:
                     oe_w(memory, 8386088926325202796, 8)
                     oe_w(memory, 40, 1)
                     if parse_or(memory) != 0:
@@ -1668,10 +1669,10 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 21, line, column)
                     adv(memory)
                     oe_character(memory, 41)
-                    s(memory, S_LAST_TYPE_KIND, TY_U64)
+                    s(memory, S_LAST_TYPE, TYPE_U64)
                     s(memory, S_LAST_CONST, 0)
                     return 0
-                if span_eq_w(memory, token_st(memory, fp_s), tok_ln(memory, fp_s), 7526748012507590509) == 1:
+                if span_eq_w(memory, token_start(memory, fp_s), token_length(memory, fp_s), 7526748012507590509) == 1:
                     oe_w(memory, 8029178655856090988, 8)
                     oe_w(memory, 11373848128675684, 7)
                     if parse_or(memory) != 0:
@@ -1692,15 +1693,15 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 21, line, column)
                     adv(memory)
                     oe_character(memory, 41)
-                    s(memory, S_LAST_TYPE_KIND, 6)
+                    s(memory, S_LAST_TYPE, 6)
                     s(memory, S_LAST_CONST, 0)
                     return 0
                 return fail_at(memory, 25, token_line(memory, fp_s), token_column(memory, fp_s))
-            if span_eq_w(memory, st, ln, 25203) == 1:
+            if span_eq_w(memory, st, length, 25203) == 1:
                 adv(memory)
                 fp_b := adv(memory)
                 adv(memory)
-                if span_eq_w(memory, token_st(memory, fp_b), tok_ln(memory, fp_b), 435744764535) == 1:
+                if span_eq_w(memory, token_start(memory, fp_b), token_length(memory, fp_b), 435744764535) == 1:
                     oe_w(memory, 7598266772884774764, 8)
                     oe_w(memory, 2647412, 3)
                     if parse_or(memory) != 0:
@@ -1709,7 +1710,7 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 21, line, column)
                     adv(memory)
                     oe_character(memory, 41)
-                    s(memory, S_LAST_TYPE_KIND, TY_U64)
+                    s(memory, S_LAST_TYPE, TYPE_U64)
                     s(memory, S_LAST_CONST, 0)
                     return 0
                 return fail_at(memory, 25, token_line(memory, fp_b), token_column(memory, fp_b))
@@ -1718,71 +1719,71 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             mut mi: u64 := 0
             while mi < g(memory, S_NMOD):
                 mo := MOD_OFFSET + mi * MOD_STRIDE
-                if span_eq(memory, st, ln, rd32(memory, mo), rd32(memory, mo + 4)) == 1:
+                if span_eq(memory, st, length, rd32(memory, mo), rd32(memory, mo + 4)) == 1:
                     mod_ok = mo
                 mi = mi + 1
             if mod_ok == 0:
                 return fail_at(memory, 70, line, column)
             adv(memory)
             fp := adv(memory)
-            fst := token_st(memory, fp)
-            fln := tok_ln(memory, fp)
-            fi := function_find(memory, fst, fln)
+            fst := token_start(memory, fp)
+            fln := token_length(memory, fp)
+            fi := fn_find(memory, fst, fln)
             if fi == 9999:
                 return fail_at(memory, 22, token_line(memory, fp), token_column(memory, fp))
-            if rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 20) == 0:
+            if rd32(memory, FN_OFFSET + fi * FN_STRIDE + 20) == 0:
                 return fail_at(memory, 71, token_line(memory, fp), token_column(memory, fp))
             adv(memory)
-            declaration := rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE)
-            if declaration < rd32(memory, mod_ok + 8) or declaration >= rd32(memory, mod_ok + 12):
+            decl := rd32(memory, FN_OFFSET + fi * FN_STRIDE)
+            if decl < rd32(memory, mod_ok + 8) or decl >= rd32(memory, mod_ok + 12):
                 return fail_at(memory, 22, token_line(memory, fp), token_column(memory, fp))
             return parse_call(memory, fi, fst, fln, fp)
         if peek(memory) == TK_LP:
-            fi := function_find(memory, st, ln)
+            fi := fn_find(memory, st, length)
             if fi == 9999:
                 return fail_at(memory, 22, line, column)
             adv(memory)
-            if rd32(memory, FUNCTION_OFFSET + fi * FN_STRIDE + 12) == 99:
+            if rd32(memory, FN_OFFSET + fi * FN_STRIDE + 12) == 99:
                 # Generic 1-param call: monomorphize _str or _u64
-                a_start := g(memory, S_OUT_LENGTH)
+                a_start := g(memory, S_OUTPUT_LENGTH)
                 if parse_or(memory) != 0:
                     return 1
-                aty := g(memory, S_LAST_TYPE_KIND)
-                a_length := g(memory, S_OUT_LENGTH) - a_start
-                s(memory, S_OUT_LENGTH, a_start)
+                aty := g(memory, S_LAST_TYPE)
+                argument_length := g(memory, S_OUTPUT_LENGTH) - a_start
+                s(memory, S_OUTPUT_LENGTH, a_start)
                 mut ci: u64 := 0
-                while ci < a_length:
-                    memory[CALL_OFFSET + ci] = memory[OUT_OFFSET + a_start + ci]
+                while ci < argument_length:
+                    memory[CALL_OFFSET + ci] = memory[OUTPUT_OFFSET + a_start + ci]
                     ci = ci + 1
                 if peek(memory) != TK_RP:
                     ep := g(memory, S_POSITION)
                     return fail_at(memory, 21, token_line(memory, ep), token_column(memory, ep))
                 adv(memory)
                 oe_w(memory, 6254182, 3)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 if aty == 6:
                     oe_w(memory, 1920234335, 4)
                 else:
                     oe_w(memory, 875984223, 4)
                 oe_character(memory, 40)
                 mut ci2: u64 := 0
-                while ci2 < a_length:
+                while ci2 < argument_length:
                     oe_character(memory, memory[CALL_OFFSET + ci2] as u64)
                     ci2 = ci2 + 1
                 oe_character(memory, 41)
-                s(memory, S_LAST_TYPE_KIND, aty)
+                s(memory, S_LAST_TYPE, aty)
                 s(memory, S_LAST_CONST, 0)
                 return 0
-            return parse_call(memory, fi, st, ln, cursor)
-        si := sym_find(memory, st, ln)
+            return parse_call(memory, fi, st, length, cursor_position)
+        si := sym_find(memory, st, length)
         if si == 9999:
-            constant := global_constant(memory, st, ln)
+            constant := global_constant(memory, st, length)
             if constant != 0:
                 value_token := constant + 4
-                literal := parse_int_value(memory, token_st(memory, value_token), tok_ln(memory, value_token), line, column)
+                literal := parse_int_value(memory, token_start(memory, value_token), token_length(memory, value_token), line, column)
                 oe_u64(memory, literal)
                 oe_w(memory, 19541, 2)
-                s(memory, S_LAST_TYPE_KIND, TY_U64)
+                s(memory, S_LAST_TYPE, TYPE_U64)
                 s(memory, S_LAST_CONST, 1)
                 s(memory, S_LAST_VALUE, literal)
                 return 0
@@ -1792,7 +1793,7 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             mut capi: u64 := 0
             while capi < g(memory, S_CAP_N):
                 co := CAP_OFFSET + capi * CAP_STRIDE
-                if span_eq(memory, st, ln, rd32(memory, co), rd32(memory, co + 4)) == 1:
+                if span_eq(memory, st, length, rd32(memory, co), rd32(memory, co + 4)) == 1:
                     cap_ok = 1
                 capi = capi + 1
             if cap_ok == 0:
@@ -1801,8 +1802,8 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
         if sty >= 10 and sty <= 14 and peek(memory) == 61:
             adv(memory)
             mp := adv(memory)
-            mst := token_st(memory, mp)
-            mln := tok_ln(memory, mp)
+            mst := token_start(memory, mp)
+            mln := token_length(memory, mp)
             if peek(memory) != TK_LP:
                 return fail_at(memory, 21, token_line(memory, mp), token_column(memory, mp))
             adv(memory)
@@ -1815,34 +1816,34 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                     else:
                         oe_w(memory, 7954883474067578732, 8)
                 emit_receiver(memory, si)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_character(memory, 41)
                 if peek(memory) != TK_RP:
                     return fail_at(memory, 21, line, column)
                 adv(memory)
-                s(memory, S_LAST_TYPE_KIND, TY_U64)
+                s(memory, S_LAST_TYPE, TYPE_U64)
                 s(memory, S_LAST_CONST, 0)
                 return 0
             if span_eq_w(memory, mst, mln, 7173491) == 1:
                 oe_w(memory, 7887337176238415724, 8)
                 emit_receiver(memory, si)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_character(memory, 41)
                 if peek(memory) != TK_RP:
                     return fail_at(memory, 21, line, column)
                 adv(memory)
-                s(memory, S_LAST_TYPE_KIND, TY_U64)
+                s(memory, S_LAST_TYPE, TYPE_U64)
                 s(memory, S_LAST_CONST, 0)
                 return 0
             if span_eq_w(memory, mst, mln, 7628135) == 1:
-                a_start := g(memory, S_OUT_LENGTH)
+                a_start := g(memory, S_OUTPUT_LENGTH)
                 if parse_or(memory) != 0:
                     return 1
-                a_length := g(memory, S_OUT_LENGTH) - a_start
-                s(memory, S_OUT_LENGTH, a_start)
+                argument_length := g(memory, S_OUTPUT_LENGTH) - a_start
+                s(memory, S_OUTPUT_LENGTH, a_start)
                 mut ci: u64 := 0
-                while ci < a_length:
-                    memory[CALL_OFFSET + ci] = memory[OUT_OFFSET + a_start + ci]
+                while ci < argument_length:
+                    memory[CALL_OFFSET + ci] = memory[OUTPUT_OFFSET + a_start + ci]
                     ci = ci + 1
                 if peek(memory) != TK_RP:
                     return fail_at(memory, 21, line, column)
@@ -1859,10 +1860,10 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         oe_w(memory, 8387223540737007468, 8)
                     oe_w(memory, 7499615, 3)
                     emit_receiver(memory, si)
-                    oe_span(memory, st, ln)
+                    oe_span(memory, st, length)
                     oe_character(memory, 44)
                     mut ci2: u64 := 0
-                    while ci2 < a_length:
+                    while ci2 < argument_length:
                         oe_character(memory, memory[CALL_OFFSET + ci2] as u64)
                         ci2 = ci2 + 1
                     oe_character(memory, 44)
@@ -1872,37 +1873,37 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 21, line, column)
                     adv(memory)
                     oe_character(memory, 41)
-                    s(memory, S_LAST_TYPE_KIND, TY_U64)
+                    s(memory, S_LAST_TYPE, TYPE_U64)
                     s(memory, S_LAST_CONST, 0)
                     return 0
                 if sty == 11:
                     oe_w(memory, 8387223540703453036, 8)
-                    s(memory, S_LAST_TYPE_KIND, 16)
+                    s(memory, S_LAST_TYPE, 16)
                 else:
                     if sty == 14:
                         oe_w(memory, 8387223540737073004, 8)
                     else:
                         oe_w(memory, 8387223540737007468, 8)
-                    s(memory, S_LAST_TYPE_KIND, 15)
+                    s(memory, S_LAST_TYPE, 15)
                 emit_receiver(memory, si)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_character(memory, 44)
                 mut ci3: u64 := 0
-                while ci3 < a_length:
+                while ci3 < argument_length:
                     oe_character(memory, memory[CALL_OFFSET + ci3] as u64)
                     ci3 = ci3 + 1
                 oe_character(memory, 41)
                 s(memory, S_LAST_CONST, 0)
                 return 0
             return fail_at(memory, 25, token_line(memory, mp), token_column(memory, mp))
-        if sty == 7 and peek(memory) == 61 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION) + 1), tok_ln(memory, g(memory, S_POSITION) + 1), 125780070525286) == 1:
+        if sty == 7 and peek(memory) == 61 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION) + 1), token_length(memory, g(memory, S_POSITION) + 1), 125780070525286) == 1:
             # arr.filter(fn[cap](p) => pred).map(fn[cap](q) => mexpr).sum()
             adv(memory)
             adv(memory)
             if peek(memory) != TK_LP:
                 return fail_at(memory, 21, line, column)
             adv(memory)
-            if peek(memory) != TK_FUNCTION:
+            if peek(memory) != TK_FN:
                 return fail_at(memory, 25, line, column)
             adv(memory)
             s(memory, S_CAP_N, 0)
@@ -1910,13 +1911,13 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 adv(memory)
                 while peek(memory) != 59 and peek(memory) != TK_EOF:
                     cp := adv(memory)
-                    csi := sym_find(memory, token_st(memory, cp), tok_ln(memory, cp))
+                    csi := sym_find(memory, token_start(memory, cp), token_length(memory, cp))
                     if csi == 9999:
                         return fail_at(memory, 24, token_line(memory, cp), token_column(memory, cp))
                     cn := g(memory, S_CAP_N)
                     co := CAP_OFFSET + cn * CAP_STRIDE
-                    wr32(memory, co, token_st(memory, cp))
-                    wr32(memory, co + 4, tok_ln(memory, cp))
+                    wr32(memory, co, token_start(memory, cp))
+                    wr32(memory, co + 4, token_length(memory, cp))
                     s(memory, S_CAP_N, cn + 1)
                     if peek(memory) == TK_COM:
                         adv(memory)
@@ -1929,8 +1930,8 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 21, line, column)
             adv(memory)
             fp1 := adv(memory)
-            fp1_st := token_st(memory, fp1)
-            fp1_line := tok_ln(memory, fp1)
+            fp1_st := token_start(memory, fp1)
+            first_param_length := token_length(memory, fp1)
             if peek(memory) != TK_RP:
                 return fail_at(memory, 21, line, column)
             adv(memory)
@@ -1939,7 +1940,7 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             adv(memory)
             cn0 := g(memory, S_CAP_N)
             wr32(memory, CAP_OFFSET + cn0 * CAP_STRIDE, fp1_st)
-            wr32(memory, CAP_OFFSET + cn0 * CAP_STRIDE + 4, fp1_line)
+            wr32(memory, CAP_OFFSET + cn0 * CAP_STRIDE + 4, first_param_length)
             s(memory, S_CAP_N, cn0 + 1)
             # ({uint64_t _s=0;for(uint64_t _i=0;_i<sizeof(v_<arr>)/sizeof(v_<arr>[0]);_i++){uint64_t _t=v_<arr>[_i];uint64_t v_<p>=_t;if(
             oe_w(memory, 3762322556279159592, 8)
@@ -1948,21 +1949,21 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             oe_w(memory, 4425172701864211510, 8)
             oe_w(memory, 8820708048484907824, 8)
             oe_w(memory, 104961088581477, 6)
-            oe_span(memory, st, ln)
+            oe_span(memory, st, length)
             oe_w(memory, 7381229890713104169, 8)
             oe_w(memory, 6256168, 3)
-            oe_span(memory, st, ln)
+            oe_span(memory, st, length)
             oe_w(memory, 3128136123887202395, 8)
             oe_w(memory, 3923882574568171819, 8)
             oe_w(memory, 8520094021970059060, 8)
             oe_w(memory, 95, 1)
-            oe_span(memory, st, ln)
+            oe_span(memory, st, length)
             oe_w(memory, 7956019114557398875, 8)
             oe_w(memory, 6878721165040563828, 8)
-            oe_span(memory, fp1_st, fp1_line)
+            oe_span(memory, fp1_st, first_param_length)
             oe_w(memory, 11371601223507773, 7)
             saved_ns1 := g(memory, S_NSYM)
-            sym_add(memory, fp1_st, fp1_line, TY_U64, 0)
+            sym_add(memory, fp1_st, first_param_length, TYPE_U64, 0)
             s(memory, S_CAP_ACTIVE, 1)
             if parse_or(memory) != 0:
                 s(memory, S_CAP_ACTIVE, 0)
@@ -1977,12 +1978,12 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 33, line, column)
             adv(memory)
             mp2 := adv(memory)
-            if span_eq_w(memory, token_st(memory, mp2), tok_ln(memory, mp2), 7364973) != 1:
+            if span_eq_w(memory, token_start(memory, mp2), token_length(memory, mp2), 7364973) != 1:
                 return fail_at(memory, 25, token_line(memory, mp2), token_column(memory, mp2))
             if peek(memory) != TK_LP:
                 return fail_at(memory, 21, line, column)
             adv(memory)
-            if peek(memory) != TK_FUNCTION:
+            if peek(memory) != TK_FN:
                 return fail_at(memory, 25, line, column)
             adv(memory)
             s(memory, S_CAP_N, 0)
@@ -1990,13 +1991,13 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 adv(memory)
                 while peek(memory) != 59 and peek(memory) != TK_EOF:
                     cp := adv(memory)
-                    csi := sym_find(memory, token_st(memory, cp), tok_ln(memory, cp))
+                    csi := sym_find(memory, token_start(memory, cp), token_length(memory, cp))
                     if csi == 9999:
                         return fail_at(memory, 24, token_line(memory, cp), token_column(memory, cp))
                     cn := g(memory, S_CAP_N)
                     co := CAP_OFFSET + cn * CAP_STRIDE
-                    wr32(memory, co, token_st(memory, cp))
-                    wr32(memory, co + 4, tok_ln(memory, cp))
+                    wr32(memory, co, token_start(memory, cp))
+                    wr32(memory, co + 4, token_length(memory, cp))
                     s(memory, S_CAP_N, cn + 1)
                     if peek(memory) == TK_COM:
                         adv(memory)
@@ -2009,8 +2010,8 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 21, line, column)
             adv(memory)
             fp2 := adv(memory)
-            fp2_st := token_st(memory, fp2)
-            fp2_line := tok_ln(memory, fp2)
+            fp2_st := token_start(memory, fp2)
+            second_param_length := token_length(memory, fp2)
             if peek(memory) != TK_RP:
                 return fail_at(memory, 21, line, column)
             adv(memory)
@@ -2019,16 +2020,16 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             adv(memory)
             cn2 := g(memory, S_CAP_N)
             wr32(memory, CAP_OFFSET + cn2 * CAP_STRIDE, fp2_st)
-            wr32(memory, CAP_OFFSET + cn2 * CAP_STRIDE + 4, fp2_line)
+            wr32(memory, CAP_OFFSET + cn2 * CAP_STRIDE + 4, second_param_length)
             s(memory, S_CAP_N, cn2 + 1)
             # ){uint64_t v_<q>=_t;_s+=(
             oe_w(memory, 3762322556279159593, 8)
             oe_w(memory, 410003731551, 5)
-            oe_span(memory, fp2_st, fp2_line)
+            oe_span(memory, fp2_st, second_param_length)
             oe_w(memory, 4407743513168731965, 8)
             oe_w(memory, 40, 1)
             saved_ns2 := g(memory, S_NSYM)
-            sym_add(memory, fp2_st, fp2_line, TY_U64, 0)
+            sym_add(memory, fp2_st, second_param_length, TYPE_U64, 0)
             s(memory, S_CAP_ACTIVE, 1)
             if parse_or(memory) != 0:
                 s(memory, S_CAP_ACTIVE, 0)
@@ -2042,7 +2043,7 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 33, line, column)
             adv(memory)
             mp3 := adv(memory)
-            if span_eq_w(memory, token_st(memory, mp3), tok_ln(memory, mp3), 7173491) != 1:
+            if span_eq_w(memory, token_start(memory, mp3), token_length(memory, mp3), 7173491) != 1:
                 return fail_at(memory, 25, token_line(memory, mp3), token_column(memory, mp3))
             if peek(memory) != TK_LP:
                 return fail_at(memory, 21, line, column)
@@ -2052,12 +2053,12 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
             adv(memory)
             oe_w(memory, 9023933132331367209, 8)
             oe_w(memory, 41, 1)
-            s(memory, S_LAST_TYPE_KIND, TY_U64)
+            s(memory, S_LAST_TYPE, TYPE_U64)
             s(memory, S_LAST_CONST, 0)
             return 0
         # v_<name>
         oe_w(memory, 24438, 2)
-        oe_span(memory, st, ln)
+        oe_span(memory, st, length)
         if peek(memory) == 61:
             adv(memory)
             fp := g(memory, S_POSITION)
@@ -2065,8 +2066,8 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 25, token_line(memory, fp), token_column(memory, fp))
             adv(memory)
             oe_w(memory, 6252078, 3)
-            oe_span(memory, token_st(memory, fp), tok_ln(memory, fp))
-            s(memory, S_LAST_TYPE_KIND, TY_U64)
+            oe_span(memory, token_start(memory, fp), token_length(memory, fp))
+            s(memory, S_LAST_TYPE, TYPE_U64)
         else:
             if peek(memory) == 58:
                 adv(memory)
@@ -2078,25 +2079,25 @@ fn parse_primary(memory: slice<mut u8>) -> u64:
                     return fail_at(memory, 21, token_line(memory, ep), token_column(memory, ep))
                 adv(memory)
                 oe_character(memory, 93)
-                s(memory, S_LAST_TYPE_KIND, TY_U64)
+                s(memory, S_LAST_TYPE, TYPE_U64)
             else:
-                s(memory, S_LAST_TYPE_KIND, sty)
+                s(memory, S_LAST_TYPE, sty)
         s(memory, S_LAST_CONST, 0)
         return 0
     return fail_at(memory, 25, line, column)
 
 fn parse_unary(memory: slice<mut u8>) -> u64:
-    key_item := peek(memory)
-    if key_item == TK_NOT:
+    key_index := peek(memory)
+    if key_index == TK_NOT:
         adv(memory)
         oe_w(memory, 10273, 2)
         if parse_unary(memory) != 0:
             return 1
         oe_character(memory, 41)
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_CONST, 0)
         return 0
-    if key_item == TK_MINUS:
+    if key_index == TK_MINUS:
         adv(memory)
         oe_w(memory, 10285, 2)
         if parse_unary(memory) != 0:
@@ -2107,32 +2108,32 @@ fn parse_unary(memory: slice<mut u8>) -> u64:
     return parse_primary(memory)
 
 fn parse_mul(memory: slice<mut u8>) -> u64:
-    lhs_start := g(memory, S_OUT_LENGTH)
+    lhs_start := g(memory, S_OUTPUT_LENGTH)
     if parse_unary(memory) != 0:
         return 1
     mut acc_c := g(memory, S_LAST_CONST)
     mut acc_v := g(memory, S_LAST_VALUE)
     while peek(memory) == TK_STAR or peek(memory) == TK_SLASH or peek(memory) == TK_PCT:
-        opcode := adv(memory)
-        ok := token_kind(memory, opcode)
+        op := adv(memory)
+        ok := token_kind(memory, op)
         if ok == TK_STAR:
             oe_character(memory, 42)
             if parse_unary(memory) != 0:
                 return 1
         else:
-            lhs_length := g(memory, S_OUT_LENGTH) - lhs_start
-            mut j: u64 := 0
-            while j < lhs_length:
-                memory[EXPRESSION_OFFSET + j] = memory[OUT_OFFSET + lhs_start + j]
-                j = j + 1
-            s(memory, S_OUT_LENGTH, lhs_start)
+            lhs_length := g(memory, S_OUTPUT_LENGTH) - lhs_start
+            mut inner_index: u64 := 0
+            while inner_index < lhs_length:
+                memory[EXPR_OFFSET + inner_index] = memory[OUTPUT_OFFSET + lhs_start + inner_index]
+                inner_index = inner_index + 1
+            s(memory, S_OUTPUT_LENGTH, lhs_start)
             if ok == TK_SLASH:
                 oe_w(memory, 44489039437676, 6)
             else:
                 oe_w(memory, 44411831279468, 6)
             mut j2: u64 := 0
             while j2 < lhs_length:
-                oe_character(memory, memory[EXPRESSION_OFFSET + j2] as u64)
+                oe_character(memory, memory[EXPR_OFFSET + j2] as u64)
                 j2 = j2 + 1
             oe_character(memory, 44)
             if parse_unary(memory) != 0:
@@ -2158,7 +2159,7 @@ fn parse_mul(memory: slice<mut u8>) -> u64:
             acc_c = 0
         s(memory, S_LAST_CONST, acc_c)
         s(memory, S_LAST_VALUE, acc_v)
-    if peek(memory) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)), 29537) == 1:
+    if peek(memory) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)), 29537) == 1:
         # optional `as <type>` suffix (portable C cast via parse_type)
         adv(memory)
         parse_type(memory)
@@ -2170,8 +2171,8 @@ fn parse_add(memory: slice<mut u8>) -> u64:
     mut acc_c := g(memory, S_LAST_CONST)
     mut acc_v := g(memory, S_LAST_VALUE)
     while peek(memory) == TK_PLUS or peek(memory) == TK_MINUS:
-        opcode := adv(memory)
-        ok := token_kind(memory, opcode)
+        op := adv(memory)
+        ok := token_kind(memory, op)
         if ok == TK_PLUS:
             oe_character(memory, 43)
         else:
@@ -2236,26 +2237,26 @@ fn parse_add(memory: slice<mut u8>) -> u64:
     return 0
 
 fn parse_cmp(memory: slice<mut u8>) -> u64:
-    lhs_start := g(memory, S_OUT_LENGTH)
+    lhs_start := g(memory, S_OUTPUT_LENGTH)
     if parse_add(memory) != 0:
         return 1
-    lhs_type_kind := g(memory, S_LAST_TYPE_KIND)
-    key_item := peek(memory)
-    if key_item == TK_EQEQ or key_item == TK_NE or key_item == TK_LT or key_item == TK_LE or key_item == TK_GT or key_item == TK_GE:
-        opcode := adv(memory)
-        ok := token_kind(memory, opcode)
-        if lhs_type_kind == 6 and (ok == TK_EQEQ or ok == TK_NE):
-            lhs_length := g(memory, S_OUT_LENGTH) - lhs_start
-            mut j: u64 := 0
-            while j < lhs_length:
-                memory[EXPRESSION_OFFSET + j] = memory[OUT_OFFSET + lhs_start + j]
-                j = j + 1
-            s(memory, S_OUT_LENGTH, lhs_start)
+    lhs_type := g(memory, S_LAST_TYPE)
+    key_index := peek(memory)
+    if key_index == TK_EQEQ or key_index == TK_NE or key_index == TK_LT or key_index == TK_LE or key_index == TK_GT or key_index == TK_GE:
+        op := adv(memory)
+        ok := token_kind(memory, op)
+        if lhs_type == 6 and (ok == TK_EQEQ or ok == TK_NE):
+            lhs_length := g(memory, S_OUTPUT_LENGTH) - lhs_start
+            mut inner_index: u64 := 0
+            while inner_index < lhs_length:
+                memory[EXPR_OFFSET + inner_index] = memory[OUTPUT_OFFSET + lhs_start + inner_index]
+                inner_index = inner_index + 1
+            s(memory, S_OUTPUT_LENGTH, lhs_start)
             oe_character(memory, 40)
             oe_w(memory, 11382614190617715, 7)
             mut j2: u64 := 0
             while j2 < lhs_length:
-                oe_character(memory, memory[EXPRESSION_OFFSET + j2] as u64)
+                oe_character(memory, memory[EXPR_OFFSET + j2] as u64)
                 j2 = j2 + 1
             oe_character(memory, 44)
             if parse_add(memory) != 0:
@@ -2264,7 +2265,7 @@ fn parse_cmp(memory: slice<mut u8>) -> u64:
                 oe_w(memory, 176902978857, 5)
             else:
                 oe_w(memory, 176902971689, 5)
-            s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+            s(memory, S_LAST_TYPE, TYPE_BOOL)
             s(memory, S_LAST_CONST, 0)
             return 0
         if ok == TK_EQEQ:
@@ -2281,7 +2282,7 @@ fn parse_cmp(memory: slice<mut u8>) -> u64:
             oe_w(memory, 15678, 2)
         if parse_add(memory) != 0:
             return 1
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_CONST, 0)
     return 0
 
@@ -2293,7 +2294,7 @@ fn parse_and(memory: slice<mut u8>) -> u64:
         oe_w(memory, 9766, 2)
         if parse_cmp(memory) != 0:
             return 1
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_CONST, 0)
     return 0
 
@@ -2305,19 +2306,19 @@ fn parse_or(memory: slice<mut u8>) -> u64:
         oe_w(memory, 31868, 2)
         if parse_and(memory) != 0:
             return 1
-        s(memory, S_LAST_TYPE_KIND, TY_BOOL)
+        s(memory, S_LAST_TYPE, TYPE_BOOL)
         s(memory, S_LAST_CONST, 0)
     return 0
 
 fn expect_eol(memory: slice<mut u8>) -> u64:
-    key_item := peek(memory)
-    if key_item == TK_NL:
+    key_index := peek(memory)
+    if key_index == TK_NL:
         adv(memory)
         return 0
-    if key_item == TK_EOF or key_item == TK_DEDENT:
+    if key_index == TK_EOF or key_index == TK_DEDENT:
         return 0
-    cursor := g(memory, S_POSITION)
-    return fail_at(memory, 30, token_line(memory, cursor), token_column(memory, cursor))
+    cursor_position := g(memory, S_POSITION)
+    return fail_at(memory, 30, token_line(memory, cursor_position), token_column(memory, cursor_position))
 
 fn skip_nls(memory: slice<mut u8>) -> u64:
     while peek(memory) == TK_NL:
@@ -2326,103 +2327,103 @@ fn skip_nls(memory: slice<mut u8>) -> u64:
 
 fn parse_block(memory: slice<mut u8>) -> u64:
     if peek(memory) != TK_NL:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 31, token_line(memory, cursor), token_column(memory, cursor))
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 31, token_line(memory, cursor_position), token_column(memory, cursor_position))
     skip_nls(memory)
     if peek(memory) != TK_INDENT:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 32, token_line(memory, cursor), token_column(memory, cursor))
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 32, token_line(memory, cursor_position), token_column(memory, cursor_position))
     adv(memory)
     s(memory, S_IND_DEPTH, g(memory, S_IND_DEPTH) + 1)
     while peek(memory) != TK_DEDENT and peek(memory) != TK_EOF:
         skip_nls(memory)
         if peek(memory) == TK_DEDENT or peek(memory) == TK_EOF:
             break
-        if parse_statement(memory) != 0:
+        if parse_stmt(memory) != 0:
             return 1
     if peek(memory) == TK_DEDENT:
         adv(memory)
     s(memory, S_IND_DEPTH, g(memory, S_IND_DEPTH) - 1)
     return 0
 
-fn sym_add(memory: slice<mut u8>, st: u64, line: u64, type_kind: u64, is_mut: u64) -> u64:
+fn sym_add(memory: slice<mut u8>, st: u64, length: u64, type_kind: u64, is_mut: u64) -> u64:
     ns := g(memory, S_NSYM)
     if ns >= SYM_MAX:
         return fail_at(memory, 92, 0, 0)
-    output_offset := SYM_OFFSET + ns * SYM_STRIDE
-    wr32(memory, output_offset, st)
-    wr32(memory, output_offset + 4, line)
-    wr32(memory, output_offset + 8, type_kind)
-    wr32(memory, output_offset + 12, is_mut)
-    wr32(memory, output_offset + 16, 0)
+    offset_position := SYM_OFFSET + ns * SYM_STRIDE
+    wr32(memory, offset_position, st)
+    wr32(memory, offset_position + 4, length)
+    wr32(memory, offset_position + 8, type_kind)
+    wr32(memory, offset_position + 12, is_mut)
+    wr32(memory, offset_position + 16, 0)
     s(memory, S_NSYM, ns + 1)
     return 0
 
-fn parse_statement(memory: slice<mut u8>) -> u64:
-    cursor := g(memory, S_POSITION)
-    key_item := token_kind(memory, cursor)
-    line := token_line(memory, cursor)
-    column := token_column(memory, cursor)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 8315178084276987250) == 1:
+fn parse_stmt(memory: slice<mut u8>) -> u64:
+    cursor_position := g(memory, S_POSITION)
+    key_index := token_kind(memory, cursor_position)
+    line := token_line(memory, cursor_position)
+    column := token_column(memory, cursor_position)
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 8315178084276987250) == 1:
         # requires <param> < <const>
         adv(memory)
         if peek(memory) == TK_ID and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT and token_kind(memory, g(memory, S_POSITION) + 2) == TK_INT:
             adv(memory)
             adv(memory)
             ip := adv(memory)
-            bv := parse_int_value(memory, token_st(memory, ip), tok_ln(memory, ip), token_line(memory, ip), token_column(memory, ip))
-            cfi := g(memory, S_CURRENT_FUNCTION)
+            bv := parse_int_value(memory, token_start(memory, ip), token_length(memory, ip), token_line(memory, ip), token_column(memory, ip))
+            cfi := g(memory, S_CURRENT_FN)
             if cfi != 9999:
-                fo := FUNCTION_OFFSET + cfi * FN_STRIDE
+                fo := FN_OFFSET + cfi * FN_STRIDE
                 wr32(memory, fo + 16, 1)
                 wr32(memory, fo + 20, bv)
             return expect_eol(memory)
         return fail_at(memory, 64, line, column)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 32481164592901733) == 1:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 32481164592901733) == 1:
         # ensures <c1> == <c2>  OR  ensures result == <param> + <k>
         adv(memory)
         ep1 := g(memory, S_POSITION)
         if token_kind(memory, ep1) == TK_INT and token_kind(memory, ep1 + 1) == TK_EQEQ and token_kind(memory, ep1 + 2) == TK_INT:
-            v1 := parse_int_value(memory, token_st(memory, ep1), tok_ln(memory, ep1), token_line(memory, ep1), token_column(memory, ep1))
-            v2 := parse_int_value(memory, token_st(memory, ep1 + 2), tok_ln(memory, ep1 + 2), token_line(memory, ep1 + 2), token_column(memory, ep1 + 2))
+            v1 := parse_int_value(memory, token_start(memory, ep1), token_length(memory, ep1), token_line(memory, ep1), token_column(memory, ep1))
+            v2 := parse_int_value(memory, token_start(memory, ep1 + 2), token_length(memory, ep1 + 2), token_line(memory, ep1 + 2), token_column(memory, ep1 + 2))
             adv(memory)
             adv(memory)
             adv(memory)
             if v1 != v2:
                 return fail_at(memory, 61, line, column)
             return expect_eol(memory)
-        if token_kind(memory, ep1) == TK_ID and span_eq_w(memory, token_st(memory, ep1), tok_ln(memory, ep1), 128009175786866) == 1 and token_kind(memory, ep1 + 1) == TK_EQEQ and token_kind(memory, ep1 + 2) == TK_ID and token_kind(memory, ep1 + 3) == TK_PLUS and token_kind(memory, ep1 + 4) == TK_INT:
+        if token_kind(memory, ep1) == TK_ID and span_eq_w(memory, token_start(memory, ep1), token_length(memory, ep1), 128009175786866) == 1 and token_kind(memory, ep1 + 1) == TK_EQEQ and token_kind(memory, ep1 + 2) == TK_ID and token_kind(memory, ep1 + 3) == TK_PLUS and token_kind(memory, ep1 + 4) == TK_INT:
             adv(memory)
             adv(memory)
             adv(memory)
             adv(memory)
             kp := adv(memory)
-            kv := parse_int_value(memory, token_st(memory, kp), tok_ln(memory, kp), token_line(memory, kp), token_column(memory, kp))
+            kv := parse_int_value(memory, token_start(memory, kp), token_length(memory, kp), token_line(memory, kp), token_column(memory, kp))
             s(memory, S_ENS_HAS, 1)
             s(memory, S_ENS_ADD, kv)
             return expect_eol(memory)
         return fail_at(memory, 64, line, column)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 461195539042) == 1:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 461195539042) == 1:
         adv(memory)
         oe_indent(memory)
         oe_w(memory, 2880082148684386, 7)
         return expect_eol(memory)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 7310870969309884259) == 1:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 7310870969309884259) == 1:
         adv(memory)
         oe_indent(memory)
         oe_w(memory, 7310870969309884259, 8)
         oe_w(memory, 2619, 2)
         return expect_eol(memory)
-    if key_item == TK_RET:
+    if key_index == TK_RET:
         adv(memory)
         rp := g(memory, S_POSITION)
-        if token_kind(memory, rp) == TK_ID and span_eq_w(memory, token_st(memory, rp), tok_ln(memory, rp), 435459550323) == 1 and token_kind(memory, rp + 1) == TK_LP:
+        if token_kind(memory, rp) == TK_ID and span_eq_w(memory, token_start(memory, rp), token_length(memory, rp), 435459550323) == 1 and token_kind(memory, rp + 1) == TK_LP:
             if token_kind(memory, rp + 2) == TK_ID:
-                si := sym_find(memory, token_st(memory, rp + 2), tok_ln(memory, rp + 2))
+                si := sym_find(memory, token_start(memory, rp + 2), token_length(memory, rp + 2))
                 if si != 9999 and rd32(memory, SYM_OFFSET + si * SYM_STRIDE + 8) == 7:
                     return fail_at(memory, 45, token_line(memory, rp), token_column(memory, rp))
         if g(memory, S_ENS_HAS) == 1 and token_kind(memory, rp) == TK_ID and token_kind(memory, rp + 1) == TK_PLUS and token_kind(memory, rp + 2) == TK_INT:
-            rv := parse_int_value(memory, token_st(memory, rp + 2), tok_ln(memory, rp + 2), token_line(memory, rp + 2), token_column(memory, rp + 2))
+            rv := parse_int_value(memory, token_start(memory, rp + 2), token_length(memory, rp + 2), token_line(memory, rp + 2), token_column(memory, rp + 2))
             if rv != g(memory, S_ENS_ADD):
                 return fail_at(memory, 62, line, column)
         oe_indent(memory)
@@ -2431,7 +2432,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             return 1
         oe_w(memory, 2619, 2)
         return expect_eol(memory)
-    if key_item == TK_IF:
+    if key_index == TK_IF:
         adv(memory)
         oe_indent(memory)
         oe_w(memory, 26217, 2)
@@ -2461,7 +2462,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             oe_indent(memory)
             oe_w(memory, 2685, 2)
         return 0
-    if key_item == TK_WHILE:
+    if key_index == TK_WHILE:
         adv(memory)
         oe_indent(memory)
         oe_w(memory, 44416075655287, 6)
@@ -2477,19 +2478,19 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         oe_indent(memory)
         oe_w(memory, 2685, 2)
         return 0
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 31081494762582640) == 1 and token_kind(memory, cursor + 1) == TK_LP:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 31081494762582640) == 1 and token_kind(memory, cursor_position + 1) == TK_LP:
         # println(expr) — dispatch by expression type
         adv(memory)
         adv(memory)
-        e_start := g(memory, S_OUT_LENGTH)
+        e_start := g(memory, S_OUTPUT_LENGTH)
         if parse_or(memory) != 0:
             return 1
-        ety := g(memory, S_LAST_TYPE_KIND)
-        e_length := g(memory, S_OUT_LENGTH) - e_start
-        s(memory, S_OUT_LENGTH, e_start)
+        ety := g(memory, S_LAST_TYPE)
+        expression_length := g(memory, S_OUTPUT_LENGTH) - e_start
+        s(memory, S_OUTPUT_LENGTH, e_start)
         mut ci: u64 := 0
-        while ci < e_length:
-            memory[CALL_OFFSET + ci] = memory[OUT_OFFSET + e_start + ci]
+        while ci < expression_length:
+            memory[CALL_OFFSET + ci] = memory[OUTPUT_OFFSET + e_start + ci]
             ci = ci + 1
         if peek(memory) != TK_RP:
             rp := g(memory, S_POSITION)
@@ -2513,7 +2514,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                     oe_w(memory, 7791341079364378724, 8)
                     oe_w(memory, 172493336175, 5)
         mut ci2: u64 := 0
-        while ci2 < e_length:
+        while ci2 < expression_length:
             oe_character(memory, memory[CALL_OFFSET + ci2] as u64)
             ci2 = ci2 + 1
         if ety != 6 and ety != 15 and ety != 16:
@@ -2521,7 +2522,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         oe_character(memory, 41)
         oe_w(memory, 2619, 2)
         return expect_eol(memory)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 7499622) == 1:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 7499622) == 1:
         # for <var> in <start>..<end>:  OR  for <var> in [e1, e2, ...]:
         adv(memory)
         vp := g(memory, S_POSITION)
@@ -2529,11 +2530,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             return fail_at(memory, 25, token_line(memory, vp), token_column(memory, vp))
         adv(memory)
         inp := g(memory, S_POSITION)
-        if token_kind(memory, inp) != TK_ID or span_eq_w(memory, token_st(memory, inp), tok_ln(memory, inp), 28265) != 1:
+        if token_kind(memory, inp) != TK_ID or span_eq_w(memory, token_start(memory, inp), token_length(memory, inp), 28265) != 1:
             return fail_at(memory, 33, token_line(memory, inp), token_column(memory, inp))
         adv(memory)
-        vst := token_st(memory, vp)
-        vln := tok_ln(memory, vp)
+        vst := token_start(memory, vp)
+        vln := token_length(memory, vp)
         if peek(memory) == 58:
             adv(memory)
             oe_indent(memory)
@@ -2570,7 +2571,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             oe_w(memory, 7594862667687681853, 8)
             oe_w(memory, 670557, 3)
             saved_ns := g(memory, S_NSYM)
-            sym_add(memory, vst, vln, TY_U64, 0)
+            sym_add(memory, vst, vln, TYPE_U64, 0)
             if parse_block(memory) != 0:
                 return 1
             s(memory, S_NSYM, saved_ns)
@@ -2599,20 +2600,20 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         oe_span(memory, vst, vln)
         oe_w(memory, 45015968555, 5)
         saved_ns2 := g(memory, S_NSYM)
-        sym_add(memory, vst, vln, TY_U64, 0)
+        sym_add(memory, vst, vln, TYPE_U64, 0)
         if parse_block(memory) != 0:
             return 1
         s(memory, S_NSYM, saved_ns2)
         oe_indent(memory)
         oe_w(memory, 2685, 2)
         return 0
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 25203) == 1 and token_kind(memory, cursor + 1) == 61 and (token_kind(memory, cursor + 2) == TK_ID or token_kind(memory, cursor + 2) == TK_U64) and token_kind(memory, cursor + 3) == TK_LP:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 25203) == 1 and token_kind(memory, cursor_position + 1) == 61 and (token_kind(memory, cursor_position + 2) == TK_ID or token_kind(memory, cursor_position + 2) == TK_U64) and token_kind(memory, cursor_position + 3) == TK_LP:
         # sb.reset() / sb.byte(b) / sb.str(s) / sb.u64(v) / sb.write(p)
         adv(memory)
         adv(memory)
         wp := adv(memory)
-        wst := token_st(memory, wp)
-        wln := tok_ln(memory, wp)
+        wst := token_start(memory, wp)
+        wln := token_length(memory, wp)
         adv(memory)
         oe_indent(memory)
         if span_eq_w(memory, wst, wln, 499918267762) == 1:
@@ -2647,14 +2648,14 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         oe_character(memory, 41)
         oe_w(memory, 2619, 2)
         return expect_eol(memory)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 29542) == 1 and token_kind(memory, cursor + 1) == 61 and token_kind(memory, cursor + 2) == TK_ID and token_kind(memory, cursor + 3) == TK_LP:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 29542) == 1 and token_kind(memory, cursor_position + 1) == 61 and token_kind(memory, cursor_position + 2) == TK_ID and token_kind(memory, cursor_position + 3) == TK_LP:
         # fs.write_text(path, content)
         adv(memory)
         adv(memory)
         wp := adv(memory)
-        if tok_ln(memory, wp) != 10:
+        if token_length(memory, wp) != 10:
             return fail_at(memory, 25, token_line(memory, wp), token_column(memory, wp))
-        if span_eq_w(memory, token_st(memory, wp), 8, 7310572984478560887) != 1 or span_eq_w(memory, token_st(memory, wp) + 8, 2, 29816) != 1:
+        if span_eq_w(memory, token_start(memory, wp), 8, 7310572984478560887) != 1 or span_eq_w(memory, token_start(memory, wp) + 8, 2, 29816) != 1:
             return fail_at(memory, 25, token_line(memory, wp), token_column(memory, wp))
         adv(memory)
         oe_indent(memory)
@@ -2674,10 +2675,10 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         oe_character(memory, 41)
         oe_w(memory, 2619, 2)
         return expect_eol(memory)
-    if key_item == TK_ID and span_eq_w(memory, token_st(memory, cursor), tok_ln(memory, cursor), 448345170285) == 1:
+    if key_index == TK_ID and span_eq_w(memory, token_start(memory, cursor_position), token_length(memory, cursor_position), 448345170285) == 1:
         adv(memory)
         sp := g(memory, S_POSITION)
-        if token_kind(memory, sp) == TK_ID and span_eq_w(memory, token_st(memory, sp), tok_ln(memory, sp), 29542) == 1 and token_kind(memory, sp + 1) == 61:
+        if token_kind(memory, sp) == TK_ID and span_eq_w(memory, token_start(memory, sp), token_length(memory, sp), 29542) == 1 and token_kind(memory, sp + 1) == 61:
             # match fs.read_text(path): ok(msg): ... err(e): ...
             adv(memory)
             adv(memory)
@@ -2710,14 +2711,14 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 if peek(memory) == TK_DEDENT or peek(memory) == TK_EOF:
                     break
                 ak := adv(memory)
-                is_ok := span_eq_w(memory, token_st(memory, ak), tok_ln(memory, ak), 27503)
+                is_ok := span_eq_w(memory, token_start(memory, ak), token_length(memory, ak), 27503)
                 mut bst: u64 := 0
                 mut bln: u64 := 0
                 if peek(memory) == TK_LP:
                     adv(memory)
                     bp := adv(memory)
-                    bst = token_st(memory, bp)
-                    bln = tok_ln(memory, bp)
+                    bst = token_start(memory, bp)
+                    bln = token_length(memory, bp)
                     if peek(memory) == TK_RP:
                         adv(memory)
                 if peek(memory) != TK_COLUMN:
@@ -2740,7 +2741,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 else:
                     oe_indent(memory)
                     oe_w(memory, 11525099318373, 6)
-                    sym_add(memory, bst, bln, TY_U64, 0)
+                    sym_add(memory, bst, bln, TYPE_U64, 0)
                     if parse_block(memory) != 0:
                         return 1
                     oe_indent(memory)
@@ -2751,7 +2752,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             return 0
         if token_kind(memory, sp) != TK_ID:
             return fail_at(memory, 25, token_line(memory, sp), token_column(memory, sp))
-        ssi := sym_find(memory, token_st(memory, sp), tok_ln(memory, sp))
+        ssi := sym_find(memory, token_start(memory, sp), token_length(memory, sp))
         if ssi == 9999:
             return fail_at(memory, 24, token_line(memory, sp), token_column(memory, sp))
         sty := rd32(memory, SYM_OFFSET + ssi * SYM_STRIDE + 8)
@@ -2785,7 +2786,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             vp := g(memory, S_POSITION)
             if token_kind(memory, vp) != TK_ID:
                 return fail_at(memory, 25, token_line(memory, vp), token_column(memory, vp))
-            vi := stf_find(memory, ei, token_st(memory, vp), tok_ln(memory, vp))
+            vi := stf_find(memory, ei, token_start(memory, vp), token_length(memory, vp))
             if vi == 9999:
                 return fail_at(memory, 24, token_line(memory, vp), token_column(memory, vp))
             adv(memory)
@@ -2799,8 +2800,8 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 if token_kind(memory, bp) != TK_ID:
                     return fail_at(memory, 25, token_line(memory, bp), token_column(memory, bp))
                 has_bind = 1
-                bst = token_st(memory, bp)
-                bln = tok_ln(memory, bp)
+                bst = token_start(memory, bp)
+                bln = token_length(memory, bp)
                 adv(memory)
                 if peek(memory) != TK_RP:
                     rp := g(memory, S_POSITION)
@@ -2814,7 +2815,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             oe_indent(memory)
             oe_w(memory, 2647657, 3)
             oe_w(memory, 24438, 2)
-            oe_span(memory, token_st(memory, sp), tok_ln(memory, sp))
+            oe_span(memory, token_start(memory, sp), token_length(memory, sp))
             oe_w(memory, 67333936739374, 6)
             oe_u64(memory, vi)
             oe_w(memory, 686889, 3)
@@ -2827,10 +2828,10 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 oe_span(memory, bst, bln)
                 oe_w(memory, 2112800, 3)
                 oe_w(memory, 24438, 2)
-                oe_span(memory, token_st(memory, sp), tok_ln(memory, sp))
+                oe_span(memory, token_start(memory, sp), token_length(memory, sp))
                 oe_w(memory, 7233184988217307182, 8)
                 oe_w(memory, 2619, 2)
-                sym_add(memory, bst, bln, TY_U64, 0)
+                sym_add(memory, bst, bln, TYPE_U64, 0)
             if parse_block(memory) != 0:
                 return 1
             s(memory, S_NSYM, saved_ns)
@@ -2841,35 +2842,35 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         if covered != ((1 << nv) - 1):
             return fail_at(memory, 46, line, column)
         return 0
-    if key_item == TK_MUT or key_item == TK_ID:
+    if key_index == TK_MUT or key_index == TK_ID:
         mut is_mut: u64 := 0
-        mut np := cursor
-        if key_item == TK_MUT:
+        mut np := cursor_position
+        if key_index == TK_MUT:
             is_mut = 1
             adv(memory)
             np = g(memory, S_POSITION)
             if token_kind(memory, np) != TK_ID:
                 return fail_at(memory, 34, token_line(memory, np), token_column(memory, np))
         adv(memory)
-        st := token_st(memory, np)
-        name_length := tok_ln(memory, np)
-        mut ann_type_kind: u64 := TYPE_KIND_NONE
+        st := token_start(memory, np)
+        length := token_length(memory, np)
+        mut annotation_type: u64 := TYPE_NONE
         if peek(memory) == TK_COLUMN:
             adv(memory)
-            ann_type_kind = parse_type(memory)
+            annotation_type = parse_type(memory)
             if g(memory, S_ERROR) != 0:
                 return 1
         nk := peek(memory)
         if nk == 61 and is_mut == 0:
             # Collection method statement: var.add(x) / var.insert(x) / var.put(k, v)
-            si := sym_find(memory, st, name_length)
+            si := sym_find(memory, st, length)
             if si == 9999:
                 return fail_at(memory, 24, line, column)
             sty := rd32(memory, SYM_OFFSET + si * SYM_STRIDE + 8)
             adv(memory)
             mp := adv(memory)
-            mst := token_st(memory, mp)
-            mln := tok_ln(memory, mp)
+            mst := token_start(memory, mp)
+            mln := token_length(memory, mp)
             if peek(memory) != TK_LP:
                 return fail_at(memory, 21, token_line(memory, mp), token_column(memory, mp))
             adv(memory)
@@ -2878,7 +2879,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 if sty == 11:
                     oe_w(memory, 7234013964050128748, 8)
                     emit_receiver(memory, si)
-                    oe_span(memory, st, ln)
+                    oe_span(memory, st, length)
                     oe_character(memory, 44)
                     if parse_or(memory) != 0:
                         return 1
@@ -2898,7 +2899,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                             depth = depth - 1
                     oe_w(memory, 7234013964083683180, 8)
                     emit_receiver(memory, si)
-                    oe_span(memory, st, ln)
+                    oe_span(memory, st, length)
                     oe_w(memory, 2699308, 3)
                     oe_w(memory, 2619, 2)
                     return expect_eol(memory)
@@ -2907,11 +2908,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                         return fail_at(memory, 50, line, column)
                     oe_w(memory, 7234013964083683180, 8)
                     emit_receiver(memory, si)
-                    oe_span(memory, st, ln)
+                    oe_span(memory, st, length)
                     oe_character(memory, 44)
                     if parse_or(memory) != 0:
                         return 1
-                    if g(memory, S_LAST_TYPE_KIND) == 6:
+                    if g(memory, S_LAST_TYPE) == 6:
                         return fail_at(memory, 50, line, column)
                     if peek(memory) != TK_RP:
                         return fail_at(memory, 21, line, column)
@@ -2922,7 +2923,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             if span_eq_w(memory, mst, mln, 128034677157481) == 1 and sty == 13:
                 oe_w(memory, 8317701420513189740, 8)
                 emit_receiver(memory, si)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_character(memory, 44)
                 if parse_or(memory) != 0:
                     return 1
@@ -2935,7 +2936,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             if span_eq_w(memory, mst, mln, 7632240) == 1 and sty == 14:
                 oe_w(memory, 8391737035969093484, 8)
                 emit_receiver(memory, si)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_character(memory, 44)
                 if parse_or(memory) != 0:
                     return 1
@@ -2955,12 +2956,12 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
         if nk == TK_CEQ:
             adv(memory)
             oe_indent(memory)
-            if peek(memory) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)), 1953720652) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
+            if peek(memory) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)), 1953720652) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
                 adv(memory)
                 adv(memory)
                 et := adv(memory)
                 mut cty: u64 := 10
-                if token_kind(memory, et) == TK_ID and span_eq_w(memory, token_st(memory, et), tok_ln(memory, et), 113723913172083) == 1:
+                if token_kind(memory, et) == TK_ID and span_eq_w(memory, token_start(memory, et), token_length(memory, et), 113723913172083) == 1:
                     cty = 11
                 else:
                     if token_kind(memory, et) == TK_ID:
@@ -2980,11 +2981,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 else:
                     oe_w(memory, 8457606664263851884, 8)
                     oe_w(memory, 410003715126, 5)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 737320611182820640, 8)
-                sym_add(memory, st, ln, cty, is_mut)
+                sym_add(memory, st, length, cty, is_mut)
                 return expect_eol(memory)
-            if peek(memory) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)), 7628115) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
+            if peek(memory) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)), 7628115) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
                 adv(memory)
                 adv(memory)
                 adv(memory)
@@ -2999,11 +3000,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 adv(memory)
                 oe_w(memory, 3924147603846160236, 8)
                 oe_w(memory, 1601577012, 4)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 737320611182820640, 8)
-                sym_add(memory, st, ln, 13, is_mut)
+                sym_add(memory, st, length, 13, is_mut)
                 return expect_eol(memory)
-            if peek(memory) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)), 7364941) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
+            if peek(memory) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)), 7364941) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LT:
                 adv(memory)
                 adv(memory)
                 adv(memory)
@@ -3021,9 +3022,9 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 adv(memory)
                 oe_w(memory, 3924147586598788972, 8)
                 oe_w(memory, 1601577012, 4)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 737320611182820640, 8)
-                sym_add(memory, st, ln, 14, is_mut)
+                sym_add(memory, st, length, 14, is_mut)
                 return expect_eol(memory)
             if peek(memory) == 58:
                 adv(memory)
@@ -3031,7 +3032,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 oe_w(memory, 8385478439673424245, 8)
                 oe_character(memory, 32)
                 oe_w(memory, 24438, 2)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 135378394701147, 6)
                 mut ac: u64 := 0
                 while peek(memory) != 59 and peek(memory) != TK_EOF:
@@ -3050,11 +3051,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 adv(memory)
                 oe_character(memory, 125)
                 oe_w(memory, 2619, 2)
-                if sym_add(memory, st, ln, 7, is_mut) != 0:
+                if sym_add(memory, st, length, 7, is_mut) != 0:
                     return 1
                 return expect_eol(memory)
             if peek(memory) == TK_ID:
-                tidx := stdef_find(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)))
+                tidx := stdef_find(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)))
                 if tidx != 9999:
                     is_en := rd32(memory, STDEF_OFFSET + tidx * STDEF_STRIDE + 12)
                     tp := adv(memory)
@@ -3062,10 +3063,10 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                         # st_<T> v_<name> = { .f_a = expr, ... };\n
                         adv(memory)
                         oe_w(memory, 6255731, 3)
-                        oe_span(memory, token_st(memory, tp), tok_ln(memory, tp))
+                        oe_span(memory, token_start(memory, tp), token_length(memory, tp))
                         oe_character(memory, 32)
                         oe_w(memory, 24438, 2)
-                        oe_span(memory, st, ln)
+                        oe_span(memory, st, length)
                         oe_w(memory, 2112800, 3)
                         oe_character(memory, 123)
                         mut fc: u64 := 0
@@ -3081,7 +3082,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                                 return fail_at(memory, 33, token_line(memory, ep), token_column(memory, ep))
                             adv(memory)
                             oe_w(memory, 6252078, 3)
-                            oe_span(memory, token_st(memory, fnp), tok_ln(memory, fnp))
+                            oe_span(memory, token_start(memory, fnp), token_length(memory, fnp))
                             oe_character(memory, 61)
                             if parse_or(memory) != 0:
                                 return 1
@@ -3096,7 +3097,7 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                         adv(memory)
                         oe_character(memory, 125)
                         oe_w(memory, 2619, 2)
-                        sym_add(memory, st, ln, 100 + tidx, is_mut)
+                        sym_add(memory, st, length, 100 + tidx, is_mut)
                         return expect_eol(memory)
                     if is_en == 1 and peek(memory) == 61:
                         # en_<E> v_<name> = { <tag>, <payload> };\n
@@ -3104,15 +3105,15 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                         vp := g(memory, S_POSITION)
                         if token_kind(memory, vp) != TK_ID:
                             return fail_at(memory, 25, token_line(memory, vp), token_column(memory, vp))
-                        vi := stf_find(memory, tidx, token_st(memory, vp), tok_ln(memory, vp))
+                        vi := stf_find(memory, tidx, token_start(memory, vp), token_length(memory, vp))
                         if vi == 9999:
                             return fail_at(memory, 24, token_line(memory, vp), token_column(memory, vp))
                         adv(memory)
                         oe_w(memory, 6254181, 3)
-                        oe_span(memory, token_st(memory, tp), tok_ln(memory, tp))
+                        oe_span(memory, token_start(memory, tp), token_length(memory, tp))
                         oe_character(memory, 32)
                         oe_w(memory, 24438, 2)
-                        oe_span(memory, st, ln)
+                        oe_span(memory, st, length)
                         oe_w(memory, 2112800, 3)
                         oe_character(memory, 123)
                         oe_u64(memory, vi)
@@ -3129,16 +3130,16 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                             oe_character(memory, 48)
                         oe_character(memory, 125)
                         oe_w(memory, 2619, 2)
-                        sym_add(memory, st, ln, 200 + tidx, is_mut)
+                        sym_add(memory, st, length, 200 + tidx, is_mut)
                         return expect_eol(memory)
-            if peek(memory) == TK_ID and span_eq_w(memory, token_st(memory, g(memory, S_POSITION)), tok_ln(memory, g(memory, S_POSITION)), 435459550323) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LP:
+            if peek(memory) == TK_ID and span_eq_w(memory, token_start(memory, g(memory, S_POSITION)), token_length(memory, g(memory, S_POSITION)), 435459550323) == 1 and token_kind(memory, g(memory, S_POSITION) + 1) == TK_LP:
                 # slice(arr, start, len) -> uint64_t* v_<name> = &v_<arr>[<start>];
                 adv(memory)
                 adv(memory)
                 ap := g(memory, S_POSITION)
                 if token_kind(memory, ap) != TK_ID:
                     return fail_at(memory, 25, token_line(memory, ap), token_column(memory, ap))
-                asi := sym_find(memory, token_st(memory, ap), tok_ln(memory, ap))
+                asi := sym_find(memory, token_start(memory, ap), token_length(memory, ap))
                 if asi == 9999:
                     return fail_at(memory, 24, token_line(memory, ap), token_column(memory, ap))
                 adv(memory)
@@ -3150,11 +3151,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                 oe_character(memory, 42)
                 oe_character(memory, 32)
                 oe_w(memory, 24438, 2)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 2112800, 3)
                 oe_character(memory, 38)
                 oe_w(memory, 24438, 2)
-                oe_span(memory, token_st(memory, ap), tok_ln(memory, ap))
+                oe_span(memory, token_start(memory, ap), token_length(memory, ap))
                 oe_character(memory, 91)
                 if parse_or(memory) != 0:
                     return 1
@@ -3171,19 +3172,19 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
                     return fail_at(memory, 21, token_line(memory, ep), token_column(memory, ep))
                 adv(memory)
                 oe_w(memory, 2619, 2)
-                if sym_add(memory, st, ln, 8, is_mut) != 0:
+                if sym_add(memory, st, length, 8, is_mut) != 0:
                     return 1
                 return expect_eol(memory)
-            if peek(memory) == TK_TEXT:
+            if peek(memory) == TK_STRING:
                 # const char* v_<name> = "<bytes>";\n
                 oe_w(memory, 7521891487163772771, 8)
                 oe_w(memory, 539652705, 4)
                 oe_w(memory, 24438, 2)
-                oe_span(memory, st, ln)
+                oe_span(memory, st, length)
                 oe_w(memory, 2112800, 3)
                 if parse_or(memory) != 0:
                     return 1
-                if sym_add(memory, st, ln, 6, is_mut) != 0:
+                if sym_add(memory, st, length, 6, is_mut) != 0:
                     return 1
                 oe_w(memory, 2619, 2)
                 return expect_eol(memory)
@@ -3191,21 +3192,21 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             oe_w(memory, 8385478439673424245, 8)
             oe_character(memory, 32)
             oe_w(memory, 24438, 2)
-            oe_span(memory, st, ln)
+            oe_span(memory, st, length)
             oe_w(memory, 2112800, 3)
             if parse_or(memory) != 0:
                 return 1
-            if ann_type_kind == TYPE_KIND_U8 and g(memory, S_LAST_CONST) == 1 and g(memory, S_LAST_VALUE) > 255:
+            if annotation_type == TYPE_U8 and g(memory, S_LAST_CONST) == 1 and g(memory, S_LAST_VALUE) > 255:
                 return fail_at(memory, 40, line, column)
-            mut type_kind := ann_type_kind
-            if type_kind == TYPE_KIND_NONE:
-                type_kind = g(memory, S_LAST_TYPE_KIND)
-            if sym_add(memory, st, ln, type_kind, is_mut) != 0:
+            mut type_kind := annotation_type
+            if type_kind == TYPE_NONE:
+                type_kind = g(memory, S_LAST_TYPE)
+            if sym_add(memory, st, length, type_kind, is_mut) != 0:
                 return 1
             oe_w(memory, 2619, 2)
             return expect_eol(memory)
         if nk == TK_EQ and is_mut == 0:
-            si := sym_find(memory, st, ln)
+            si := sym_find(memory, st, length)
             if si == 9999:
                 return fail_at(memory, 24, line, column)
             if rd32(memory, SYM_OFFSET + si * SYM_STRIDE + 12) == 0:
@@ -3213,11 +3214,11 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
             adv(memory)
             oe_indent(memory)
             oe_w(memory, 24438, 2)
-            oe_span(memory, st, ln)
+            oe_span(memory, st, length)
             oe_w(memory, 2112800, 3)
             if parse_or(memory) != 0:
                 return 1
-            if rd32(memory, SYM_OFFSET + si * SYM_STRIDE + 8) == TYPE_KIND_U8 and g(memory, S_LAST_CONST) == 1 and g(memory, S_LAST_VALUE) > 255:
+            if rd32(memory, SYM_OFFSET + si * SYM_STRIDE + 8) == TYPE_U8 and g(memory, S_LAST_CONST) == 1 and g(memory, S_LAST_VALUE) > 255:
                 return fail_at(memory, 40, line, column)
             oe_w(memory, 2619, 2)
             return expect_eol(memory)
@@ -3227,73 +3228,73 @@ fn parse_statement(memory: slice<mut u8>) -> u64:
 fn prescan_fns(memory: slice<mut u8>) -> u64:
     nt := g(memory, S_NTOK)
     s(memory, S_NFN, 0)
-    mut i: u64 := 0
-    while i < nt:
-        if token_kind(memory, i) == TK_FUNCTION and i + 2 < nt and token_kind(memory, i + 1) == TK_ID and (token_kind(memory, i + 2) == TK_LP or token_kind(memory, i + 2) == TK_LT):
-            nst := token_st(memory, i + 1)
-            nln := tok_ln(memory, i + 1)
+    mut index: u64 := 0
+    while index < nt:
+        if token_kind(memory, index) == TK_FN and index + 2 < nt and token_kind(memory, index + 1) == TK_ID and (token_kind(memory, index + 2) == TK_LP or token_kind(memory, index + 2) == TK_LT):
+            nst := token_start(memory, index + 1)
+            nln := token_length(memory, index + 1)
             nf := g(memory, S_NFN)
             if nf >= FN_MAX:
-                return fail_at(memory, 93, token_line(memory, i), token_column(memory, i))
+                return fail_at(memory, 93, token_line(memory, index), token_column(memory, index))
             mut is_gen: u64 := 0
-            mut j: u64 := i + 3
-            if token_kind(memory, i + 2) == TK_LT:
+            mut inner_index: u64 := index + 3
+            if token_kind(memory, index + 2) == TK_LT:
                 is_gen = 1
-                while j < nt and token_kind(memory, j) != TK_LP:
-                    j = j + 1
-                j = j + 1
+                while inner_index < nt and token_kind(memory, inner_index) != TK_LP:
+                    inner_index = inner_index + 1
+                inner_index = inner_index + 1
             mut is_pub: u64 := 0
-            if i > 0 and token_kind(memory, i - 1) == TK_PUB:
+            if index > 0 and token_kind(memory, index - 1) == TK_PUB:
                 is_pub = 1
             mut np: u64 := 0
-            while j < nt and token_kind(memory, j) != TK_RP:
-                if token_kind(memory, j) == TK_ID and j + 1 < nt and token_kind(memory, j + 1) == TK_COLUMN:
+            while inner_index < nt and token_kind(memory, inner_index) != TK_RP:
+                if token_kind(memory, inner_index) == TK_ID and inner_index + 1 < nt and token_kind(memory, inner_index + 1) == TK_COLUMN:
                     if np >= PARAM_LIMIT:
-                        return fail_at(memory, 23, token_line(memory, j), token_column(memory, j))
+                        return fail_at(memory, 23, token_line(memory, inner_index), token_column(memory, inner_index))
                     po := FP_OFFSET + (nf * PARAM_LIMIT + np) * FP_STRIDE
-                    wr32(memory, po, token_st(memory, j))
-                    wr32(memory, po + 4, tok_ln(memory, j))
+                    wr32(memory, po, token_start(memory, inner_index))
+                    wr32(memory, po + 4, token_length(memory, inner_index))
                     wr32(memory, po + 8, 0)
                     wr32(memory, po + 12, 0)
                     wr32(memory, po + 20, 0)
-                    if j + 2 < nt and token_kind(memory, j + 2) == TK_ID and span_eq_w(memory, token_st(memory, j + 2), tok_ln(memory, j + 2), 1953720652) == 1:
+                    if inner_index + 2 < nt and token_kind(memory, inner_index + 2) == TK_ID and span_eq_w(memory, token_start(memory, inner_index + 2), token_length(memory, inner_index + 2), 1953720652) == 1:
                         wr32(memory, po + 20, 1)
-                        if j > 0 and token_kind(memory, j - 1) == TK_MUT:
+                        if inner_index > 0 and token_kind(memory, inner_index - 1) == TK_MUT:
                             wr32(memory, po + 20, 2)
-                    if j + 3 < nt and token_kind(memory, j + 3) == TK_EQ and j + 4 < nt and token_kind(memory, j + 4) == TK_INT:
+                    if inner_index + 3 < nt and token_kind(memory, inner_index + 3) == TK_EQ and inner_index + 4 < nt and token_kind(memory, inner_index + 4) == TK_INT:
                         wr32(memory, po + 8, 1)
-                        dv := parse_int_value(memory, token_st(memory, j + 4), tok_ln(memory, j + 4), token_line(memory, j + 4), token_column(memory, j + 4))
+                        dv := parse_int_value(memory, token_start(memory, inner_index + 4), token_length(memory, inner_index + 4), token_line(memory, inner_index + 4), token_column(memory, inner_index + 4))
                         wr32(memory, po + 12, dv & 4294967295)
                         wr32(memory, po + 16, dv >> 32)
                     np = np + 1
-                j = j + 1
-            output_offset := FUNCTION_OFFSET + nf * FN_STRIDE
-            wr32(memory, output_offset, nst)
-            wr32(memory, output_offset + 4, nln)
-            wr32(memory, output_offset + 8, np)
+                inner_index = inner_index + 1
+            offset_position := FN_OFFSET + nf * FN_STRIDE
+            wr32(memory, offset_position, nst)
+            wr32(memory, offset_position + 4, nln)
+            wr32(memory, offset_position + 8, np)
             if is_gen == 1:
-                wr32(memory, output_offset + 12, 99)
+                wr32(memory, offset_position + 12, 99)
             else:
-                wr32(memory, output_offset + 12, TY_U64)
-            wr32(memory, output_offset + 16, 0)
-            wr32(memory, output_offset + 20, is_pub)
+                wr32(memory, offset_position + 12, TYPE_U64)
+            wr32(memory, offset_position + 16, 0)
+            wr32(memory, offset_position + 20, is_pub)
             s(memory, S_NFN, nf + 1)
-        i = i + 1
+        index = index + 1
     return 0
 
-fn parse_function(memory: slice<mut u8>) -> u64:
+fn parse_fn(memory: slice<mut u8>) -> u64:
     if peek(memory) == TK_PUB:
         adv(memory)
-    if peek(memory) != TK_FUNCTION:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 50, token_line(memory, cursor), token_column(memory, cursor))
+    if peek(memory) != TK_FN:
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 50, token_line(memory, cursor_position), token_column(memory, cursor_position))
     adv(memory)
     np := g(memory, S_POSITION)
     if token_kind(memory, np) != TK_ID:
         return fail_at(memory, 51, token_line(memory, np), token_column(memory, np))
     adv(memory)
-    nst := token_st(memory, np)
-    nln := tok_ln(memory, np)
+    nst := token_start(memory, np)
+    nln := token_length(memory, np)
     if nln == 4 and memory[SOURCE_OFFSET + nst] == 109 and memory[SOURCE_OFFSET + nst + 1] == 97 and memory[SOURCE_OFFSET + nst + 2] == 105 and memory[SOURCE_OFFSET + nst + 3] == 110:
         s(memory, S_HAS_MAIN, 1)
     if peek(memory) == TK_LT:
@@ -3340,11 +3341,11 @@ fn parse_function(memory: slice<mut u8>) -> u64:
         oe_w(memory, 8385478439673424245, 8)
         oe_character(memory, 32)
         oe_w(memory, 24438, 2)
-        oe_span(memory, token_st(memory, gpp), tok_ln(memory, gpp))
+        oe_span(memory, token_start(memory, gpp), token_length(memory, gpp))
         oe_w(memory, 686889, 3)
         oe_w(memory, 9128637130630514, 7)
         oe_w(memory, 24438, 2)
-        oe_span(memory, token_st(memory, gpp), tok_ln(memory, gpp))
+        oe_span(memory, token_start(memory, gpp), token_length(memory, gpp))
         oe_w(memory, 2619, 2)
         oe_w(memory, 2685, 2)
         # static const char* fn_<name>_str(const char* v_<p>){return v_<p>;}\n
@@ -3358,20 +3359,20 @@ fn parse_function(memory: slice<mut u8>) -> u64:
         oe_w(memory, 7521891487163772771, 8)
         oe_w(memory, 539652705, 4)
         oe_w(memory, 24438, 2)
-        oe_span(memory, token_st(memory, gpp), tok_ln(memory, gpp))
+        oe_span(memory, token_start(memory, gpp), token_length(memory, gpp))
         oe_w(memory, 686889, 3)
         oe_w(memory, 9128637130630514, 7)
         oe_w(memory, 24438, 2)
-        oe_span(memory, token_st(memory, gpp), tok_ln(memory, gpp))
+        oe_span(memory, token_start(memory, gpp), token_length(memory, gpp))
         oe_w(memory, 2619, 2)
         oe_w(memory, 2685, 2)
         return 0
     if peek(memory) != TK_LP:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 52, token_line(memory, cursor), token_column(memory, cursor))
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 52, token_line(memory, cursor_position), token_column(memory, cursor_position))
     adv(memory)
     s(memory, S_NSYM, 0)
-    s(memory, S_CURRENT_FUNCTION, function_find(memory, nst, nln))
+    s(memory, S_CURRENT_FN, fn_find(memory, nst, nln))
     s(memory, S_ENS_HAS, 0)
     s(memory, S_ENS_ADD, 0)
     # static uint64_t fn_<name>(
@@ -3408,7 +3409,7 @@ fn parse_function(memory: slice<mut u8>) -> u64:
                 return fail_at(memory, 25, token_line(memory, dp), token_column(memory, dp))
         if mutable_param == 1 and pty != 10:
             return fail_at(memory, 53, token_line(memory, pp), token_column(memory, pp))
-        if sym_add(memory, token_st(memory, pp), tok_ln(memory, pp), pty, mutable_param) != 0:
+        if sym_add(memory, token_start(memory, pp), token_length(memory, pp), pty, mutable_param) != 0:
             return 1
         if pty == 10:
             oe_w(memory, 8457606664263851884, 8)
@@ -3424,23 +3425,23 @@ fn parse_function(memory: slice<mut u8>) -> u64:
             oe_w(memory, 8385478439673424245, 8)
             oe_character(memory, 32)
         oe_w(memory, 24438, 2)
-        oe_span(memory, token_st(memory, pp), tok_ln(memory, pp))
+        oe_span(memory, token_start(memory, pp), token_length(memory, pp))
         pc = pc + 1
         if peek(memory) == TK_COM:
             adv(memory)
         else:
             break
     if peek(memory) != TK_RP:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 21, token_line(memory, cursor), token_column(memory, cursor))
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 21, token_line(memory, cursor_position), token_column(memory, cursor_position))
     adv(memory)
     if peek(memory) == TK_ARROW:
         adv(memory)
         rty := parse_type(memory)
-        s(memory, S_CURRENT_FUNCTION_RET, rty)
+        s(memory, S_CURRENT_FN_RET, rty)
     if peek(memory) != TK_COLUMN:
-        cursor := g(memory, S_POSITION)
-        return fail_at(memory, 33, token_line(memory, cursor), token_column(memory, cursor))
+        cursor_position := g(memory, S_POSITION)
+        return fail_at(memory, 33, token_line(memory, cursor_position), token_column(memory, cursor_position))
     adv(memory)
     oe_w(memory, 686889, 3)
     s(memory, S_IND_DEPTH, 0)
@@ -3451,17 +3452,17 @@ fn parse_function(memory: slice<mut u8>) -> u64:
     oe_w(memory, 2685, 2)
     return 0
 
-fn read_mod_append(memory: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
+fn read_mod_append(memory: slice<mut u8>, m_st: u64, mode_length: u64) -> u64:
     # Build "<mod_dir><mod>.laras\0" at MOD_PATH_OFF
-    dl := g(memory, S_MOD_DIRECTORY_LENGTH)
-    if dl + m_line + 7 > MOD_OFFSET - MOD_PATH_OFFSET:
+    dl := g(memory, S_MOD_DIR_LENGTH)
+    if dl + mode_length + 7 > MOD_OFFSET - MOD_PATH_OFFSET:
         return 1
     mut pl: u64 := 0
     while pl < dl:
-        memory[MOD_PATH_OFFSET + pl] = memory[MOD_DIRECTORY_OFFSET + pl]
+        memory[MOD_PATH_OFFSET + pl] = memory[MOD_DIR_OFFSET + pl]
         pl = pl + 1
     mut mi: u64 := 0
-    while mi < m_line:
+    while mi < mode_length:
         memory[MOD_PATH_OFFSET + pl] = memory[SOURCE_OFFSET + m_st + mi]
         pl = pl + 1
         mi = mi + 1
@@ -3477,7 +3478,7 @@ fn read_mod_append(memory: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
     match linux.open_path(slice(memory, MOD_PATH_OFFSET, pl)):
         ok(f):
             base := g(memory, S_SOURCE_LENGTH)
-            if base + 1 >= SOURCE_CAP:
+            if base + 1 >= SOURCE_CAPACITY:
                 match linux.close(f):
                     ok(z):
                         return 1
@@ -3486,8 +3487,8 @@ fn read_mod_append(memory: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
             memory[SOURCE_OFFSET + base] = 10
             mut total := base + 1
             mut rc: u64 := 0
-            while total < SOURCE_CAP - 1:
-                match linux.read(f, slice(memory, SOURCE_OFFSET + total, SOURCE_CAP - 1 - total)):
+            while total < SOURCE_CAPACITY - 1:
+                match linux.read(f, slice(memory, SOURCE_OFFSET + total, SOURCE_CAPACITY - 1 - total)):
                     ok(k):
                         if k == 0:
                             break
@@ -3495,7 +3496,7 @@ fn read_mod_append(memory: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
                     err(e):
                         rc = 1
                         break
-            if rc == 0 and total == SOURCE_CAP - 1:
+            if rc == 0 and total == SOURCE_CAPACITY - 1:
                 match linux.read(f, slice(memory, NUMBER_OFFSET, 1)):
                     ok(extra):
                         if extra > 0:
@@ -3516,15 +3517,15 @@ fn read_mod_append(memory: slice<mut u8>, m_st: u64, m_line: u64) -> u64:
 const USE_WORD: u64 = 6648693
 
 fn load_local_module(memory: slice<mut u8>, token: u64) -> u64:
-    start := token_st(memory, token)
-    size := tok_ln(memory, token)
+    start := token_start(memory, token)
+    size := token_length(memory, token)
     count := g(memory, S_NMOD)
-    mut i: u64 := 0
-    while i < count:
-        entry := MOD_OFFSET + i * MOD_STRIDE
+    mut index: u64 := 0
+    while index < count:
+        entry := MOD_OFFSET + index * MOD_STRIDE
         if span_eq(memory, start, size, rd32(memory, entry), rd32(memory, entry + 4)) == 1:
             return 0
-        i = i + 1
+        index = index + 1
     if count >= (CAP_OFFSET - MOD_OFFSET) / MOD_STRIDE:
         return fail_at(memory, 70, token_line(memory, token), token_column(memory, token))
     source_begin := g(memory, S_SOURCE_LENGTH) + 1
@@ -3577,10 +3578,10 @@ fn parse_import(memory: slice<mut u8>, grouped: u64, load: u64) -> u64:
 
 fn compile(memory: slice<mut u8>) -> u64:
     s(memory, S_ERROR, 0)
-    s(memory, S_OUT_LENGTH, 0)
+    s(memory, S_OUTPUT_LENGTH, 0)
     s(memory, S_HAS_MAIN, 0)
     s(memory, S_NMOD, 0)
-    s(memory, S_ARGUMENT_TOP, 0)
+    s(memory, S_ARG_TOP, 0)
     s(memory, S_CONST_COUNT, 0)
     if lex(memory) != 0:
         return 1
@@ -3588,7 +3589,7 @@ fn compile(memory: slice<mut u8>) -> u64:
     while peek(memory) != TK_EOF:
         ti := g(memory, S_POSITION)
         if peek(memory) == TK_ID and token_column(memory, ti) == 1:
-            if span_eq_w(memory, token_st(memory, ti), tok_ln(memory, ti), USE_WORD) == 1:
+            if span_eq_w(memory, token_start(memory, ti), token_length(memory, ti), USE_WORD) == 1:
                 if parse_import(memory, 1, 1) != 0:
                     return 1
                 continue
@@ -3602,7 +3603,7 @@ fn compile(memory: slice<mut u8>) -> u64:
     # Forward declarations so imported/mutually-recursive functions resolve in any order
     mut pfi: u64 := 0
     while pfi < g(memory, S_NFN):
-        pfo := FUNCTION_OFFSET + pfi * FN_STRIDE
+        pfo := FN_OFFSET + pfi * FN_STRIDE
         if rd32(memory, pfo + 12) != 99:
             oe_w(memory, 8439855006267569267, 8)
             oe_w(memory, 2338598784368668265, 8)
@@ -3618,13 +3619,13 @@ fn compile(memory: slice<mut u8>) -> u64:
     while peek(memory) != TK_EOF:
         tk := peek(memory)
         tp := g(memory, S_POSITION)
-        if tk == TK_ID and span_eq_w(memory, token_st(memory, tp), tok_ln(memory, tp), CONST_WORD) == 1:
+        if tk == TK_ID and span_eq_w(memory, token_start(memory, tp), token_length(memory, tp), CONST_WORD) == 1:
             if tp + 5 >= g(memory, S_NTOK) or token_kind(memory, tp + 1) != TK_ID or token_kind(memory, tp + 2) != TK_COLUMN or token_kind(memory, tp + 3) != TK_U64 or token_kind(memory, tp + 4) != TK_EQ or token_kind(memory, tp + 5) != TK_INT:
                 return fail_at(memory, 25, token_line(memory, tp), token_column(memory, tp))
             count := g(memory, S_CONST_COUNT)
-            if count >= 128 or global_constant(memory, token_st(memory, tp + 1), tok_ln(memory, tp + 1)) != 0:
+            if count >= 128 or global_constant(memory, token_start(memory, tp + 1), token_length(memory, tp + 1)) != 0:
                 return fail_at(memory, 24, token_line(memory, tp + 1), token_column(memory, tp + 1))
-            checked := parse_int_value(memory, token_st(memory, tp + 5), tok_ln(memory, tp + 5), token_line(memory, tp), token_column(memory, tp))
+            checked := parse_int_value(memory, token_start(memory, tp + 5), token_length(memory, tp + 5), token_line(memory, tp), token_column(memory, tp))
             if g(memory, S_ERROR) != 0:
                 return 1
             s(memory, CONST_INDEX + count, tp + 1)
@@ -3634,19 +3635,19 @@ fn compile(memory: slice<mut u8>) -> u64:
                 return 1
             skip_nls(memory)
             continue
-        if tk == TK_ID and span_eq_w(memory, token_st(memory, tp), tok_ln(memory, tp), USE_WORD) == 1:
+        if tk == TK_ID and span_eq_w(memory, token_start(memory, tp), token_length(memory, tp), USE_WORD) == 1:
             if parse_import(memory, 1, 0) != 0:
                 return 1
         else:
-            if tk == TK_ID and span_eq_w(memory, token_st(memory, tp), tok_ln(memory, tp), 127970521019507) == 1:
+            if tk == TK_ID and span_eq_w(memory, token_start(memory, tp), token_length(memory, tp), 127970521019507) == 1:
                 if parse_struct_or_enum(memory, 0) != 0:
                     return 1
             else:
-                if tk == TK_ID and span_eq_w(memory, token_st(memory, tp), tok_ln(memory, tp), 1836412517) == 1:
+                if tk == TK_ID and span_eq_w(memory, token_start(memory, tp), token_length(memory, tp), 1836412517) == 1:
                     if parse_struct_or_enum(memory, 1) != 0:
                         return 1
                 else:
-                    if parse_function(memory) != 0:
+                    if parse_fn(memory) != 0:
                         return 1
         skip_nls(memory)
     if g(memory, S_HAS_MAIN) == 0:
@@ -3664,8 +3665,8 @@ fn read_source(memory: slice<mut u8>, path: slice<u8>) -> u64:
         ok(f):
             mut total: u64 := 0
             mut rc: u64 := 0
-            while total < SOURCE_CAP - 1:
-                match linux.read(f, slice(memory, SOURCE_OFFSET + total, SOURCE_CAP - 1 - total)):
+            while total < SOURCE_CAPACITY - 1:
+                match linux.read(f, slice(memory, SOURCE_OFFSET + total, SOURCE_CAPACITY - 1 - total)):
                     ok(k):
                         if k == 0:
                             break
@@ -3673,7 +3674,7 @@ fn read_source(memory: slice<mut u8>, path: slice<u8>) -> u64:
                     err(e):
                         rc = 1
                         break
-            if rc == 0 and total == SOURCE_CAP - 1:
+            if rc == 0 and total == SOURCE_CAPACITY - 1:
                 match linux.read(f, slice(memory, NUMBER_OFFSET, 1)):
                     ok(extra):
                         if extra > 0:
@@ -3694,7 +3695,7 @@ fn write_out(memory: slice<mut u8>, path: slice<u8>) -> u64:
     match linux.create_file(path):
         ok(f):
             mut rc: u64 := 0
-            match linux.write_all(f, slice(memory, OUT_OFFSET, g(memory, S_OUT_LENGTH))):
+            match linux.write_all(f, slice(memory, OUTPUT_OFFSET, g(memory, S_OUTPUT_LENGTH))):
                 ok(w):
                     rc = 0
                 err(e):
@@ -3720,7 +3721,7 @@ pub fn main() -> u64:
         return 2
     match linux.alloc(ARENA_SIZE):
         ok(hm):
-            memory := linux.bytes(hm)
+            memory_index := linux.bytes(hm)
             mut is_emit: u64 := 0
             match linux.arg(1):
                 ok(cmd):
@@ -3755,33 +3756,33 @@ pub fn main() -> u64:
                     if has_sep == 1:
                         mut di: u64 := 0
                         while di <= last_sep and di < 500:
-                            memory[MOD_DIRECTORY_OFFSET + di] = inp[di]
+                            memory_index[MOD_DIR_OFFSET + di] = inp[di]
                             di = di + 1
-                        s(memory, S_MOD_DIRECTORY_LENGTH, di)
+                        s(memory_index, S_MOD_DIR_LENGTH, di)
                     else:
-                        s(memory, S_MOD_DIRECTORY_LENGTH, 0)
-                    rrc = read_source(memory, inp)
+                        s(memory_index, S_MOD_DIR_LENGTH, 0)
+                    rrc = read_source(memory_index, inp)
                 err(e):
                     rrc = 1
             if rrc != 0:
                 if rrc == 2:
-                    fail_at(memory, 97, 0, 0)
+                    fail_at(memory_index, 97, 0, 0)
                 else:
-                    fail_at(memory, 95, 0, 0)
+                    fail_at(memory_index, 95, 0, 0)
                 free_hm(hm)
                 return 3
-            if compile(memory) != 0:
+            if compile(memory_index) != 0:
                 free_hm(hm)
                 return 1
             if is_emit == 1:
                 mut wrc: u64 := 1
                 match linux.arg(3):
                     ok(outp):
-                        wrc = write_out(memory, outp)
+                        wrc = write_out(memory_index, outp)
                     err(e):
                         wrc = 1
                 if wrc != 0:
-                    fail_at(memory, 96, 0, 0)
+                    fail_at(memory_index, 96, 0, 0)
                 free_hm(hm)
                 if wrc != 0:
                     return 4

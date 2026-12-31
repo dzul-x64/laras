@@ -1,6 +1,6 @@
 # Design decisions
 
-The [philosophy](../../Laras_Philosophy.md) defines the design. The [roadmap](../../Laras_Roadmap.md) describes how to demonstrate it.
+The [philosophy](../spec/Laras_Philosophy.md) defines the design. The [roadmap](../spec/Laras_Roadmap.md) describes how to demonstrate it.
 
 Native is the primary target. C and WebAssembly are strategic targets with separate execution requirements. Each consumes the same language semantics. An unsupported operation needs a target-specific diagnostic.
 

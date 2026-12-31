@@ -1,6 +1,6 @@
 # Reading the language reference
 
-Use the [language specification](../../Laras_Language_Specification.md) for precise rules and the [active decisions](../../Laras_Philosophy.md) for later amendments. Check the [roadmap](../../Laras_Roadmap.md) before assuming a feature is available.
+Use the [language specification](../spec/Laras_Language_Specification.md) for precise rules and the [active decisions](../spec/Laras_Philosophy.md) for later amendments. Check the [roadmap](../spec/Laras_Roadmap.md) before assuming a feature is available.
 
 | Form in the examples | Meaning |
 |---|---|

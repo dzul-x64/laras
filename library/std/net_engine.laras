@@ -12,8 +12,8 @@ use:
 const NET_FRAME_SIZE: u64 = 16
 const NET_OK: u64 = 0
 const NET_ERROR_FRAME: u64 = 1
-const NET_ERR_TIMEOUT: u64 = 2
-const NET_ERR_DUP: u64 = 3
+const NET_ERROR_TIMEOUT: u64 = 2
+const NET_ERROR_DUP: u64 = 3
 const NET_ERROR_AUTH: u64 = 4
 const NET_ERROR_IO: u64 = 5
 
@@ -28,7 +28,7 @@ fn get_u32(buffer: slice<u8>, offset: u64) -> u64:
     return (buffer[offset] as u64) | ((buffer[offset + 1] as u64) << 8) | ((buffer[offset + 2] as u64) << 16) | ((buffer[offset + 3] as u64) << 24)
 
 ## Encode a 16-byte request frame: magic "LNET" (4), req_key (4), qty (4), cap_ops (4).
-pub fn net_encode_req(buffer: slice<mut u8>, request_key: u64, quantity: u64, cap_ops: u64) -> u64:
+pub fn net_encode_request(buffer: slice<mut u8>, request_key: u64, quantity: u64, cap_ops: u64) -> u64:
     if linux.len(buffer) < NET_FRAME_SIZE:
         return NET_ERROR_FRAME
     buffer[0] = 76
@@ -49,15 +49,15 @@ pub fn net_check_magic(buffer: slice<u8>, count: u64) -> u64:
     return 0
 
 ## Read the request idempotency key from a 16-byte frame.
-pub fn net_req_key(buffer: slice<u8>) -> u64:
+pub fn net_request_key(buffer: slice<u8>) -> u64:
     return get_u32(buffer, 4)
 
 ## Read the requested quantity from a 16-byte frame.
-pub fn net_req_qty(buffer: slice<u8>) -> u64:
+pub fn net_request_quantity(buffer: slice<u8>) -> u64:
     return get_u32(buffer, 8)
 
 ## Read the capability operations bitmask from a 16-byte frame.
-pub fn net_req_cap(buffer: slice<u8>) -> u64:
+pub fn net_request_cap(buffer: slice<u8>) -> u64:
     return get_u32(buffer, 12)
 
 ## Process one framed request with capability check, deadline check, and idempotency history.
@@ -65,18 +65,18 @@ pub fn net_req_cap(buffer: slice<u8>) -> u64:
 pub fn net_handle_frame(buffer: slice<u8>, count: u64, grant_result: u64, grant_ops: u64, request_result: u64, release_ns: u64, deadline_ns: u64, mut seen_keys: List<u64>, mut inv: List<u64>) -> u64:
     now_ns := tcp.tcp_monotonic_ns()
     if rtguard.check_deadline(release_ns, deadline_ns, now_ns) != 0:
-        return NET_ERR_TIMEOUT
+        return NET_ERROR_TIMEOUT
     if net_check_magic(buffer, count) == 0:
         return NET_ERROR_FRAME
-    request_key := net_req_key(buffer)
-    quantity := net_req_qty(buffer)
-    need_ops := net_req_cap(buffer)
+    request_key := net_request_key(buffer)
+    quantity := net_request_quantity(buffer)
+    need_ops := net_request_cap(buffer)
     if security.check_grant(grant_result, grant_ops, request_result, need_ops) != 0:
         return NET_ERROR_AUTH
     tx_rc := transport.check_request_history(0, 1, seen_keys, request_key)
     if tx_rc != 0:
         if tx_rc == 3:
-            return NET_ERR_DUP
+            return NET_ERROR_DUP
         return NET_ERROR_FRAME
     stock := inv.get(0).or(0)
     sales := inv.get(1).or(0)

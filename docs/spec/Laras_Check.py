@@ -4237,7 +4237,7 @@ elif sys.argv[1:]==['--csv']:
 else:
     if sys.argv[1:] not in ([],['--write']):raise SystemExit('Use --write or no arguments')
     for name,raw in views.items():
-        path=base/name
+        path=(base.parent.parent/name) if name=='AGENTS.md' else (base/name)
         if '--write' in sys.argv:path.write_bytes(raw)
         if not path.exists() or path.read_bytes()!=raw:raise SystemExit('View drift: '+name)
         if name in doc_names:verify_markdown(name,path.read_bytes())

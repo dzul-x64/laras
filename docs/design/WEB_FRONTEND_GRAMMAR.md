@@ -78,5 +78,5 @@ fn app_styles() -> StyleSheet:
 ## 5. Related References
 
 - [Web Framework Reference Sources (SolidJS & ElysiaJS)](WEB_FRAMEWORK_REFERENCES.md)
-- [Laras Philosophy](../../Laras_Philosophy.md)
+- [Laras Philosophy](../spec/Laras_Philosophy.md)
 - [L5 App & UX Layer](../layers/L5_APP_UX.md)

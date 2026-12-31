@@ -26,7 +26,7 @@
 
 ## Alignment with Existing Laras Contracts
 
-From [AGENTS.md](../../AGENTS.md), [Laras_Philosophy.md](../../Laras_Philosophy.md), and [Laras_Roadmap.md](../../Laras_Roadmap.md):
+From [AGENTS.md](../../AGENTS.md), [Laras_Philosophy.md](../spec/Laras_Philosophy.md), and [Laras_Roadmap.md](../spec/Laras_Roadmap.md):
 
 1. **No framework/DB gate on CVN:** `start CVN` explicitly must not require a web framework.
 2. **One frontend & validated typed IR:** `frontend` requires shared semantics and validated typed IR for Native, C, and **WASM** (`explicit imports`, `memory layout`, `bounded memory`, `explicit permissions`).

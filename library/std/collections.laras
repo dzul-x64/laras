@@ -19,12 +19,12 @@ const SLOT_USED: u64 = 1
 const SLOT_TOMB: u64 = 2
 
 ## Reads an in-range eight-byte slot as a little-endian integer.
-pub fn col_get(memory: slice<u8>, slot: u64) -> u64:
+pub fn collection_get(memory: slice<u8>, slot: u64) -> u64:
     offset := slot * 8
     return (memory[offset] as u64) + ((memory[offset + 1] as u64) << 8) + ((memory[offset + 2] as u64) << 16) + ((memory[offset + 3] as u64) << 24) + ((memory[offset + 4] as u64) << 32) + ((memory[offset + 5] as u64) << 40) + ((memory[offset + 6] as u64) << 48) + ((memory[offset + 7] as u64) << 56)
 
 ## Writes an in-range little-endian slot and returns zero.
-pub fn col_set(memory: slice<mut u8>, slot: u64, item_value: u64) -> u64:
+pub fn collection_set(memory: slice<mut u8>, slot: u64, item_value: u64) -> u64:
     offset := slot * 8
     memory[offset] = (item_value & 255) as u8
     memory[offset + 1] = ((item_value >> 8) & 255) as u8
@@ -37,7 +37,7 @@ pub fn col_set(memory: slice<mut u8>, slot: u64, item_value: u64) -> u64:
     return 0
 
 ## Computes the probe seed for a key.
-pub fn col_hash(key_item: u64) -> u64:
+pub fn collection_hash(key_item: u64) -> u64:
     # Overflow-free bit-mixing hash (safe under checked u64 arithmetic).
     mut handle := key_item ^ 1469598103934665603
     handle = handle ^ ((handle << 13) | (handle >> 51))
@@ -58,8 +58,8 @@ fn fits(buffer: slice<u8>, header: u64, width: u64, capacity: u64) -> u64:
 fn valid_table(buffer: slice<u8>, width: u64) -> u64:
     if slice.len(buffer) < 16:
         return 0
-    cap := col_get(buffer, 1)
-    if col_get(buffer, 0) > cap:
+    cap := collection_get(buffer, 1)
+    if collection_get(buffer, 0) > cap:
         return 0
     return fits(buffer, 2, width, cap)
 
@@ -68,60 +68,60 @@ fn valid_table(buffer: slice<u8>, width: u64) -> u64:
 pub fn list_init(buffer: slice<mut u8>, cap: u64) -> u64:
     if fits(buffer, 2, 1, cap) == 0:
         return COLUMN_ERROR_BOUNDS
-    col_set(buffer, 0, 0)
-    col_set(buffer, 1, cap)
+    collection_set(buffer, 0, 0)
+    collection_set(buffer, 1, cap)
     return COLUMN_OK
 
 ## Returns the number of stored elements.
-pub fn list_len(buffer: slice<u8>) -> u64:
-    return col_get(buffer, 0)
+pub fn list_length(buffer: slice<u8>) -> u64:
+    return collection_get(buffer, 0)
 
 ## Appends one value or returns 1 without changing a full list.
 pub fn list_push(buffer: slice<mut u8>, value: u64) -> u64:
     if valid_table(buffer, 1) == 0:
         return COLUMN_ERROR_BOUNDS
-    count := col_get(buffer, 0)
-    cap := col_get(buffer, 1)
+    count := collection_get(buffer, 0)
+    cap := collection_get(buffer, 1)
     if count >= cap:
         return COLUMN_ERROR_FULL
-    col_set(buffer, 2 + count, value)
-    col_set(buffer, 0, count + 1)
+    collection_set(buffer, 2 + count, value)
+    collection_set(buffer, 0, count + 1)
     return COLUMN_OK
 
 ## Reads an element at an index strictly below list_len.
 pub fn list_get(buffer: slice<u8>, index: u64) -> u64:
-    return col_get(buffer, 2 + index)
+    return collection_get(buffer, 2 + index)
 
 # --- Set ---
 ## Initializes an empty set in at least (2 + 2 * cap) slots.
 pub fn set_init(buffer: slice<mut u8>, cap: u64) -> u64:
     if fits(buffer, 2, 2, cap) == 0:
         return COLUMN_ERROR_BOUNDS
-    col_set(buffer, 0, 0)
-    col_set(buffer, 1, cap)
-    mut i: u64 := 0
-    while i < cap:
-        col_set(buffer, 2 + i, SLOT_EMPTY)
-        i = i + 1
+    collection_set(buffer, 0, 0)
+    collection_set(buffer, 1, cap)
+    mut index: u64 := 0
+    while index < cap:
+        collection_set(buffer, 2 + index, SLOT_EMPTY)
+        index = index + 1
     return COLUMN_OK
 
 ## Returns the number of distinct keys.
-pub fn set_len(buffer: slice<u8>) -> u64:
-    return col_get(buffer, 0)
+pub fn set_length(buffer: slice<u8>) -> u64:
+    return collection_get(buffer, 0)
 
 ## Returns 1 when the key exists and 0 otherwise.
 pub fn set_contains(buffer: slice<u8>, key: u64) -> u64:
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return 0
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
+        st := collection_get(buffer, 2 + index)
         if st == SLOT_EMPTY:
             return 0
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
             return 1
         step = step + 1
     return 0
@@ -130,16 +130,16 @@ pub fn set_contains(buffer: slice<u8>, key: u64) -> u64:
 pub fn set_insert(buffer: slice<mut u8>, key: u64) -> u64:
     if valid_table(buffer, 2) == 0:
         return COLUMN_ERROR_BOUNDS
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return COLUMN_ERROR_FULL
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut first_tomb: u64 := cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
+        st := collection_get(buffer, 2 + index)
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
             return COLUMN_OK
         if st == SLOT_TOMB and first_tomb == cap:
             first_tomb = index
@@ -147,15 +147,15 @@ pub fn set_insert(buffer: slice<mut u8>, key: u64) -> u64:
             mut destination := index
             if first_tomb != cap:
                 destination = first_tomb
-            col_set(buffer, 2 + cap + destination, key)
-            col_set(buffer, 2 + destination, SLOT_USED)
-            col_set(buffer, 0, col_get(buffer, 0) + 1)
+            collection_set(buffer, 2 + cap + destination, key)
+            collection_set(buffer, 2 + destination, SLOT_USED)
+            collection_set(buffer, 0, collection_get(buffer, 0) + 1)
             return COLUMN_OK
         step = step + 1
     if first_tomb != cap:
-        col_set(buffer, 2 + cap + first_tomb, key)
-        col_set(buffer, 2 + first_tomb, SLOT_USED)
-        col_set(buffer, 0, col_get(buffer, 0) + 1)
+        collection_set(buffer, 2 + cap + first_tomb, key)
+        collection_set(buffer, 2 + first_tomb, SLOT_USED)
+        collection_set(buffer, 0, collection_get(buffer, 0) + 1)
         return COLUMN_OK
     return COLUMN_ERROR_FULL
 
@@ -163,19 +163,19 @@ pub fn set_insert(buffer: slice<mut u8>, key: u64) -> u64:
 pub fn set_remove(buffer: slice<mut u8>, key: u64) -> u64:
     if valid_table(buffer, 2) == 0:
         return COLUMN_ERROR_BOUNDS
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return COLUMN_ERROR_NOT_FOUND
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
+        st := collection_get(buffer, 2 + index)
         if st == SLOT_EMPTY:
             return COLUMN_ERROR_NOT_FOUND
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
-            col_set(buffer, 2 + index, SLOT_TOMB)
-            col_set(buffer, 0, col_get(buffer, 0) - 1)
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
+            collection_set(buffer, 2 + index, SLOT_TOMB)
+            collection_set(buffer, 0, collection_get(buffer, 0) - 1)
             return COLUMN_OK
         step = step + 1
     return COLUMN_ERROR_NOT_FOUND
@@ -185,55 +185,55 @@ pub fn set_remove(buffer: slice<mut u8>, key: u64) -> u64:
 pub fn map_init(buffer: slice<mut u8>, cap: u64) -> u64:
     if fits(buffer, 2, 3, cap) == 0:
         return COLUMN_ERROR_BOUNDS
-    col_set(buffer, 0, 0)
-    col_set(buffer, 1, cap)
-    mut i: u64 := 0
-    while i < cap:
-        col_set(buffer, 2 + i, SLOT_EMPTY)
-        i = i + 1
+    collection_set(buffer, 0, 0)
+    collection_set(buffer, 1, cap)
+    mut index: u64 := 0
+    while index < cap:
+        collection_set(buffer, 2 + index, SLOT_EMPTY)
+        index = index + 1
     return COLUMN_OK
 
 ## Returns the number of live entries.
-pub fn map_len(buffer: slice<u8>) -> u64:
-    return col_get(buffer, 0)
+pub fn map_length(buffer: slice<u8>) -> u64:
+    return collection_get(buffer, 0)
 
 ## Finds the occupied slot or returns capacity when absent.
 pub fn map_find_slot(buffer: slice<u8>, key: u64) -> u64:
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return 0
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
+        st := collection_get(buffer, 2 + index)
         if st == SLOT_EMPTY:
             return cap
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
             return index
         step = step + 1
     return cap
 
 ## Reads the value at a live slot returned by map_find_slot.
-pub fn map_val_at(buffer: slice<u8>, slot: u64) -> u64:
-    cap := col_get(buffer, 1)
-    return col_get(buffer, 2 + cap + cap + slot)
+pub fn map_value_at(buffer: slice<u8>, slot: u64) -> u64:
+    cap := collection_get(buffer, 1)
+    return collection_get(buffer, 2 + cap + cap + slot)
 
 ## Updates or inserts a binding. Returns 1 if a new key cannot fit.
 pub fn map_put(buffer: slice<mut u8>, key: u64, value: u64) -> u64:
     if valid_table(buffer, 3) == 0:
         return COLUMN_ERROR_BOUNDS
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return COLUMN_ERROR_FULL
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut first_tomb: u64 := cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
-            col_set(buffer, 2 + cap + cap + index, value)
+        st := collection_get(buffer, 2 + index)
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
+            collection_set(buffer, 2 + cap + cap + index, value)
             return COLUMN_OK
         if st == SLOT_TOMB and first_tomb == cap:
             first_tomb = index
@@ -241,17 +241,17 @@ pub fn map_put(buffer: slice<mut u8>, key: u64, value: u64) -> u64:
             mut destination := index
             if first_tomb != cap:
                 destination = first_tomb
-            col_set(buffer, 2 + cap + destination, key)
-            col_set(buffer, 2 + cap + cap + destination, value)
-            col_set(buffer, 2 + destination, SLOT_USED)
-            col_set(buffer, 0, col_get(buffer, 0) + 1)
+            collection_set(buffer, 2 + cap + destination, key)
+            collection_set(buffer, 2 + cap + cap + destination, value)
+            collection_set(buffer, 2 + destination, SLOT_USED)
+            collection_set(buffer, 0, collection_get(buffer, 0) + 1)
             return COLUMN_OK
         step = step + 1
     if first_tomb != cap:
-        col_set(buffer, 2 + cap + first_tomb, key)
-        col_set(buffer, 2 + cap + cap + first_tomb, value)
-        col_set(buffer, 2 + first_tomb, SLOT_USED)
-        col_set(buffer, 0, col_get(buffer, 0) + 1)
+        collection_set(buffer, 2 + cap + first_tomb, key)
+        collection_set(buffer, 2 + cap + cap + first_tomb, value)
+        collection_set(buffer, 2 + first_tomb, SLOT_USED)
+        collection_set(buffer, 0, collection_get(buffer, 0) + 1)
         return COLUMN_OK
     return COLUMN_ERROR_FULL
 
@@ -259,19 +259,19 @@ pub fn map_put(buffer: slice<mut u8>, key: u64, value: u64) -> u64:
 pub fn map_remove(buffer: slice<mut u8>, key: u64) -> u64:
     if valid_table(buffer, 3) == 0:
         return COLUMN_ERROR_BOUNDS
-    cap := col_get(buffer, 1)
+    cap := collection_get(buffer, 1)
     if cap == 0:
         return COLUMN_ERROR_NOT_FOUND
-    start := col_hash(key) % cap
+    start := collection_hash(key) % cap
     mut step: u64 := 0
     while step < cap:
         index := (start + step) % cap
-        st := col_get(buffer, 2 + index)
+        st := collection_get(buffer, 2 + index)
         if st == SLOT_EMPTY:
             return COLUMN_ERROR_NOT_FOUND
-        if st == SLOT_USED and col_get(buffer, 2 + cap + index) == key:
-            col_set(buffer, 2 + index, SLOT_TOMB)
-            col_set(buffer, 0, col_get(buffer, 0) - 1)
+        if st == SLOT_USED and collection_get(buffer, 2 + cap + index) == key:
+            collection_set(buffer, 2 + index, SLOT_TOMB)
+            collection_set(buffer, 0, collection_get(buffer, 0) - 1)
             return COLUMN_OK
         step = step + 1
     return COLUMN_ERROR_NOT_FOUND
@@ -281,21 +281,21 @@ pub fn map_remove(buffer: slice<mut u8>, key: u64) -> u64:
 pub fn queue_init(buffer: slice<mut u8>, capacity: u64) -> u64:
     if fits(buffer, 3, 1, capacity) == 0:
         return COLUMN_ERROR_BOUNDS
-    col_set(buffer, 0, 0)
-    col_set(buffer, 1, 0)
-    col_set(buffer, 2, capacity)
+    collection_set(buffer, 0, 0)
+    collection_set(buffer, 1, 0)
+    collection_set(buffer, 2, capacity)
     return COLUMN_OK
 
 ## Returns the number of values awaiting removal.
-pub fn queue_len(buffer: slice<u8>) -> u64:
-    return col_get(buffer, 1)
+pub fn queue_length(buffer: slice<u8>) -> u64:
+    return collection_get(buffer, 1)
 
 fn valid_queue(buffer: slice<u8>) -> u64:
     if slice.len(buffer) < 24:
         return 0
-    head := col_get(buffer, 0)
-    cap := col_get(buffer, 2)
-    if queue_len(buffer) > cap or (cap == 0 and head != 0) or (cap != 0 and head >= cap):
+    head := collection_get(buffer, 0)
+    cap := collection_get(buffer, 2)
+    if queue_length(buffer) > cap or (cap == 0 and head != 0) or (cap != 0 and head >= cap):
         return 0
     return fits(buffer, 3, 1, cap)
 
@@ -303,13 +303,13 @@ fn valid_queue(buffer: slice<u8>) -> u64:
 pub fn queue_push(buffer: slice<mut u8>, value: u64) -> u64:
     if valid_queue(buffer) == 0:
         return COLUMN_ERROR_BOUNDS
-    count := queue_len(buffer)
-    capacity := col_get(buffer, 2)
+    count := queue_length(buffer)
+    capacity := collection_get(buffer, 2)
     if count >= capacity:
         return COLUMN_ERROR_FULL
-    tail := (col_get(buffer, 0) + count) % capacity
-    col_set(buffer, 3 + tail, value)
-    col_set(buffer, 1, count + 1)
+    tail := (collection_get(buffer, 0) + count) % capacity
+    collection_set(buffer, 3 + tail, value)
+    collection_set(buffer, 1, count + 1)
     return COLUMN_OK
 
 ## Remove the oldest value into a separate eight-byte little-endian output.
@@ -317,11 +317,11 @@ pub fn queue_push(buffer: slice<mut u8>, value: u64) -> u64:
 pub fn queue_pop(buffer: slice<mut u8>, out: slice<mut u8>) -> u64:
     if valid_queue(buffer) == 0 or slice.len(out) < 8:
         return COLUMN_ERROR_BOUNDS
-    count := queue_len(buffer)
+    count := queue_length(buffer)
     if count == 0:
         return COLUMN_ERROR_NOT_FOUND
-    head := col_get(buffer, 0)
-    col_set(out, 0, col_get(buffer, 3 + head))
-    col_set(buffer, 0, (head + 1) % col_get(buffer, 2))
-    col_set(buffer, 1, count - 1)
+    head := collection_get(buffer, 0)
+    collection_set(out, 0, collection_get(buffer, 3 + head))
+    collection_set(buffer, 0, (head + 1) % collection_get(buffer, 2))
+    collection_set(buffer, 1, count - 1)
     return COLUMN_OK

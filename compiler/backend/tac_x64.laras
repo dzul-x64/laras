@@ -221,7 +221,7 @@ pub fn emit_load_arg_reg(mut code: List<u64>, is_linux: u64, argument_index: u64
     b_u32(code, disp32_slot(slot))
     return 0
 
-pub fn emit_prologue_sz(mut code: List<u64>, frame_size: u64) -> u64:
+pub fn emit_prologue_size(mut code: List<u64>, frame_size: u64) -> u64:
     # push rbp; mov rbp, rsp; sub rsp, frame_sz (probing 4KB stack guard pages for Win64 when >= 4096)
     b_u8(code, 85)
     b_u8(code, 72)
@@ -248,33 +248,33 @@ pub fn emit_prologue_sz(mut code: List<u64>, frame_size: u64) -> u64:
 
 pub fn emit_prologue(mut code: List<u64>) -> u64:
     # Default 1232B frame (128 slots * 8 + 192B shadow/stack args up to 24 args, 16B aligned)
-    return emit_prologue_sz(code, 1232)
+    return emit_prologue_size(code, 1232)
 
 pub fn fn_max_vreg(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64) -> u64:
     mut mx := 0
-    mut j := start_i
-    while j < ops.len():
-        sop := ops.get(j).or(0)
-        sd := dsts.get(j).or(0)
-        sa1 := a1s.get(j).or(0)
-        sa2 := a2s.get(j).or(0)
+    mut inner_index := start_i
+    while inner_index < ops.len():
+        sop := ops.get(inner_index).or(0)
+        sd := dsts.get(inner_index).or(0)
+        sa1 := a1s.get(inner_index).or(0)
+        sa2 := a2s.get(inner_index).or(0)
         if sop == tac.op_fn_end():
             return mx
         if sop == tac.op_fn_begin():
             if sa1 > mx:
                 mx = sa1
-        elif sop == tac.op_iconst() or sop == tac.op_stack_words() or sop == tac.op_stack_bytes() or sop == tac.op_call() or sop == tac.op_str_lit() or sop == tac.op_list_new() or sop == tac.op_sb_len() or sop == tac.op_sb_as_str():
+        elif sop == tac.op_iconst() or sop == tac.op_stack_words() or sop == tac.op_stack_bytes() or sop == tac.op_call() or sop == tac.op_string_lit() or sop == tac.op_list_new() or sop == tac.op_sb_length() or sop == tac.op_sb_as_string():
             if sd > mx:
                 mx = sd
-        elif sop == tac.op_copy() or sop == tac.op_str_len() or sop == tac.op_list_add() or sop == tac.op_list_len() or sop == tac.op_list_sum() or sop == tac.op_fs_read():
+        elif sop == tac.op_copy() or sop == tac.op_string_length() or sop == tac.op_list_add() or sop == tac.op_list_length() or sop == tac.op_list_sum() or sop == tac.op_fs_read():
             if sd > mx:
                 mx = sd
             if sa1 > mx:
                 mx = sa1
-        elif sop == tac.op_br_false() or sop == tac.op_param() or sop == tac.op_ret() or sop == tac.op_print_u64() or sop == tac.op_print_str_val() or sop == tac.op_list_free() or sop == tac.op_sb_byte():
+        elif sop == tac.op_br_false() or sop == tac.op_param() or sop == tac.op_ret() or sop == tac.op_print_u64() or sop == tac.op_print_string_value() or sop == tac.op_list_free() or sop == tac.op_sb_byte():
             if sa1 > mx:
                 mx = sa1
-        elif sop == tac.op_label() or sop == tac.op_jmp() or sop == tac.op_print_str() or sop == tac.op_sb_reset() or sop == tac.op_sb_flush():
+        elif sop == tac.op_label() or sop == tac.op_jmp() or sop == tac.op_print_string() or sop == tac.op_sb_reset() or sop == tac.op_sb_flush():
             mut dummy := 0
         else:
             if sd > mx:
@@ -283,7 +283,7 @@ pub fn fn_max_vreg(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u6
                 mx = sa1
             if sa2 > mx:
                 mx = sa2
-        j = j + 1
+        inner_index = inner_index + 1
     return mx
 
 pub fn emit_epilogue_ret(mut code: List<u64>) -> u64:
@@ -326,16 +326,16 @@ pub fn emit_rel32_patch(mut code: List<u64>, mut p_position: List<u64>, mut p_ki
     b_u32(code, 0)
     return 0
 
-pub fn find_key_val_or(keys: List<u64>, vals: List<u64>, key: u64, missing: u64) -> u64:
-    mut i := 0
-    while i < keys.len():
-        if keys.get(i).or(0) == key:
-            return vals.get(i).or(0)
-        i = i + 1
+pub fn find_key_value_or(keys: List<u64>, vals: List<u64>, key: u64, missing: u64) -> u64:
+    mut index := 0
+    while index < keys.len():
+        if keys.get(index).or(0) == key:
+            return vals.get(index).or(0)
+        index = index + 1
     return missing
 
-pub fn find_key_val(keys: List<u64>, vals: List<u64>, key: u64) -> u64:
-    return find_key_val_or(keys, vals, key, 999999)
+pub fn find_key_value(keys: List<u64>, vals: List<u64>, key: u64) -> u64:
+    return find_key_value_or(keys, vals, key, 999999)
 
 fn pair_lt(k1: List<u64>, k2: List<u64>, left_operand: u64, byte_item: u64) -> u64:
     a1 := k1.get(left_operand).or(0)
@@ -350,17 +350,17 @@ fn pair_lt(k1: List<u64>, k2: List<u64>, left_operand: u64, byte_item: u64) -> u
 
 fn build_sorted_pair_index(k1: List<u64>, k2: List<u64>, mut index: List<u64>) -> u64:
     count := k1.len()
-    mut i := 0
-    while i < count:
-        index.add(i)
-        i = i + 1
+    mut item_index := 0
+    while item_index < count:
+        index.add(item_index)
+        item_index = item_index + 1
     # Non-recursive shellsort preserves emitted definition order in k1/k2/offs.
     mut gap := count / 2
     while gap > 0:
-        mut j := gap
-        while j < count:
-            cursor := index.get(j).or(0)
-            mut key_item := j
+        mut inner_index := gap
+        while inner_index < count:
+            cursor := index.get(inner_index).or(0)
+            mut key_item := inner_index
             while key_item >= gap:
                 previous := index.get(key_item - gap).or(0)
                 if pair_lt(k1, k2, cursor, previous) == 1:
@@ -369,18 +369,18 @@ fn build_sorted_pair_index(k1: List<u64>, k2: List<u64>, mut index: List<u64>) -
                 else:
                     break
             index.set(key_item, cursor)
-            j = j + 1
+            inner_index = inner_index + 1
         gap = gap / 2
     return 0
 
 fn has_dup_sorted_pair(k1: List<u64>, k2: List<u64>, index: List<u64>) -> u64:
-    mut i := 1
-    while i < index.len():
-        left_operand := index.get(i - 1).or(0)
-        byte_item := index.get(i).or(0)
+    mut item_index := 1
+    while item_index < index.len():
+        left_operand := index.get(item_index - 1).or(0)
+        byte_item := index.get(item_index).or(0)
         if k1.get(left_operand).or(0) == k1.get(byte_item).or(0) and k2.get(left_operand).or(0) == k2.get(byte_item).or(0):
             return 1
-        i = i + 1
+        item_index = item_index + 1
     return 0
 
 fn find_pair_sorted(k1: List<u64>, k2: List<u64>, vals: List<u64>, index: List<u64>, t1: u64, t2: u64, missing: u64) -> u64:
@@ -418,7 +418,7 @@ pub fn compile_tac_to_x64(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: 
     mut empty_b: List<u64> := []
     mut empty_o: List<u64> := []
     mut empty_l: List<u64> := []
-    return compile_tac_to_x64_str(ops, dsts, a1s, a2s, empty_b, empty_o, empty_l, entry_function_id, is_linux, code)
+    return compile_tac_to_x64_string(ops, dsts, a1s, a2s, empty_b, empty_o, empty_l, entry_function_id, is_linux, code)
 
 fn emit_win_arguments(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>) -> u64:
     # Entry state on Win64: RSP % 16 == 0 (after push r15; mov r15, rsp; sub rsp, 32).
@@ -2775,8 +2775,8 @@ fn emit_win_opcode_425_426(mut code: List<u64>, mut p_position: List<u64>, mut p
     code.set(j_d3, rel32_diff(end_position, j_d3 + 1) & 255)
     return 0
 
-pub fn compile_tac_to_x64_str(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
-    return compile_tac_to_x64_str_opt(ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, entry_function_id, is_linux, 0, code)
+pub fn compile_tac_to_x64_string(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, mut code: List<u64>) -> u64:
+    return compile_tac_to_x64_string_opt(ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, entry_function_id, is_linux, 0, code)
 
 fn x64_is_pow2_nz(item_value: u64) -> u64:
     if item_value == 0:
@@ -2810,19 +2810,19 @@ fn emit_alu_rax_imm(mut code: List<u64>, opcode_extension: u64, imm: u64) -> u64
     return 0
 
 fn x64_ck_find(keys: List<u64>, key: u64) -> u64:
-    mut i := 0
-    while i < keys.len():
-        if keys.get(i).or(0) == key:
-            return i
-        i = i + 1
+    mut index := 0
+    while index < keys.len():
+        if keys.get(index).or(0) == key:
+            return index
+        index = index + 1
     return keys.len()
 
 fn bc_init(mut bc_gen: List<u64>, mut bc_value: List<u64>, cap: u64) -> u64:
-    mut i := 0
-    while i < cap:
+    mut index := 0
+    while index < cap:
         bc_gen.add(0)
         bc_value.add(0)
-        i = i + 1
+        index = index + 1
     return 0
 
 fn bc_has(bc_gen: List<u64>, current_gen: u64, item_value: u64) -> u64:
@@ -2878,7 +2878,7 @@ fn cmp_dead_after_br(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
         kfl := tac.op_flags(kop)
         if ((kfl & 8) != 0 and a1s.get(key_item).or(0) == digit_value) or ((kfl & 16) != 0 and a2s.get(key_item).or(0) == digit_value):
             return 0
-        if kop >= tac.op_print_str() and (a1s.get(key_item).or(0) == digit_value or a2s.get(key_item).or(0) == digit_value):
+        if kop >= tac.op_print_string() and (a1s.get(key_item).or(0) == digit_value or a2s.get(key_item).or(0) == digit_value):
             return 0
         if (kfl & 4) != 0 and dsts.get(key_item).or(0) == digit_value:
             return 1
@@ -2968,11 +2968,11 @@ fn emit_mov_cs_rax(mut code: List<u64>, reg: u64) -> u64:
 
 fn reg_of_vreg(rv_vregs: List<u64>, vreg: u64) -> u64:
     # Returns 0..4 if vreg is allocated to callee-saved reg, else 99
-    mut i := 0
-    while i < rv_vregs.len():
-        if rv_vregs.get(i).or(0) == vreg:
-            return i
-        i = i + 1
+    mut index := 0
+    while index < rv_vregs.len():
+        if rv_vregs.get(index).or(0) == vreg:
+            return index
+        index = index + 1
     return 99
 
 fn emit_load_rax_v(mut code: List<u64>, rv_vregs: List<u64>, vreg: u64) -> u64:
@@ -3099,19 +3099,23 @@ fn emit_load_argument_v(mut code: List<u64>, is_linux: u64, rv_vregs: List<u64>,
     return 0
 
 fn function_is_pure_scalar_for_ra(ops: List<u64>, start_i: u64, allow_nonleaf: u64) -> u64:
-    mut j := start_i + 1
-    while j < ops.len():
-        sop := ops.get(j).or(0)
+    mut inner_index := start_i + 1
+    while inner_index < ops.len():
+        sop := ops.get(inner_index).or(0)
         if sop == tac.op_fn_end():
             return 1
         if sop == tac.op_call() and allow_nonleaf == 0:
             return 0
-        if sop >= tac.op_print_str():
+        if sop >= tac.op_print_string():
             return 0
         if sop == tac.op_stack_bytes() or sop == tac.op_stack_words() or sop == tac.op_tail_view() or sop == tac.op_word_tail():
             return 0
-        j = j + 1
+        inner_index = inner_index + 1
     return 1
+
+fn x64_list_set_u64(mut target: List<u64>, index: u64, value: u64) -> u64:
+    target.set(index, value)
+    return value
 
 fn bump_weight(mut wv: List<u64>, mut ww: List<u64>, vreg: u64, word_value: u64) -> u64:
     index := x64_ck_find(wv, vreg)
@@ -3131,35 +3135,35 @@ fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64
     mut l_position: List<u64> := []
     mut loop_lo := ops.len()
     mut loop_hi := 0
-    mut j := start_i + 1
-    while j < ops.len() and ops.get(j).or(0) != tac.op_fn_end():
-        sop := ops.get(j).or(0)
-        sd := dsts.get(j).or(0)
+    mut inner_index := start_i + 1
+    while inner_index < ops.len() and ops.get(inner_index).or(0) != tac.op_fn_end():
+        sop := ops.get(inner_index).or(0)
+        sd := dsts.get(inner_index).or(0)
         if sop == tac.op_label():
             l_ids.add(sd)
-            l_position.add(j)
+            l_position.add(inner_index)
         elif sop == tac.op_jmp() or sop == tac.op_br_false():
             li := x64_ck_find(l_ids, sd)
             if li < l_ids.len():
                 lp := l_position.get(li).or(0)
                 if lp < loop_lo:
                     loop_lo = lp
-                if j > loop_hi:
-                    loop_hi = j
-        j = j + 1
+                if inner_index > loop_hi:
+                    loop_hi = inner_index
+        inner_index = inner_index + 1
     l_ids.free()
     l_position.free()
 
     mut wv: List<u64> := []
     mut ww: List<u64> := []
-    j = start_i + 1
-    while j < ops.len() and ops.get(j).or(0) != tac.op_fn_end():
-        sop := ops.get(j).or(0)
-        sd := dsts.get(j).or(0)
-        sa1 := a1s.get(j).or(0)
-        sa2 := a2s.get(j).or(0)
+    inner_index = start_i + 1
+    while inner_index < ops.len() and ops.get(inner_index).or(0) != tac.op_fn_end():
+        sop := ops.get(inner_index).or(0)
+        sd := dsts.get(inner_index).or(0)
+        sa1 := a1s.get(inner_index).or(0)
+        sa2 := a2s.get(inner_index).or(0)
         mut word_value := 1
-        if loop_lo <= j and j <= loop_hi:
+        if loop_lo <= inner_index and inner_index <= loop_hi:
             word_value = 16
         if sop == tac.op_iconst():
             bump_weight(wv, ww, sd, word_value)
@@ -3176,7 +3180,7 @@ fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64
             bump_weight(wv, ww, sd, word_value)
             bump_weight(wv, ww, sa1, word_value)
             bump_weight(wv, ww, sa2, word_value)
-        j = j + 1
+        inner_index = inner_index + 1
 
     # Select top max_k hottest vregs (only if weight > 1)
     mut picked := 0
@@ -3193,14 +3197,14 @@ fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64
         if best_index == wv.len():
             break
         rv_vregs.add(wv.get(best_index).or(0))
-        ww.set(best_index, 0)
+        x64_list_set_u64(ww, best_index, 0)
         picked = picked + 1
 
     wv.free()
     ww.free()
     return rv_vregs.len()
 
-pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, opt_level: u64, mut code: List<u64>) -> u64:
+pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, opt_level: u64, mut code: List<u64>) -> u64:
     # Entry stub: call entry_fn_id; on Linux: mov edi, eax; mov eax, 60; syscall; on Win64: ret
     # When str_lens.len() > 0, patches RIP-relative/abs addresses for .rodata/.rdata prints.
     mut p_position: List<u64> := []
@@ -3222,10 +3226,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
     mut si_chk := 0
     while si_chk < ops.len():
         sop := ops.get(si_chk).or(0)
-        if sop >= tac.op_print_str():
+        if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_str() or sop == tac.op_print_str_val() or sop == tac.op_str_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_str()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:
@@ -3235,7 +3239,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 has_services = 1
         if sop == tac.op_argc() or sop == tac.op_arg():
             has_arguments = 1
-        if sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_str():
+        if sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string():
             has_sb = 1
         si_chk = si_chk + 1
 
@@ -3390,14 +3394,14 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
     mut function_body_offset := 0
     mut view_slot := 0
 
-    mut i := 0
-    while i < ops.len():
-        opcode := ops.get(i).or(0)
-        digit_value := dsts.get(i).or(0)
-        a1 := a1s.get(i).or(0)
-        a2 := a2s.get(i).or(0)
+    mut index := 0
+    while index < ops.len():
+        opcode := ops.get(index).or(0)
+        digit_value := dsts.get(index).or(0)
+        a1 := a1s.get(index).or(0)
+        a2 := a2s.get(index).or(0)
 
-        if opcode >= tac.op_print_str():
+        if opcode >= tac.op_print_string():
             rax_valid = 0
             bc_current = bc_current + 1
 
@@ -3408,11 +3412,11 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             bc_current = bc_current + 1
             function_keys.add(current_function)
             function_offs.add(code.len())
-            mx_v := fn_max_vreg(ops, dsts, a1s, a2s, i)
+            mx_v := fn_max_vreg(ops, dsts, a1s, a2s, index)
             # Borrowed slice descriptors live in the current frame, including in loops.
             view_slot = mx_v + 2
             mut view_count := 0
-            mut scan := i + 1
+            mut scan := index + 1
             while scan < ops.len() and ops.get(scan).or(0) != tac.op_fn_end():
                 if ops.get(scan).or(0) == tac.op_tail_view() or ops.get(scan).or(0) == tac.op_word_tail():
                     view_count = view_count + 1
@@ -3432,12 +3436,12 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             mut allow_nonleaf := 0
             if opt_level >= 2 and has_extension_ops == 0 and has_sb == 0 and has_arguments == 0 and has_services == 0:
                 allow_nonleaf = 1
-            number_cs := pick_hot_vregs(ops, dsts, a1s, a2s, i, max_cs, allow_nonleaf, rv_vregs)
+            number_cs := pick_hot_vregs(ops, dsts, a1s, a2s, index, max_cs, allow_nonleaf, rv_vregs)
             cs_extra := ((number_cs + 1) / 2) * 16
             base_frame := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16
             cs_save_base = (mx_v + 2 + view_count * 2) * 8
             frame_size := base_frame + cs_extra
-            emit_prologue_sz(code, frame_size)
+            emit_prologue_size(code, frame_size)
             emit_save_cs_regs(code, number_cs, cs_save_base)
             if a1 > tac.max_arguments():
                 return 70
@@ -3452,14 +3456,14 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             function_body_offset = code.len()
             _cpd1 := clear_list(pending_destination)
             _cps1 := clear_list(pending_source)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_fn_end():
             rax_valid = 0
             bc_current = bc_current + 1
             emit_epilogue_cs(code, rv_vregs.len(), cs_save_base)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_label():
@@ -3468,7 +3472,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             label_fns.add(current_function)
             label_ids.add(digit_value)
             label_offs.add(code.len())
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_stack_bytes() or opcode == tac.op_stack_words():
@@ -3488,7 +3492,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             host_x64.init_array(code, a1, width)
             rax_valid = 0
             bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
         if opcode == tac.op_iconst():
             emit_mov_rax_imm64(code, a1)
@@ -3497,7 +3501,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_set(bc_gen, bc_value, bc_current, digit_value, a1)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_copy():
@@ -3511,7 +3515,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     bc_set(bc_gen, bc_value, bc_current, digit_value, bc_value.get(a1).or(0))
                 else:
                     bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_add():
@@ -3520,7 +3524,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_sub():
@@ -3529,7 +3533,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_mul():
@@ -3568,7 +3572,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_div() or opcode == tac.op_mod():
@@ -3627,7 +3631,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_bit_and():
@@ -3636,7 +3640,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_bit_or():
@@ -3645,7 +3649,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_bit_xor():
@@ -3654,7 +3658,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_shl() or opcode == tac.op_shr():
@@ -3692,12 +3696,12 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode >= tac.op_cmp_lt() and opcode <= tac.op_cmp_ge():
             # Branch fusion / compare elimination: cmp + br_false (when cmp result is dead after branch)
-            if opt_level >= 1 and i + 1 < ops.len() and ops.get(i + 1).or(0) == tac.op_br_false() and a1s.get(i + 1).or(0) == digit_value and cmp_dead_after_br(ops, dsts, a1s, a2s, i + 1, digit_value) == 1:
+            if opt_level >= 1 and index + 1 < ops.len() and ops.get(index + 1).or(0) == tac.op_br_false() and a1s.get(index + 1).or(0) == digit_value and cmp_dead_after_br(ops, dsts, a1s, a2s, index + 1, digit_value) == 1:
                 emit_cmp_only_x64(code, rv_vregs, bc_gen, bc_value, bc_current, opt_level, rax_valid, rax_vreg, a1, a2)
                 mut inv_jcc := 131
                 if opcode == tac.op_cmp_eq():
@@ -3714,11 +3718,11 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, inv_jcc)
                 lidx := p_label_fns.len()
                 p_label_fns.add(current_function)
-                p_label_ids.add(dsts.get(i + 1).or(0))
+                p_label_ids.add(dsts.get(index + 1).or(0))
                 emit_rel32_patch(code, p_position, p_kind, p_tgt, 1, lidx)
                 rax_valid = 0
                 bc_current = bc_current + 1
-                i = i + 2
+                index = index + 2
                 continue
             mut cc := 146
             if opcode == tac.op_cmp_eq():
@@ -3736,7 +3740,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_vreg = digit_value
             if opt_level >= 1:
                 bc_del(bc_gen, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_jmp():
@@ -3747,7 +3751,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             p_label_fns.add(current_function)
             p_label_ids.add(digit_value)
             emit_rel32_patch(code, p_position, p_kind, p_tgt, 1, lidx)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_br_false():
@@ -3765,7 +3769,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             p_label_fns.add(current_function)
             p_label_ids.add(digit_value)
             emit_rel32_patch(code, p_position, p_kind, p_tgt, 1, lidx)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_param():
@@ -3773,14 +3777,14 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 return 70
             pending_destination.add(digit_value)
             pending_source.add(a1)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_call():
             if a2 > tac.max_arguments() or pending_destination.len() != a2:
                 return 70
             # Phase 3/4: Self-recursive Tail-Call Optimization (TCO)
-            if opt_level >= 3 and a1 == current_function and a2 == current_argc and i + 1 < ops.len() and ops.get(i + 1).or(0) == tac.op_ret() and a1s.get(i + 1).or(0) == digit_value:
+            if opt_level >= 3 and a1 == current_function and a2 == current_argc and index + 1 < ops.len() and ops.get(index + 1).or(0) == tac.op_ret() and a1s.get(index + 1).or(0) == digit_value:
                 mut ti := 0
                 while ti < pending_destination.len():
                     sv := pending_source.get(ti).or(0)
@@ -3810,7 +3814,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 # jmp rel32 fn_body_off
                 b_u8(code, 233)
                 b_u32(code, rel32_diff(function_body_offset, code.len() + 4))
-                i = i + 2
+                index = index + 2
                 continue
             mut ci := 0
             while ci < pending_destination.len():
@@ -3825,7 +3829,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_valid = 1
             rax_vreg = digit_value
             bc_current = bc_current + 1
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_ret():
@@ -3834,7 +3838,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             rax_valid = 0
             bc_current = bc_current + 1
             emit_epilogue_cs(code, rv_vregs.len(), cs_save_base)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_print_u64():
@@ -3950,10 +3954,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 96)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_print_str():
+        if opcode == tac.op_print_string():
             string_length := text_lens.get(digit_value).or(0)
             if is_linux == 1:
                 # mov eax, 1 (sys_write); mov edi, 1 (stdout)
@@ -4018,7 +4022,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, 131)
                 b_u8(code, 196)
                 b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_new():
@@ -4121,7 +4125,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 196)
             b_u8(code, 64)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_add():
@@ -4392,10 +4396,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_list_len():
+        if opcode == tac.op_list_length():
             # dst = [a1 + 8]
             emit_mov_rax_slot(code, a1)
             b_u8(code, 72)
@@ -4403,7 +4407,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 64)
             b_u8(code, 8)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_set():
@@ -4426,7 +4430,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 137)
             b_u8(code, 4)
             b_u8(code, 202)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_get():
@@ -4454,7 +4458,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 4)
             b_u8(code, 207)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_sum():
@@ -4492,7 +4496,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             sm_done := code.len()
             patch_u32_at(code, j_smdone_p, (sm_done - (j_smdone_p + 4)) & 4294967295)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_list_free():
@@ -4570,10 +4574,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_str_lit():
+        if opcode == tac.op_string_lit():
             # Fixed load address: store one immutable 16-byte string descriptor
             # per literal site outside the execution path (avoids VirtualAlloc per call).
             if a1 >= text_lens.len() or a1 >= text_offs.len():
@@ -4592,10 +4596,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 5)
             b_u32(code, 4294967273)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_str_lit():
+        if opcode == tac.op_string_lit():
             # Allocate 16B fat string header {ptr, len} pointing to .rodata/.rdata string a1
             string_length := text_lens.get(a1).or(0)
             b_u8(code, 72)
@@ -4672,10 +4676,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 196)
             b_u8(code, 64)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_str_len():
+        if opcode == tac.op_string_length():
             # dst = [a1 + 8]
             emit_mov_rax_slot(code, a1)
             b_u8(code, 72)
@@ -4683,10 +4687,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 64)
             b_u8(code, 8)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_str_at():
+        if opcode == tac.op_string_at():
             # dst = (a2 < [a1+8]) ? byte([a1][a2]) : 0
             emit_mov_rax_slot(code, a1)
             emit_mov_rcx_slot(code, a2)
@@ -4711,7 +4715,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 4)
             b_u8(code, 15)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_alloc():
@@ -4838,7 +4842,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 72)
             b_u8(code, 8)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_release():
@@ -4905,7 +4909,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, 21)
                 emit_rel32_patch(code, p_position, p_kind, p_tgt, 8, 0)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_bytes() or opcode == tac.op_narrow_u8():
@@ -4930,7 +4934,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, 135)
                 emit_rel32_patch(code, p_position, p_kind, p_tgt, 3, 0)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_byte_get() or opcode == tac.op_byte_set() or opcode == tac.op_word_get() or opcode == tac.op_word_set():
@@ -4971,7 +4975,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, 136)
                 b_u8(code, 4)
                 b_u8(code, 10)
-            i = i + 1
+            index = index + 1
             continue
 
         if tac.host_service(opcode) == 1:
@@ -6555,7 +6559,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     if host_x64.dispatch_win(code, opcode) != 0:
                         return 70
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
         if opcode == tac.op_stdin_ready():
             if is_linux != 1:
@@ -6635,7 +6639,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 182)
             b_u8(code, 192)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
         if opcode == tac.op_argc():
             # mov    rax,r12
@@ -6643,7 +6647,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 137)
             b_u8(code, 224)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
         if opcode == tac.op_arg() and a2 == 1:
             emit_mov_rax_slot(code, a1)
@@ -6670,7 +6674,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 1)
             b_u8(code, 232)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_tail_view() or opcode == tac.op_limit_view() or opcode == tac.op_word_tail():
@@ -6722,7 +6726,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                 b_u8(code, 72)
                 b_u8(code, 8)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode >= tac.op_read() and opcode <= tac.op_stat_path():
@@ -6731,39 +6735,39 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     emit_mov_rax_slot(code, a1)
                     emit_win_opcode_close(code, p_position, p_kind, p_tgt)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_read():
                     emit_mov_rax_slot(code, a1)
                     emit_mov_rcx_slot(code, a2)
                     emit_win_opcode_read(code, p_position, p_kind, p_tgt)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_write_all():
                     emit_mov_rax_slot(code, a1)
                     emit_mov_rcx_slot(code, a2)
                     emit_win_opcode_write_all(code, p_position, p_kind, p_tgt)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_open_path():
                     emit_mov_rax_slot(code, a1)
                     emit_win_opcode_open_or_create(code, p_position, p_kind, p_tgt, 0)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_create_file():
                     emit_mov_rax_slot(code, a1)
                     emit_win_opcode_open_or_create(code, p_position, p_kind, p_tgt, 1)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_unlink_at():
                     emit_mov_rax_slot(code, a1)
                     emit_win_opcode_unlink_at(code, p_position, p_kind, p_tgt)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 if opcode == tac.op_make_executable():
                     # POSIX fchmod is unsupported on Windows; fail closed with -ENOSYS (-38).
@@ -6772,7 +6776,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     b_u8(code, 192)
                     b_u32(code, 4294967258)
                     emit_mov_slot_rax(code, digit_value)
-                    i = i + 1
+                    index = index + 1
                     continue
                 return 70
             emit_mov_rax_slot(code, a1)
@@ -6911,7 +6915,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
                     emit_mov_rcx_slot(code, a2)
                 emit_path_call(code, opcode, a2)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_arg():
@@ -6933,7 +6937,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 1)
             b_u8(code, 232)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
         if opcode == tac.op_fs_write() or opcode == tac.op_write_exec():
             # dst = fs_write(a1=path_str_hdr, a2=content_str_hdr); returns 0 on ok, 1 on error
@@ -7220,7 +7224,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 196)
             b_u8(code, 96)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_fs_read():
@@ -7532,10 +7536,10 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 196)
             b_u8(code, 96)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_print_str_val():
+        if opcode == tac.op_print_string_value():
             # Print fat string {ptr, len} in slot a1 followed by '\n'
             emit_mov_rax_slot(code, a1)
             b_u8(code, 72)
@@ -7666,7 +7670,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_sb_byte():
@@ -7864,17 +7868,17 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_sb_len():
+        if opcode == tac.op_sb_length():
             # dst = [r14 + 8]
             b_u8(code, 73)
             b_u8(code, 139)
             b_u8(code, 70)
             b_u8(code, 8)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_sb_reset():
@@ -7884,19 +7888,19 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 70)
             b_u8(code, 8)
             b_u32(code, 0)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_sb_as_str():
+        if opcode == tac.op_sb_as_string():
             # r14 points to {ptr, len, cap}, whose first 16B match fat string {ptr, len}
             b_u8(code, 76)
             b_u8(code, 137)
             b_u8(code, 240)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
-        if opcode == tac.op_str_mod_path():
+        if opcode == tac.op_string_mod_path():
             # dst = fat string "<src[st..st+ln] with '.'->'/'>.laras\0"; a1=src, a2=(st<<32)|ln
             emit_mov_rax_slot(code, a1)
             emit_mov_rcx_slot(code, a2)
@@ -8253,7 +8257,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 196)
             b_u8(code, 64)
             emit_mov_slot_rax(code, digit_value)
-            i = i + 1
+            index = index + 1
             continue
 
         if opcode == tac.op_sb_flush():
@@ -8315,7 +8319,7 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
             b_u8(code, 131)
             b_u8(code, 196)
             b_u8(code, 64)
-            i = i + 1
+            index = index + 1
             continue
 
         # No silent fallback on unsupported opcodes
@@ -8405,9 +8409,9 @@ pub fn compile_tac_to_x64_str_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64
 
 pub fn emit_u64_hex_line(code: List<u64>) -> u64:
     # Print machine code bytes as lowercase hex for deterministic inspection / binary packaging
-    mut i := 0
-    while i < code.len():
-        byte_item := code.get(i).or(0)
+    mut index := 0
+    while index < code.len():
+        byte_item := code.get(index).or(0)
         hi := (byte_item >> 4) & 15
         lo := byte_item & 15
         if hi < 10:
@@ -8418,7 +8422,7 @@ pub fn emit_u64_hex_line(code: List<u64>) -> u64:
             sb.byte(48 + lo)
         else:
             sb.byte(87 + lo)
-        i = i + 1
+        index = index + 1
     sb.byte(10)
     return 0
 
@@ -8455,21 +8459,21 @@ pub fn pack_elf64_rodata(code: List<u64>, text_bytes: List<u64>, mut out: List<u
     b_u64(out, total)
     b_u64(out, total)
     b_u64(out, 4096)
-    mut i := 0
-    while i < code.len():
-        b_u8(out, code.get(i).or(0))
-        i = i + 1
-    mut j := 0
-    while j < text_bytes.len():
-        b_u8(out, text_bytes.get(j).or(0))
-        j = j + 1
+    mut index := 0
+    while index < code.len():
+        b_u8(out, code.get(index).or(0))
+        index = index + 1
+    mut inner_index := 0
+    while inner_index < text_bytes.len():
+        b_u8(out, text_bytes.get(inner_index).or(0))
+        inner_index = inner_index + 1
     return out.len()
 
 fn add_cstr_b(mut byte_item: List<u64>, text_value: string) -> u64:
-    mut i := 0
-    while i < str.len(text_value):
-        byte_item.add(str.at(text_value, i))
-        i = i + 1
+    mut index := 0
+    while index < str.len(text_value):
+        byte_item.add(str.at(text_value, index))
+        index = index + 1
     byte_item.add(0)
     return str.len(text_value) + 1
 
@@ -8781,10 +8785,10 @@ pub fn pack_elf64(code: List<u64>, mut out: List<u64>) -> u64:
     b_u64(out, total)
     b_u64(out, total)
     b_u64(out, 4096)
-    mut i := 0
-    while i < code.len():
-        b_u8(out, code.get(i).or(0))
-        i = i + 1
+    mut index := 0
+    while index < code.len():
+        b_u8(out, code.get(index).or(0))
+        index = index + 1
     return out.len()
 
 pub fn pack_pe32plus(code: List<u64>, mut out: List<u64>) -> u64:
@@ -8861,10 +8865,10 @@ pub fn pack_pe32plus(code: List<u64>, mut out: List<u64>) -> u64:
     b_u32(out, 1610612768)
     while out.len() < 512:
         b_u8(out, 0)
-    mut i := 0
-    while i < code.len():
-        b_u8(out, code.get(i).or(0))
-        i = i + 1
+    mut index := 0
+    while index < code.len():
+        b_u8(out, code.get(index).or(0))
+        index = index + 1
     while out.len() < 512 + txt_size:
         b_u8(out, 0)
     return out.len()

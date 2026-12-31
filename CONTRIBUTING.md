@@ -9,6 +9,6 @@ Start with a program you want to write. Show what happens today, what should hap
 3. Update public comments and the relevant [guide](docs/README.md). Run every changed example with the built compiler. Keep generated output in a temporary directory.
 4. Review the diff for unrelated movement, hidden dependencies, unnecessary allocations and repeated writes. State what you did not test.
 
-For a new feature, include an existing program that benefits and the cost of maintaining the feature. A smaller patch that solves the same problem is welcome. See the [design decisions](Laras_Philosophy.md) and [API guidelines](Laras_API_Guidelines.md).
+For a new feature, include an existing program that benefits and the cost of maintaining the feature. A smaller patch that solves the same problem is welcome. See the [design decisions](docs/spec/Laras_Philosophy.md) and [API guidelines](docs/spec/Laras_API_Guidelines.md).
 
 For security reports use the [private reporting policy](SECURITY.md).

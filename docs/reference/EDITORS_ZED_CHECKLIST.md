@@ -56,7 +56,7 @@ Referensi lokal (non-temp) yang sudah diunduh di luar repositori `laras`:
 ### P2 — UX LSP & Sinkronisasi Konfigurasi (mengikuti Zig, Dart, Rust)
 - [ ] Implementasikan `language_server_workspace_configuration` di `src/lib.rs` agar perubahan `settings.json` diteruskan ke `laras-lsp`.
 - [ ] Implementasikan `label_for_completion` dan `label_for_symbol` agar autocomplete & simbol tampil dengan highlight semantik.
-- [ ] Pastikan di sisi `tooling/lsp/main.laras`:
+- [ ] Pastikan di sisi `tools/lsp/main.laras`:
   - [ ] Respons `initialize` **hanya** mengiklankan capability yang benar-benar aktif.
   - [ ] Uji UTF-16, CRLF, emoji span, burst `didChange`, `$/cancelRequest`, `didClose` + reopen, dan formatting 2× idempoten.
   - [ ] Pastikan tidak ada proses `laras-lsp` yatim (*orphan*) setelah editor ditutup.

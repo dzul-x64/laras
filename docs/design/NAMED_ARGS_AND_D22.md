@@ -1,6 +1,6 @@
 # Named Arguments & D22 Reactive Programming Contract
 
-> **Status:** Design contract aligned with [Laras_Philosophy.md](../../Laras_Philosophy.md) (`2026-12-31`). Named arguments (`fn(param: expr)`) are **already supported** in `compiler/ir/laras_to_tac.laras:859-915` (positional first, named after, rejects unknown/duplicate names). The D22 runtime subset (`source`, `derived`, equal-value stop-propagation, cycle rejection, batch depth, `eval_count`) is implemented in `packages/web/signals.laras`. Static compiler enforcement of D22 reactive syntax and IDE cost hints remain future work.
+> **Status:** Design contract aligned with [Laras_Philosophy.md](../spec/Laras_Philosophy.md) (`2026-12-31`). Named arguments (`fn(param: expr)`) are **already supported** in `compiler/ir/laras_to_tac.laras:859-915` (positional first, named after, rejects unknown/duplicate names). The D22 runtime subset (`source`, `derived`, equal-value stop-propagation, cycle rejection, batch depth, `eval_count`) is implemented in `packages/web/signals.laras`. Static compiler enforcement of D22 reactive syntax and IDE cost hints remain future work.
 
 ## 1. Named Arguments (Aligned with `Laras_Philosophy.md` line 12)
 

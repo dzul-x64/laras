@@ -22,17 +22,24 @@ pub fn main() -> u64:
 - **Tooling**: `laras`, `laras-native`, `laras-lsp`, and Zed editor extension (`extensions/zed-laras/`)
 - **Note**: No external signed release authority or independent seed exists yet; builds are verified locally from source.
 
-## Build from Source (Linux x86-64)
+## Download & First Install (Linux x86-64)
+
+No pre-built signed release archive is published yet. Install locally from source.
 
 Prerequisites: `bash`, `gcc`, GNU `coreutils`, `diffutils`.
 
 ```sh
+# Path A: From an existing trusted native seed executable
+bootstrap/native/install-linux.sh /path/to/laras-native "$HOME/.local/opt/laras"
+
+# Path B: Offline disaster recovery from pinned C11 snapshot (bootstrap/C/)
 bash bootstrap/native/recover-linux.sh "$HOME/.local/opt/laras"
+
 export PATH="$HOME/.local/opt/laras:$PATH"
 laras --version
 ```
 
-The recovery script verifies the pinned C snapshot pair (`bootstrap/C/pair_pin.txt`), bootstraps `seed → native1 == native2`, builds the native compiler and LSP, runs the 13/13 LSP verification suite, and checks project creation.
+The installer creates missing parent directories, stages an isolated build tree with `PATH=/nonexistent`, verifies `g2 == g3` byte-identical regeneration, builds `laras`, `laras-native`, and `laras-lsp`, runs the 13/13 LSP verification suite, and validates project creation before publishing atomically.
 
 ## Quick Start
 
@@ -43,26 +50,38 @@ laras build hello hello/hello
 ./hello/hello
 ```
 
+## Troubleshooting
+
+- **`Permission denied` running `bootstrap/C/bootstrap.sh`**: invoke with `bash bootstrap/C/bootstrap.sh ...`.
+- **`PAIR: FAIL input_digest mismatch`**: pinned inputs (`bootstrap/C/snapshot.c`, `bootstrap/C/snapshot.c.meta.json`, `compiler/sysroot/linux/linux.laras`, `bootstrap/E1/src/app/main.laras`) must match `bootstrap/C/pair_pin.txt`. Never edit the pin to bypass verification.
+- **`laras: command not found`**: add your install directory (e.g. `$HOME/.local/opt/laras`) to `PATH`.
+- **Editor diagnostics / LSP**: verify `laras verify lsp $(command -v laras-lsp)` passes 13/13 and check [docs/reference/EDITORS.md](docs/reference/EDITORS.md).
+
+## Philosophy & Inspiration
+
+Laras prioritizes readability, safety, truthful diagnostics, visible cost, deterministic cleanup, fast feedback, and standalone native binaries without a mandatory C toolchain, foreign runtime, or GC. Full design decisions and provenance references are maintained in [Laras_Philosophy.md](docs/spec/Laras_Philosophy.md).
+
 ## Repository Layout
 
 | Path | Purpose |
 |---|---|
-| `bootstrap/` | Pinned C11 seed (`C/`), E1 bootstrap compiler (`E1/`), and shell recovery scripts (`native/`) |
-| `compiler/` | Front-end, semantic analysis, IR/TAC, x86-64/PE/freestanding backends, driver, and Linux sysroot |
-| `library/` | Core (`core/`), allocation/ownership (`alloc/`), and standard library modules (`std/`) |
-| `tooling/` | Language server (`lsp/`) and proof checker (`verify/`) |
-| `tools/` | Pure Laras packaging, smoke, and corpus gate tools (`*.laras`) |
-| `examples/` | End-to-end examples including freestanding kernel (`os_d09/native_kernel/`) and SIMD dispatch (`simd_parallel/`) |
-| `extensions/` | Zed editor extension (`zed-laras/`) with Tree-sitter grammar and LSP wiring |
-| `docs/` | Guides, editor setup, style, layout migration, and archived milestone logs (`docs/archive/`) |
+| `bootstrap/` | Pinned C11 seed (`C/`), E1 bootstrap compiler (`E1/`), and recovery/install scripts (`native/`) |
+| `compiler/` | Front-end, semantic analysis, IR/TAC, x86-64/PE/freestanding/WASM backends, driver, and Linux sysroot |
+| `library/` | Core (`core/`), allocation/ownership (`alloc/`, incl. `pace` and `gpmdi`), and standard library modules (`std/`) |
+| `packages/` | Optional standalone packages outside `library/std/` (`web/`, `ops/`) |
+| `tools/` | Language server (`lsp/`), proof checker (`verify/`), layer harness (`harness/`), Tree-sitter grammar (`tree-sitter-laras/`), docs server (`docs/`), and packaging utilities |
+| `examples/` | Layered enterprise examples (`l1_toolchain/`–`l5_app_ux/`), freestanding kernel, and SIMD dispatch (`l2_runtime_os/simd_parallel/`) |
+| `extensions/` | Zed (`zed-laras/`) and VS Code (`vscode-laras/`) editor extensions |
+| `docs/` | Guides, tutorials, cookbook, editor setup, design plans, and archived logs (`docs/archive/`) |
 | `tests/` | Verification suites and corpus fixtures |
 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
-- [Language Specification](Laras_Language_Specification.md)
-- [Compiler Architecture](Laras_Compiler_Architecture.md)
-- [API Guidelines](Laras_API_Guidelines.md)
+- [Language Specification](docs/spec/Laras_Language_Specification.md)
+- [Compiler Architecture](docs/spec/Laras_Compiler_Architecture.md)
+- [API Guidelines](docs/spec/Laras_API_Guidelines.md)
+- [Philosophy](docs/spec/Laras_Philosophy.md) · [Roadmap](docs/spec/Laras_Roadmap.md)
 - [Editors (Zed / LSP)](docs/reference/EDITORS.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 

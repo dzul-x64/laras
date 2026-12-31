@@ -8,20 +8,22 @@ base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 source_tree=$base/../../compiler
 dest=$2
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || exit 2
-work=$(mktemp -d -- "$(dirname -- "$dest")/.laras-install.XXXXXXXX")
+dest_parent=$(dirname -- "$dest")
+mkdir -p -- "$dest_parent"
+work=$(mktemp -d -- "$dest_parent/.laras-install.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -- "$work/bin" "$work/src" "$work/bin/lib"
 # Public std modules; tls remains optional per docs/B08_FEATURE_STATUS.md.
 repo_root=$base/../..
 cp -- "$repo_root/library/core/core.laras" "$work/bin/lib/"
-cp -- "$repo_root/library/alloc/pace.laras" "$repo_root/library/alloc/pace_coord.laras" "$repo_root/library/alloc/owned.laras" "$work/bin/lib/"
+cp -- "$repo_root/library/alloc/pace.laras" "$repo_root/library/alloc/pace_coord.laras" "$repo_root/library/alloc/owned.laras" "$repo_root/library/alloc/gpmdi.laras" "$work/bin/lib/"
 for module in a11y archive array btree_store business char cmp codec_gfx collections compress conc config convert csv data db_engine dbguard decimal deployplan dispatch distguard docnode eco_engine ecogate embguard encoding error ffi fmt hash http i18n interop json lockcheck math media_gfx_engine mediacut mem ml money net net_auth net_engine num numeric observe os os_engine osguard path pkg plugin profile proofstate random reactive regex replayhist rtguard sci_engine searchguard security serde simckpt simd slice spatial sql str sync target_engine taskguard tcp thread tls_handshake transport udp url units versioning wal wasm windowguard witness workflow
 do
     cp -- "$repo_root/library/std/$module.laras" "$work/bin/lib/"
 done
 "$base/regenerate.sh" "$1" "$work/bin/laras-native"
-cp -- "$source_tree/driver/laras.laras" "$repo_root/tools/lsp/editor.laras" "$repo_root/tools/lsp/lsp_lint.laras" "$repo_root/tools/lsp/lsp_semantic.laras" "$work/src/"
+cp -- "$source_tree/driver/laras.laras" "$source_tree/driver/policy_check.laras" "$repo_root/tools/lsp/editor.laras" "$repo_root/tools/lsp/lsp_lint.laras" "$repo_root/tools/lsp/lsp_semantic.laras" "$repo_root/tools/lsp/lsp_alloc.laras" "$repo_root/tools/lsp/lsp_d22.laras" "$work/src/"
 cp -- "$source_tree/std/iter_verify.laras" "$work/src/"
 cp -- "$repo_root/tools/lsp/main.laras" "$work/src/server.laras"
 for module in ../library/std/url ../library/alloc/pace frontend/tokens frontend/consts diagnostics/diag \

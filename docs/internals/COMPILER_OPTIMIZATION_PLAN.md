@@ -3,7 +3,7 @@
 > **Status:** **SELESAI (Phase 0–4 terimplementasi & terverifikasi)** — item *Hold / Deferred* tetap dipertahankan sesuai kebijakan proyek.  
 > **Tanggal:** 2026-12-30  
 > **Baseline:** `main` @ `23671d92b4253b759b51111066e64a15c0a93f8f`  
-> **Pipeline target:** [native_cc.laras](../compiler/driver/native_cc.laras) → [laras_to_tac.laras](../compiler/ir/laras_to_tac.laras) → [tac.laras](../compiler/ir/tac.laras) → [tac_x64.laras](../compiler/backend/tac_x64.laras) → [native_image.laras](../compiler/backend/native_image.laras)
+> **Pipeline target:** [native_cc.laras](../../compiler/driver/native_cc.laras) → [laras_to_tac.laras](../../compiler/ir/laras_to_tac.laras) → [tac.laras](../../compiler/ir/tac.laras) → [tac_x64.laras](../../compiler/backend/tac_x64.laras) → [native_image.laras](../../compiler/backend/native_image.laras)
 
 ---
 
@@ -11,7 +11,7 @@
 
 Sebelum mengadopsi optimasi apa pun dari GCC, LLVM/Clang, atau compiler lain, setiap pass **wajib** tunduk pada kontrak proyek:
 
-1. **Optimalkan hanya jika terukur** ([Laras_Roadmap.md](../Laras_Roadmap.md)): ukur baseline, perubahan, dan dampak nyata (kecepatan, ukuran biner, compile time, memori). Pass tanpa manfaat terukur atau yang memperburuk compile time tanpa ROI jelas tidak diaktifkan secara default.
+1. **Optimalkan hanya jika terukur** ([Laras_Roadmap.md](../spec/Laras_Roadmap.md)): ukur baseline, perubahan, dan dampak nyata (kecepatan, ukuran biner, compile time, memori). Pass tanpa manfaat terukur atau yang memperburuk compile time tanpa ROI jelas tidak diaktifkan secara default.
 2. **Jaga semantik, trap, dan cleanup**:
    - Jangan menghapus atau mem-fold operasi *checked arithmetic* yang bisa menghasilkan flag/overflow/trap tanpa bukti keamanan.
    - Jangan mengubah urutan efek (*side effects*), cleanup deterministik, atau batas *memory ordering* atomik (lihat [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md) untuk `relaxedWeakMemory`).
@@ -23,8 +23,8 @@ Sebelum mengadopsi optimasi apa pun dari GCC, LLVM/Clang, atau compiler lain, se
 ## 2. Observasi Pipeline Native Saat Ini
 
 Dari inspeksi langsung kode saat ini:
-- [tac.laras](../compiler/ir/tac.laras): IR tiga-alamat (*three-address code*) linear dengan opcode eksplisit (`op_iconst`, `op_copy`, `op_add`..`op_shr`, `op_cmp_*`, `op_jmp`, `op_br_false`, `op_param`, `op_call`, `op_ret`, `op_list_*`, `op_str_*`, dll.).
-- [tac_x64.laras](../compiler/backend/tac_x64.laras):
+- [tac.laras](../../compiler/ir/tac.laras): IR tiga-alamat (*three-address code*) linear dengan opcode eksplisit (`op_iconst`, `op_copy`, `op_add`..`op_shr`, `op_cmp_*`, `op_jmp`, `op_br_false`, `op_param`, `op_call`, `op_ret`, `op_list_*`, `op_str_*`, dll.).
+- [tac_x64.laras](../../compiler/backend/tac_x64.laras):
   - **All-stack-slot model**: virtual register disimpan di stack slot (`[rbp - offset]`) dan dimuat ke scratch register (`emit_mov_rax_slot`, `emit_mov_rcx_slot`) lalu ditulis kembali (`emit_mov_slot_rax`).
   - **Frame size**: mengalokasikan `(((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16` byte tanpa *slot reuse* atau *register allocation*.
   - **Belum ada pass optimasi klasik aktif** (register allocation, peephole, CSE/GVN, LICM, DCE, inlining).
@@ -130,7 +130,7 @@ Strategi dibagi 5 fase berdasarkan rasio **dampak terhadap kompleksitas & risiko
 - Bangun suite benchmark awal (lihat Bagian 5) dan simpan angka baseline.
 
 ### Phase 1 — Quick Wins x64 & Peephole *(Risiko Rendah, ROI Cepat)*
-Target utama: memangkas beban *stack-slot traffic* paling boros di [tac_x64.laras](../compiler/backend/tac_x64.laras).
+Target utama: memangkas beban *stack-slot traffic* paling boros di [tac_x64.laras](../../compiler/backend/tac_x64.laras).
 1. **Immediate operand encoding**: untuk `add/sub/cmp/and/or/xor` dengan konstanta `imm32`, emit langsung instruksi immediate alih-alih `mov rcx, imm; op rax, rcx`.
 2. **Store-to-load forwarding peephole (jendela 2–4 instruksi)**:
    - Hapus `mov [slot], rax; mov rax, [slot]` berurutan.
@@ -216,7 +216,7 @@ Setiap eksperimen optimasi mencatat **dua sisi** (manfaat vs biaya):
 
 **Host:** Linux x86_64 (`Intel(R) Core(TM) i5-3320M CPU @ 2.60GHz`), 7 timed run + 1 warm-up per benchmark, verifikasi oracle Python independen (20/20 `OK`).  
 **Bootstrap:** `sh bootstrap/native/regenerate.sh` → `g2 == g3` **PASS** (`1,245,141 B`).  
-**CLI & LSP:** Flag opt-in `-O0 | -O1 | -O2 | -O3` di [native_cc.laras](../compiler/driver/native_cc.laras). Default tetap `-O0` untuk kompatibilitas backward penuh.
+**CLI & LSP:** Flag opt-in `-O0 | -O1 | -O2 | -O3` di [native_cc.laras](../../compiler/driver/native_cc.laras). Default tetap `-O0` untuk kompatibilitas backward penuh.
 
 | Benchmark | `-O0` med (ms) | `-O1` med (ms) | `-O2` med (ms) | `-O3` med (ms) | Speedup (`-O0`→`-O3`) | `.text` B (`-O0`→`-O3`) | `[rbp]` refs (`-O0`→`-O3`) | Compile `-O3` (ms) | Oracle |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -338,4 +338,4 @@ Di atas `laras-opt6`, diterapkan serangkaian optimasi lanjutan bebas-regresi & a
 - LLVM Project — *New PassManager*, `SROA`, `SimplifyCFG`, `InstCombine`, `GVN`, `LICM`, `DCE`/`ADCE`, `IPSCCP`, `BOLT`.
 - Cranelift / Bytecode Alliance — *Acyclic E-Graphs (`Ægraphs`)*, *ISLE*, dan *`regalloc2`*.
 - Rust (`MIR` + LLVM/Cranelift), Go (`cmd/compile` SSA), V8 (`TurboFan`), GraalVM (`Truffle`/partial evaluation), Swift (`SIL` ARC/COW), Zig (`comptime`).
-- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../../Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md), [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md).
+- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../spec/Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md), [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md).

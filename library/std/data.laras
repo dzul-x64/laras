@@ -41,13 +41,13 @@ pub fn dec2_parse(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u6
         return DATA_ERROR_BOUNDS
     if count == 0:
         return DATA_ERROR_FORMAT
-    mut i: u64 := 0
+    mut index: u64 := 0
     mut value: u64 := 0
     mut saw_digit: u64 := 0
     mut frac: u64 := 0
     mut in_frac: u64 := 0
-    while i < count:
-        character_code := memory[offset + i]
+    while index < count:
+        character_code := memory[offset + index]
         if character_code == 46:
             if in_frac == 1:
                 return DATA_ERROR_FORMAT
@@ -64,7 +64,7 @@ pub fn dec2_parse(memory: slice<mut u8>, offset: u64, count: u64, out_offset: u6
             if value > (DATA_U64_MAX - digit_value) / 10:
                 return DATA_ERROR_OVERFLOW
             value = value * 10 + digit_value
-        i = i + 1
+        index = index + 1
     if saw_digit == 0:
         return DATA_ERROR_FORMAT
     while frac < 2:
@@ -84,41 +84,41 @@ pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, o
     if position > end_position or end_position > slice.len(memory) or out_offset > slice.len(memory) or slice.len(memory) - out_offset < 32:
         return DATA_ERROR_BOUNDS
     # Measure before writing so malformed fields cannot change the destination.
-    mut i := position
+    mut index := position
     mut quoted := 0
-    if i < end_position and memory[i] == 34:
+    if index < end_position and memory[index] == 34:
         quoted = 1
-        i = i + 1
-    start := i
+        index = index + 1
+    start := index
     mut width := 0
     mut closed := 0
-    while i < end_position:
-        character_code := memory[i]
+    while index < end_position:
+        character_code := memory[index]
         if character_code == 34:
             if quoted == 0:
                 return DATA_ERROR_FORMAT
-            i = i + 1
-            if i == end_position or memory[i] != 34:
+            index = index + 1
+            if index == end_position or memory[index] != 34:
                 closed = 1
                 break
         elif quoted == 0 and (character_code == 44 or character_code == 10 or character_code == 13):
             break
-        i = i + 1
+        index = index + 1
         width = width + 1
     if quoted == 1 and closed == 0:
         return DATA_ERROR_CSV_UNCLOSED
     mut delimiter := 0
-    if i < end_position:
-        if memory[i] == 44:
+    if index < end_position:
+        if memory[index] == 44:
             delimiter = 1
-        elif memory[i] == 10:
+        elif memory[index] == 10:
             delimiter = 2
-        elif memory[i] == 13 and i + 1 < end_position and memory[i + 1] == 10:
+        elif memory[index] == 13 and index + 1 < end_position and memory[index + 1] == 10:
             delimiter = 2
-            i = i + 1
+            index = index + 1
         else:
             return DATA_ERROR_FORMAT
-        i = i + 1
+        index = index + 1
     payload := out_offset + 32
     if width > slice.len(memory) - payload:
         return DATA_ERROR_BOUNDS
@@ -133,37 +133,37 @@ pub fn csv_read_field(memory: slice<mut u8>, position: u64, end_position: u64, o
         read_at = read_at + 1
         wrote = wrote + 1
     data_u64_set(memory, out_offset, width)
-    data_u64_set(memory, out_offset + 8, i)
+    data_u64_set(memory, out_offset + 8, index)
     data_u64_set(memory, out_offset + 16, delimiter)
     return DATA_OK
 
 ## Return 1 for Gregorian leap years, including centuries divisible by 400.
-pub fn is_leap_year(y: u64) -> u64:
-    if (y % 400) == 0:
+pub fn is_leap_year(second_value: u64) -> u64:
+    if (second_value % 400) == 0:
         return 1
-    if (y % 100) == 0:
+    if (second_value % 100) == 0:
         return 0
-    if (y % 4) == 0:
+    if (second_value % 4) == 0:
         return 1
     return 0
 
 ## Return the Gregorian month length or zero for an invalid month.
-pub fn days_in_month(y: u64, memory: u64) -> u64:
+pub fn days_in_month(second_value: u64, memory: u64) -> u64:
     if memory == 1 or memory == 3 or memory == 5 or memory == 7 or memory == 8 or memory == 10 or memory == 12:
         return 31
     if memory == 4 or memory == 6 or memory == 9 or memory == 11:
         return 30
     if memory == 2:
-        if is_leap_year(y) == 1:
+        if is_leap_year(second_value) == 1:
             return 29
         return 28
     return 0
 
 ## Check a calendar date from 1970 onward. January is month 1.
-pub fn date_is_valid(y: u64, memory: u64, digit_value: u64) -> u64:
-    if y < 1970 or memory < 1 or memory > 12 or digit_value < 1:
+pub fn date_is_valid(second_value: u64, memory: u64, digit_value: u64) -> u64:
+    if second_value < 1970 or memory < 1 or memory > 12 or digit_value < 1:
         return 0
-    if digit_value > days_in_month(y, memory):
+    if digit_value > days_in_month(second_value, memory):
         return 0
     return 1
 
@@ -171,7 +171,7 @@ pub fn date_is_valid(y: u64, memory: u64, digit_value: u64) -> u64:
 pub fn timestamp_to_utc_epoch(memory: slice<mut u8>, out_offset: u64, ymd: u64, hms: u64) -> u64:
     if out_offset > slice.len(memory) or slice.len(memory) - out_offset < 17:
         return DATA_ERROR_BOUNDS
-    y := ymd / 10000
+    second_value := ymd / 10000
     mo := (ymd / 100) % 100
     digit_value := ymd % 100
     handle := hms / 10000
@@ -179,18 +179,18 @@ pub fn timestamp_to_utc_epoch(memory: slice<mut u8>, out_offset: u64, ymd: u64, 
     text_value := hms % 100
     offset_sec := data_u64_get(memory, out_offset + 8)
     offset_sign := memory[out_offset + 16] as u64
-    if date_is_valid(y, mo, digit_value) == 0:
+    if date_is_valid(second_value, mo, digit_value) == 0:
         return DATA_ERROR_DATE
     if handle > 23 or mi > 59 or text_value > 59 or offset_sec > 86399 or offset_sign > 1:
         return DATA_ERROR_DATE
     # Gregorian leap days through 1969 total 477. Account for complete
     # years in constant time even for an untrusted, very large year.
-    prior := y - 1
+    prior := second_value - 1
     leaps := prior / 4 - prior / 100 + prior / 400
-    mut days := (y - 1970) * 365 + (leaps - 477)
+    mut days := (second_value - 1970) * 365 + (leaps - 477)
     mut cm: u64 := 1
     while cm < mo:
-        days = days + days_in_month(y, cm)
+        days = days + days_in_month(second_value, cm)
         cm = cm + 1
     days = days + (digit_value - 1)
     clock := handle * 3600 + mi * 60 + text_value
@@ -223,16 +223,16 @@ pub fn json_parse_u64(memory: slice<mut u8>, offset: u64, count: u64, out_offset
         return DATA_ERROR_JSON_TYPE
     if count > 1 and memory[offset] == 48:
         return DATA_ERROR_JSON_TYPE
-    mut i: u64 := 0
+    mut index: u64 := 0
     mut value: u64 := 0
-    while i < count:
-        character_code := memory[offset + i]
+    while index < count:
+        character_code := memory[offset + index]
         if character_code < 48 or character_code > 57:
             return DATA_ERROR_JSON_TYPE
         digit_value := (character_code - 48) as u64
         if value > (DATA_U64_MAX - digit_value) / 10:
             return DATA_ERROR_OVERFLOW
         value = value * 10 + digit_value
-        i = i + 1
+        index = index + 1
     data_u64_set(memory, out_offset, value)
     return DATA_OK

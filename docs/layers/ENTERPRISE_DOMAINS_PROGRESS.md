@@ -1,6 +1,6 @@
 # Enterprise Domains Progress Tracker (D01–D37)
 
-Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../examples/) dalam **5 lapisan enterprise (`L1–L5`)** sekaligus **4 gelombang (`10 + 10 + 10 + 7`)**. Nama folder di `examples/` sudah dinormalisasi memakai nama bersih `snake_case` tanpa suffix `_dXX`; kode `D01`–`D37` tetap dipertahankan di sini untuk traceability roadmap.
+Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../../examples/) dalam **5 lapisan enterprise (`L1–L5`)** sekaligus **4 gelombang (`10 + 10 + 10 + 7`)**. Nama folder di `examples/` sudah dinormalisasi memakai nama bersih `snake_case` tanpa suffix `_dXX`; kode `D01`–`D37` tetap dipertahankan di sini untuk traceability roadmap.
 
 > **Catatan:** Eksperimen `gpmdi_pace` tetap opt-in di bawah `PACE` / `D03`.
 
@@ -23,7 +23,7 @@ Dokumen ini melacak progres pengembangan 37 domain Laras di [`examples/`](../exa
 | **L5** | Aplikasi Pengguna, UX & Workflow | `examples/l5_app_ux/` | `gui_sim/` + Workflow Approval & i18n/A11y Console | [L5_APP_UX.md](L5_APP_UX.md) |
 
 - Indeks lapisan: [docs/layers/README.md](README.md)
-- Harness orkestrasi (pure Laras): [`tools/harness/run_layers.laras`](../tools/harness/run_layers.laras)
+- Harness orkestrasi (pure Laras): [`tools/harness/run_layers.laras`](../../tools/harness/run_layers.laras)
 
 ---
 
