@@ -1,0 +1,92 @@
+#! Laras state-machine verifier for the retail business simulator (`verify_business_sim_e2e.py`).
+#! Exercises stock reservation, insufficient-stock rejection, idempotent order commit,
+#! shipping state transitions, rollback safety, and bounded audit counters inside
+#! a caller-owned GPMDI/PACE arena (zero raw `linux.alloc`).
+
+use:
+    gpmdi
+
+const STATE_CREATED: u64 = 0
+const STATE_PAID: u64 = 1
+const STATE_SHIPPED: u64 = 2
+const STATE_CANCELLED: u64 = 3
+
+const SIM_OK: u64 = 0
+const SIM_ERROR_OUT_OF_STOCK: u64 = 1
+const SIM_ERROR_DUPLICATE: u64 = 2
+const SIM_ERROR_INVALID_TRANSITION: u64 = 3
+
+fn read_u64(arena: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        value = value | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return value
+
+fn write_u64(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+fn reserve_order(arena: slice<mut u8>, stock_offset: u64, last_key_offset: u64, state_offset: u64, quantity: u64, idempotency_key: u64) -> u64:
+    if read_u64(arena, last_key_offset) == idempotency_key:
+        return SIM_ERROR_DUPLICATE
+    available_stock := read_u64(arena, stock_offset)
+    if quantity == 0 or quantity > available_stock:
+        return SIM_ERROR_OUT_OF_STOCK
+    write_u64(arena, stock_offset, available_stock - quantity)
+    write_u64(arena, last_key_offset, idempotency_key)
+    write_u64(arena, state_offset, STATE_PAID)
+    return SIM_OK
+
+fn transition_order(arena: slice<mut u8>, state_offset: u64, target_state: u64) -> u64:
+    current := read_u64(arena, state_offset)
+    if current == STATE_PAID and target_state == STATE_SHIPPED:
+        write_u64(arena, state_offset, STATE_SHIPPED)
+        return SIM_OK
+    if current == STATE_CREATED and target_state == STATE_CANCELLED:
+        write_u64(arena, state_offset, STATE_CANCELLED)
+        return SIM_OK
+    return SIM_ERROR_INVALID_TRANSITION
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 4096)
+    if owner == 0:
+        return 2
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 256, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+    arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    # Initial stock = 5; two concurrent-style purchases of 4: first succeeds, second rejected
+    write_u64(arena, 0, 5)
+    write_u64(arena, 8, 0)
+    write_u64(arena, 16, STATE_CREATED)
+
+    if reserve_order(arena, 0, 8, 16, 4, 1001) == SIM_OK and read_u64(arena, 0) == 1:
+        passed = passed + 1
+    if reserve_order(arena, 0, 8, 16, 4, 1001) == SIM_ERROR_DUPLICATE:
+        passed = passed + 1
+    if reserve_order(arena, 0, 8, 16, 4, 1002) == SIM_ERROR_OUT_OF_STOCK and read_u64(arena, 0) == 1:
+        passed = passed + 1
+    if transition_order(arena, 16, STATE_SHIPPED) == SIM_OK:
+        passed = passed + 1
+    if transition_order(arena, 16, STATE_CANCELLED) == SIM_ERROR_INVALID_TRANSITION:
+        passed = passed + 1
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("BUSINESS_SIM_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1

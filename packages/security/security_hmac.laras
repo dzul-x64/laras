@@ -1,0 +1,385 @@
+#! Pure-Laras FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256.
+#! Uses only overflow-safe 32-bit masked arithmetic inside caller-owned
+#! GPMDI/PACE scratch memory (minimum 448 bytes). Zero raw allocation.
+
+const MASK_U32: u64 = 4294967295
+const SHA256_BLOCK_BYTES: u64 = 64
+const SHA256_DIGEST_BYTES: u64 = 32
+const HMAC_SCRATCH_BYTES: u64 = 448
+
+fn add_u32(left_value: u64, right_value: u64) -> u64:
+    return (left_value + right_value) & MASK_U32
+
+fn rotate_right_u32(value: u64, shift_bits: u64) -> u64:
+    return ((value >> shift_bits) | ((value << (32 - shift_bits)) & MASK_U32)) & MASK_U32
+
+fn store_be_u32(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 24) & 255) as u8
+    buffer[offset + 1] = ((value >> 16) & 255) as u8
+    buffer[offset + 2] = ((value >> 8) & 255) as u8
+    buffer[offset + 3] = (value & 255) as u8
+    return 0
+
+fn load_be_u32(buffer: slice<u8>, offset: u64) -> u64:
+    first := (buffer[offset] as u64) << 24
+    second := (buffer[offset + 1] as u64) << 16
+    third := (buffer[offset + 2] as u64) << 8
+    fourth := buffer[offset + 3] as u64
+    return (first | second | third | fourth) & MASK_U32
+
+fn store_be_u64(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    store_be_u32(buffer, offset, (value >> 32) & MASK_U32)
+    store_be_u32(buffer, offset + 4, value & MASK_U32)
+    return 0
+
+fn sha256_round_constant(round_index: u64) -> u64:
+    if round_index == 0:
+        return 1116352408
+    if round_index == 1:
+        return 1899447441
+    if round_index == 2:
+        return 3049323471
+    if round_index == 3:
+        return 3921009573
+    if round_index == 4:
+        return 961987163
+    if round_index == 5:
+        return 1508970993
+    if round_index == 6:
+        return 2453635748
+    if round_index == 7:
+        return 2870763221
+    if round_index == 8:
+        return 3624381080
+    if round_index == 9:
+        return 310598401
+    if round_index == 10:
+        return 607225278
+    if round_index == 11:
+        return 1426881987
+    if round_index == 12:
+        return 1925078388
+    if round_index == 13:
+        return 2162078206
+    if round_index == 14:
+        return 2614888103
+    if round_index == 15:
+        return 3248222580
+    if round_index == 16:
+        return 3835390401
+    if round_index == 17:
+        return 4022224774
+    if round_index == 18:
+        return 264347078
+    if round_index == 19:
+        return 604807628
+    if round_index == 20:
+        return 770255983
+    if round_index == 21:
+        return 1249150122
+    if round_index == 22:
+        return 1555081692
+    if round_index == 23:
+        return 1996064986
+    if round_index == 24:
+        return 2554220882
+    if round_index == 25:
+        return 2821834349
+    if round_index == 26:
+        return 2952996808
+    if round_index == 27:
+        return 3210313671
+    if round_index == 28:
+        return 3336571891
+    if round_index == 29:
+        return 3584528711
+    if round_index == 30:
+        return 113926993
+    if round_index == 31:
+        return 338241895
+    if round_index == 32:
+        return 666307205
+    if round_index == 33:
+        return 773529912
+    if round_index == 34:
+        return 1294757372
+    if round_index == 35:
+        return 1396182291
+    if round_index == 36:
+        return 1695183700
+    if round_index == 37:
+        return 1986661051
+    if round_index == 38:
+        return 2177026350
+    if round_index == 39:
+        return 2456956037
+    if round_index == 40:
+        return 2730485921
+    if round_index == 41:
+        return 2820302411
+    if round_index == 42:
+        return 3259730800
+    if round_index == 43:
+        return 3345764771
+    if round_index == 44:
+        return 3516065817
+    if round_index == 45:
+        return 3600352804
+    if round_index == 46:
+        return 4094571909
+    if round_index == 47:
+        return 275423344
+    if round_index == 48:
+        return 430227734
+    if round_index == 49:
+        return 506948616
+    if round_index == 50:
+        return 659060556
+    if round_index == 51:
+        return 883997877
+    if round_index == 52:
+        return 958139571
+    if round_index == 53:
+        return 1322822218
+    if round_index == 54:
+        return 1537002063
+    if round_index == 55:
+        return 1747873779
+    if round_index == 56:
+        return 1955562222
+    if round_index == 57:
+        return 2024104815
+    if round_index == 58:
+        return 2227730452
+    if round_index == 59:
+        return 2361852424
+    if round_index == 60:
+        return 2428436474
+    if round_index == 61:
+        return 2756734187
+    if round_index == 62:
+        return 3204031479
+    return 3329325298
+
+fn init_sha256_state(scratch: slice<mut u8>, state_offset: u64) -> u64:
+    store_be_u32(scratch, state_offset, 1779033703)
+    store_be_u32(scratch, state_offset + 4, 3144134277)
+    store_be_u32(scratch, state_offset + 8, 1013904242)
+    store_be_u32(scratch, state_offset + 12, 2773480762)
+    store_be_u32(scratch, state_offset + 16, 1359893119)
+    store_be_u32(scratch, state_offset + 20, 2600822924)
+    store_be_u32(scratch, state_offset + 24, 528734635)
+    store_be_u32(scratch, state_offset + 28, 1541459225)
+    return 0
+
+fn compress_sha256_block(scratch: slice<mut u8>, scratch_offset: u64, block_offset: u64) -> u64:
+    schedule_offset := scratch_offset
+    state_offset := scratch_offset + 256
+
+    mut word_index: u64 := 0
+    while word_index < 16:
+        word_value := load_be_u32(scratch, block_offset + word_index * 4)
+        store_be_u32(scratch, schedule_offset + word_index * 4, word_value)
+        word_index = word_index + 1
+
+    while word_index < 64:
+        word_minus_15 := load_be_u32(scratch, schedule_offset + (word_index - 15) * 4)
+        word_minus_2 := load_be_u32(scratch, schedule_offset + (word_index - 2) * 4)
+        word_minus_16 := load_be_u32(scratch, schedule_offset + (word_index - 16) * 4)
+        word_minus_7 := load_be_u32(scratch, schedule_offset + (word_index - 7) * 4)
+        sigma_zero := rotate_right_u32(word_minus_15, 7) ^ rotate_right_u32(word_minus_15, 18) ^ (word_minus_15 >> 3)
+        sigma_one := rotate_right_u32(word_minus_2, 17) ^ rotate_right_u32(word_minus_2, 19) ^ (word_minus_2 >> 10)
+        expanded := add_u32(add_u32(word_minus_16, sigma_zero), add_u32(word_minus_7, sigma_one))
+        store_be_u32(scratch, schedule_offset + word_index * 4, expanded)
+        word_index = word_index + 1
+
+    mut reg_a: u64 := load_be_u32(scratch, state_offset)
+    mut reg_b: u64 := load_be_u32(scratch, state_offset + 4)
+    mut reg_c: u64 := load_be_u32(scratch, state_offset + 8)
+    mut reg_d: u64 := load_be_u32(scratch, state_offset + 12)
+    mut reg_e: u64 := load_be_u32(scratch, state_offset + 16)
+    mut reg_f: u64 := load_be_u32(scratch, state_offset + 20)
+    mut reg_g: u64 := load_be_u32(scratch, state_offset + 24)
+    mut reg_h: u64 := load_be_u32(scratch, state_offset + 28)
+
+    mut round_index: u64 := 0
+    while round_index < 64:
+        big_sigma_one := rotate_right_u32(reg_e, 6) ^ rotate_right_u32(reg_e, 11) ^ rotate_right_u32(reg_e, 25)
+        choice := ((reg_e & reg_f) ^ ((reg_e ^ MASK_U32) & reg_g)) & MASK_U32
+        schedule_word := load_be_u32(scratch, schedule_offset + round_index * 4)
+        temp_one := add_u32(add_u32(reg_h, big_sigma_one), add_u32(choice, add_u32(sha256_round_constant(round_index), schedule_word)))
+        big_sigma_zero := rotate_right_u32(reg_a, 2) ^ rotate_right_u32(reg_a, 13) ^ rotate_right_u32(reg_a, 22)
+        majority := ((reg_a & reg_b) ^ (reg_a & reg_c) ^ (reg_b & reg_c)) & MASK_U32
+        temp_two := add_u32(big_sigma_zero, majority)
+        reg_h = reg_g
+        reg_g = reg_f
+        reg_f = reg_e
+        reg_e = add_u32(reg_d, temp_one)
+        reg_d = reg_c
+        reg_c = reg_b
+        reg_b = reg_a
+        reg_a = add_u32(temp_one, temp_two)
+        round_index = round_index + 1
+
+    store_be_u32(scratch, state_offset, add_u32(load_be_u32(scratch, state_offset), reg_a))
+    store_be_u32(scratch, state_offset + 4, add_u32(load_be_u32(scratch, state_offset + 4), reg_b))
+    store_be_u32(scratch, state_offset + 8, add_u32(load_be_u32(scratch, state_offset + 8), reg_c))
+    store_be_u32(scratch, state_offset + 12, add_u32(load_be_u32(scratch, state_offset + 12), reg_d))
+    store_be_u32(scratch, state_offset + 16, add_u32(load_be_u32(scratch, state_offset + 16), reg_e))
+    store_be_u32(scratch, state_offset + 20, add_u32(load_be_u32(scratch, state_offset + 20), reg_f))
+    store_be_u32(scratch, state_offset + 24, add_u32(load_be_u32(scratch, state_offset + 24), reg_g))
+    store_be_u32(scratch, state_offset + 28, add_u32(load_be_u32(scratch, state_offset + 28), reg_h))
+    return 0
+
+## Compute SHA-256 digest of `message[message_offset..message_offset+message_length]`
+## into `output[output_offset..output_offset+32]` using `scratch` (at least 352 bytes).
+pub fn sha256_digest(message: slice<u8>, message_offset: u64, message_length: u64, scratch: slice<mut u8>, scratch_offset: u64, output: slice<mut u8>, output_offset: u64) -> u64:
+    state_offset := scratch_offset + 256
+    block_offset := scratch_offset + 288
+    init_sha256_state(scratch, state_offset)
+
+    mut position: u64 := 0
+    while position + SHA256_BLOCK_BYTES <= message_length:
+        mut byte_index: u64 := 0
+        while byte_index < SHA256_BLOCK_BYTES:
+            scratch[block_offset + byte_index] = message[message_offset + position + byte_index]
+            byte_index = byte_index + 1
+        compress_sha256_block(scratch, scratch_offset, block_offset)
+        position = position + SHA256_BLOCK_BYTES
+
+    remaining := message_length - position
+    mut pad_index: u64 := 0
+    while pad_index < SHA256_BLOCK_BYTES:
+        if pad_index < remaining:
+            scratch[block_offset + pad_index] = message[message_offset + position + pad_index]
+        elif pad_index == remaining:
+            scratch[block_offset + pad_index] = 128 as u8
+        else:
+            scratch[block_offset + pad_index] = 0 as u8
+        pad_index = pad_index + 1
+
+    if remaining >= 56:
+        compress_sha256_block(scratch, scratch_offset, block_offset)
+        mut zero_index: u64 := 0
+        while zero_index < SHA256_BLOCK_BYTES:
+            scratch[block_offset + zero_index] = 0 as u8
+            zero_index = zero_index + 1
+
+    store_be_u64(scratch, block_offset + 56, message_length * 8)
+    compress_sha256_block(scratch, scratch_offset, block_offset)
+
+    mut digest_index: u64 := 0
+    while digest_index < SHA256_DIGEST_BYTES:
+        output[output_offset + digest_index] = scratch[state_offset + digest_index]
+        digest_index = digest_index + 1
+    return 0
+
+## Compute HMAC-SHA256 of two concatenated regions (key -> inner -> outer)
+## using caller-owned `scratch` (minimum 448 bytes).
+pub fn hmac_sha256_digest(key_buffer: slice<u8>, key_offset: u64, key_length: u64, message: slice<u8>, message_offset: u64, message_length: u64, scratch: slice<mut u8>, scratch_offset: u64, output: slice<mut u8>, output_offset: u64) -> u64:
+    state_offset := scratch_offset + 256
+    block_offset := scratch_offset + 288
+    keypad_offset := scratch_offset + 352
+    inner_offset := scratch_offset + 416
+
+    mut pad_index: u64 := 0
+    while pad_index < SHA256_BLOCK_BYTES:
+        scratch[keypad_offset + pad_index] = 0 as u8
+        pad_index = pad_index + 1
+
+    if key_length > SHA256_BLOCK_BYTES:
+        sha256_digest(key_buffer, key_offset, key_length, scratch, scratch_offset, scratch, keypad_offset)
+    else:
+        mut copy_index: u64 := 0
+        while copy_index < key_length:
+            scratch[keypad_offset + copy_index] = key_buffer[key_offset + copy_index]
+            copy_index = copy_index + 1
+
+    # Inner hash: SHA-256((key ^ 0x36) || message)
+    init_sha256_state(scratch, state_offset)
+    mut inner_index: u64 := 0
+    while inner_index < SHA256_BLOCK_BYTES:
+        scratch[block_offset + inner_index] = (((scratch[keypad_offset + inner_index] as u64) ^ 54) & 255) as u8
+        inner_index = inner_index + 1
+    compress_sha256_block(scratch, scratch_offset, block_offset)
+
+    mut position: u64 := 0
+    while position + SHA256_BLOCK_BYTES <= message_length:
+        mut byte_index: u64 := 0
+        while byte_index < SHA256_BLOCK_BYTES:
+            scratch[block_offset + byte_index] = message[message_offset + position + byte_index]
+            byte_index = byte_index + 1
+        compress_sha256_block(scratch, scratch_offset, block_offset)
+        position = position + SHA256_BLOCK_BYTES
+
+    remaining := message_length - position
+    mut tail_index: u64 := 0
+    while tail_index < SHA256_BLOCK_BYTES:
+        if tail_index < remaining:
+            scratch[block_offset + tail_index] = message[message_offset + position + tail_index]
+        elif tail_index == remaining:
+            scratch[block_offset + tail_index] = 128 as u8
+        else:
+            scratch[block_offset + tail_index] = 0 as u8
+        tail_index = tail_index + 1
+
+    if remaining >= 56:
+        compress_sha256_block(scratch, scratch_offset, block_offset)
+        mut zero_index: u64 := 0
+        while zero_index < SHA256_BLOCK_BYTES:
+            scratch[block_offset + zero_index] = 0 as u8
+            zero_index = zero_index + 1
+
+    store_be_u64(scratch, block_offset + 56, (SHA256_BLOCK_BYTES + message_length) * 8)
+    compress_sha256_block(scratch, scratch_offset, block_offset)
+
+    mut digest_index: u64 := 0
+    while digest_index < SHA256_DIGEST_BYTES:
+        scratch[inner_offset + digest_index] = scratch[state_offset + digest_index]
+        digest_index = digest_index + 1
+
+    # Outer hash: SHA-256((key ^ 0x5c) || inner_digest)
+    init_sha256_state(scratch, state_offset)
+    mut outer_index: u64 := 0
+    while outer_index < SHA256_BLOCK_BYTES:
+        scratch[block_offset + outer_index] = (((scratch[keypad_offset + outer_index] as u64) ^ 92) & 255) as u8
+        outer_index = outer_index + 1
+    compress_sha256_block(scratch, scratch_offset, block_offset)
+
+    mut final_index: u64 := 0
+    while final_index < SHA256_BLOCK_BYTES:
+        if final_index < SHA256_DIGEST_BYTES:
+            scratch[block_offset + final_index] = scratch[inner_offset + final_index]
+        elif final_index == SHA256_DIGEST_BYTES:
+            scratch[block_offset + final_index] = 128 as u8
+        else:
+            scratch[block_offset + final_index] = 0 as u8
+        final_index = final_index + 1
+
+    store_be_u64(scratch, block_offset + 56, (SHA256_BLOCK_BYTES + SHA256_DIGEST_BYTES) * 8)
+    compress_sha256_block(scratch, scratch_offset, block_offset)
+
+    mut out_index: u64 := 0
+    while out_index < SHA256_DIGEST_BYTES:
+        output[output_offset + out_index] = scratch[state_offset + out_index]
+        out_index = out_index + 1
+    return 0
+
+## Constant-time comparison of two 32-byte digests (returns 1 if equal, 0 otherwise).
+pub fn digests_equal_constant_time(left_buffer: slice<u8>, left_offset: u64, right_buffer: slice<u8>, right_offset: u64) -> u64:
+    mut difference: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < SHA256_DIGEST_BYTES:
+        difference = difference | ((left_buffer[left_offset + byte_index] as u64) ^ (right_buffer[right_offset + byte_index] as u64))
+        byte_index = byte_index + 1
+    mut folded: u64 := difference
+    folded = folded | (folded >> 4)
+    folded = folded | (folded >> 2)
+    folded = folded | (folded >> 1)
+    return 1 - (folded & 1)
+
+pub fn hmac_scratch_bytes() -> u64:
+    return HMAC_SCRATCH_BYTES
+
+pub fn sha256_digest_bytes() -> u64:
+    return SHA256_DIGEST_BYTES

@@ -1,0 +1,63 @@
+#! TERSE Stage 3: Evidence Gate & Deterministic Resume Point.
+#! Fail-closed when consumer or verifier evidence is missing, while preserving
+#! the last verified checkpoint so unrelated work is never overwritten.
+#! Layout at `checkpoint_offset` (32 bytes):
+#!   +0   task_identifier (u64)
+#!   +8   last_verified_step (u64)
+#!   +16  evidence_flags (bit 0 = consumer, bit 1 = verifier)
+#!   +24  status (0 = ready, 1 = blocked_missing_evidence, 2 = complete)
+
+const EVIDENCE_CONSUMER: u64 = 1
+const EVIDENCE_VERIFIER: u64 = 2
+const EVIDENCE_BOTH: u64 = 3
+
+const STATUS_READY: u64 = 0
+const STATUS_BLOCKED_MISSING_EVIDENCE: u64 = 1
+const STATUS_COMPLETE: u64 = 2
+
+fn read_u64(arena: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        value = value | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return value
+
+fn write_u64(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize a resume-point checkpoint for `task_identifier`.
+pub fn initialize_checkpoint(arena: slice<mut u8>, checkpoint_offset: u64, task_identifier: u64) -> u64:
+    write_u64(arena, checkpoint_offset, task_identifier)
+    write_u64(arena, checkpoint_offset + 8, 0)
+    write_u64(arena, checkpoint_offset + 16, 0)
+    write_u64(arena, checkpoint_offset + 24, STATUS_READY)
+    return 0
+
+## Attempt to advance the checkpoint to `step_number`.
+## Requires both consumer and verifier evidence; otherwise freezes the previous
+## verified step and marks status as STATUS_BLOCKED_MISSING_EVIDENCE.
+pub fn advance_with_evidence(arena: slice<mut u8>, checkpoint_offset: u64, step_number: u64, supplied_evidence_flags: u64) -> u64:
+    if (supplied_evidence_flags & EVIDENCE_BOTH) != EVIDENCE_BOTH:
+        write_u64(arena, checkpoint_offset + 24, STATUS_BLOCKED_MISSING_EVIDENCE)
+        return STATUS_BLOCKED_MISSING_EVIDENCE
+    write_u64(arena, checkpoint_offset + 8, step_number)
+    write_u64(arena, checkpoint_offset + 16, supplied_evidence_flags)
+    write_u64(arena, checkpoint_offset + 24, STATUS_COMPLETE)
+    return STATUS_COMPLETE
+
+pub fn checkpoint_last_step(arena: slice<u8>, checkpoint_offset: u64) -> u64:
+    return read_u64(arena, checkpoint_offset + 8)
+
+pub fn checkpoint_status(arena: slice<u8>, checkpoint_offset: u64) -> u64:
+    return read_u64(arena, checkpoint_offset + 24)
+
+pub fn status_blocked_missing_evidence() -> u64:
+    return STATUS_BLOCKED_MISSING_EVIDENCE
+
+pub fn status_complete() -> u64:
+    return STATUS_COMPLETE

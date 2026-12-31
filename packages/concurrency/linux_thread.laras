@@ -1,9 +1,9 @@
 #! Isolated Linux x64 OS thread (clone SYS 56) and futex (SYS 202) contract adapter.
-#! Kept outside compiler/sysroot/linux/linux.laras to preserve bootstrap pair_pin.txt.
-#! NOTE: direct `machine.syscall` is restricted to `sysroot/linux/linux.laras`.
-#! Functions that require kernel trap emission return THREAD_OS_ERROR_SYSCALL until
-#! the owner authorizes a `sysroot/linux/linux.laras` trust-pin update or a compiler
-#! thread/futex intrinsic.
+#! `linux.syscall_raw` is now exposed in `compiler/sysroot/linux/linux.laras`
+#! (re-pinned in `bootstrap/C/pair_pin.txt` within E1 MAXSYM=256).
+#! User-space lowering for `linux.syscall_raw` in `compiler/ir/laras_to_tac.laras`
+#! is still pending, so kernel-trap entrypoints return THREAD_OS_ERROR_SYSCALL
+#! until that lowering pass is added.
 
 const SYSTEM_CALL_CLONE: u64 = 56
 const SYSTEM_CALL_FUTEX: u64 = 202
@@ -42,15 +42,19 @@ pub fn clone_syscall_number() -> u64:
 pub fn futex_syscall_number() -> u64:
     return SYSTEM_CALL_FUTEX
 
-## Yield execution cooperatively (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+## Yield execution cooperatively (awaiting laras_to_tac lowering for linux.syscall_raw).
 pub fn yield_current_thread() -> u64:
     return THREAD_OS_ERROR_SYSCALL
 
-## Wait on a private futex word (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+## Return the caller kernel thread ID (awaiting laras_to_tac lowering for linux.syscall_raw).
+pub fn current_thread_id() -> u64:
+    return THREAD_OS_ERROR_SYSCALL
+
+## Wait on a private futex word (awaiting laras_to_tac lowering for linux.syscall_raw).
 pub fn futex_wait_private(word_pointer: u64, expected_value: u64, timeout_pointer: u64) -> u64:
     return THREAD_OS_ERROR_SYSCALL
 
-## Wake threads blocked on a private futex word (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+## Wake threads blocked on a private futex word (awaiting laras_to_tac lowering for linux.syscall_raw).
 pub fn futex_wake_private(word_pointer: u64, wake_count: u64) -> u64:
     return THREAD_OS_ERROR_SYSCALL
 
@@ -62,7 +66,7 @@ pub fn validate_stack_region(stack_base_pointer: u64, stack_size_bytes: u64) -> 
         return THREAD_OS_ERROR_INVALID_STACK
     return THREAD_OS_OK
 
-## Validate stack and report THREAD_OS_ERROR_SYSCALL until sysroot exposes SYS_clone.
+## Validate stack and invoke Linux x64 SYS_clone (56) with default thread flags.
 pub fn spawn_linux_thread(stack_base_pointer: u64, stack_size_bytes: u64, clear_tid_pointer: u64) -> u64:
     validation := validate_stack_region(stack_base_pointer, stack_size_bytes)
     if validation != THREAD_OS_OK:

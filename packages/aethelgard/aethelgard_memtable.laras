@@ -1,0 +1,86 @@
+#! Aethelgard Bounded MVCC MemTable inside a caller-owned GPMDI/PACE arena.
+#! Enforces strictly monotonic sequence numbers and snapshot-isolated reads.
+#! Layout at `base_offset`:
+#!   [0..8)   entry_count (u64)
+#!   [8..16)  maximum_entries (u64)
+#!   [16..24) latest_sequence (u64)
+#!   [24..)   entries of 32 bytes each:
+#!              +0  key_identifier (u64)
+#!              +8  sequence_number (u64)
+#!              +16 value_kind (0 = tombstone, 1 = put)
+#!              +24 payload_value (u64)
+
+use:
+    aethelgard_types
+
+const HEADER_BYTES: u64 = 24
+const ENTRY_BYTES: u64 = 32
+
+fn read_u64(arena: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        value = value | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return value
+
+fn write_u64(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize an empty bounded MemTable inside `arena`.
+pub fn initialize_memtable(arena: slice<mut u8>, base_offset: u64, maximum_entries: u64) -> u64:
+    write_u64(arena, base_offset, 0)
+    write_u64(arena, base_offset + 8, maximum_entries)
+    write_u64(arena, base_offset + 16, 0)
+    return aethelgard_types.status_ok()
+
+fn append_internal_entry(arena: slice<mut u8>, base_offset: u64, key_identifier: u64, sequence_number: u64, value_kind: u64, payload_value: u64) -> u64:
+    entry_count := read_u64(arena, base_offset)
+    maximum_entries := read_u64(arena, base_offset + 8)
+    latest_sequence := read_u64(arena, base_offset + 16)
+    if entry_count >= maximum_entries:
+        return aethelgard_types.status_error_full()
+    if sequence_number <= latest_sequence and entry_count > 0:
+        return aethelgard_types.status_error_stale_sequence()
+
+    entry_offset := base_offset + HEADER_BYTES + entry_count * ENTRY_BYTES
+    write_u64(arena, entry_offset, key_identifier)
+    write_u64(arena, entry_offset + 8, sequence_number)
+    write_u64(arena, entry_offset + 16, value_kind)
+    write_u64(arena, entry_offset + 24, payload_value)
+    write_u64(arena, base_offset, entry_count + 1)
+    write_u64(arena, base_offset + 16, sequence_number)
+    return aethelgard_types.status_ok()
+
+## Insert or update a key at a strictly newer MVCC sequence number.
+pub fn put_record(arena: slice<mut u8>, base_offset: u64, key_identifier: u64, sequence_number: u64, payload_value: u64) -> u64:
+    return append_internal_entry(arena, base_offset, key_identifier, sequence_number, aethelgard_types.value_kind_put(), payload_value)
+
+## Append a tombstone hiding prior versions for readers at >= `sequence_number`.
+pub fn delete_record(arena: slice<mut u8>, base_offset: u64, key_identifier: u64, sequence_number: u64) -> u64:
+    return append_internal_entry(arena, base_offset, key_identifier, sequence_number, aethelgard_types.value_kind_tombstone(), 0)
+
+## Read the newest visible record for `key_identifier` at `snapshot_sequence`.
+## Writes the value into `output_offset` (8 bytes) on status_ok.
+pub fn get_at_snapshot(arena: slice<mut u8>, base_offset: u64, key_identifier: u64, snapshot_sequence: u64, output_offset: u64) -> u64:
+    entry_count := read_u64(arena, base_offset)
+    mut index: u64 := entry_count
+    while index > 0:
+        index = index - 1
+        entry_offset := base_offset + HEADER_BYTES + index * ENTRY_BYTES
+        entry_key := read_u64(arena, entry_offset)
+        entry_sequence := read_u64(arena, entry_offset + 8)
+        if entry_key == key_identifier and aethelgard_types.is_visible_at_snapshot(entry_sequence, snapshot_sequence) == 1:
+            kind := read_u64(arena, entry_offset + 16)
+            if kind == aethelgard_types.value_kind_tombstone():
+                return aethelgard_types.status_tombstone()
+            write_u64(arena, output_offset, read_u64(arena, entry_offset + 24))
+            return aethelgard_types.status_ok()
+    return aethelgard_types.status_not_found()
+
+pub fn memtable_entry_count(arena: slice<u8>, base_offset: u64) -> u64:
+    return read_u64(arena, base_offset)

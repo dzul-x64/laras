@@ -1,0 +1,140 @@
+#! TERSE Stages 1 & 2: Symbol/Contract Traceability and Adaptive Context Budgeter.
+#! Operates inside caller-owned GPMDI/PACE arenas. Zero raw allocation.
+#! Layout for Contract Table at `base_offset`:
+#!   [0..8)   entry_count (u64)
+#!   [8..16)  max_entries (u64)
+#!   [16..)   entries of 40 bytes each:
+#!              +0  symbol_identifier (u64)
+#!              +8  contract_digest (u64)
+#!              +16 implementation_digest (u64)
+#!              +24 decision_source_id (u64)
+#!              +32 flags (bit 0 = stale, bit 1 = mandatory_obligation)
+
+const HEADER_BYTES: u64 = 16
+const ENTRY_BYTES: u64 = 40
+const FLAG_STALE: u64 = 1
+const FLAG_MANDATORY: u64 = 2
+
+const TERSE_OK: u64 = 0
+const TERSE_ERROR_FULL: u64 = 1
+const TERSE_ERROR_NOT_FOUND: u64 = 2
+const TERSE_ERROR_BUDGET: u64 = 3
+
+fn read_u64(arena: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        value = value | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return value
+
+fn write_u64(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize an empty bounded TERSE contract table inside `arena`.
+pub fn initialize_contract_table(arena: slice<mut u8>, base_offset: u64, maximum_entries: u64) -> u64:
+    write_u64(arena, base_offset, 0)
+    write_u64(arena, base_offset + 8, maximum_entries)
+    return TERSE_OK
+
+fn find_symbol_offset(arena: slice<u8>, base_offset: u64, symbol_identifier: u64) -> u64:
+    entry_count := read_u64(arena, base_offset)
+    mut index: u64 := 0
+    while index < entry_count:
+        entry_offset := base_offset + HEADER_BYTES + index * ENTRY_BYTES
+        if read_u64(arena, entry_offset) == symbol_identifier:
+            return entry_offset
+        index = index + 1
+    return 0
+
+## Register or update a symbol record.
+## A private implementation edit (same `contract_digest`) retains valid contract state.
+## A contract change (different `contract_digest`) marks the entry as stale.
+pub fn record_symbol_revision(arena: slice<mut u8>, base_offset: u64, symbol_identifier: u64, contract_digest: u64, implementation_digest: u64, decision_source_id: u64, is_mandatory: u64) -> u64:
+    existing := find_symbol_offset(arena, base_offset, symbol_identifier)
+    if existing != 0:
+        previous_contract := read_u64(arena, existing + 8)
+        mut flags := read_u64(arena, existing + 32)
+        if previous_contract != contract_digest:
+            flags = flags | FLAG_STALE
+        if is_mandatory != 0:
+            flags = flags | FLAG_MANDATORY
+        write_u64(arena, existing + 8, contract_digest)
+        write_u64(arena, existing + 16, implementation_digest)
+        write_u64(arena, existing + 24, decision_source_id)
+        write_u64(arena, existing + 32, flags)
+        return TERSE_OK
+
+    entry_count := read_u64(arena, base_offset)
+    maximum_entries := read_u64(arena, base_offset + 8)
+    if entry_count >= maximum_entries:
+        return TERSE_ERROR_FULL
+
+    entry_offset := base_offset + HEADER_BYTES + entry_count * ENTRY_BYTES
+    write_u64(arena, entry_offset, symbol_identifier)
+    write_u64(arena, entry_offset + 8, contract_digest)
+    write_u64(arena, entry_offset + 16, implementation_digest)
+    write_u64(arena, entry_offset + 24, decision_source_id)
+    mut initial_flags: u64 := 0
+    if is_mandatory != 0:
+        initial_flags = FLAG_MANDATORY
+    write_u64(arena, entry_offset + 32, initial_flags)
+    write_u64(arena, base_offset, entry_count + 1)
+    return TERSE_OK
+
+## Return 1 if the symbol's contract changed and is marked stale, 0 otherwise.
+pub fn is_symbol_stale(arena: slice<u8>, base_offset: u64, symbol_identifier: u64) -> u64:
+    existing := find_symbol_offset(arena, base_offset, symbol_identifier)
+    if existing == 0:
+        return 0
+    if (read_u64(arena, existing + 32) & FLAG_STALE) != 0:
+        return 1
+    return 0
+
+## Return the decision source ID linked to a symbol (0 if not found).
+pub fn lookup_decision_source(arena: slice<u8>, base_offset: u64, symbol_identifier: u64) -> u64:
+    existing := find_symbol_offset(arena, base_offset, symbol_identifier)
+    if existing == 0:
+        return 0
+    return read_u64(arena, existing + 24)
+
+## Select how many entries fit in `token_budget` while never dropping mandatory obligations.
+## Returns TERSE_ERROR_BUDGET if mandatory obligations alone exceed `token_budget`.
+pub fn select_adaptive_context(arena: slice<u8>, base_offset: u64, tokens_per_entry: u64, token_budget: u64) -> u64:
+    entry_count := read_u64(arena, base_offset)
+    mut mandatory_count: u64 := 0
+    mut index: u64 := 0
+    while index < entry_count:
+        entry_offset := base_offset + HEADER_BYTES + index * ENTRY_BYTES
+        if (read_u64(arena, entry_offset + 32) & FLAG_MANDATORY) != 0:
+            mandatory_count = mandatory_count + 1
+        index = index + 1
+
+    mandatory_cost := mandatory_count * tokens_per_entry
+    if mandatory_cost > token_budget:
+        return TERSE_ERROR_BUDGET
+    return TERSE_OK
+
+pub fn count_mandatory_entries(arena: slice<u8>, base_offset: u64) -> u64:
+    entry_count := read_u64(arena, base_offset)
+    mut mandatory_count: u64 := 0
+    mut index: u64 := 0
+    while index < entry_count:
+        entry_offset := base_offset + HEADER_BYTES + index * ENTRY_BYTES
+        if (read_u64(arena, entry_offset + 32) & FLAG_MANDATORY) != 0:
+            mandatory_count = mandatory_count + 1
+        index = index + 1
+    return mandatory_count
+
+pub fn terse_ok() -> u64:
+    return TERSE_OK
+
+pub fn terse_error_full() -> u64:
+    return TERSE_ERROR_FULL
+
+pub fn terse_error_budget() -> u64:
+    return TERSE_ERROR_BUDGET

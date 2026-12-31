@@ -1,0 +1,60 @@
+#! Verification suite for `packages/terse/` (TERSE Stages 1–3).
+use:
+    gpmdi
+    terse_context
+    terse_protocol
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 4096)
+    if owner == 0:
+        return 2
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 512, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+    arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    terse_context.initialize_contract_table(arena, 0, 8)
+    # 1. Register mandatory symbol and verify decision source traceability
+    if terse_context.record_symbol_revision(arena, 0, 101, 1000, 2000, 77, 1) == terse_context.terse_ok():
+        passed = passed + 1
+    if terse_context.lookup_decision_source(arena, 0, 101) == 77:
+        passed = passed + 1
+    # 2. Private implementation edit (same contract digest) keeps non-stale status
+    terse_context.record_symbol_revision(arena, 0, 101, 1000, 2001, 77, 1)
+    if terse_context.is_symbol_stale(arena, 0, 101) == 0:
+        passed = passed + 1
+    # 3. Contract change marks symbol stale
+    terse_context.record_symbol_revision(arena, 0, 101, 1002, 2002, 77, 1)
+    if terse_context.is_symbol_stale(arena, 0, 101) == 1:
+        passed = passed + 1
+    # 4. Adaptive budgeter preserves mandatory obligations and rejects insufficient budget
+    terse_context.record_symbol_revision(arena, 0, 102, 3000, 4000, 88, 0)
+    if terse_context.count_mandatory_entries(arena, 0) == 1:
+        passed = passed + 1
+    if terse_context.select_adaptive_context(arena, 0, 100, 120) == terse_context.terse_ok():
+        passed = passed + 1
+    if terse_context.select_adaptive_context(arena, 0, 100, 50) == terse_context.terse_error_budget():
+        passed = passed + 1
+
+    # 5. Stage 3 protocol: fail-closed on missing evidence, preserves last verified step
+    terse_protocol.initialize_checkpoint(arena, 400, 9)
+    if terse_protocol.advance_with_evidence(arena, 400, 1, 3) == terse_protocol.status_complete():
+        passed = passed + 1
+    if terse_protocol.advance_with_evidence(arena, 400, 2, 1) == terse_protocol.status_blocked_missing_evidence():
+        passed = passed + 1
+    if terse_protocol.checkpoint_last_step(arena, 400) == 1:
+        passed = passed + 1
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("TERSE_VERIFY: \(passed)/10")
+    if passed == 10:
+        return 0
+    return 1

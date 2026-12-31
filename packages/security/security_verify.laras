@@ -9,12 +9,13 @@ use:
     security_rate_limit
     security_headers
     security_audit
+    security_hmac
 
 pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: 4096)
     if owner == 0:
         return 2
-    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 512, alignment: 8)
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 1024, alignment: 8)
     if ticket == 0:
         gpmdi.close_store(owner)
         return 3
@@ -92,10 +93,65 @@ pub fn main() -> u64:
     if str.len(audit_line) > 0:
         passed = passed + 1
 
+    # 4. FIPS 180-4 SHA-256("abc") and RFC 4231 Test Case 2 HMAC-SHA256("Jefe", "what do ya want for nothing?")
+    arena[200] = 97
+    arena[201] = 98
+    arena[202] = 99
+    security_hmac.sha256_digest(arena, 200, 3, arena, 512, arena, 256)
+    if (arena[256] as u64) == 186 and (arena[257] as u64) == 120 and (arena[258] as u64) == 22 and (arena[259] as u64) == 191 and (arena[280] as u64) == 180 and (arena[281] as u64) == 16 and (arena[282] as u64) == 255 and (arena[287] as u64) == 173:
+        passed = passed + 1
+
+    arena[200] = 74
+    arena[201] = 101
+    arena[202] = 102
+    arena[203] = 101
+    arena[208] = 119
+    arena[209] = 104
+    arena[210] = 97
+    arena[211] = 116
+    arena[212] = 32
+    arena[213] = 100
+    arena[214] = 111
+    arena[215] = 32
+    arena[216] = 121
+    arena[217] = 97
+    arena[218] = 32
+    arena[219] = 119
+    arena[220] = 97
+    arena[221] = 110
+    arena[222] = 116
+    arena[223] = 32
+    arena[224] = 102
+    arena[225] = 111
+    arena[226] = 114
+    arena[227] = 32
+    arena[228] = 110
+    arena[229] = 111
+    arena[230] = 116
+    arena[231] = 104
+    arena[232] = 105
+    arena[233] = 110
+    arena[234] = 103
+    arena[235] = 63
+    security_hmac.hmac_sha256_digest(arena, 200, 4, arena, 208, 28, arena, 512, arena, 256)
+    if (arena[256] as u64) == 91 and (arena[257] as u64) == 220 and (arena[258] as u64) == 193 and (arena[259] as u64) == 70 and (arena[280] as u64) == 157 and (arena[281] as u64) == 236 and (arena[286] as u64) == 56 and (arena[287] as u64) == 67:
+        passed = passed + 1
+
+    # Copy digest, flip 1 bit, verify constant-time comparison rejects mismatch
+    mut copy_index: u64 := 0
+    while copy_index < 32:
+        arena[300 + copy_index] = arena[256 + copy_index]
+        copy_index = copy_index + 1
+    same_match := security_hmac.digests_equal_constant_time(arena, 256, arena, 300)
+    arena[331] = (((arena[331] as u64) ^ 1) & 255) as u8
+    flipped_match := security_hmac.digests_equal_constant_time(arena, 256, arena, 300)
+    if same_match == 1 and flipped_match == 0:
+        passed = passed + 1
+
     seen_nonces.free()
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
-    println("SECURITY_VERIFY: \(passed)/16")
-    if passed == 16:
+    println("SECURITY_VERIFY: \(passed)/19")
+    if passed == 19:
         return 0
     return 1
