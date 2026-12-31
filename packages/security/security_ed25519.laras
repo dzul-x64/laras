@@ -1,0 +1,643 @@
+#! Pure-Laras RFC 8032 Ed25519 (public key derivation, sign, verify).
+#! Reuses `security_x25519` (`GF(2^255 - 19)` arithmetic) and `security_sha512`
+#! (FIPS 180-4 SHA-512) inside caller-owned GPMDI/PACE scratch memory.
+#! Zero raw `linux.alloc`, zero external crypto dependencies.
+
+use:
+    security_sha512
+    security_x25519
+
+const ED25519_OK: u64 = 0
+const ED25519_ERROR_INVALID_SIGNATURE: u64 = 1
+const ED25519_ERROR_INVALID_PUBLIC_KEY: u64 = 2
+const ED25519_ERROR_INVALID_SCALAR: u64 = 3
+
+fn copy_limbs(source: List<u64>, mut target: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 16:
+        target.set(index, source.get(index).or(0))
+        index = index + 1
+    return ED25519_OK
+
+fn copy_bytes_32(source: List<u64>, mut target: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 32:
+        target.set(index, source.get(index).or(0))
+        index = index + 1
+    return ED25519_OK
+
+fn fe_zero(mut output: List<u64>) -> u64:
+    mut index: u64 := 0
+    while index < 16:
+        output.set(index, 0)
+        index = index + 1
+    return ED25519_OK
+
+fn fe_one(mut output: List<u64>) -> u64:
+    fe_zero(output)
+    output.set(0, 1)
+    return ED25519_OK
+
+fn fe_neg(source: List<u64>, mut output: List<u64>) -> u64:
+    mut zero := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    return security_x25519.fe_sub(zero, source, output)
+
+fn fe_equal(left: List<u64>, right: List<u64>) -> u64:
+    mut left_copy := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut right_copy := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limbs(left, left_copy)
+    copy_limbs(right, right_copy)
+    # Canonicalize via sub == 0 check using carry-reduced difference
+    mut diff := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    security_x25519.fe_sub(left_copy, right_copy, diff)
+    # Fully reduce diff mod p via two passes of adding 19
+    mut candidate := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    security_x25519.fe_carry(diff)
+    security_x25519.fe_carry(diff)
+    security_x25519.fe_carry(diff)
+    mut pass_index: u64 := 0
+    while pass_index < 2:
+        first_val := diff.get(0).or(0) + 19
+        candidate.set(0, first_val & 65535)
+        mut carry := first_val >> 16
+        mut middle: u64 := 1
+        while middle < 15:
+            next_val := diff.get(middle).or(0) + carry
+            candidate.set(middle, next_val & 65535)
+            carry = next_val >> 16
+            middle = middle + 1
+        top_val := diff.get(15).or(0) + carry
+        swap_bit := (top_val >> 15) & 1
+        candidate.set(15, top_val & 32767)
+        security_x25519.fe_cswap(diff, candidate, swap_bit)
+        pass_index = pass_index + 1
+    mut combined: u64 := 0
+    mut index: u64 := 0
+    while index < 16:
+        combined = combined | diff.get(index).or(0)
+        index = index + 1
+    if combined == 0:
+        return 1
+    return 0
+
+## `output = source^(2^252 - 3) mod (2^255 - 19)`.
+fn fe_pow22523(source: List<u64>, mut output: List<u64>) -> u64:
+    mut temp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limbs(source, output)
+    mut bit_index: u64 := 250
+    mut done: u64 := 0
+    while done == 0:
+        security_x25519.fe_square(output, temp)
+        copy_limbs(temp, output)
+        if bit_index != 1:
+            security_x25519.fe_mul(output, source, temp)
+            copy_limbs(temp, output)
+        if bit_index == 0:
+            done = 1
+        else:
+            bit_index = bit_index - 1
+    return ED25519_OK
+
+## Complete extended twisted Edwards point addition (a = -1):
+## `(out_x, out_y, out_z, out_t) = (x1, y1, z1, t1) + (x2, y2, z2, t2)`.
+fn ed_add(
+    x1: List<u64>, y1: List<u64>, z1: List<u64>, t1: List<u64>,
+    x2: List<u64>, y2: List<u64>, z2: List<u64>, t2: List<u64>,
+    mut out_x: List<u64>, mut out_y: List<u64>, mut out_z: List<u64>, mut out_t: List<u64>
+) -> u64:
+    d2 := [61785, 9906, 39828, 60374, 45398, 33411, 5274, 224, 53552, 61171, 33010, 6542, 64743, 22239, 55772, 9222]
+    mut diff_1 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut diff_2 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut sum_1 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut sum_2 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_a := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_b := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_c := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_d := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_e := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_f := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_g := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut val_h := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut prod_t := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut prod_z := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    security_x25519.fe_sub(y1, x1, diff_1)
+    security_x25519.fe_sub(y2, x2, diff_2)
+    security_x25519.fe_mul(diff_1, diff_2, val_a)
+
+    security_x25519.fe_add(y1, x1, sum_1)
+    security_x25519.fe_add(y2, x2, sum_2)
+    security_x25519.fe_mul(sum_1, sum_2, val_b)
+
+    security_x25519.fe_mul(t1, t2, prod_t)
+    security_x25519.fe_mul(prod_t, d2, val_c)
+
+    security_x25519.fe_mul(z1, z2, prod_z)
+    security_x25519.fe_add(prod_z, prod_z, val_d)
+
+    security_x25519.fe_sub(val_b, val_a, val_e)
+    security_x25519.fe_sub(val_d, val_c, val_f)
+    security_x25519.fe_add(val_d, val_c, val_g)
+    security_x25519.fe_add(val_b, val_a, val_h)
+
+    security_x25519.fe_mul(val_e, val_f, out_x)
+    security_x25519.fe_mul(val_g, val_h, out_y)
+    security_x25519.fe_mul(val_e, val_h, out_t)
+    security_x25519.fe_mul(val_f, val_g, out_z)
+    return ED25519_OK
+
+## Encode extended point `(px, py, pz)` to 32-byte RFC 8032 compressed format.
+fn ed_encode_point(
+    px: List<u64>, py: List<u64>, pz: List<u64>,
+    out_bytes: slice<mut u8>, out_offset: u64
+) -> u64:
+    mut z_inv := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut affine_x := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut affine_y := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    security_x25519.fe_invert(pz, z_inv)
+    security_x25519.fe_mul(px, z_inv, affine_x)
+    security_x25519.fe_mul(py, z_inv, affine_y)
+    security_x25519.pack_field_element(affine_y, out_bytes, out_offset)
+    # Extract parity bit of canonical affine_x
+    mut x_parity: u64 := 0
+    mut x_copy := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut candidate := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limbs(affine_x, x_copy)
+    security_x25519.fe_carry(x_copy)
+    security_x25519.fe_carry(x_copy)
+    security_x25519.fe_carry(x_copy)
+    mut pass_index: u64 := 0
+    while pass_index < 2:
+        first_val := x_copy.get(0).or(0) + 19
+        candidate.set(0, first_val & 65535)
+        mut carry := first_val >> 16
+        mut middle: u64 := 1
+        while middle < 15:
+            next_val := x_copy.get(middle).or(0) + carry
+            candidate.set(middle, next_val & 65535)
+            carry = next_val >> 16
+            middle = middle + 1
+        top_val := x_copy.get(15).or(0) + carry
+        swap_bit := (top_val >> 15) & 1
+        candidate.set(15, top_val & 32767)
+        security_x25519.fe_cswap(x_copy, candidate, swap_bit)
+        pass_index = pass_index + 1
+    x_parity = x_copy.get(0).or(0) & 1
+    if x_parity == 1:
+        out_bytes[out_offset + 31] = ((out_bytes[out_offset + 31] as u64) | 128) as u8
+    return ED25519_OK
+
+## Decode 32-byte RFC 8032 compressed point into extended coordinates `(x, y, z=1, t=x*y)`.
+fn ed_decode_point(
+    encoded: slice<u8>, enc_offset: u64,
+    mut out_x: List<u64>, mut out_y: List<u64>, mut out_z: List<u64>, mut out_t: List<u64>
+) -> u64:
+    d_const := [30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995]
+    sqrt_m1 := [41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139]
+    x_sign := ((encoded[enc_offset + 31] as u64) >> 7) & 1
+    security_x25519.unpack_field_element(encoded, enc_offset, out_y)
+
+    # Check canonical y < p by comparing y against p (top_val after y + 19 must not overflow 2^255)
+    mut y_check := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    first_val := out_y.get(0).or(0) + 19
+    y_check.set(0, first_val & 65535)
+    mut carry := first_val >> 16
+    mut middle: u64 := 1
+    while middle < 15:
+        next_val := out_y.get(middle).or(0) + carry
+        y_check.set(middle, next_val & 65535)
+        carry = next_val >> 16
+        middle = middle + 1
+    top_val := out_y.get(15).or(0) + carry
+    if ((top_val >> 15) & 1) == 1:
+        return ED25519_ERROR_INVALID_PUBLIC_KEY
+
+    mut one := [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut y_sq := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut u_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut v_val := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut v3 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut v7 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut uv3 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut uv7 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut root_pow := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut check := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut neg_u := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut x_temp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut zero := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    security_x25519.fe_square(out_y, y_sq)
+    security_x25519.fe_sub(y_sq, one, u_val)
+    security_x25519.fe_mul(d_const, y_sq, v_val)
+    security_x25519.fe_add(v_val, one, v3)
+    copy_limbs(v3, v_val)
+
+    # Candidate x = u * v^3 * (u * v^7)^((p - 5) / 8)
+    security_x25519.fe_square(v_val, check)
+    security_x25519.fe_mul(check, v_val, v3)
+    security_x25519.fe_square(v3, check)
+    security_x25519.fe_mul(check, v_val, v7)
+    security_x25519.fe_mul(u_val, v3, uv3)
+    security_x25519.fe_mul(u_val, v7, uv7)
+    fe_pow22523(uv7, root_pow)
+    security_x25519.fe_mul(uv3, root_pow, out_x)
+
+    # Check v * x^2 == u
+    security_x25519.fe_square(out_x, x_temp)
+    security_x25519.fe_mul(v_val, x_temp, check)
+    if fe_equal(check, u_val) == 0:
+        fe_neg(u_val, neg_u)
+        if fe_equal(check, neg_u) == 0:
+            return ED25519_ERROR_INVALID_PUBLIC_KEY
+        security_x25519.fe_mul(out_x, sqrt_m1, x_temp)
+        copy_limbs(x_temp, out_x)
+
+    if fe_equal(out_x, zero) == 1 and x_sign == 1:
+        return ED25519_ERROR_INVALID_PUBLIC_KEY
+
+    # Adjust sign bit of x
+    mut x_copy := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut candidate := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    copy_limbs(out_x, x_copy)
+    security_x25519.fe_carry(x_copy)
+    security_x25519.fe_carry(x_copy)
+    security_x25519.fe_carry(x_copy)
+    mut pass_index: u64 := 0
+    while pass_index < 2:
+        first_c := x_copy.get(0).or(0) + 19
+        candidate.set(0, first_c & 65535)
+        mut carry_c := first_c >> 16
+        mut middle_c: u64 := 1
+        while middle_c < 15:
+            next_c := x_copy.get(middle_c).or(0) + carry_c
+            candidate.set(middle_c, next_c & 65535)
+            carry_c = next_c >> 16
+            middle_c = middle_c + 1
+        top_c := x_copy.get(15).or(0) + carry_c
+        swap_c := (top_c >> 15) & 1
+        candidate.set(15, top_c & 32767)
+        security_x25519.fe_cswap(x_copy, candidate, swap_c)
+        pass_index = pass_index + 1
+    if (x_copy.get(0).or(0) & 1) != x_sign:
+        fe_neg(out_x, x_temp)
+        copy_limbs(x_temp, out_x)
+
+    fe_one(out_z)
+    security_x25519.fe_mul(out_x, out_y, out_t)
+    return ED25519_OK
+
+## Double-and-add scalar multiplication: `out = scalar32 * P`.
+fn ed_scalarmult(
+    scalar32: List<u64>,
+    px: List<u64>, py: List<u64>, pz: List<u64>, pt: List<u64>,
+    mut out_x: List<u64>, mut out_y: List<u64>, mut out_z: List<u64>, mut out_t: List<u64>
+) -> u64:
+    fe_zero(out_x)
+    fe_one(out_y)
+    fe_one(out_z)
+    fe_zero(out_t)
+
+    mut tx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ty := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    mut bit_pos: u64 := 255
+    mut done: u64 := 0
+    while done == 0:
+        ed_add(out_x, out_y, out_z, out_t, out_x, out_y, out_z, out_t, tx, ty, tz, tt)
+        copy_limbs(tx, out_x)
+        copy_limbs(ty, out_y)
+        copy_limbs(tz, out_z)
+        copy_limbs(tt, out_t)
+
+        scalar_byte := scalar32.get(bit_pos >> 3).or(0)
+        bit := (scalar_byte >> (bit_pos & 7)) & 1
+        if bit == 1:
+            ed_add(out_x, out_y, out_z, out_t, px, py, pz, pt, tx, ty, tz, tt)
+            copy_limbs(tx, out_x)
+            copy_limbs(ty, out_y)
+            copy_limbs(tz, out_z)
+            copy_limbs(tt, out_t)
+
+        if bit_pos == 0:
+            done = 1
+        else:
+            bit_pos = bit_pos - 1
+    return ED25519_OK
+
+fn ed_basepoint_mult(
+    scalar32: List<u64>,
+    mut out_x: List<u64>, mut out_y: List<u64>, mut out_z: List<u64>, mut out_t: List<u64>
+) -> u64:
+    bx := [54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982, 57905, 49316, 21502, 52590, 14035, 8553]
+    by := [26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214]
+    bz := [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    bt := [56739, 42423, 35507, 28126, 21237, 30545, 40832, 8432, 58237, 25771, 20110, 26346, 30309, 55179, 24335, 26503]
+    return ed_scalarmult(scalar32, bx, by, bz, bt, out_x, out_y, out_z, out_t)
+
+fn sc_is_canonical_32(scalar: List<u64>) -> u64:
+    group_order := [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+    mut index: u64 := 31
+    mut done: u64 := 0
+    while done == 0:
+        left := scalar.get(index).or(0)
+        right := group_order.get(index).or(0)
+        if left < right:
+            return 1
+        if left > right:
+            return 0
+        if index == 0:
+            done = 1
+        else:
+            index = index - 1
+    return 0
+
+## Reduce 64-byte little-endian integer modulo `L` via bitwise shift-and-subtract.
+fn sc_reduce_64(input64: List<u64>, mut out32: List<u64>) -> u64:
+    group_order := [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0]
+    mut rem := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    mut bit_pos: u64 := 511
+    mut done: u64 := 0
+    while done == 0:
+        # Shift rem left by 1 bit
+        mut carry: u64 := (input64.get(bit_pos >> 3).or(0) >> (bit_pos & 7)) & 1
+        mut byte_idx: u64 := 0
+        while byte_idx < 33:
+            shifted := (rem.get(byte_idx).or(0) << 1) | carry
+            rem.set(byte_idx, shifted & 255)
+            carry = (shifted >> 8) & 1
+            byte_idx = byte_idx + 1
+
+        # Compare rem >= group_order
+        mut ge: u64 := 1
+        mut cmp_idx: u64 := 32
+        mut cmp_done: u64 := 0
+        while cmp_done == 0:
+            rv := rem.get(cmp_idx).or(0)
+            lv := group_order.get(cmp_idx).or(0)
+            if rv > lv:
+                ge = 1
+                cmp_done = 1
+            elif rv < lv:
+                ge = 0
+                cmp_done = 1
+            elif cmp_idx == 0:
+                cmp_done = 1
+            else:
+                cmp_idx = cmp_idx - 1
+
+        if ge == 1:
+            mut borrow: u64 := 0
+            mut sub_idx: u64 := 0
+            while sub_idx < 33:
+                rv := rem.get(sub_idx).or(0)
+                lv := group_order.get(sub_idx).or(0) + borrow
+                if rv >= lv:
+                    rem.set(sub_idx, rv - lv)
+                    borrow = 0
+                else:
+                    rem.set(sub_idx, (rv + 256) - lv)
+                    borrow = 1
+                sub_idx = sub_idx + 1
+
+        if bit_pos == 0:
+            done = 1
+        else:
+            bit_pos = bit_pos - 1
+
+    mut copy_idx: u64 := 0
+    while copy_idx < 32:
+        out32.set(copy_idx, rem.get(copy_idx).or(0))
+        copy_idx = copy_idx + 1
+    return ED25519_OK
+
+## Compute `(left * right + addend) mod L` for 32-byte little-endian scalars.
+fn sc_muladd(left: List<u64>, right: List<u64>, addend: List<u64>, mut out32: List<u64>) -> u64:
+    mut acc := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < 32:
+        acc.set(index, addend.get(index).or(0))
+        index = index + 1
+    mut left_idx: u64 := 0
+    while left_idx < 32:
+        lv := left.get(left_idx).or(0)
+        mut carry: u64 := 0
+        mut right_idx: u64 := 0
+        while right_idx < 32:
+            slot := left_idx + right_idx
+            total := acc.get(slot).or(0) + (lv * right.get(right_idx).or(0)) + carry
+            acc.set(slot, total & 255)
+            carry = total >> 8
+            right_idx = right_idx + 1
+        mut prop_idx := left_idx + 32
+        while carry > 0 and prop_idx < 64:
+            total_p := acc.get(prop_idx).or(0) + carry
+            acc.set(prop_idx, total_p & 255)
+            carry = total_p >> 8
+            prop_idx = prop_idx + 1
+        left_idx = left_idx + 1
+    return sc_reduce_64(acc, out32)
+
+fn clamp_scalar_32(mut scalar: List<u64>) -> u64:
+    scalar.set(0, scalar.get(0).or(0) & 248)
+    scalar.set(31, (scalar.get(31).or(0) & 127) | 64)
+    return ED25519_OK
+
+## Derive 32-byte Ed25519 public key from 32-byte secret seed.
+## Requires caller-owned `scratch` >= 256 bytes.
+pub fn ed25519_public_key(
+    secret_seed: slice<u8>,
+    seed_offset: u64,
+    out_public: slice<mut u8>,
+    public_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    # scratch[0..128]=sha512 block, [128..192]=digest
+    security_sha512.sha512_digest(secret_seed, seed_offset, 32, scratch, scratch_offset, scratch, scratch_offset + 128)
+    mut scalar := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < 32:
+        scalar.set(index, scratch[scratch_offset + 128 + index] as u64)
+        index = index + 1
+    clamp_scalar_32(scalar)
+
+    mut px := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut py := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut pz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut pt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar, px, py, pz, pt)
+    ed_encode_point(px, py, pz, out_public, public_offset)
+    return ED25519_OK
+
+## Sign a message using RFC 8032 Ed25519 (deterministic signature).
+## Requires caller-owned `scratch` >= `512 + message_length` bytes.
+pub fn ed25519_sign(
+    secret_seed: slice<u8>,
+    seed_offset: u64,
+    message: slice<u8>,
+    message_offset: u64,
+    message_length: u64,
+    out_signature: slice<mut u8>,
+    sig_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    # Layout in scratch:
+    # [0..128]=sha512 block, [128..192]=digest_h, [192..224]=public_key,
+    # [224..288]=digest_r/k, [288..352]=hash_input_prefix, [352..352+msg]=message copy
+    security_sha512.sha512_digest(secret_seed, seed_offset, 32, scratch, scratch_offset, scratch, scratch_offset + 128)
+    mut scalar_a := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < 32:
+        scalar_a.set(index, scratch[scratch_offset + 128 + index] as u64)
+        index = index + 1
+    clamp_scalar_32(scalar_a)
+
+    # Derive public key A -> scratch[192..224]
+    mut ax := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ay := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut az := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut at := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar_a, ax, ay, az, at)
+    ed_encode_point(ax, ay, az, scratch, scratch_offset + 192)
+
+    # r = SHA-512(prefix || message) mod L
+    mut copy_idx: u64 := 0
+    while copy_idx < 32:
+        scratch[scratch_offset + 320 + copy_idx] = scratch[scratch_offset + 128 + 32 + copy_idx]
+        copy_idx = copy_idx + 1
+    mut msg_idx: u64 := 0
+    while msg_idx < message_length:
+        scratch[scratch_offset + 352 + msg_idx] = message[message_offset + msg_idx]
+        msg_idx = msg_idx + 1
+    security_sha512.sha512_digest(scratch, scratch_offset + 320, 32 + message_length, scratch, scratch_offset, scratch, scratch_offset + 224)
+
+    mut digest_r := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut scalar_r := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut r_idx: u64 := 0
+    while r_idx < 64:
+        digest_r.set(r_idx, scratch[scratch_offset + 224 + r_idx] as u64)
+        r_idx = r_idx + 1
+    sc_reduce_64(digest_r, scalar_r)
+
+    # R = r * B -> out_signature[0..32]
+    mut rx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ry := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar_r, rx, ry, rz, rt)
+    ed_encode_point(rx, ry, rz, out_signature, sig_offset)
+
+    # k = SHA-512(R || A || message) mod L
+    mut k_in_idx: u64 := 0
+    while k_in_idx < 32:
+        scratch[scratch_offset + 288 + k_in_idx] = out_signature[sig_offset + k_in_idx]
+        scratch[scratch_offset + 320 + k_in_idx] = scratch[scratch_offset + 192 + k_in_idx]
+        k_in_idx = k_in_idx + 1
+    security_sha512.sha512_digest(scratch, scratch_offset + 288, 64 + message_length, scratch, scratch_offset, scratch, scratch_offset + 224)
+
+    mut digest_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut scalar_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut k_idx: u64 := 0
+    while k_idx < 64:
+        digest_k.set(k_idx, scratch[scratch_offset + 224 + k_idx] as u64)
+        k_idx = k_idx + 1
+    sc_reduce_64(digest_k, scalar_k)
+
+    # S = (r + k * a) mod L
+    mut scalar_s := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    sc_muladd(scalar_k, scalar_a, scalar_r, scalar_s)
+    mut s_idx: u64 := 0
+    while s_idx < 32:
+        out_signature[sig_offset + 32 + s_idx] = scalar_s.get(s_idx).or(0) as u8
+        s_idx = s_idx + 1
+    return ED25519_OK
+
+## Verify an RFC 8032 Ed25519 signature. Returns `0` if valid, nonzero otherwise.
+## Requires caller-owned `scratch` >= `512 + message_length` bytes.
+pub fn ed25519_verify(
+    public_key: slice<u8>,
+    public_offset: u64,
+    message: slice<u8>,
+    message_offset: u64,
+    message_length: u64,
+    signature: slice<u8>,
+    sig_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    # Check S < L
+    mut scalar_s := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut s_idx: u64 := 0
+    while s_idx < 32:
+        scalar_s.set(s_idx, signature[sig_offset + 32 + s_idx] as u64)
+        s_idx = s_idx + 1
+    if sc_is_canonical_32(scalar_s) == 0:
+        return ED25519_ERROR_INVALID_SCALAR
+
+    # Decode A and R
+    mut ax := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ay := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut az := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut at := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if ed_decode_point(public_key, public_offset, ax, ay, az, at) != ED25519_OK:
+        return ED25519_ERROR_INVALID_PUBLIC_KEY
+
+    mut rx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ry := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if ed_decode_point(signature, sig_offset, rx, ry, rz, rt) != ED25519_OK:
+        return ED25519_ERROR_INVALID_SIGNATURE
+
+    # k = SHA-512(R || A || message) mod L
+    mut copy_idx: u64 := 0
+    while copy_idx < 32:
+        scratch[scratch_offset + 288 + copy_idx] = signature[sig_offset + copy_idx]
+        scratch[scratch_offset + 320 + copy_idx] = public_key[public_offset + copy_idx]
+        copy_idx = copy_idx + 1
+    mut msg_idx: u64 := 0
+    while msg_idx < message_length:
+        scratch[scratch_offset + 352 + msg_idx] = message[message_offset + msg_idx]
+        msg_idx = msg_idx + 1
+    security_sha512.sha512_digest(scratch, scratch_offset + 288, 64 + message_length, scratch, scratch_offset, scratch, scratch_offset + 224)
+
+    mut digest_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut scalar_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut k_idx: u64 := 0
+    while k_idx < 64:
+        digest_k.set(k_idx, scratch[scratch_offset + 224 + k_idx] as u64)
+        k_idx = k_idx + 1
+    sc_reduce_64(digest_k, scalar_k)
+
+    # Check [S]B == R + [k]A
+    mut sbx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut sby := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut sbz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut sbt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar_s, sbx, sby, sbz, sbt)
+
+    mut kax := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut kay := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut kaz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut kat := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_scalarmult(scalar_k, ax, ay, az, at, kax, kay, kaz, kat)
+
+    mut rhx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rhy := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rhz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rht := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_add(rx, ry, rz, rt, kax, kay, kaz, kat, rhx, rhy, rhz, rht)
+
+    ed_encode_point(sbx, sby, sbz, scratch, scratch_offset + 128)
+    ed_encode_point(rhx, rhy, rhz, scratch, scratch_offset + 160)
+
+    mut cmp_idx: u64 := 0
+    while cmp_idx < 32:
+        if scratch[scratch_offset + 128 + cmp_idx] != scratch[scratch_offset + 160 + cmp_idx]:
+            return ED25519_ERROR_INVALID_SIGNATURE
+        cmp_idx = cmp_idx + 1
+    return ED25519_OK

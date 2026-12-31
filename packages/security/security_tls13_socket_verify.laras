@@ -1,0 +1,223 @@
+#! Live loopback TCP TLS 1.3 ClientHello/ServerHello handshake probe against
+#! `openssl s_server -tls1_3`.
+#! Uses pure-Laras `security_x25519` (RFC 7748 Montgomery ladder) and
+#! `security_tls13` (RFC 5869 HKDF-Extract + state machine) over `std/tcp.laras`
+#! inside a single PACE arena (zero raw `linux.alloc`).
+
+use:
+    gpmdi
+    pace
+    tcp
+    security_x25519
+    security_tls13
+
+const TLS_RECORD_HANDSHAKE: u64 = 22
+const TLS_HANDSHAKE_CLIENT_HELLO: u64 = 1
+const TLS_HANDSHAKE_SERVER_HELLO: u64 = 2
+const TLS_PORT: u64 = 18443
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+## Build a minimal RFC 8446 TLS 1.3 ClientHello record carrying an X25519 key_share.
+fn build_client_hello(buffer: slice<mut u8>, client_public: slice<u8>, public_offset: u64) -> u64:
+    # Reserve 5-byte TLS record header [0..5] and 4-byte handshake header [5..9]
+    mut cursor: u64 := 9
+    # legacy_version = 0x0303 (TLS 1.2)
+    cursor = write_be_u16(buffer, cursor, 771)
+    # 32-byte client random (deterministic non-zero pattern for test reproducibility)
+    mut random_index: u64 := 0
+    while random_index < 32:
+        buffer[cursor + random_index] = ((random_index * 7) + 13) as u8
+        random_index = random_index + 1
+    cursor = cursor + 32
+    # legacy_session_id (0 bytes)
+    buffer[cursor] = 0 as u8
+    cursor = cursor + 1
+    # cipher_suites: length 2, TLS_AES_128_GCM_SHA256 (0x1301)
+    cursor = write_be_u16(buffer, cursor, 2)
+    cursor = write_be_u16(buffer, cursor, 4865)
+    # legacy_compression_methods: length 1, null (0)
+    buffer[cursor] = 1 as u8
+    buffer[cursor + 1] = 0 as u8
+    cursor = cursor + 2
+
+    # Extensions length placeholder
+    extensions_length_offset := cursor
+    cursor = cursor + 2
+
+    # Extension 1: supported_versions (0x002b) -> [0x0304]
+    cursor = write_be_u16(buffer, cursor, 43)
+    cursor = write_be_u16(buffer, cursor, 3)
+    buffer[cursor] = 2 as u8
+    cursor = cursor + 1
+    cursor = write_be_u16(buffer, cursor, 772)
+
+    # Extension 2: supported_groups (0x000a) -> [x25519 = 0x001d]
+    cursor = write_be_u16(buffer, cursor, 10)
+    cursor = write_be_u16(buffer, cursor, 4)
+    cursor = write_be_u16(buffer, cursor, 2)
+    cursor = write_be_u16(buffer, cursor, 29)
+
+    # Extension 3: signature_algorithms (0x000d) -> [ed25519 (0x0807), ecdsa_p256_sha256 (0x0403)]
+    cursor = write_be_u16(buffer, cursor, 13)
+    cursor = write_be_u16(buffer, cursor, 6)
+    cursor = write_be_u16(buffer, cursor, 4)
+    cursor = write_be_u16(buffer, cursor, 2055)
+    cursor = write_be_u16(buffer, cursor, 1027)
+
+    # Extension 4: key_share (0x0033) -> x25519 (0x001d) + 32-byte client public key
+    cursor = write_be_u16(buffer, cursor, 51)
+    cursor = write_be_u16(buffer, cursor, 38)
+    cursor = write_be_u16(buffer, cursor, 36)
+    cursor = write_be_u16(buffer, cursor, 29)
+    cursor = write_be_u16(buffer, cursor, 32)
+    mut key_index: u64 := 0
+    while key_index < 32:
+        buffer[cursor + key_index] = client_public[public_offset + key_index]
+        key_index = key_index + 1
+    cursor = cursor + 32
+
+    extensions_length := cursor - (extensions_length_offset + 2)
+    _ := write_be_u16(buffer, extensions_length_offset, extensions_length)
+
+    handshake_body_length := cursor - 9
+    buffer[5] = TLS_HANDSHAKE_CLIENT_HELLO as u8
+    _ := write_be_u24(buffer, 6, handshake_body_length)
+
+    record_body_length := cursor - 5
+    buffer[0] = TLS_RECORD_HANDSHAKE as u8
+    _ := write_be_u16(buffer, 1, 769) # TLS 1.0 record legacy version 0x0301
+    _ := write_be_u16(buffer, 3, record_body_length)
+    return cursor
+
+## Parse ServerHello record and extract server X25519 key_share public key (32 bytes).
+## Returns `1` on valid TLS 1.3 ServerHello with X25519 share, `0` otherwise.
+fn parse_server_hello(response: slice<u8>, response_length: u64, out_server_public: slice<mut u8>, out_offset: u64) -> u64:
+    if response_length < 48:
+        return 0
+    if (response[0] as u64) != TLS_RECORD_HANDSHAKE:
+        return 0
+    if (response[5] as u64) != TLS_HANDSHAKE_SERVER_HELLO:
+        return 0
+    # Skip record header (5) + handshake header (4) + legacy_version (2) + random (32) = 43
+    mut cursor: u64 := 43
+    if cursor >= response_length:
+        return 0
+    session_id_length := response[cursor] as u64
+    cursor = cursor + 1 + session_id_length + 3 # cipher_suite (2) + compression (1)
+    if cursor + 2 > response_length:
+        return 0
+    extensions_length := read_be_u16(response, cursor)
+    cursor = cursor + 2
+    extensions_end := cursor + extensions_length
+    if extensions_end > response_length:
+        return 0
+
+    mut found_tls13: u64 := 0
+    mut found_key_share: u64 := 0
+    while cursor + 4 <= extensions_end:
+        extension_type := read_be_u16(response, cursor)
+        extension_length := read_be_u16(response, cursor + 2)
+        cursor = cursor + 4
+        if cursor + extension_length > extensions_end:
+            return 0
+        if extension_type == 43 and extension_length == 2:
+            if read_be_u16(response, cursor) == 772:
+                found_tls13 = 1
+        elif extension_type == 51 and extension_length == 36:
+            group := read_be_u16(response, cursor)
+            share_length := read_be_u16(response, cursor + 2)
+            if group == 29 and share_length == 32:
+                mut copy_index: u64 := 0
+                while copy_index < 32:
+                    out_server_public[out_offset + copy_index] = response[cursor + 4 + copy_index]
+                    copy_index = copy_index + 1
+                found_key_share = 1
+        cursor = cursor + extension_length
+
+    if found_tls13 == 1 and found_key_share == 1:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(8192)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 4096, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    # Layout:
+    # [0..32]=client_private, [32..64]=basepoint_u9, [64..96]=client_public,
+    # [96..128]=server_public, [128..160]=shared_secret, [160..192]=early_secret,
+    # [192..224]=handshake_secret, [224..256]=zero_bytes, [256..704]=hmac_scratch,
+    # [768..1280]=client_hello, [1280..3840]=server_response
+    mut zero_index: u64 := 0
+    while zero_index < 32:
+        arena[zero_index] = (((zero_index * 11) + 5) & 255) as u8
+        arena[32 + zero_index] = 0 as u8
+        arena[224 + zero_index] = 0 as u8
+        zero_index = zero_index + 1
+    arena[32] = 9 as u8 # RFC 7748 basepoint u = 9
+
+    _ := security_x25519.x25519_scalarmult(arena, 0, arena, 32, arena, 64)
+    mut handshake_state := security_tls13.tls13_advance_state(0, 1)
+
+    hello_length := build_client_hello(slice(arena, 768, 512), arena, 64)
+    connection := tcp.tcp_connect(TLS_PORT)
+    if connection == 1:
+        println("TLS13_SOCKET_VERIFY: FAIL (connect refused)")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    mut send_status := tcp.tcp_send(connection, slice(arena, 768, hello_length))
+    if send_status != 0:
+        println("TLS13_SOCKET_VERIFY: FAIL (send)")
+        _ := tcp.tcp_close(connection)
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    bytes_received := tcp.tcp_receive(connection, slice(arena, 1280, 2560))
+    _ := tcp.tcp_close(connection)
+
+    if parse_server_hello(slice(arena, 1280, 2560), bytes_received, arena, 96) != 1:
+        println("TLS13_SOCKET_VERIFY: FAIL (invalid ServerHello, bytes=\(bytes_received))")
+        _ := pace.pace_drop(pace_owner, ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+
+    handshake_state = security_tls13.tls13_advance_state(handshake_state, 2)
+    _ := security_x25519.x25519_scalarmult(arena, 0, arena, 96, arena, 128)
+    _ := security_tls13.hkdf_extract(arena, 224, 32, arena, 224, 32, arena, 160, arena, 256)
+    _ := security_tls13.hkdf_extract(arena, 160, 32, arena, 128, 32, arena, 192, arena, 256)
+
+    mut nonzero_shared: u64 := 0
+    mut check_index: u64 := 0
+    while check_index < 32:
+        nonzero_shared = nonzero_shared | (arena[128 + check_index] as u64)
+        check_index = check_index + 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    if handshake_state == 2 and nonzero_shared != 0:
+        println("TLS13_SOCKET_VERIFY: PASS (openssl_bytes=\(bytes_received), version=0x0304, group=x25519)")
+        return 0
+    println("TLS13_SOCKET_VERIFY: FAIL (zero shared secret)")
+    return 1

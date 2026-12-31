@@ -1,0 +1,100 @@
+#! Verification harness for pure-Laras RFC 8032 Ed25519 against OpenSSL 3.5.10.
+#! Checks public key derivation, deterministic signing, verification, and
+#! tampered-signature rejection using official RFC 8032 Section 7.1 vectors
+#! independently confirmed by `openssl pkeyutl -sign -rawin`.
+
+use:
+    gpmdi
+    pace
+    security_ed25519
+
+fn hex_nibble(character_code: u64) -> u64:
+    if character_code >= 48 and character_code <= 57:
+        return character_code - 48
+    if character_code >= 97 and character_code <= 102:
+        return (character_code - 97) + 10
+    if character_code >= 65 and character_code <= 70:
+        return (character_code - 65) + 10
+    return 0
+
+fn decode_hex(hex_text: string, target: slice<mut u8>, offset: u64, byte_count: u64) -> u64:
+    mut index: u64 := 0
+    while index < byte_count:
+        high := hex_nibble(str.at(hex_text, index * 2))
+        low := hex_nibble(str.at(hex_text, (index * 2) + 1))
+        target[offset + index] = ((high << 4) | low) as u8
+        index = index + 1
+    return 0
+
+fn bytes_match_hex(buffer: slice<u8>, offset: u64, expected_hex: string, byte_count: u64) -> u64:
+    mut index: u64 := 0
+    while index < byte_count:
+        high := hex_nibble(str.at(expected_hex, index * 2))
+        low := hex_nibble(str.at(expected_hex, (index * 2) + 1))
+        expected_byte := (high << 4) | low
+        if (buffer[offset + index] as u64) != expected_byte:
+            return 0
+        index = index + 1
+    return 1
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(4096)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 1024, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    # Layout:
+    # [0..32]=seed, [32..64]=public, [64..128]=signature, [128..160]=message, [256..1024]=scratch
+    mut passed: u64 := 0
+
+    # RFC 8032 Section 7.1 Test Vector 2 (message = 0x72)
+    decode_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", arena, 0, 32)
+    arena[128] = 114 as u8 # 0x72
+
+    _ := security_ed25519.ed25519_public_key(arena, 0, arena, 32, arena, 256)
+    if bytes_match_hex(arena, 32, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", 32) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: Ed25519 V2 public key mismatch")
+
+    _ := security_ed25519.ed25519_sign(arena, 0, arena, 128, 1, arena, 64, arena, 256)
+    if bytes_match_hex(arena, 64, "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", 64) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: Ed25519 V2 signature mismatch")
+
+    if security_ed25519.ed25519_verify(arena, 32, arena, 128, 1, arena, 64, arena, 256) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: Ed25519 V2 verify rejected valid signature")
+
+    # Tampered signature must be rejected
+    arena[64] = ((arena[64] as u64) ^ 1) as u8
+    if security_ed25519.ed25519_verify(arena, 32, arena, 128, 1, arena, 64, arena, 256) != 0:
+        passed = passed + 1
+    else:
+        println("FAIL: Ed25519 V2 verify accepted tampered signature")
+
+    # RFC 8032 Section 7.1 Test Vector 3 (message = 0xaf82)
+    decode_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", arena, 0, 32)
+    arena[128] = 175 as u8 # 0xaf
+    arena[129] = 130 as u8 # 0x82
+    _ := security_ed25519.ed25519_public_key(arena, 0, arena, 32, arena, 256)
+    _ := security_ed25519.ed25519_sign(arena, 0, arena, 128, 2, arena, 64, arena, 256)
+    if bytes_match_hex(arena, 32, "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", 32) == 1 and bytes_match_hex(arena, 64, "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a", 64) == 1 and security_ed25519.ed25519_verify(arena, 32, arena, 128, 2, arena, 64, arena, 256) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: Ed25519 V3 mismatch")
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("ED25519_VERIFY: \(passed)/5")
+    if passed == 5:
+        println("TEST_VERDICT: PASS")
+        return 0
+    return 1

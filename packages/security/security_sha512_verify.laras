@@ -1,0 +1,78 @@
+#! Verification harness for pure-Laras FIPS 180-4 SHA-512 against OpenSSL 3.5.10.
+
+use:
+    gpmdi
+    pace
+    security_sha512
+
+fn hex_nibble_value(character_code: u64) -> u64:
+    if character_code >= 48 and character_code <= 57:
+        return character_code - 48
+    if character_code >= 97 and character_code <= 102:
+        return (character_code - 97) + 10
+    if character_code >= 65 and character_code <= 70:
+        return (character_code - 65) + 10
+    return 0
+
+fn digest_matches_hex(digest: slice<u8>, digest_offset: u64, expected_hex: string) -> u64:
+    if str.len(expected_hex) != 128:
+        return 0
+    mut byte_index: u64 := 0
+    while byte_index < 64:
+        high := hex_nibble_value(str.at(expected_hex, byte_index * 2))
+        low := hex_nibble_value(str.at(expected_hex, (byte_index * 2) + 1))
+        expected_byte := (high << 4) | low
+        if (digest[digest_offset + byte_index] as u64) != expected_byte:
+            return 0
+        byte_index = byte_index + 1
+    return 1
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(4096)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 512, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    # Layout: [0..128]=block_buffer, [128..192]=digest, [192..352]=message
+    mut passed: u64 := 0
+
+    # Test 1: empty message
+    _ := security_sha512.sha512_digest(arena, 192, 0, arena, 0, arena, 128)
+    if digest_matches_hex(arena, 128, "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: SHA-512 empty vector mismatch")
+
+    # Test 2: "abc"
+    arena[192] = 97 as u8
+    arena[193] = 98 as u8
+    arena[194] = 99 as u8
+    _ := security_sha512.sha512_digest(arena, 192, 3, arena, 0, arena, 128)
+    if digest_matches_hex(arena, 128, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: SHA-512 abc vector mismatch")
+
+    # Test 3: 129 bytes of 'a' (multi-block + boundary padding >= 112)
+    mut fill_index: u64 := 0
+    while fill_index < 129:
+        arena[192 + fill_index] = 97 as u8
+        fill_index = fill_index + 1
+    _ := security_sha512.sha512_digest(arena, 192, 129, arena, 0, arena, 128)
+    if digest_matches_hex(arena, 128, "4f681e0bd53cda4b5a2041cc8a06f2eabde44fb16c951fbd5b87702f07aeab611565b19c47fde30587177ebb852e3971bbd8d3fd30da18d71037dfbd98420429") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: SHA-512 129-byte vector mismatch")
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("SHA512_VERIFY: \(passed)/3")
+    if passed == 3:
+        println("TEST_VERDICT: PASS")
+        return 0
+    return 1

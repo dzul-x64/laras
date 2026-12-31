@@ -1,0 +1,298 @@
+#! Pure-Laras FIPS 180-4 SHA-512.
+#! Uses overflow-safe 32-bit-split wrapping 64-bit addition inside caller-owned
+#! GPMDI/PACE buffers. Zero raw allocation, zero external crypto dependencies.
+
+const MASK_U32: u64 = 4294967295
+const SHA512_BLOCK_BYTES: u64 = 128
+const SHA512_DIGEST_BYTES: u64 = 64
+
+fn wrapping_add_u64(left_value: u64, right_value: u64) -> u64:
+    low_sum := (left_value & MASK_U32) + (right_value & MASK_U32)
+    carry := low_sum >> 32
+    high_sum := ((left_value >> 32) & MASK_U32) + ((right_value >> 32) & MASK_U32) + carry
+    return ((high_sum & MASK_U32) << 32) | (low_sum & MASK_U32)
+
+fn rotate_right_u64(value: u64, shift_bits: u64) -> u64:
+    return (value >> shift_bits) | (value << (64 - shift_bits))
+
+fn bitwise_not_u64(value: u64) -> u64:
+    return value ^ 18446744073709551615
+
+fn load_be_u64(buffer: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = (result << 8) | (buffer[offset + byte_index] as u64)
+        byte_index = byte_index + 1
+    return result
+
+fn store_be_u64(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        shift := (7 - byte_index) * 8
+        buffer[offset + byte_index] = ((value >> shift) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+fn sha512_round_constant(round_index: u64) -> u64:
+    if round_index == 0:
+        return 4794697086780616226
+    if round_index == 1:
+        return 8158064640168781261
+    if round_index == 2:
+        return 13096744586834688815
+    if round_index == 3:
+        return 16840607885511220156
+    if round_index == 4:
+        return 4131703408338449720
+    if round_index == 5:
+        return 6480981068601479193
+    if round_index == 6:
+        return 10538285296894168987
+    if round_index == 7:
+        return 12329834152419229976
+    if round_index == 8:
+        return 15566598209576043074
+    if round_index == 9:
+        return 1334009975649890238
+    if round_index == 10:
+        return 2608012711638119052
+    if round_index == 11:
+        return 6128411473006802146
+    if round_index == 12:
+        return 8268148722764581231
+    if round_index == 13:
+        return 9286055187155687089
+    if round_index == 14:
+        return 11230858885718282805
+    if round_index == 15:
+        return 13951009754708518548
+    if round_index == 16:
+        return 16472876342353939154
+    if round_index == 17:
+        return 17275323862435702243
+    if round_index == 18:
+        return 1135362057144423861
+    if round_index == 19:
+        return 2597628984639134821
+    if round_index == 20:
+        return 3308224258029322869
+    if round_index == 21:
+        return 5365058923640841347
+    if round_index == 22:
+        return 6679025012923562964
+    if round_index == 23:
+        return 8573033837759648693
+    if round_index == 24:
+        return 10970295158949994411
+    if round_index == 25:
+        return 12119686244451234320
+    if round_index == 26:
+        return 12683024718118986047
+    if round_index == 27:
+        return 13788192230050041572
+    if round_index == 28:
+        return 14330467153632333762
+    if round_index == 29:
+        return 15395433587784984357
+    if round_index == 30:
+        return 489312712824947311
+    if round_index == 31:
+        return 1452737877330783856
+    if round_index == 32:
+        return 2861767655752347644
+    if round_index == 33:
+        return 3322285676063803686
+    if round_index == 34:
+        return 5560940570517711597
+    if round_index == 35:
+        return 5996557281743188959
+    if round_index == 36:
+        return 7280758554555802590
+    if round_index == 37:
+        return 8532644243296465576
+    if round_index == 38:
+        return 9350256976987008742
+    if round_index == 39:
+        return 10552545826968843579
+    if round_index == 40:
+        return 11727347734174303076
+    if round_index == 41:
+        return 12113106623233404929
+    if round_index == 42:
+        return 14000437183269869457
+    if round_index == 43:
+        return 14369950271660146224
+    if round_index == 44:
+        return 15101387698204529176
+    if round_index == 45:
+        return 15463397548674623760
+    if round_index == 46:
+        return 17586052441742319658
+    if round_index == 47:
+        return 1182934255886127544
+    if round_index == 48:
+        return 1847814050463011016
+    if round_index == 49:
+        return 2177327727835720531
+    if round_index == 50:
+        return 2830643537854262169
+    if round_index == 51:
+        return 3796741975233480872
+    if round_index == 52:
+        return 4115178125766777443
+    if round_index == 53:
+        return 5681478168544905931
+    if round_index == 54:
+        return 6601373596472566643
+    if round_index == 55:
+        return 7507060721942968483
+    if round_index == 56:
+        return 8399075790359081724
+    if round_index == 57:
+        return 8693463985226723168
+    if round_index == 58:
+        return 9568029438360202098
+    if round_index == 59:
+        return 10144078919501101548
+    if round_index == 60:
+        return 10430055236837252648
+    if round_index == 61:
+        return 11840083180663258601
+    if round_index == 62:
+        return 13761210420658862357
+    if round_index == 63:
+        return 14299343276471374635
+    if round_index == 64:
+        return 14566680578165727644
+    if round_index == 65:
+        return 15097957966210449927
+    if round_index == 66:
+        return 16922976911328602910
+    if round_index == 67:
+        return 17689382322260857208
+    if round_index == 68:
+        return 500013540394364858
+    if round_index == 69:
+        return 748580250866718886
+    if round_index == 70:
+        return 1242879168328830382
+    if round_index == 71:
+        return 1977374033974150939
+    if round_index == 72:
+        return 2944078676154940804
+    if round_index == 73:
+        return 3659926193048069267
+    if round_index == 74:
+        return 4368137639120453308
+    if round_index == 75:
+        return 4836135668995329356
+    if round_index == 76:
+        return 5532061633213252278
+    if round_index == 77:
+        return 6448918945643986474
+    if round_index == 78:
+        return 6902733635092675308
+    if round_index == 79:
+        return 7801388544844847127
+    return 0
+
+fn sha512_compress_block(mut state: List<u64>, block: slice<u8>, block_offset: u64) -> u64:
+    mut schedule := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut word_index: u64 := 0
+    while word_index < 16:
+        schedule.set(word_index, load_be_u64(block, block_offset + (word_index * 8)))
+        word_index = word_index + 1
+    while word_index < 80:
+        prev_fifteen := schedule.get(word_index - 15).or(0)
+        prev_two := schedule.get(word_index - 2).or(0)
+        sigma_zero := rotate_right_u64(prev_fifteen, 1) ^ rotate_right_u64(prev_fifteen, 8) ^ (prev_fifteen >> 7)
+        sigma_one := rotate_right_u64(prev_two, 19) ^ rotate_right_u64(prev_two, 61) ^ (prev_two >> 6)
+        sum_first := wrapping_add_u64(schedule.get(word_index - 16).or(0), sigma_zero)
+        sum_second := wrapping_add_u64(schedule.get(word_index - 7).or(0), sigma_one)
+        schedule.set(word_index, wrapping_add_u64(sum_first, sum_second))
+        word_index = word_index + 1
+
+    mut word_a := state.get(0).or(0)
+    mut word_b := state.get(1).or(0)
+    mut word_c := state.get(2).or(0)
+    mut word_d := state.get(3).or(0)
+    mut word_e := state.get(4).or(0)
+    mut word_f := state.get(5).or(0)
+    mut word_g := state.get(6).or(0)
+    mut word_h := state.get(7).or(0)
+
+    mut round_index: u64 := 0
+    while round_index < 80:
+        big_sigma_one := rotate_right_u64(word_e, 14) ^ rotate_right_u64(word_e, 18) ^ rotate_right_u64(word_e, 41)
+        choose_word := (word_e & word_f) ^ (bitwise_not_u64(word_e) & word_g)
+        temp_one := wrapping_add_u64(wrapping_add_u64(word_h, big_sigma_one), wrapping_add_u64(choose_word, wrapping_add_u64(sha512_round_constant(round_index), schedule.get(round_index).or(0))))
+        big_sigma_zero := rotate_right_u64(word_a, 28) ^ rotate_right_u64(word_a, 34) ^ rotate_right_u64(word_a, 39)
+        majority_word := (word_a & word_b) ^ (word_a & word_c) ^ (word_b & word_c)
+        temp_two := wrapping_add_u64(big_sigma_zero, majority_word)
+        word_h = word_g
+        word_g = word_f
+        word_f = word_e
+        word_e = wrapping_add_u64(word_d, temp_one)
+        word_d = word_c
+        word_c = word_b
+        word_b = word_a
+        word_a = wrapping_add_u64(temp_one, temp_two)
+        round_index = round_index + 1
+
+    state.set(0, wrapping_add_u64(state.get(0).or(0), word_a))
+    state.set(1, wrapping_add_u64(state.get(1).or(0), word_b))
+    state.set(2, wrapping_add_u64(state.get(2).or(0), word_c))
+    state.set(3, wrapping_add_u64(state.get(3).or(0), word_d))
+    state.set(4, wrapping_add_u64(state.get(4).or(0), word_e))
+    state.set(5, wrapping_add_u64(state.get(5).or(0), word_f))
+    state.set(6, wrapping_add_u64(state.get(6).or(0), word_g))
+    state.set(7, wrapping_add_u64(state.get(7).or(0), word_h))
+    return 0
+
+## Compute SHA-512 digest of `message[message_offset..message_offset+message_length]`.
+## Requires caller-owned `block_buffer` >= 128 bytes and `out_digest` >= 64 bytes.
+pub fn sha512_digest(
+    message: slice<u8>,
+    message_offset: u64,
+    message_length: u64,
+    block_buffer: slice<mut u8>,
+    block_offset: u64,
+    out_digest: slice<mut u8>,
+    digest_offset: u64
+) -> u64:
+    mut state := [7640891576956012808, 13503953896175478587, 4354685564936845355, 11912009170470909681, 5840696475078001361, 11170449401992604703, 2270897969802886507, 6620516959819538809]
+    mut consumed: u64 := 0
+    while consumed + SHA512_BLOCK_BYTES <= message_length:
+        sha512_compress_block(state, message, message_offset + consumed)
+        consumed = consumed + SHA512_BLOCK_BYTES
+
+    remaining := message_length - consumed
+    mut copy_index: u64 := 0
+    while copy_index < remaining:
+        block_buffer[block_offset + copy_index] = message[message_offset + consumed + copy_index]
+        copy_index = copy_index + 1
+    block_buffer[block_offset + remaining] = 128 as u8
+    mut zero_index := remaining + 1
+    while zero_index < SHA512_BLOCK_BYTES:
+        block_buffer[block_offset + zero_index] = 0 as u8
+        zero_index = zero_index + 1
+
+    if remaining >= 112:
+        sha512_compress_block(state, block_buffer, block_offset)
+        mut clear_index: u64 := 0
+        while clear_index < SHA512_BLOCK_BYTES:
+            block_buffer[block_offset + clear_index] = 0 as u8
+            clear_index = clear_index + 1
+
+    bit_length_low := message_length << 3
+    bit_length_high := message_length >> 61
+    store_be_u64(block_buffer, block_offset + 112, bit_length_high)
+    store_be_u64(block_buffer, block_offset + 120, bit_length_low)
+    sha512_compress_block(state, block_buffer, block_offset)
+
+    mut output_index: u64 := 0
+    while output_index < 8:
+        store_be_u64(out_digest, digest_offset + (output_index * 8), state.get(output_index).or(0))
+        output_index = output_index + 1
+    return 0
