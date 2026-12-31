@@ -408,10 +408,10 @@ fn walk_blocks(ops: List<u64>, dsts: List<u64>, start: u64, end: u64, labels: Li
         head = head + 1
         while pc < end and seen.get(pc - start).or(0) == 0:
             seen.set(pc - start, 1)
-            op := ops.get(pc).or(0)
-            if op == op_ret():
+            opcode := ops.get(pc).or(0)
+            if opcode == op_ret():
                 break
-            if op == op_jmp() or op == op_br_false():
+            if opcode == op_jmp() or opcode == op_br_false():
                 target := dsts.get(pc).or(0)
                 mut k := 0
                 while k < labels.len() and labels.get(k).or(0) != target:
@@ -419,7 +419,7 @@ fn walk_blocks(ops: List<u64>, dsts: List<u64>, start: u64, end: u64, labels: Li
                 if k == labels.len():
                     return ver_bad_label()
                 work.add(targets.get(k).or(end))
-                if op == op_jmp():
+                if opcode == op_jmp():
                     break
             pc = pc + 1
         if pc >= end:
@@ -439,34 +439,34 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
     if n == 0 or dsts.len() != n or a1s.len() != n or a2s.len() != n or tys.len() != n:
         return ver_bad_stream_len()
 
-    mut err_code: u64 := 0
-    mut fn_ids: List<u64> := []
+    mut error_code: u64 := 0
+    mut function_ids: List<u64> := []
     mut fi := 0
-    while fi < n and err_code == 0:
+    while fi < n and error_code == 0:
         fop := ops.get(fi).or(0)
         if is_valid_opcode(fop) == 0:
-            err_code = ver_bad_opcode()
+            error_code = ver_bad_opcode()
         else:
             if fop == op_fn_begin():
-                if list_has(fn_ids, dsts.get(fi).or(0)) == 1 or a1s.get(fi).or(0) > max_arguments():
-                    err_code = ver_bad_callee()
-                fn_ids.add(dsts.get(fi).or(0))
+                if list_has(function_ids, dsts.get(fi).or(0)) == 1 or a1s.get(fi).or(0) > max_arguments():
+                    error_code = ver_bad_callee()
+                function_ids.add(dsts.get(fi).or(0))
         fi = fi + 1
 
     mut enclosing := 0
-    mut in_fn := 0
+    mut in_function := 0
     mut saw_ret := 0
     mut i := 0
-    while i < n and err_code == 0:
-        op := ops.get(i).or(0)
-        if in_fn == 0 and op != op_fn_begin():
-            err_code = ver_unbalanced_fn()
-        if op == op_fn_begin():
-            if in_fn != 0:
-                err_code = ver_unbalanced_fn()
+    while i < n and error_code == 0:
+        opcode := ops.get(i).or(0)
+        if in_function == 0 and opcode != op_fn_begin():
+            error_code = ver_unbalanced_fn()
+        if opcode == op_fn_begin():
+            if in_function != 0:
+                error_code = ver_unbalanced_fn()
             else:
                 enclosing = dsts.get(i).or(0)
-                in_fn = 1
+                in_function = 1
                 saw_ret = 0
                 nparams := a1s.get(i).or(0)
                 mut lbls: List<u64> := []
@@ -479,103 +479,103 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                 while j < n and ops.get(j).or(0) != op_fn_end():
                     if ops.get(j).or(0) == op_label():
                         if list_has(lbls, dsts.get(j).or(0)) == 1:
-                            err_code = ver_bad_label()
+                            error_code = ver_bad_label()
                         lbls.add(dsts.get(j).or(0))
                     j = j + 1
                 if j >= n:
-                    err_code = ver_unbalanced_fn()
+                    error_code = ver_unbalanced_fn()
                 else:
                     mut pending := 0
                     mut k := i + 1
-                    while k < j and err_code == 0:
+                    while k < j and error_code == 0:
                         kop := ops.get(k).or(0)
                         kdst := dsts.get(k).or(0)
                         ka1 := a1s.get(k).or(0)
                         ka2 := a2s.get(k).or(0)
                         if kop == op_stack_words() and (ka1 == 0 or ka1 > 8192 or ka2 != 0 or tys.get(k).or(0) != rules.ty_mut_words()):
-                            err_code = ver_bad_opcode()
+                            error_code = ver_bad_opcode()
                         if kop == op_stack_bytes() and (ka1 == 0 or ka1 > 65536 or ka2 != 0 or tys.get(k).or(0) != rules.ty_mut_bytes()):
-                            err_code = ver_bad_opcode()
+                            error_code = ver_bad_opcode()
                         if kop == op_create_file() and ka2 != 1 and ka2 != 2:
-                            err_code = ver_bad_opcode()
+                            error_code = ver_bad_opcode()
                         if kop == op_copy() and (tys.get(k).or(0) == rules.ty_mut_list() or tys.get(k).or(0) == rules.ty_list()):
-                            err_code = ver_bad_opcode()
+                            error_code = ver_bad_opcode()
                         if kop == op_param():
                             if kdst != pending or pending >= max_arguments():
-                                err_code = ver_bad_callee()
+                                error_code = ver_bad_callee()
                             pending = pending + 1
                         elif kop == op_call():
                             callee_pc := find_fn_pc(ops, dsts, ka1)
                             if callee_pc == 999999 or pending != ka2 or a1s.get(callee_pc).or(0) != ka2:
-                                err_code = ver_bad_callee()
+                                error_code = ver_bad_callee()
                             pending = 0
                         elif pending != 0:
-                            err_code = ver_bad_callee()
+                            error_code = ver_bad_callee()
                         if kop == op_jmp() or kop == op_br_false():
                             if list_has(lbls, kdst) == 0:
-                                err_code = ver_bad_label()
-                        if err_code == 0 and kop == op_br_false():
+                                error_code = ver_bad_label()
+                        if error_code == 0 and kop == op_br_false():
                             if rules.ir_check_branch_cond(tys.get(k).or(0)) != rules.code_ok():
-                                err_code = rules.err_non_bool_cond()
-                        if err_code == 0 and host_service(kop) == 1:
+                                error_code = rules.err_non_bool_cond()
+                        if error_code == 0 and host_service(kop) == 1:
                             if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0 or list_has(defs, kdst) == 0:
-                                err_code = ver_undef_vreg()
-                        elif err_code == 0 and is_binop_opcode(kop) == 1:
+                                error_code = ver_undef_vreg()
+                        elif error_code == 0 and is_binop_opcode(kop) == 1:
                             if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                                err_code = ver_undef_vreg()
+                                error_code = ver_undef_vreg()
                             else:
                                 defs.add(kdst)
-                        elif err_code == 0 and is_unary_use_a1(kop) == 1:
+                        elif error_code == 0 and is_unary_use_a1(kop) == 1:
                             if list_has(defs, ka1) == 0:
-                                err_code = ver_undef_vreg()
+                                error_code = ver_undef_vreg()
                             else:
                                 if (kop >= op_open_path() and kop <= op_make_dir()) or kop == op_stdin_ready() or kop == op_alloc() or kop == op_release() or kop == op_bytes() or kop == op_narrow_u8() or kop == op_arg() or kop == op_copy() or kop == op_list_len() or kop == op_list_sum() or kop == op_str_len() or kop == op_fs_read():
                                     defs.add(kdst)
-                        elif err_code == 0 and (kop == op_iconst() or kop == op_stack_words() or kop == op_stack_bytes() or kop == op_str_lit() or kop == op_list_new() or kop == op_sb_len() or kop == op_sb_as_str() or kop == op_argc()):
+                        elif error_code == 0 and (kop == op_iconst() or kop == op_stack_words() or kop == op_stack_bytes() or kop == op_str_lit() or kop == op_list_new() or kop == op_sb_len() or kop == op_sb_as_str() or kop == op_argc()):
                             defs.add(kdst)
-                        elif err_code == 0 and kop == op_call():
-                            if list_has(fn_ids, ka1) == 0:
-                                err_code = ver_bad_callee()
+                        elif error_code == 0 and kop == op_call():
+                            if list_has(function_ids, ka1) == 0:
+                                error_code = ver_bad_callee()
                             else:
                                 defs.add(kdst)
-                        elif err_code == 0 and (kop == op_list_set() or kop == op_byte_set() or kop == op_word_set()):
+                        elif error_code == 0 and (kop == op_list_set() or kop == op_byte_set() or kop == op_word_set()):
                             if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                                err_code = ver_undef_vreg()
-                        elif err_code == 0 and kop == op_list_add():
+                                error_code = ver_undef_vreg()
+                        elif error_code == 0 and kop == op_list_add():
                             if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
-                                err_code = ver_undef_vreg()
-                        elif err_code == 0 and ((kop >= op_tail_view() and kop <= op_rename_noreplace()) or kop == op_stat_path() or kop == op_word_get() or kop == op_word_tail() or kop == op_byte_get() or kop == op_list_get() or kop == op_str_at() or kop == op_write_exec() or kop == op_fs_write() or kop == op_str_mod_path()):
+                                error_code = ver_undef_vreg()
+                        elif error_code == 0 and ((kop >= op_tail_view() and kop <= op_rename_noreplace()) or kop == op_stat_path() or kop == op_word_get() or kop == op_word_tail() or kop == op_byte_get() or kop == op_list_get() or kop == op_str_at() or kop == op_write_exec() or kop == op_fs_write() or kop == op_str_mod_path()):
                             if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
-                                err_code = ver_undef_vreg()
+                                error_code = ver_undef_vreg()
                             else:
                                 defs.add(kdst)
                         k = k + 1
-                    if pending != 0 and err_code == 0:
-                        err_code = ver_bad_callee()
-                if err_code == 0:
-                    err_code = verify_exit_paths(ops, dsts, i, j)
+                    if pending != 0 and error_code == 0:
+                        error_code = ver_bad_callee()
+                if error_code == 0:
+                    error_code = verify_exit_paths(ops, dsts, i, j)
                 defs.free()
                 lbls.free()
-        if err_code == 0 and op == op_ret():
+        if error_code == 0 and opcode == op_ret():
             saw_ret = 1
-            if in_fn == 0:
-                err_code = ver_unbalanced_fn()
-        if err_code == 0 and op == op_fn_end():
-            if in_fn == 0:
-                err_code = ver_unbalanced_fn()
+            if in_function == 0:
+                error_code = ver_unbalanced_fn()
+        if error_code == 0 and opcode == op_fn_end():
+            if in_function == 0:
+                error_code = ver_unbalanced_fn()
             else:
                 if saw_ret == 0:
-                    err_code = ver_missing_term()
+                    error_code = ver_missing_term()
                 else:
                     enclosing = 0
-                    in_fn = 0
+                    in_function = 0
         i = i + 1
-    fn_ids.free()
-    if enclosing != 0 and (err_code != 0 or in_fn != 0):
+    function_ids.free()
+    if enclosing != 0 and (error_code != 0 or in_function != 0):
         issue.add(enclosing)
-    if err_code != 0:
-        return err_code
-    if in_fn != 0:
+    if error_code != 0:
+        return error_code
+    if in_function != 0:
         return ver_unbalanced_fn()
     return ver_ok()
 
@@ -611,8 +611,8 @@ pub fn reg_get(rk: List<u64>, rv: List<u64>, idx: u64) -> u64:
 
 pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, fn_id: u64, args: List<u64>) -> u64:
     # Deterministic reference interpreter for linear TAC (supports recursion/multi-fn via fresh frame).
-    fn_pc := find_fn_pc(ops, dsts, fn_id)
-    if fn_pc == 999999:
+    function_pc := find_fn_pc(ops, dsts, fn_id)
+    if function_pc == 999999:
         return trap_overflow()
     mut rk: List<u64> := []
     mut rv_map: List<u64> := []
@@ -622,165 +622,165 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
         pi = pi + 1
     mut pk: List<u64> := []
     mut pv: List<u64> := []
-    mut pc := fn_pc + 1
+    mut pc := function_pc + 1
     mut steps := 0
     mut done := 0
-    mut ret_val: u64 := 0
+    mut ret_value: u64 := 0
     while done == 0 and pc < ops.len() and ops.get(pc).or(0) != op_fn_end():
         steps = steps + 1
         if steps > 100000:
-            ret_val = trap_overflow()
+            ret_value = trap_overflow()
             done = 1
             continue
-        op := ops.get(pc).or(0)
+        opcode := ops.get(pc).or(0)
         d := dsts.get(pc).or(0)
         a1 := a1s.get(pc).or(0)
         a2 := a2s.get(pc).or(0)
-        if op == op_iconst():
+        if opcode == op_iconst():
             reg_set(rk, rv_map, d, a1)
             pc = pc + 1
             continue
-        if op == op_copy():
+        if opcode == op_copy():
             reg_set(rk, rv_map, d, reg_get(rk, rv_map, a1))
             pc = pc + 1
             continue
-        if op == op_add():
+        if opcode == op_add():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if lv + rv < lv:
-                ret_val = trap_overflow()
+                ret_value = trap_overflow()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv + rv)
             pc = pc + 1
             continue
-        if op == op_sub():
+        if opcode == op_sub():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv > lv:
-                ret_val = trap_overflow()
+                ret_value = trap_overflow()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv - rv)
             pc = pc + 1
             continue
-        if op == op_mul():
+        if opcode == op_mul():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             reg_set(rk, rv_map, d, lv * rv)
             pc = pc + 1
             continue
-        if op == op_div():
+        if opcode == op_div():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv == 0:
-                ret_val = trap_div_zero()
+                ret_value = trap_div_zero()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv / rv)
             pc = pc + 1
             continue
-        if op == op_mod():
+        if opcode == op_mod():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv == 0:
-                ret_val = trap_div_zero()
+                ret_value = trap_div_zero()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv % rv)
             pc = pc + 1
             continue
-        if op == op_bit_and():
+        if opcode == op_bit_and():
             reg_set(rk, rv_map, d, reg_get(rk, rv_map, a1) & reg_get(rk, rv_map, a2))
             pc = pc + 1
             continue
-        if op == op_bit_or():
+        if opcode == op_bit_or():
             reg_set(rk, rv_map, d, reg_get(rk, rv_map, a1) | reg_get(rk, rv_map, a2))
             pc = pc + 1
             continue
-        if op == op_bit_xor():
+        if opcode == op_bit_xor():
             reg_set(rk, rv_map, d, reg_get(rk, rv_map, a1) ^ reg_get(rk, rv_map, a2))
             pc = pc + 1
             continue
-        if op == op_shl():
+        if opcode == op_shl():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv >= 64:
-                ret_val = trap_overflow()
+                ret_value = trap_overflow()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv << rv)
             pc = pc + 1
             continue
-        if op == op_shr():
+        if opcode == op_shr():
             lv := reg_get(rk, rv_map, a1)
             rv := reg_get(rk, rv_map, a2)
             if rv >= 64:
-                ret_val = trap_overflow()
+                ret_value = trap_overflow()
                 done = 1
                 continue
             reg_set(rk, rv_map, d, lv >> rv)
             pc = pc + 1
             continue
-        if op == op_cmp_lt():
+        if opcode == op_cmp_lt():
             mut r := 0
             if reg_get(rk, rv_map, a1) < reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_cmp_le():
+        if opcode == op_cmp_le():
             mut r := 0
             if reg_get(rk, rv_map, a1) <= reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_cmp_eq():
+        if opcode == op_cmp_eq():
             mut r := 0
             if reg_get(rk, rv_map, a1) == reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_cmp_ne():
+        if opcode == op_cmp_ne():
             mut r := 0
             if reg_get(rk, rv_map, a1) != reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_cmp_gt():
+        if opcode == op_cmp_gt():
             mut r := 0
             if reg_get(rk, rv_map, a1) > reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_cmp_ge():
+        if opcode == op_cmp_ge():
             mut r := 0
             if reg_get(rk, rv_map, a1) >= reg_get(rk, rv_map, a2):
                 r = 1
             reg_set(rk, rv_map, d, r)
             pc = pc + 1
             continue
-        if op == op_label():
+        if opcode == op_label():
             pc = pc + 1
             continue
-        if op == op_jmp():
-            pc = find_label_pc(ops, dsts, fn_pc, d)
+        if opcode == op_jmp():
+            pc = find_label_pc(ops, dsts, function_pc, d)
             continue
-        if op == op_br_false():
+        if opcode == op_br_false():
             if reg_get(rk, rv_map, a1) == 0:
-                pc = find_label_pc(ops, dsts, fn_pc, d)
+                pc = find_label_pc(ops, dsts, function_pc, d)
             else:
                 pc = pc + 1
             continue
-        if op == op_param():
+        if opcode == op_param():
             reg_set(pk, pv, d, reg_get(rk, rv_map, a1))
             pc = pc + 1
             continue
-        if op == op_call():
+        if opcode == op_call():
             mut cargs: List<u64> := []
             mut ci := 0
             while ci < a2:
@@ -791,11 +791,11 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
             reg_set(rk, rv_map, d, rv)
             pc = pc + 1
             continue
-        if op == op_ret():
-            ret_val = reg_get(rk, rv_map, a1)
+        if opcode == op_ret():
+            ret_value = reg_get(rk, rv_map, a1)
             done = 1
             continue
-        if op == op_print_str() or op == op_print_u64():
+        if opcode == op_print_str() or opcode == op_print_u64():
             pc = pc + 1
             continue
         pc = pc + 1
@@ -803,7 +803,7 @@ pub fn eval_fn(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, 
     rv_map.free()
     pk.free()
     pv.free()
-    return ret_val
+    return ret_value
 
 pub fn clear_ir(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
     ops.free()
@@ -1087,13 +1087,13 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
     # Acyclic e-graph (AEgraph) per-vreg defining e-node metadata (1-level deep, O(1) reset via def_gen)
     mut def_gen: List<u64> := []
-    mut def_op: List<u64> := []
+    mut def_opcode: List<u64> := []
     mut def_a: List<u64> := []
     mut def_av: List<u64> := []
     mut def_b: List<u64> := []
     mut def_bv: List<u64> := []
     init_zeros(def_gen, cap)
-    init_zeros(def_op, cap)
+    init_zeros(def_opcode, cap)
     init_zeros(def_a, cap)
     init_zeros(def_av, cap)
     init_zeros(def_b, cap)
@@ -1101,7 +1101,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
     # 256-slot open hash table for O(1) pure binary CSE
     mut h_gen: List<u64> := []
-    mut h_op: List<u64> := []
+    mut h_opcode: List<u64> := []
     mut h_x: List<u64> := []
     mut h_y: List<u64> := []
     mut h_xv: List<u64> := []
@@ -1109,7 +1109,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     mut h_d: List<u64> := []
     mut h_dv: List<u64> := []
     init_zeros(h_gen, 256)
-    init_zeros(h_op, 256)
+    init_zeros(h_opcode, 256)
     init_zeros(h_x, 256)
     init_zeros(h_y, 256)
     init_zeros(h_xv, 256)
@@ -1124,14 +1124,14 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
     mut i := 0
     while i < ops.len():
-        op := ops.get(i).or(0)
+        opcode := ops.get(i).or(0)
         d := dsts.get(i).or(0)
         mut a1 := a1s.get(i).or(0)
         mut a2 := a2s.get(i).or(0)
-        fl := op_flags(op)
+        fl := op_flags(opcode)
 
         if (fl & 32) != 0:
-            if op == op_br_false() and a1 < cap:
+            if opcode == op_br_false() and a1 < cap:
                 if pgen.get(a1).or(0) == gen:
                     s1 := psrc.get(a1).or(0)
                     if s1 < cap and version.get(s1).or(0) == pver.get(a1).or(0):
@@ -1143,7 +1143,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     a1s.set(i, 0)
                     a2s.set(i, 0)
                     changes = changes + 1
-            elif op == op_ret() and a1 < cap:
+            elif opcode == op_ret() and a1 < cap:
                 if pgen.get(a1).or(0) == gen:
                     s1 := psrc.get(a1).or(0)
                     if s1 < cap and version.get(s1).or(0) == pver.get(a1).or(0):
@@ -1168,7 +1168,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 a2s.set(i, a2)
                 changes = changes + 1
 
-        if op == op_iconst():
+        if opcode == op_iconst():
             if d < cap:
                 version.set(d, version.get(d).or(0) + 1)
                 pgen.set(d, 0)
@@ -1178,7 +1178,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
             i = i + 1
             continue
 
-        if op == op_copy():
+        if opcode == op_copy():
             if d == a1:
                 i = i + 1
                 continue
@@ -1210,7 +1210,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
         if (fl & 64) != 0:
             # 1. Constant folding when both operands are known constants in this block
             if a1 < cap and a2 < cap and cgen.get(a1).or(0) == gen and cgen.get(a2).or(0) == gen:
-                if try_fold_binop(op, cval.get(a1).or(0), cval.get(a2).or(0), folded) == 1:
+                if try_fold_binop(opcode, cval.get(a1).or(0), cval.get(a2).or(0), folded) == 1:
                     fval := folded.get(0).or(0)
                     ops.set(i, op_iconst())
                     a1s.set(i, fval)
@@ -1237,46 +1237,46 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 if has_c2:
                     c2 = cval.get(a2).or(0)
                 mut rw_kind := 0
-                mut rw_val := 0
+                mut rw_value := 0
                 # Self-identities: a1 == a2 (exact for all u64, trap-free)
                 if a1 == a2:
-                    if op == op_bit_and() or op == op_bit_or():
+                    if opcode == op_bit_and() or opcode == op_bit_or():
                         rw_kind = 2
-                        rw_val = a1
-                    elif op == op_sub() or op == op_bit_xor() or op == op_cmp_lt() or op == op_cmp_gt() or op == op_cmp_ne():
+                        rw_value = a1
+                    elif opcode == op_sub() or opcode == op_bit_xor() or opcode == op_cmp_lt() or opcode == op_cmp_gt() or opcode == op_cmp_ne():
                         rw_kind = 1
-                        rw_val = 0
-                    elif op == op_cmp_eq() or op == op_cmp_le() or op == op_cmp_ge():
+                        rw_value = 0
+                    elif opcode == op_cmp_eq() or opcode == op_cmp_le() or opcode == op_cmp_ge():
                         rw_kind = 1
-                        rw_val = 1
+                        rw_value = 1
                 # Right-constant identities & unsigned comparison bounds
                 if rw_kind == 0 and has_c2:
-                    if ((op == op_add() or op == op_sub() or op == op_bit_or() or op == op_bit_xor() or op == op_shl() or op == op_shr()) and c2 == 0) or ((op == op_mul() or op == op_div()) and c2 == 1) or (op == op_bit_and() and c2 == max_u64):
+                    if ((opcode == op_add() or opcode == op_sub() or opcode == op_bit_or() or opcode == op_bit_xor() or opcode == op_shl() or opcode == op_shr()) and c2 == 0) or ((opcode == op_mul() or opcode == op_div()) and c2 == 1) or (opcode == op_bit_and() and c2 == max_u64):
                         rw_kind = 2
-                        rw_val = a1
-                    elif ((op == op_mul() or op == op_bit_and()) and c2 == 0) or (op == op_mod() and c2 == 1) or (op == op_cmp_lt() and c2 == 0) or (op == op_cmp_gt() and c2 == max_u64):
+                        rw_value = a1
+                    elif ((opcode == op_mul() or opcode == op_bit_and()) and c2 == 0) or (opcode == op_mod() and c2 == 1) or (opcode == op_cmp_lt() and c2 == 0) or (opcode == op_cmp_gt() and c2 == max_u64):
                         rw_kind = 1
-                        rw_val = 0
-                    elif (op == op_bit_or() and c2 == max_u64):
+                        rw_value = 0
+                    elif (opcode == op_bit_or() and c2 == max_u64):
                         rw_kind = 1
-                        rw_val = max_u64
-                    elif (op == op_cmp_ge() and c2 == 0) or (op == op_cmp_le() and c2 == max_u64):
+                        rw_value = max_u64
+                    elif (opcode == op_cmp_ge() and c2 == 0) or (opcode == op_cmp_le() and c2 == max_u64):
                         rw_kind = 1
-                        rw_val = 1
+                        rw_value = 1
                 # Left-constant identities (safe commutative/unsigned bounds)
                 if rw_kind == 0 and has_c1:
-                    if ((op == op_add() or op == op_bit_or() or op == op_bit_xor()) and c1 == 0) or (op == op_mul() and c1 == 1) or (op == op_bit_and() and c1 == max_u64):
+                    if ((opcode == op_add() or opcode == op_bit_or() or opcode == op_bit_xor()) and c1 == 0) or (opcode == op_mul() and c1 == 1) or (opcode == op_bit_and() and c1 == max_u64):
                         rw_kind = 2
-                        rw_val = a2
-                    elif ((op == op_mul() or op == op_bit_and()) and c1 == 0) or (op == op_cmp_gt() and c1 == 0) or (op == op_cmp_lt() and c1 == max_u64):
+                        rw_value = a2
+                    elif ((opcode == op_mul() or opcode == op_bit_and()) and c1 == 0) or (opcode == op_cmp_gt() and c1 == 0) or (opcode == op_cmp_lt() and c1 == max_u64):
                         rw_kind = 1
-                        rw_val = 0
-                    elif op == op_bit_or() and c1 == max_u64:
+                        rw_value = 0
+                    elif opcode == op_bit_or() and c1 == max_u64:
                         rw_kind = 1
-                        rw_val = max_u64
-                    elif (op == op_cmp_le() and c1 == 0) or (op == op_cmp_ge() and c1 == max_u64):
+                        rw_value = max_u64
+                    elif (opcode == op_cmp_le() and c1 == 0) or (opcode == op_cmp_ge() and c1 == max_u64):
                         rw_kind = 1
-                        rw_val = 1
+                        rw_value = 1
                 # 1-level acyclic e-node rewrites:
                 #   (x & y) & x -> x & y, (x | y) | x -> x | y  (and symmetric on a2)
                 #   (x ^ y) ^ y -> x,     (x ^ y) ^ x -> y      (and symmetric on a2)
@@ -1284,37 +1284,37 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 #   (x | c1) | c2 -> x | c1 / x | c2
                 #   (x ^ c1) ^ c2 -> x (if c1==c2)
                 #   (a cmp b) == 0 -> a inv_cmp b; == 1 / != 0 -> copy a1
-                if rw_kind == 0 and (fl & 128) != 0 and (op == op_bit_and() or op == op_bit_or() or op == op_bit_xor()):
-                    if a1 < cap and def_gen.get(a1).or(0) == gen and def_op.get(a1).or(0) == op:
+                if rw_kind == 0 and (fl & 128) != 0 and (opcode == op_bit_and() or opcode == op_bit_or() or opcode == op_bit_xor()):
+                    if a1 < cap and def_gen.get(a1).or(0) == gen and def_opcode.get(a1).or(0) == opcode:
                         da := def_a.get(a1).or(0)
                         db := def_b.get(a1).or(0)
                         if da < cap and db < cap and version.get(da).or(0) == def_av.get(a1).or(0) and version.get(db).or(0) == def_bv.get(a1).or(0):
-                            if op == op_bit_xor():
+                            if opcode == op_bit_xor():
                                 if db == a2:
                                     rw_kind = 2
-                                    rw_val = da
+                                    rw_value = da
                                 elif da == a2:
                                     rw_kind = 2
-                                    rw_val = db
+                                    rw_value = db
                                 elif has_c2 and cgen.get(db).or(0) == gen and cval.get(db).or(0) == c2:
                                     rw_kind = 2
-                                    rw_val = da
+                                    rw_value = da
                                 elif has_c2 and cgen.get(da).or(0) == gen and cval.get(da).or(0) == c2:
                                     rw_kind = 2
-                                    rw_val = db
+                                    rw_value = db
                             else:
                                 if da == a2 or db == a2:
                                     rw_kind = 2
-                                    rw_val = a1
-                                elif op == op_bit_and() and has_c2:
+                                    rw_value = a1
+                                elif opcode == op_bit_and() and has_c2:
                                     if cgen.get(db).or(0) == gen:
                                         dc := cval.get(db).or(0)
                                         if (dc & c2) == 0:
                                             rw_kind = 1
-                                            rw_val = 0
+                                            rw_value = 0
                                         elif (dc & c2) == dc:
                                             rw_kind = 2
-                                            rw_val = a1
+                                            rw_value = a1
                                         elif (dc & c2) == c2:
                                             a1 = da
                                             a1s.set(i, a1)
@@ -1323,20 +1323,20 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                         dc := cval.get(da).or(0)
                                         if (dc & c2) == 0:
                                             rw_kind = 1
-                                            rw_val = 0
+                                            rw_value = 0
                                         elif (dc & c2) == dc:
                                             rw_kind = 2
-                                            rw_val = a1
+                                            rw_value = a1
                                         elif (dc & c2) == c2:
                                             a1 = db
                                             a1s.set(i, a1)
                                             changes = changes + 1
-                                elif op == op_bit_or() and has_c2:
+                                elif opcode == op_bit_or() and has_c2:
                                     if cgen.get(db).or(0) == gen:
                                         dc := cval.get(db).or(0)
                                         if (dc | c2) == dc:
                                             rw_kind = 2
-                                            rw_val = a1
+                                            rw_value = a1
                                         elif (dc | c2) == c2:
                                             a1 = da
                                             a1s.set(i, a1)
@@ -1345,49 +1345,49 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                         dc := cval.get(da).or(0)
                                         if (dc | c2) == dc:
                                             rw_kind = 2
-                                            rw_val = a1
+                                            rw_value = a1
                                         elif (dc | c2) == c2:
                                             a1 = db
                                             a1s.set(i, a1)
                                             changes = changes + 1
                     # Symmetric right-operand absorption: x op (x op y)
-                    if rw_kind == 0 and a2 < cap and def_gen.get(a2).or(0) == gen and def_op.get(a2).or(0) == op:
+                    if rw_kind == 0 and a2 < cap and def_gen.get(a2).or(0) == gen and def_opcode.get(a2).or(0) == opcode:
                         da2 := def_a.get(a2).or(0)
                         db2 := def_b.get(a2).or(0)
                         if da2 < cap and db2 < cap and version.get(da2).or(0) == def_av.get(a2).or(0) and version.get(db2).or(0) == def_bv.get(a2).or(0):
-                            if op == op_bit_xor():
+                            if opcode == op_bit_xor():
                                 if db2 == a1:
                                     rw_kind = 2
-                                    rw_val = da2
+                                    rw_value = da2
                                 elif da2 == a1:
                                     rw_kind = 2
-                                    rw_val = db2
+                                    rw_value = db2
                             else:
                                 if da2 == a1 or db2 == a1:
                                     rw_kind = 2
-                                    rw_val = a2
+                                    rw_value = a2
                     # Dual Boolean absorption (exact for all u64, trap-free):
                     #   (x & y) | x -> x, (x | y) & x -> x  (and symmetric right operand)
-                    if rw_kind == 0 and (op == op_bit_and() or op == op_bit_or()):
-                        mut dual_op := op_bit_or()
-                        if op == op_bit_or():
-                            dual_op = op_bit_and()
-                        if a1 < cap and def_gen.get(a1).or(0) == gen and def_op.get(a1).or(0) == dual_op:
+                    if rw_kind == 0 and (opcode == op_bit_and() or opcode == op_bit_or()):
+                        mut dual_opcode := op_bit_or()
+                        if opcode == op_bit_or():
+                            dual_opcode = op_bit_and()
+                        if a1 < cap and def_gen.get(a1).or(0) == gen and def_opcode.get(a1).or(0) == dual_opcode:
                             da3 := def_a.get(a1).or(0)
                             db3 := def_b.get(a1).or(0)
                             if da3 < cap and db3 < cap and version.get(da3).or(0) == def_av.get(a1).or(0) and version.get(db3).or(0) == def_bv.get(a1).or(0):
                                 if da3 == a2 or db3 == a2:
                                     rw_kind = 2
-                                    rw_val = a2
-                        if rw_kind == 0 and a2 < cap and def_gen.get(a2).or(0) == gen and def_op.get(a2).or(0) == dual_op:
+                                    rw_value = a2
+                        if rw_kind == 0 and a2 < cap and def_gen.get(a2).or(0) == gen and def_opcode.get(a2).or(0) == dual_opcode:
                             da4 := def_a.get(a2).or(0)
                             db4 := def_b.get(a2).or(0)
                             if da4 < cap and db4 < cap and version.get(da4).or(0) == def_av.get(a2).or(0) and version.get(db4).or(0) == def_bv.get(a2).or(0):
                                 if da4 == a1 or db4 == a1:
                                     rw_kind = 2
-                                    rw_val = a1
+                                    rw_value = a1
                 # Boolean / comparison identities on cmp_* results
-                if rw_kind == 0 and (op == op_cmp_eq() or op == op_cmp_ne()):
+                if rw_kind == 0 and (opcode == op_cmp_eq() or opcode == op_cmp_ne()):
                     mut bsrc := 999999
                     mut bconst := 999999
                     if has_c2 and (c2 == 0 or c2 == 1) and a1 < cap and def_gen.get(a1).or(0) == gen:
@@ -1397,27 +1397,27 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                         bsrc = a2
                         bconst = c1
                     if bsrc < cap:
-                        bop := def_op.get(bsrc).or(0)
+                        bop := def_opcode.get(bsrc).or(0)
                         if bop >= op_cmp_lt() and bop <= op_cmp_ge():
-                            if (op == op_cmp_eq() and bconst == 1) or (op == op_cmp_ne() and bconst == 0):
+                            if (opcode == op_cmp_eq() and bconst == 1) or (opcode == op_cmp_ne() and bconst == 0):
                                 rw_kind = 2
-                                rw_val = bsrc
+                                rw_value = bsrc
                             else:
                                 bda := def_a.get(bsrc).or(0)
                                 bdb := def_b.get(bsrc).or(0)
                                 if bda < cap and bdb < cap and version.get(bda).or(0) == def_av.get(bsrc).or(0) and version.get(bdb).or(0) == def_bv.get(bsrc).or(0):
-                                    mut inv_op := op_cmp_ge()
+                                    mut inv_opcode := op_cmp_ge()
                                     if bop == op_cmp_le():
-                                        inv_op = op_cmp_gt()
+                                        inv_opcode = op_cmp_gt()
                                     elif bop == op_cmp_eq():
-                                        inv_op = op_cmp_ne()
+                                        inv_opcode = op_cmp_ne()
                                     elif bop == op_cmp_ne():
-                                        inv_op = op_cmp_eq()
+                                        inv_opcode = op_cmp_eq()
                                     elif bop == op_cmp_gt():
-                                        inv_op = op_cmp_le()
+                                        inv_opcode = op_cmp_le()
                                     elif bop == op_cmp_ge():
-                                        inv_op = op_cmp_lt()
-                                    ops.set(i, inv_op)
+                                        inv_opcode = op_cmp_lt()
+                                    ops.set(i, inv_opcode)
                                     a1 = bda
                                     a2 = bdb
                                     a1s.set(i, a1)
@@ -1429,7 +1429,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                         pgen.set(d, 0)
                                         if d != bda and d != bdb:
                                             def_gen.set(d, gen)
-                                            def_op.set(d, inv_op)
+                                            def_opcode.set(d, inv_opcode)
                                             def_a.set(d, bda)
                                             def_av.set(d, version.get(bda).or(0))
                                             def_b.set(d, bdb)
@@ -1440,29 +1440,29 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                                     continue
                 if rw_kind == 1:
                     ops.set(i, op_iconst())
-                    a1s.set(i, rw_val)
+                    a1s.set(i, rw_value)
                     a2s.set(i, 0)
                     if d < cap:
                         version.set(d, version.get(d).or(0) + 1)
                         pgen.set(d, 0)
                         def_gen.set(d, 0)
                         cgen.set(d, gen)
-                        cval.set(d, rw_val)
+                        cval.set(d, rw_value)
                     changes = changes + 1
                     i = i + 1
                     continue
                 elif rw_kind == 2:
                     ops.set(i, op_copy())
-                    a1s.set(i, rw_val)
+                    a1s.set(i, rw_value)
                     a2s.set(i, 0)
                     if d < cap:
                         version.set(d, version.get(d).or(0) + 1)
                         cgen.set(d, 0)
                         def_gen.set(d, 0)
-                        if rw_val < cap and d != rw_val:
+                        if rw_value < cap and d != rw_value:
                             pgen.set(d, gen)
-                            psrc.set(d, rw_val)
-                            pver.set(d, version.get(rw_val).or(0))
+                            psrc.set(d, rw_value)
+                            pver.set(d, version.get(rw_value).or(0))
                         else:
                             pgen.set(d, 0)
                     changes = changes + 1
@@ -1479,8 +1479,8 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     y = t
                 xv := version.get(x).or(0)
                 yv := version.get(y).or(0)
-                slot := ((op * 31) ^ (x * 131) ^ (y * 17)) & 255
-                if h_gen.get(slot).or(0) == gen and h_op.get(slot).or(0) == op and h_x.get(slot).or(0) == x and h_y.get(slot).or(0) == y and h_xv.get(slot).or(0) == xv and h_yv.get(slot).or(0) == yv:
+                slot := ((opcode * 31) ^ (x * 131) ^ (y * 17)) & 255
+                if h_gen.get(slot).or(0) == gen and h_opcode.get(slot).or(0) == opcode and h_x.get(slot).or(0) == x and h_y.get(slot).or(0) == y and h_xv.get(slot).or(0) == xv and h_yv.get(slot).or(0) == yv:
                     pd := h_d.get(slot).or(0)
                     if pd < cap and version.get(pd).or(0) == h_dv.get(slot).or(0):
                         ops.set(i, op_copy())
@@ -1504,13 +1504,13 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 pgen.set(d, 0)
                 if d != x and d != y:
                     def_gen.set(d, gen)
-                    def_op.set(d, op)
+                    def_opcode.set(d, opcode)
                     def_a.set(d, x)
                     def_av.set(d, xv)
                     def_b.set(d, y)
                     def_bv.set(d, yv)
                     h_gen.set(slot, gen)
-                    h_op.set(slot, op)
+                    h_opcode.set(slot, opcode)
                     h_x.set(slot, x)
                     h_y.set(slot, y)
                     h_xv.set(slot, xv)
@@ -1536,13 +1536,13 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     psrc.free()
     pver.free()
     def_gen.free()
-    def_op.free()
+    def_opcode.free()
     def_a.free()
     def_av.free()
     def_b.free()
     def_bv.free()
     h_gen.free()
-    h_op.free()
+    h_opcode.free()
     h_x.free()
     h_y.free()
     h_xv.free()
@@ -1564,12 +1564,12 @@ fn opt_simplify_cfg(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>,
 
     mut i := 0
     while i < ops.len():
-        op := ops.get(i).or(0)
+        opcode := ops.get(i).or(0)
         d := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
 
-        if op == op_fn_begin():
+        if opcode == op_fn_begin():
             map_clear(f_lbls, f_tgts)
             # Scan this function for trivial forwarding labels: label L; jmp T
             mut s := i + 1
@@ -1581,7 +1581,7 @@ fn opt_simplify_cfg(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>,
                         map_set(f_lbls, f_tgts, lid, tid)
                 s = s + 1
             # Emit fn_begin and copy function body with unreachable stripping & jump threading
-            out_ops.add(op)
+            out_ops.add(opcode)
             out_dsts.add(d)
             out_a1s.add(a1)
             out_a2s.add(a2)
@@ -1638,7 +1638,7 @@ fn opt_simplify_cfg(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>,
                 i = i + 1
             continue
 
-        out_ops.add(op)
+        out_ops.add(opcode)
         out_dsts.add(d)
         out_a1s.add(a1)
         out_a2s.add(a2)
@@ -1678,15 +1678,15 @@ fn opt_safe_dce_fn(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
 
     mut i := 0
     while i < ops.len():
-        op := ops.get(i).or(0)
-        if op == op_fn_begin():
-            mut fn_end := i + 1
-            while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
-                fn_end = fn_end + 1
+        opcode := ops.get(i).or(0)
+        if opcode == op_fn_begin():
+            mut function_end := i + 1
+            while function_end < ops.len() and ops.get(function_end).or(0) != op_fn_end():
+                function_end = function_end + 1
             fgen = fgen + 1
             # Mark all vregs read in [i, fn_end) in O(N)
             mut s := i + 1
-            while s < fn_end:
+            while s < function_end:
                 sop := ops.get(s).or(0)
                 fl := op_flags(sop)
                 if (fl & 8) != 0:
@@ -1715,7 +1715,7 @@ fn opt_safe_dce_fn(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
             out_a1s.add(a1s.get(i).or(0))
             out_a2s.add(a2s.get(i).or(0))
             s = i + 1
-            while s < fn_end:
+            while s < function_end:
                 sop := ops.get(s).or(0)
                 sd := dsts.get(s).or(0)
                 mut is_used := 1
@@ -1730,16 +1730,16 @@ fn opt_safe_dce_fn(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                     out_a1s.add(a1s.get(s).or(0))
                     out_a2s.add(a2s.get(s).or(0))
                 s = s + 1
-            if fn_end < ops.len():
-                out_ops.add(ops.get(fn_end).or(0))
-                out_dsts.add(dsts.get(fn_end).or(0))
-                out_a1s.add(a1s.get(fn_end).or(0))
-                out_a2s.add(a2s.get(fn_end).or(0))
-                i = fn_end + 1
+            if function_end < ops.len():
+                out_ops.add(ops.get(function_end).or(0))
+                out_dsts.add(dsts.get(function_end).or(0))
+                out_a1s.add(a1s.get(function_end).or(0))
+                out_a2s.add(a2s.get(function_end).or(0))
+                i = function_end + 1
             else:
-                i = fn_end
+                i = function_end
             continue
-        out_ops.add(op)
+        out_ops.add(opcode)
         out_dsts.add(dsts.get(i).or(0))
         out_a1s.add(a1s.get(i).or(0))
         out_a2s.add(a2s.get(i).or(0))
@@ -1823,16 +1823,16 @@ fn opt_inline_leaf_small(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
     mut pending_p: List<u64> := []
     mut changes := 0
 
-    mut cur_fn := 999999999
-    mut cur_base := 0
+    mut current_function := 999999999
+    mut current_base := 0
     i = 0
     while i < ops.len():
-        op := ops.get(i).or(0)
+        opcode := ops.get(i).or(0)
         d := dsts.get(i).or(0)
         a1 := a1s.get(i).or(0)
         a2 := a2s.get(i).or(0)
-        if op == op_fn_begin():
-            cur_fn = d
+        if opcode == op_fn_begin():
+            current_function = d
             _rpd := reset_list(pending_d)
             _rpp := reset_list(pending_p)
             # Find max vreg in this function to allocate fresh non-overlapping temps
@@ -1847,16 +1847,16 @@ fn opt_inline_leaf_small(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                 if op_reads_a2(sop) == 1 and a2s.get(s).or(0) > mx:
                     mx = a2s.get(s).or(0)
                 s = s + 1
-            cur_base = mx + 2
-        if op == op_param():
+            current_base = mx + 2
+        if opcode == op_param():
             pending_d.add(d)
             pending_p.add(a1)
             i = i + 1
             continue
-        if op == op_call() and a1 != cur_fn:
+        if opcode == op_call() and a1 != current_function:
             fi := map_find(f_ids, a1)
             if fi < f_ids.len() and pending_p.len() == a2 and f_argcs.get(fi).or(0) == a2:
-                base := cur_base
+                base := current_base
                 fs := f_starts.get(fi).or(0)
                 fe := f_ends.get(fi).or(0)
                 # Copy arguments into base + 0..a2-1
@@ -1895,13 +1895,13 @@ fn opt_inline_leaf_small(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                         out_a1s.add(base + sa1)
                         out_a2s.add(base + sa2)
                     s = s + 1
-                cur_base = base + f_mxs.get(fi).or(0) + 2
+                current_base = base + f_mxs.get(fi).or(0) + 2
                 _rpd2 := reset_list(pending_d)
                 _rpp2 := reset_list(pending_p)
                 changes = changes + 1
                 i = i + 1
                 continue
-        if op == op_call() or op_is_bb_barrier(op) == 1:
+        if opcode == op_call() or op_is_bb_barrier(opcode) == 1:
             mut pi := 0
             while pi < pending_p.len():
                 out_ops.add(op_param())
@@ -1911,7 +1911,7 @@ fn opt_inline_leaf_small(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                 pi = pi + 1
             _rpd3 := reset_list(pending_d)
             _rpp3 := reset_list(pending_p)
-        out_ops.add(op)
+        out_ops.add(opcode)
         out_dsts.add(d)
         out_a1s.add(a1)
         out_a2s.add(a2)
@@ -1951,17 +1951,17 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
     mut out_dsts: List<u64> := []
     mut out_a1s: List<u64> := []
     mut out_a2s: List<u64> := []
-    mut hoisted_idx: List<u64> := []
+    mut hoisted_index: List<u64> := []
     mut changes := 0
 
     mut i := 0
     while i < ops.len():
-        op := ops.get(i).or(0)
-        if op == op_label():
+        opcode := ops.get(i).or(0)
+        if opcode == op_label():
             lid := dsts.get(i).or(0)
             # Find matching backward jmp lid within same function
             mut back_j := 0
-            mut ext_jmp := 0
+            mut extension_jmp := 0
             mut j := i + 1
             while j < ops.len() and ops.get(j).or(0) != op_fn_end():
                 if ops.get(j).or(0) == op_jmp() and dsts.get(j).or(0) == lid:
@@ -1977,13 +1977,13 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                     if q < i or q > back_j:
                         qop := ops.get(q).or(0)
                         if (qop == op_jmp() or qop == op_br_false()) and dsts.get(q).or(0) == lid:
-                            ext_jmp = 1
+                            extension_jmp = 1
                     q = q + 1
-            if back_j > i + 1 and ext_jmp == 0:
-                _rh := reset_list(hoisted_idx)
-                mut p_fn := i
-                while p_fn > 0 and ops.get(p_fn).or(0) != op_fn_begin():
-                    p_fn = p_fn - 1
+            if back_j > i + 1 and extension_jmp == 0:
+                _rh := reset_list(hoisted_index)
+                mut p_function := i
+                while p_function > 0 and ops.get(p_function).or(0) != op_fn_begin():
+                    p_function = p_function - 1
                 mut s := i + 1
                 while s < back_j:
                     sop := ops.get(s).or(0)
@@ -1994,7 +1994,7 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                         cand_a2 := a2s.get(s).or(0)
                         mut defs := 0
                         mut read_before := 0
-                        mut op_inv := 1
+                        mut opcode_inv := 1
                         mut k := i + 1
                         while k < back_j:
                             kop := ops.get(k).or(0)
@@ -2003,8 +2003,8 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                                 if kd == cand_d:
                                     defs = defs + 1
                                 if sop != op_iconst() and (kd == cand_a1 or kd == cand_a2):
-                                    if map_find(hoisted_idx, k) == hoisted_idx.len():
-                                        op_inv = 0
+                                    if map_find(hoisted_index, k) == hoisted_index.len():
+                                        opcode_inv = 0
                             if k < s:
                                 if (op_reads_a1(kop) == 1 and a1s.get(k).or(0) == cand_d) or (op_reads_a2(kop) == 1 and a2s.get(k).or(0) == cand_d):
                                     read_before = 1
@@ -2012,31 +2012,31 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                                     read_before = 1
                             k = k + 1
                         # Ensure cand_d is not defined anywhere outside [i+1, back_j] in this function
-                        if defs == 1 and read_before == 0 and op_inv == 1:
-                            mut q_fn := p_fn + 1
-                            while q_fn < ops.len() and ops.get(q_fn).or(0) != op_fn_end():
-                                if q_fn < i + 1 or q_fn >= back_j:
-                                    qop := ops.get(q_fn).or(0)
-                                    if (op_writes_dst(qop) == 1 or qop >= op_print_str()) and dsts.get(q_fn).or(0) == cand_d:
+                        if defs == 1 and read_before == 0 and opcode_inv == 1:
+                            mut q_function := p_function + 1
+                            while q_function < ops.len() and ops.get(q_function).or(0) != op_fn_end():
+                                if q_function < i + 1 or q_function >= back_j:
+                                    qop := ops.get(q_function).or(0)
+                                    if (op_writes_dst(qop) == 1 or qop >= op_print_str()) and dsts.get(q_function).or(0) == cand_d:
                                         defs = defs + 1
-                                q_fn = q_fn + 1
-                        if defs == 1 and read_before == 0 and op_inv == 1:
+                                q_function = q_function + 1
+                        if defs == 1 and read_before == 0 and opcode_inv == 1:
                             out_ops.add(sop)
                             out_dsts.add(cand_d)
                             out_a1s.add(cand_a1)
                             out_a2s.add(cand_a2)
-                            hoisted_idx.add(s)
+                            hoisted_index.add(s)
                             changes = changes + 1
                     s = s + 1
                 # Emit label L_hdr
-                out_ops.add(op)
+                out_ops.add(opcode)
                 out_dsts.add(lid)
                 out_a1s.add(a1s.get(i).or(0))
                 out_a2s.add(a2s.get(i).or(0))
                 # Emit loop body skipping hoisted op_iconst indices
                 s = i + 1
                 while s <= back_j:
-                    if map_find(hoisted_idx, s) == hoisted_idx.len():
+                    if map_find(hoisted_index, s) == hoisted_index.len():
                         out_ops.add(ops.get(s).or(0))
                         out_dsts.add(dsts.get(s).or(0))
                         out_a1s.add(a1s.get(s).or(0))
@@ -2044,13 +2044,13 @@ fn opt_licm_iconst(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, 
                     s = s + 1
                 i = back_j + 1
                 continue
-        out_ops.add(op)
+        out_ops.add(opcode)
         out_dsts.add(dsts.get(i).or(0))
         out_a1s.add(a1s.get(i).or(0))
         out_a2s.add(a2s.get(i).or(0))
         i = i + 1
 
-    hoisted_idx.free()
+    hoisted_index.free()
     if changes > 0:
         _r0 := reset_list(ops)
         _r1 := reset_list(dsts)

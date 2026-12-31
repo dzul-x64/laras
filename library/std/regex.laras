@@ -72,7 +72,7 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
     if plen > slice.len(pat) or slice.len(prog) < 16:
         return REGEX_ERR_BOUNDS
     max_atoms := (slice.len(prog) - 16) / 8
-    cls_cap := slice.len(cls_buf)
+    class_name_cap := slice.len(cls_buf)
     if max_atoms == 0:
         return REGEX_ERR_CAPACITY
     mut i: u64 := 0
@@ -98,13 +98,13 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
             return REGEX_ERR_CAPACITY
         c := pat[i]
         mut kind: u64 := RK_LIT
-        mut arg: u64 := c as u64
+        mut argument: u64 := c as u64
         mut clen: u64 := 0
         if is_quant_byte(c) == 1:
             return REGEX_ERR_SYNTAX
         if c == 46:
             kind = RK_ANY
-            arg = 0
+            argument = 0
             i = i + 1
         elif c == 92:
             if i + 1 >= end_p:
@@ -112,25 +112,25 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
             e := pat[i + 1]
             if e == 100:
                 kind = RK_DIGIT
-                arg = 0
+                argument = 0
             elif e == 119:
                 kind = RK_WORD
-                arg = 0
+                argument = 0
             elif e == 115:
                 kind = RK_SPACE
-                arg = 0
+                argument = 0
             elif e == 110:
                 kind = RK_LIT
-                arg = 10
+                argument = 10
             elif e == 116:
                 kind = RK_LIT
-                arg = 9
+                argument = 9
             elif e == 114:
                 kind = RK_LIT
-                arg = 13
+                argument = 13
             else:
                 kind = RK_LIT
-                arg = e as u64
+                argument = e as u64
             i = i + 2
         elif c == 91:
             i = i + 1
@@ -170,20 +170,20 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
                             i = i + 1
                         if hi < lo:
                             return REGEX_ERR_SYNTAX
-                    if cp + 2 > cls_cap or cp - cstart + 2 > 255:
+                    if cp + 2 > class_name_cap or cp - cstart + 2 > 255:
                         return REGEX_ERR_CAPACITY
                     cls_buf[cp] = lo
                     cls_buf[cp + 1] = hi
                     cp = cp + 2
             if closed == 0:
                 return REGEX_ERR_SYNTAX
-            arg = cstart
+            argument = cstart
             clen = cp - cstart
         elif c == 93:
             return REGEX_ERR_SYNTAX
         else:
             kind = RK_LIT
-            arg = c as u64
+            argument = c as u64
             i = i + 1
         mut quant: u64 := RQ_ONE
         if i < end_p:
@@ -200,7 +200,7 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
         aoff := 16 + na * 8
         prog[aoff] = kind as u8
         prog[aoff + 1] = quant as u8
-        prog[aoff + 2] = arg as u8
+        prog[aoff + 2] = argument as u8
         prog[aoff + 3] = clen as u8
         prog[aoff + 4] = 0
         prog[aoff + 5] = 0
@@ -214,10 +214,10 @@ pub fn regex_compile(pat: slice<u8>, plen: u64, prog: slice<mut u8>, cls_buf: sl
 fn atom_matches(prog: slice<u8>, cls_buf: slice<u8>, idx: u64, ch: u8) -> u64:
     aoff := 16 + idx * 8
     kind := prog[aoff] as u64
-    arg := prog[aoff + 2] as u64
+    argument := prog[aoff + 2] as u64
     clen := prog[aoff + 3] as u64
     if kind == RK_LIT:
-        if (ch as u64) == arg:
+        if (ch as u64) == argument:
             return 1
         return 0
     if kind == RK_ANY:
@@ -234,8 +234,8 @@ fn atom_matches(prog: slice<u8>, cls_buf: slice<u8>, idx: u64, ch: u8) -> u64:
         mut hit: u64 := 0
         mut k: u64 := 0
         while k + 1 < clen:
-            lo := cls_buf[arg + k]
-            hi := cls_buf[arg + k + 1]
+            lo := cls_buf[argument + k]
+            hi := cls_buf[argument + k + 1]
             if ch >= lo and ch <= hi:
                 hit = 1
             k = k + 2
@@ -281,38 +281,38 @@ fn match_from(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u64, s
         if (flags & 2) == 0 or start_pos == tlen:
             matched = 1
             last_end = start_pos
-    mut pos: u64 := start_pos
-    mut cur_off: u64 := 0
-    mut nxt_off: u64 := nstates
-    while pos < tlen:
-        ch := text[pos]
+    mut position: u64 := start_pos
+    mut current_offset: u64 := 0
+    mut next_node_offset: u64 := nstates
+    while position < tlen:
+        character := text[position]
         i = 0
         while i < nstates:
-            work[nxt_off + i] = 0
+            work[next_node_offset + i] = 0
             i = i + 1
         mut any_live: u64 := 0
         i = 0
         while i < na:
-            if work[cur_off + i] != 0:
-                if atom_matches(prog, cls_buf, i, ch) == 1:
+            if work[current_offset + i] != 0:
+                if atom_matches(prog, cls_buf, i, character) == 1:
                     q := prog[16 + i * 8 + 1] as u64
                     if q == RQ_STAR or q == RQ_PLUS:
-                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i)
-                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                        add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i)
+                        add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i + 1)
                     else:
-                        add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                        add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i + 1)
                     any_live = 1
             i = i + 1
-        scratch := cur_off
-        cur_off = nxt_off
-        nxt_off = scratch
-        pos = pos + 1
-        if work[cur_off + na] != 0:
-            if (flags & 2) == 0 or pos == tlen:
+        scratch := current_offset
+        current_offset = next_node_offset
+        next_node_offset = scratch
+        position = position + 1
+        if work[current_offset + na] != 0:
+            if (flags & 2) == 0 or position == tlen:
                 matched = 1
-                last_end = pos
+                last_end = position
         if any_live == 0:
-            pos = tlen
+            position = tlen
     if matched == 1:
         rx_u64_set(out_end, 0, last_end)
         return REGEX_OK
@@ -353,43 +353,43 @@ pub fn regex_find(prog: slice<u8>, cls_buf: slice<u8>, text: slice<u8>, tlen: u6
             if (flags & 2) == 0 or s == tlen:
                 have_match = 1
                 last_end = s
-        mut pos: u64 := s
-        mut cur_off: u64 := 0
-        mut nxt_off: u64 := nstates
-        while pos < tlen:
-            ch := text[pos]
+        mut position: u64 := s
+        mut current_offset: u64 := 0
+        mut next_node_offset: u64 := nstates
+        while position < tlen:
+            character := text[position]
             i = 0
             while i < nstates:
-                work[nxt_off + i] = 0
+                work[next_node_offset + i] = 0
                 i = i + 1
             mut any_live := 0
             i = 0
             while i < na:
-                if work[cur_off + i] != 0:
-                    if atom_matches(prog, cls_buf, i, ch) == 1:
+                if work[current_offset + i] != 0:
+                    if atom_matches(prog, cls_buf, i, character) == 1:
                         q := prog[16 + i * 8 + 1] as u64
                         if q == RQ_STAR or q == RQ_PLUS:
-                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i)
-                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                            add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i)
+                            add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i + 1)
                         else:
-                            add_eps_closure(prog, na, slice(work, nxt_off, nstates), i + 1)
+                            add_eps_closure(prog, na, slice(work, next_node_offset, nstates), i + 1)
                         any_live = 1
                 i = i + 1
-            mut scratch := cur_off
-            cur_off = nxt_off
-            nxt_off = scratch
-            pos = pos + 1
-            if work[cur_off + na] != 0:
-                if (flags & 2) == 0 or pos == tlen:
+            mut scratch := current_offset
+            current_offset = next_node_offset
+            next_node_offset = scratch
+            position = position + 1
+            if work[current_offset + na] != 0:
+                if (flags & 2) == 0 or position == tlen:
                     have_match = 1
-                    last_end = pos
+                    last_end = position
             if any_live == 0:
                 break
         if have_match == 1:
             rx_u64_set(out_span, 0, s)
             rx_u64_set(out_span, 8, last_end)
             return REGEX_OK
-        if pos == tlen:
+        if position == tlen:
             # Reached end of text while still live and no match for start `s`;
             # no later start can match a suffix of already-consumed text.
             return REGEX_NO_MATCH

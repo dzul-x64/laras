@@ -138,8 +138,8 @@ fn lookup_sym(m: slice<u8>, cnt: u64, off: u64, nlen: u64) -> u64:
     mut i: u64 := 0
     while i < cnt:
         slot := SYM_NAMES_OFF + i * SYM_STRIDE
-        slen := m[slot] as u64
-        if eq_mem(m, slot + 1, slen, off, nlen) == 1:
+        string_length := m[slot] as u64
+        if eq_mem(m, slot + 1, string_length, off, nlen) == 1:
             return i
         i = i + 1
     return MAX_SYMS
@@ -298,19 +298,19 @@ fn write_out_file(m: slice<u8>, plen: u64, nbytes: u64) -> u64:
     return 2
 
 fn compile_source_to_arm64(m: slice<mut u8>, slen: u64) -> u64:
-    mut sym_cnt: u64 := 0
+    mut sym_count: u64 := 0
     mut in_main: u64 := 0
     mut saw_ret: u64 := 0
-    mut op: u64 := 0
+    mut opcode: u64 := 0
     mut lhs: u64 := 0
     mut rhs: u64 := 0
-    mut pos: u64 := SRC_OFF
-    src_end := SRC_OFF + slen
-    while pos < src_end:
-        mut end: u64 := pos
-        while end < src_end and m[end] != 10:
+    mut position: u64 := SRC_OFF
+    source_end := SRC_OFF + slen
+    while position < source_end:
+        mut end: u64 := position
+        while end < source_end and m[end] != 10:
             end = end + 1
-        ls := skip_ws(m, pos, end)
+        ls := skip_ws(m, position, end)
         if ls < end and m[ls] != 35:
             if eq_str(m, ls, 10, "pub fn mai") == 1 or eq_str(m, ls, 7, "fn main") == 1:
                 in_main = 1
@@ -318,31 +318,31 @@ fn compile_source_to_arm64(m: slice<mut u8>, slen: u64) -> u64:
                 if in_main == 1:
                     if eq_str(m, ls, 7, "return ") == 1:
                         rp := skip_ws(m, ls + 7, end)
-                        if atom_valid(m, sym_cnt, rp, end) == 0:
+                        if atom_valid(m, sym_count, rp, end) == 0:
                             return 10
-                        lhs = resolve_atom(m, sym_cnt, rp, end)
+                        lhs = resolve_atom(m, sym_count, rp, end)
                         ap := skip_ws(m, advance_atom(m, rp, end), end)
                         if ap < end:
                             och := m[ap] as u64
                             if och == 43:
-                                op = 1
+                                opcode = 1
                             else:
                                 if och == 45:
-                                    op = 2
+                                    opcode = 2
                                 else:
                                     if och == 42:
-                                        op = 3
+                                        opcode = 3
                                     else:
                                         if och == 47:
-                                            op = 4
+                                            opcode = 4
                                         else:
                                             return 11
                             rp2 := skip_ws(m, ap + 1, end)
-                            if atom_valid(m, sym_cnt, rp2, end) == 0:
+                            if atom_valid(m, sym_count, rp2, end) == 0:
                                 return 12
-                            rhs = resolve_atom(m, sym_cnt, rp2, end)
+                            rhs = resolve_atom(m, sym_count, rp2, end)
                         else:
-                            op = 0
+                            opcode = 0
                         saw_ret = 1
                     else:
                         ne := skip_ident(m, ls, end)
@@ -351,39 +351,39 @@ fn compile_source_to_arm64(m: slice<mut u8>, slen: u64) -> u64:
                             vp := skip_ws(m, after_n + 2, end)
                             if is_digit(m[vp] as u64) == 0:
                                 return 13
-                            sym_cnt = store_sym(m, sym_cnt, ls, ne - ls, parse_u64_any(m, vp, end))
+                            sym_count = store_sym(m, sym_count, ls, ne - ls, parse_u64_any(m, vp, end))
                         else:
                             return 14
-        pos = end + 1
+        position = end + 1
     if in_main == 0 or saw_ret == 0:
         return 15
-    return emit_elf64_arm64_expr(m, op, lhs, rhs)
+    return emit_elf64_arm64_expr(m, opcode, lhs, rhs)
 
 pub fn main() -> u64:
     match linux.alloc(ARENA_SZ):
         ok(hm):
             m := linux.bytes(hm)
-            mlen := copy_arg(m, 1, MODE_OFF, 32)
+            match_length := copy_arg(m, 1, MODE_OFF, 32)
             mut rc: u64 := 1
-            if mlen > 0 and eq_str(m, MODE_OFF, mlen, "compile") == 1:
+            if match_length > 0 and eq_str(m, MODE_OFF, match_length, "compile") == 1:
                 ilen := copy_arg(m, 2, IN_PATH_OFF, 1800)
                 olen := copy_arg(m, 3, PATH_OFF, 2000)
                 if ilen == 0 or olen == 0:
                     rc = 1
                 else:
-                    slen := read_src_file(m, ilen)
-                    if slen > SRC_CAP:
+                    string_length := read_src_file(m, ilen)
+                    if string_length > SRC_CAP:
                         rc = 3
                     else:
-                        sz := compile_source_to_arm64(m, slen)
-                        if sz < 100:
-                            rc = sz
+                        size := compile_source_to_arm64(m, string_length)
+                        if size < 100:
+                            rc = size
                         else:
-                            rc = write_out_file(m, olen, sz)
+                            rc = write_out_file(m, olen, size)
             else:
-                plen := copy_arg(m, 1, PATH_OFF, 2000)
+                path_length := copy_arg(m, 1, PATH_OFF, 2000)
                 clen := copy_arg(m, 2, CODE_OFF, 16)
-                if plen == 0 or clen == 0:
+                if path_length == 0 or clen == 0:
                     rc = 1
                 else:
                     code := parse_u64_dec(m, CODE_OFF, clen)
@@ -391,7 +391,7 @@ pub fn main() -> u64:
                         rc = 5
                     else:
                         sz2 := emit_elf64_arm64_expr(m, 0, code, 0)
-                        rc = write_out_file(m, plen, sz2)
+                        rc = write_out_file(m, path_length, sz2)
             match linux.free(hm):
                 ok(z):
                     return rc

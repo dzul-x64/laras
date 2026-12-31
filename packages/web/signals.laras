@@ -51,11 +51,11 @@ pub fn create_node(m: slice<mut u8>, base: u64, kind: u64, initial: u64) -> u64:
     count := schema.get_u64_le(m, base)
     if count >= MAX_NODES:
         return 999999
-    node_addr := node_off(base, count)
-    schema.set_u64_le(m, node_addr, kind)
-    schema.set_u64_le(m, node_addr + 8, initial)
-    schema.set_u64_le(m, node_addr + 16, 0)
-    schema.set_u64_le(m, node_addr + 24, 0)
+    node_address := node_off(base, count)
+    schema.set_u64_le(m, node_address, kind)
+    schema.set_u64_le(m, node_address + 8, initial)
+    schema.set_u64_le(m, node_address + 16, 0)
+    schema.set_u64_le(m, node_address + 24, 0)
     schema.set_u64_le(m, base, count + 1)
     return count
 
@@ -76,13 +76,13 @@ fn has_path(m: slice<u8>, base: u64, start: u64, target: u64, depth: u64) -> u64
         return 1
     if depth >= MAX_NODES:
         return 0
-    ec := schema.get_u64_le(m, base + 8)
+    edge_count := schema.get_u64_le(m, base + 8)
     mut i: u64 := 0
-    while i < ec:
-        edge_addr := edge_off(base, i)
-        if schema.get_u64_le(m, edge_addr) == start:
-            nxt := schema.get_u64_le(m, edge_addr + 8)
-            if has_path(m, base, nxt, target, depth + 1) == 1:
+    while i < edge_count:
+        edge_address := edge_off(base, i)
+        if schema.get_u64_le(m, edge_address) == start:
+            next_node := schema.get_u64_le(m, edge_address + 8)
+            if has_path(m, base, next_node, target, depth + 1) == 1:
                 return 1
         i = i + 1
     return 0
@@ -91,58 +91,58 @@ fn has_path(m: slice<u8>, base: u64, start: u64, target: u64, depth: u64) -> u64
 pub fn connect(m: slice<mut u8>, base: u64, from_id: u64, to_id: u64) -> u64:
     if from_id == to_id:
         return RX_ERR_CYCLE
-    ec := schema.get_u64_le(m, base + 8)
-    if ec >= MAX_EDGES:
+    edge_count := schema.get_u64_le(m, base + 8)
+    if edge_count >= MAX_EDGES:
         return RX_ERR_CAPACITY
     if has_path(m, base, to_id, from_id, 0) == 1:
         return RX_ERR_CYCLE
-    edge_addr := edge_off(base, ec)
-    schema.set_u64_le(m, edge_addr, from_id)
-    schema.set_u64_le(m, edge_addr + 8, to_id)
-    schema.set_u64_le(m, base + 8, ec + 1)
+    edge_address := edge_off(base, edge_count)
+    schema.set_u64_le(m, edge_address, from_id)
+    schema.set_u64_le(m, edge_address + 8, to_id)
+    schema.set_u64_le(m, base + 8, edge_count + 1)
     return RX_OK
 
 fn mark_dependents_dirty(m: slice<mut u8>, base: u64, src_id: u64) -> u64:
-    ec := schema.get_u64_le(m, base + 8)
+    edge_count := schema.get_u64_le(m, base + 8)
     mut i: u64 := 0
-    while i < ec:
-        edge_addr := edge_off(base, i)
-        if schema.get_u64_le(m, edge_addr) == src_id:
-            dst := schema.get_u64_le(m, edge_addr + 8)
-            schema.set_u64_le(m, node_off(base, dst) + 16, 1)
+    while i < edge_count:
+        edge_address := edge_off(base, i)
+        if schema.get_u64_le(m, edge_address) == src_id:
+            destination := schema.get_u64_le(m, edge_address + 8)
+            schema.set_u64_le(m, node_off(base, destination) + 16, 1)
         i = i + 1
     return 0
 
 ## Assign a mutable source value. Rejects derived nodes (`RX_ERR_READONLY`)
 ## and stops propagation when the new value equals the current value.
 pub fn set_source(m: slice<mut u8>, base: u64, id: u64, new_val: u64) -> u64:
-    node_addr := node_off(base, id)
-    if schema.get_u64_le(m, node_addr) != NODE_SOURCE:
+    node_address := node_off(base, id)
+    if schema.get_u64_le(m, node_address) != NODE_SOURCE:
         return RX_ERR_READONLY
-    old_val := schema.get_u64_le(m, node_addr + 8)
-    if old_val == new_val:
+    old_value := schema.get_u64_le(m, node_address + 8)
+    if old_value == new_val:
         return RX_OK
-    schema.set_u64_le(m, node_addr + 8, new_val)
-    version := schema.get_u64_le(m, node_addr + 24)
-    schema.set_u64_le(m, node_addr + 24, version + 1)
+    schema.set_u64_le(m, node_address + 8, new_val)
+    version := schema.get_u64_le(m, node_address + 24)
+    schema.set_u64_le(m, node_address + 24, version + 1)
     mark_dependents_dirty(m, base, id)
     return RX_OK
 
 ## Commit a derived value if dirty, clearing the dirty bit and incrementing eval_count.
 ## Stops downstream propagation when computed value equals previous value.
 pub fn update_derived(m: slice<mut u8>, base: u64, id: u64, computed: u64) -> u64:
-    node_addr := node_off(base, id)
-    if schema.get_u64_le(m, node_addr + 16) == 0:
+    node_address := node_off(base, id)
+    if schema.get_u64_le(m, node_address + 16) == 0:
         return RX_OK
-    schema.set_u64_le(m, node_addr + 16, 0)
-    ec := schema.get_u64_le(m, base + 24)
-    schema.set_u64_le(m, base + 24, ec + 1)
-    old_val := schema.get_u64_le(m, node_addr + 8)
-    if old_val == computed:
+    schema.set_u64_le(m, node_address + 16, 0)
+    edge_count := schema.get_u64_le(m, base + 24)
+    schema.set_u64_le(m, base + 24, edge_count + 1)
+    old_value := schema.get_u64_le(m, node_address + 8)
+    if old_value == computed:
         return RX_OK
-    schema.set_u64_le(m, node_addr + 8, computed)
-    version := schema.get_u64_le(m, node_addr + 24)
-    schema.set_u64_le(m, node_addr + 24, version + 1)
+    schema.set_u64_le(m, node_address + 8, computed)
+    version := schema.get_u64_le(m, node_address + 24)
+    schema.set_u64_le(m, node_address + 24, version + 1)
     mark_dependents_dirty(m, base, id)
     return RX_OK
 

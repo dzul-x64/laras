@@ -129,23 +129,23 @@ fn matches_module(table: slice<u8>, pos: u64, uri: slice<u8>, dir: u64, start: u
     return 1
 
 fn overlay(table: slice<u8>, stride: u64, uri: slice<u8>, length: u64, start: u64, size: u64, mut deps: List<u64>) -> u64:
-    dir := directory_end(uri, length)
-    mut pos := 0
+    directory := directory_end(uri, length)
+    mut position := 0
     if stride == 0:
         return 9
     table_size := linux.len(table)
-    while pos + stride <= table_size:
-        if matches_module(table, pos, uri, dir, start, size) == 1:
-            deps.add(pos / stride)
-            n := word(table, pos + 16)
-            if (word(table, pos + 24) & 2) != 0 or sb.len() + n > 524286:
+    while position + stride <= table_size:
+        if matches_module(table, position, uri, directory, start, size) == 1:
+            deps.add(position / stride)
+            n := word(table, position + 16)
+            if (word(table, position + 24) & 2) != 0 or sb.len() + n > 524286:
                 return 9
             mut i := 0
             while i < n:
-                sb.byte(table[pos + 2032 + i] as u64)
+                sb.byte(table[position + 2032 + i] as u64)
                 i = i + 1
             return 0
-        pos = pos + stride
+        position = position + stride
     return 2
 
 fn resolve(uri: slice<u8>, length: u64, work: slice<mut u8>, mut modules: List<u64>, table: slice<u8>, stride: u64, mut deps: List<u64>) -> u64:
@@ -237,10 +237,10 @@ fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_len: u64, mut work: sl
     while i < mod_len + 6:
         work[base + i] = str.at(".laras", i - mod_len) as u8
         i = i + 1
-    full_len := base + i
+    full_length := base + i
     mut read_n := 0
     mut opened := 0
-    match linux.open_path(slice(work, 0, full_len)):
+    match linux.open_path(slice(work, 0, full_length)):
         ok(file):
             opened = 1
             mut total := 0
@@ -268,7 +268,7 @@ fn try_read_module_at(base: u64, mod_name: slice<u8>, mod_len: u64, mut work: sl
     if opened == 0 or read_n == 0:
         return 0
     mut k := 0
-    while k < full_len and k < 512:
+    while k < full_length and k < 512:
         path_out[k] = work[k]
         k = k + 1
     path_len_out.add(k)
@@ -286,19 +286,19 @@ fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mu
         path_out[d] = work[d]
         d = d + 1
     suffix := "compiler/sysroot/linux/"
-    slen := str.len(suffix)
+    string_length := str.len(suffix)
     mut depth := 0
     while depth < 6 and cursor > 0:
-        if cursor + slen + mod_len + 6 <= 512:
+        if cursor + string_length + mod_len + 6 <= 512:
             mut j := 0
             while j < cursor:
                 work[j] = path_out[j]
                 j = j + 1
             mut s := 0
-            while s < slen:
+            while s < string_length:
                 work[cursor + s] = str.at(suffix, s) as u8
                 s = s + 1
-            n := try_read_module_at(cursor + slen, mod_name, mod_len, work, path_out, path_len_out)
+            n := try_read_module_at(cursor + string_length, mod_name, mod_len, work, path_out, path_len_out)
             if n > 0:
                 return n
         # Walk up one directory
@@ -312,13 +312,13 @@ fn try_sysroot_ancestors(doc_dir_len: u64, mod_name: slice<u8>, mod_len: u64, mu
     return 0
 
 fn open_module_source(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_out: slice<mut u8>, mut path_len_out: List<u64>) -> u64:
-    doc_dir := parent(uri, uri_len, work)
-    mut n := try_read_module_at(doc_dir, mod_name, mod_len, work, path_out, path_len_out)
+    doc_directory := parent(uri, uri_len, work)
+    mut n := try_read_module_at(doc_directory, mod_name, mod_len, work, path_out, path_len_out)
     if n > 0:
         return n
     # Try sysroot under workspace ancestors before installed lib/ so goto-def opens real source
-    if doc_dir > 0:
-        n = try_sysroot_ancestors(doc_dir, mod_name, mod_len, work, path_out, path_len_out)
+    if doc_directory > 0:
+        n = try_sysroot_ancestors(doc_directory, mod_name, mod_len, work, path_out, path_len_out)
         if n > 0:
             return n
     n = try_read_module_at(library(work), mod_name, mod_len, work, path_out, path_len_out)
@@ -329,10 +329,10 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
         return 0
     mut starts: List<u64> := List()
     mut lens: List<u64> := List()
-    mut cur_end := def_line_start
+    mut current_end := def_line_start
     mut keep := 1
-    while keep == 1 and cur_end > 0:
-        mut le := cur_end - 1
+    while keep == 1 and current_end > 0:
+        mut le := current_end - 1
         if le > 0 and buf[le - 1] == 13:
             le = le - 1
         mut ls := le
@@ -347,7 +347,7 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
                 ds = ds + 1
             starts.add(ds)
             lens.add(le - ds)
-            cur_end = ls
+            current_end = ls
         else:
             keep = 0
     mut out := 0
@@ -355,12 +355,12 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
     while i > 0:
         i = i - 1
         st := starts.get(i).or(0)
-        ln := lens.get(i).or(0)
+        line := lens.get(i).or(0)
         if out > 0 and out < doc_cap:
             doc_out[out] = 10
             out = out + 1
         mut k := 0
-        while k < ln and out < doc_cap:
+        while k < line and out < doc_cap:
             doc_out[out] = buf[st + k]
             out = out + 1
             k = k + 1
@@ -369,14 +369,14 @@ fn collect_doc_above(buf: slice<u8>, def_line_start: u64, mut doc_out: slice<mut
     return out
 
 fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, doc_cap: u64) -> u64:
-    mut pos := 0
+    mut position := 0
     mut out_n := 0
     mut keep := 1
-    while keep == 1 and pos < read_n:
-        mut end := pos
+    while keep == 1 and position < read_n:
+        mut end := position
         while end < read_n and buf[end] != 10:
             end = end + 1
-        mut ls := pos
+        mut ls := position
         while ls < end and (buf[ls] == 32 or buf[ls] == 9):
             ls = ls + 1
         if ls + 1 < end and buf[ls] == 35 and (buf[ls + 1] == 33 or buf[ls + 1] == 35):
@@ -391,9 +391,9 @@ fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, 
                     doc_out[out_n] = buf[ds]
                     out_n = out_n + 1
                 ds = ds + 1
-            pos = end + 1
+            position = end + 1
         elif ls == end:
-            pos = end + 1
+            position = end + 1
         else:
             keep = 0
     return out_n
@@ -403,56 +403,56 @@ fn collect_leading_doc(buf: slice<u8>, read_n: u64, mut doc_out: slice<mut u8>, 
 pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, member_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut sig_out: slice<mut u8>, mut doc_out: slice<mut u8>, mut path_out: slice<mut u8>, mut info: List<u64>) -> u64:
     if mod_len == 0 or mod_len > 200:
         return 0
-    mut path_len_box: List<u64> := List()
-    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_out, path_len_box)
+    mut path_length_box: List<u64> := List()
+    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_out, path_length_box)
     if read_n == 0:
-        path_len_box.free()
+        path_length_box.free()
         return 0
-    path_len := path_len_box.get(0).or(0)
-    path_len_box.free()
-    src := slice(work, 512, read_n)
+    path_length := path_length_box.get(0).or(0)
+    path_length_box.free()
+    source := slice(work, 512, read_n)
     if member_len == 0:
-        doc_len := collect_leading_doc(src, read_n, doc_out, 1024)
+        doc_length := collect_leading_doc(source, read_n, doc_out, 1024)
         info.add(1)
         info.add(0)
         info.add(0)
         info.add(0)
-        info.add(doc_len)
-        info.add(path_len)
+        info.add(doc_length)
+        info.add(path_length)
         return 1
-    mut pos := 0
-    mut ln := 0
-    while pos < read_n:
-        mut end := pos
-        while end < read_n and src[end] != 10:
+    mut position := 0
+    mut line := 0
+    while position < read_n:
+        mut end := position
+        while end < read_n and source[end] != 10:
             end = end + 1
         mut line_end := end
-        if line_end > pos and src[line_end - 1] == 13:
+        if line_end > position and source[line_end - 1] == 13:
             line_end = line_end - 1
-        mut ls := pos
-        while ls < line_end and (src[ls] == 32 or src[ls] == 9):
+        mut ls := position
+        while ls < line_end and (source[ls] == 32 or source[ls] == 9):
             ls = ls + 1
         mut ks := ls
-        if match_kw_at(src, ks, line_end, "pub ") == 1:
+        if match_kw_at(source, ks, line_end, "pub ") == 1:
             ks = ks + 4
         mut ns := 0
-        if match_kw_at(src, ks, line_end, "fn ") == 1:
+        if match_kw_at(source, ks, line_end, "fn ") == 1:
             ns = ks + 3
-        elif match_kw_at(src, ks, line_end, "struct ") == 1:
+        elif match_kw_at(source, ks, line_end, "struct ") == 1:
             ns = ks + 7
-        elif match_kw_at(src, ks, line_end, "enum ") == 1:
+        elif match_kw_at(source, ks, line_end, "enum ") == 1:
             ns = ks + 5
-        elif match_kw_at(src, ks, line_end, "const ") == 1:
+        elif match_kw_at(source, ks, line_end, "const ") == 1:
             ns = ks + 6
         if ns != 0:
             mut ne := ns
-            while ne < line_end and is_ident_byte(src[ne] as u64) == 1:
+            while ne < line_end and is_ident_byte(source[ne] as u64) == 1:
                 ne = ne + 1
             if (ne - ns) == member_len:
                 mut matched := 1
                 mut k := 0
                 while k < member_len:
-                    if src[ns + k] != member[k]:
+                    if source[ns + k] != member[k]:
                         matched = 0
                         k = member_len
                     else:
@@ -463,62 +463,62 @@ pub fn resolve_member(mod_name: slice<u8>, mod_len: u64, member: slice<u8>, memb
                         sl = 256
                     mut s := 0
                     while s < sl:
-                        sig_out[s] = src[ls + s]
+                        sig_out[s] = source[ls + s]
                         s = s + 1
-                    doc_len := collect_doc_above(src, pos, doc_out, 1024)
+                    doc_length := collect_doc_above(source, position, doc_out, 1024)
                     info.add(1)
-                    info.add(ln)
-                    info.add(ns - pos)
+                    info.add(line)
+                    info.add(ns - position)
                     info.add(sl)
-                    info.add(doc_len)
-                    info.add(path_len)
+                    info.add(doc_length)
+                    info.add(path_length)
                     return 1
-        ln = ln + 1
-        pos = end + 1
+        line = line + 1
+        position = end + 1
     return 0
 
 ## Write JSON completion item entries for public declarations in a resolved module.
 pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, uri_len: u64, mut work: slice<mut u8>, mut path_tmp: slice<mut u8>, mut out: slice<mut u8>, cap: u64) -> u64:
     if mod_len == 0 or mod_len > 200 or cap < 64:
         return 0
-    mut path_len_box: List<u64> := List()
-    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_tmp, path_len_box)
-    path_len_box.free()
+    mut path_length_box: List<u64> := List()
+    read_n := open_module_source(mod_name, mod_len, uri, uri_len, work, path_tmp, path_length_box)
+    path_length_box.free()
     if read_n == 0:
         return 0
-    src := slice(work, 512, read_n)
-    mut pos := 0
+    source := slice(work, 512, read_n)
+    mut position := 0
     mut out_n := 0
     mut count := 0
-    while pos < read_n and count < 64 and out_n + 128 < cap:
-        mut end := pos
-        while end < read_n and src[end] != 10:
+    while position < read_n and count < 64 and out_n + 128 < cap:
+        mut end := position
+        while end < read_n and source[end] != 10:
             end = end + 1
         mut line_end := end
-        if line_end > pos and src[line_end - 1] == 13:
+        if line_end > position and source[line_end - 1] == 13:
             line_end = line_end - 1
-        mut ls := pos
-        while ls < line_end and (src[ls] == 32 or src[ls] == 9):
+        mut ls := position
+        while ls < line_end and (source[ls] == 32 or source[ls] == 9):
             ls = ls + 1
-        if match_kw_at(src, ls, line_end, "pub ") == 1:
+        if match_kw_at(source, ls, line_end, "pub ") == 1:
             ks := ls + 4
             mut ns := 0
             mut kind := 0
-            if match_kw_at(src, ks, line_end, "fn ") == 1:
+            if match_kw_at(source, ks, line_end, "fn ") == 1:
                 ns = ks + 3
                 kind = 51
-            elif match_kw_at(src, ks, line_end, "struct ") == 1:
+            elif match_kw_at(source, ks, line_end, "struct ") == 1:
                 ns = ks + 7
                 kind = 22
-            elif match_kw_at(src, ks, line_end, "enum ") == 1:
+            elif match_kw_at(source, ks, line_end, "enum ") == 1:
                 ns = ks + 5
                 kind = 22
-            elif match_kw_at(src, ks, line_end, "const ") == 1:
+            elif match_kw_at(source, ks, line_end, "const ") == 1:
                 ns = ks + 6
                 kind = 21
             if ns != 0:
                 mut ne := ns
-                while ne < line_end and is_ident_byte(src[ne] as u64) == 1:
+                while ne < line_end and is_ident_byte(source[ne] as u64) == 1:
                     ne = ne + 1
                 if ne > ns and ne - ns < 64:
                     if count > 0:
@@ -532,7 +532,7 @@ pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, ur
                         a = a + 1
                     mut k := ns
                     while k < ne:
-                        out[out_n] = src[k]
+                        out[out_n] = source[k]
                         out_n = out_n + 1
                         k = k + 1
                     if kind == 51:
@@ -557,7 +557,7 @@ pub fn list_module_members(mod_name: slice<u8>, mod_len: u64, uri: slice<u8>, ur
                             out_n = out_n + 1
                             b = b + 1
                     count = count + 1
-        pos = end + 1
+        position = end + 1
     return out_n
 
 ## Read leading doc comments (`#!` / `##`) from `<exe_dir>/lib/<mod_name>.laras`.

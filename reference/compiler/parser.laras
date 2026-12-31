@@ -109,10 +109,10 @@ fn (p: &Parser<'a>) at(kind: TokenKind) -> bool:
     return p.peek().kind == kind
 
 fn (p: &mut Parser<'a>) advance() -> Token:
-    tok := p.peek()
+    token := p.peek()
     if p.cursor + 1 < p.tokens.len():
         p.cursor += 1
-    return tok
+    return token
 
 fn (p: &mut Parser<'a>) expect(kind: TokenKind, message: str) -> Result<Token, ()>:
     if p.at(kind):
@@ -129,7 +129,7 @@ fn (p: &mut Parser<'a>) recover_to_newline():
 
 fn (p: &mut Parser<'a>) add_expr(expr: Expr, span: Span) -> NodeId:
     id := NodeId(p.store.exprs.len() as u32)
-    p.store.exprs.push((expr, span))
+    p.store.exprs.push((expression, span))
     return id
 
 fn (p: &mut Parser<'a>) add_stmt(stmt: Stmt, span: Span) -> NodeId:
@@ -181,13 +181,13 @@ fn (p: &mut Parser<'a>) parse_fn_decl(is_pub: bool, start: Span):
         else:
             break
     let _ = p.expect(TokenKind::RParen, "expected ')'")
-    mut ret_ty := Option::None
+    mut ret_type_kind := Option::None
     if p.at(TokenKind::Arrow):
         p.advance()
-        ret_ty = Some(p.parse_type_name())
+        ret_type_kind = Some(p.parse_type_name())
     let _ = p.expect(TokenKind::Colon, "expected ':' before function body")
     body := p.parse_block()
-    p.store.decls.push((Decl::Fn(is_pub: is_pub, name: name, params: params, ret_ty: ret_ty, body: body), start))
+    p.store.decls.push((Decl::Fn(is_pub: is_pub, name: name, params: params, ret_ty: ret_type_kind, body: body), start))
 
 fn (p: &mut Parser<'a>) parse_type_name() -> TypeName:
     base := p.advance().span
@@ -216,8 +216,8 @@ fn (p: &mut Parser<'a>) parse_stmt() -> NodeId:
         p.advance()
         if p.at(TokenKind::Newline) or p.at(TokenKind::Dedent) or p.at(TokenKind::Eof):
             return p.add_stmt(Stmt::Return(value: None), start)
-        expr := p.parse_expr(0)
-        return p.add_stmt(Stmt::Return(value: Some(expr)), start)
+        expression := p.parse_expr(0)
+        return p.add_stmt(Stmt::Return(value: Some(expression)), start)
     if p.at(TokenKind::KwRequires):
         p.advance()
         cond := p.parse_expr(0)
@@ -229,13 +229,13 @@ fn (p: &mut Parser<'a>) parse_stmt() -> NodeId:
     if p.at(TokenKind::KwMut):
         p.advance()
         name := p.advance().span
-        mut ty := Option::None
+        mut type_kind := Option::None
         if p.at(TokenKind::Colon):
             p.advance()
-            ty = Some(p.parse_type_name())
+            type_kind = Some(p.parse_type_name())
         let _ = p.expect(TokenKind::Eq, "expected '=' in mutable binding")
         init_value := p.parse_expr(0)
-        return p.add_stmt(Stmt::Let(is_mut: true, name: name, ty: ty, value: init_value), start)
+        return p.add_stmt(Stmt::Let(is_mut: true, name: name, ty: type_kind, value: init_value), start)
     lhs := p.parse_expr(0)
     if p.at(TokenKind::ColonEq):
         p.advance()
@@ -256,33 +256,33 @@ fn (p: &mut Parser<'a>) parse_expr(min_prec: u8) -> NodeId:
             None: break
         if prec < min_prec:
             break
-        op_span := p.advance().span
+        opcode_span := p.advance().span
         rhs := p.parse_expr(prec + 1)
-        lhs = p.add_expr(Expr::Binary(op: op, lhs: lhs, rhs: rhs), op_span)
+        lhs = p.add_expr(Expr::Binary(op: op, lhs: lhs, rhs: rhs), opcode_span)
     return lhs
 
 fn (p: &mut Parser<'a>) parse_primary() -> NodeId:
-    tok := p.peek()
-    match tok.kind:
+    token := p.peek()
+    match token.kind:
         TokenKind::IntLit:
             p.advance()
-            text := p.source.text.slice_bytes(tok.span.start, tok.span.end)
+            text := p.source.text.slice_bytes(token.span.start, token.span.end)
             parsed_value := core.parse_u128_dec(text).unwrap_or(0)
-            return p.add_expr(Expr::IntLit(value: parsed_value), tok.span)
+            return p.add_expr(Expr::IntLit(value: parsed_value), token.span)
         TokenKind::StringLit:
             p.advance()
-            return p.add_expr(Expr::StringLit(span: tok.span), tok.span)
+            return p.add_expr(Expr::StringLit(span: token.span), token.span)
         TokenKind::Ident:
             p.advance()
-            mut node := p.add_expr(Expr::Name(span: tok.span), tok.span)
+            mut node := p.add_expr(Expr::Name(span: token.span), token.span)
             while p.at(TokenKind::LParen):
                 p.advance()
-                mut args := List::new()
+                mut arguments := List::new()
                 while !p.at(TokenKind::RParen) and !p.at(TokenKind::Eof):
-                    args.push(p.parse_expr(0))
+                    arguments.push(p.parse_expr(0))
                     if p.at(TokenKind::Comma): p.advance() else: break
                 let _ = p.expect(TokenKind::RParen, "expected ')' after call arguments")
-                node = p.add_expr(Expr::Call(callee: node, args: args), tok.span)
+                node = p.add_expr(Expr::Call(callee: node, args: arguments), token.span)
             if p.at(TokenKind::Question):
                 q := p.advance().span
                 node = p.add_expr(Expr::Try(inner: node), q)
@@ -293,8 +293,8 @@ fn (p: &mut Parser<'a>) parse_primary() -> NodeId:
             let _ = p.expect(TokenKind::RParen, "expected ')'")
             return inner
         _:
-            p.store.diagnostics.push(diag_error(DiagCode::UnexpectedToken, tok.span, String::from("expected expression")))
-            return p.add_expr(Expr::Error, tok.span)
+            p.store.diagnostics.push(diag_error(DiagCode::UnexpectedToken, token.span, String::from("expected expression")))
+            return p.add_expr(Expr::Error, token.span)
 
 fn binop_prec(kind: TokenKind) -> Option<(BinOp, u8)>:
     match kind:

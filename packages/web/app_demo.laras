@@ -149,19 +149,19 @@ fn sale_json(m: slice<mut u8>, qty: u64, rem: u64) -> u64:
     return schema.w_finish(m)
 
 fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
-    req_len := server.receive_request(fd: fd, m: m, req_off: REQ_OFF, req_cap: REQ_CAP)
-    if req_len == 0:
+    request_length := server.receive_request(fd: fd, m: m, req_off: REQ_OFF, req_cap: REQ_CAP)
+    if request_length == 0:
         return 0
-    method := server.parse_method(m: m, got: req_len)
+    method := server.parse_method(m: m, got: request_length)
     if method == 0:
         return server.send_error(fd: fd, m: m, status: 405, status_line: "405 Method Not Allowed", code: "method_not_allowed", msg: "only GET and POST are supported")
     mut path_start: u64 := 4
     if method == METHOD_POST:
         path_start = 5
-    plen := server.parse_path_end(m: m, start: path_start, got: req_len) - path_start
-    if plen == 0 or plen > 256:
+    path_length := server.parse_path_end(m: m, start: path_start, got: request_length) - path_start
+    if path_length == 0 or path_length > 256:
         return server.send_error(fd: fd, m: m, status: 400, status_line: "400 Bad Request", code: "bad_path", msg: "invalid request path")
-    if server.has_traversal(m: m, off: path_start, n: plen) == 1:
+    if server.has_traversal(m: m, off: path_start, n: path_length) == 1:
         return server.send_error(fd: fd, m: m, status: 403, status_line: "403 Forbidden", code: "forbidden", msg: "path traversal rejected")
 
     counter := signals.get_value(m, SIGNALS_OFF, SIG_COUNT)
@@ -170,49 +170,49 @@ fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
     stock := schema.get_u64_le(m, STOCK_OFF)
 
     if method == METHOD_GET:
-        if server.eq_str(m, path_start, plen, "/") == 1:
+        if server.eq_str(m, path_start, path_length, "/") == 1:
             return server.ok_html(fd, m, home_page(m, counter, doubled, stock))
-        if server.eq_str(m, path_start, plen, "/styles.css") == 1:
+        if server.eq_str(m, path_start, path_length, "/styles.css") == 1:
             return server.ok_css(fd, m, app_styles(m))
-        if server.eq_str(m, path_start, plen, "/bridge.js") == 1:
+        if server.eq_str(m, path_start, path_length, "/bridge.js") == 1:
             return server.serve_file(fd: fd, m: m, rel_path: "packages/web/bridge.js", content_type: "application/javascript; charset=utf-8", file_off: FILE_OFF, file_cap: FILE_CAP)
-        if server.eq_str(m, path_start, plen, "/openapi.json") == 1:
+        if server.eq_str(m, path_start, path_length, "/openapi.json") == 1:
             return server.ok_json(fd, m, api_spec(m))
-        if server.eq_str(m, path_start, plen, "/api-docs/") == 1 or server.eq_str(m, path_start, plen, "/api-docs") == 1:
+        if server.eq_str(m, path_start, path_length, "/api-docs/") == 1 or server.eq_str(m, path_start, path_length, "/api-docs") == 1:
             return server.ok_html(fd, m, scalar_page(m))
-        if server.eq_str(m, path_start, plen, "/scalar.js") == 1:
+        if server.eq_str(m, path_start, path_length, "/scalar.js") == 1:
             return server.serve_file(fd: fd, m: m, rel_path: "docs/reference/api/vendor/scalar-api-reference.js", content_type: "application/javascript; charset=utf-8", file_off: FILE_OFF, file_cap: FILE_CAP)
-        if server.eq_str(m, path_start, plen, "/health") == 1:
+        if server.eq_str(m, path_start, path_length, "/health") == 1:
             schema.w_begin(m, BODY_OFF)
             schema.w_str(m, "{\"status\":\"ok\"}")
             return server.ok_json(fd, m, schema.w_finish(m))
-        if server.eq_str(m, path_start, plen, "/api/state") == 1:
+        if server.eq_str(m, path_start, path_length, "/api/state") == 1:
             return server.ok_json(fd, m, state_json(m, counter, doubled, stock, evals))
         return server.send_error(fd: fd, m: m, status: 404, status_line: "404 Not Found", code: "not_found", msg: "route not found")
 
-    bstart := server.find_body_start(m, REQ_OFF, req_len)
-    mut blen: u64 := 0
-    if req_len > bstart:
-        blen = req_len - bstart
-    if blen > MAX_BODY_BYTES:
+    bstart := server.find_body_start(m, REQ_OFF, request_length)
+    mut body_length: u64 := 0
+    if request_length > bstart:
+        body_length = request_length - bstart
+    if body_length > MAX_BODY_BYTES:
         return server.send_error(fd: fd, m: m, status: 413, status_line: "413 Payload Too Large", code: "payload_too_large", msg: "request body exceeds limit")
 
-    if server.eq_str(m, path_start, plen, "/api/inc") == 1:
+    if server.eq_str(m, path_start, path_length, "/api/inc") == 1:
         next_count := counter + 1
         signals.set_source(m, SIGNALS_OFF, SIG_COUNT, next_count)
         signals.update_derived(m, SIGNALS_OFF, SIG_DOUBLED, next_count * 2)
         return server.ok_json(fd, m, state_json(m, next_count, signals.get_value(m, SIGNALS_OFF, SIG_DOUBLED), stock, signals.get_eval_count(m, SIGNALS_OFF)))
 
-    if server.eq_str(m, path_start, plen, "/api/sales") == 1:
-        ok_qty := schema.json_find_u64(m: m, body_off: REQ_OFF + bstart, body_len: blen, key: "qty", out_off: QTY_SCRATCH_OFF)
-        qty := schema.get_u64_le(m, QTY_SCRATCH_OFF)
-        if ok_qty == 0 or qty == 0:
+    if server.eq_str(m, path_start, path_length, "/api/sales") == 1:
+        ok_quantity := schema.json_find_u64(m: m, body_off: REQ_OFF + bstart, body_len: body_length, key: "qty", out_off: QTY_SCRATCH_OFF)
+        quantity := schema.get_u64_le(m, QTY_SCRATCH_OFF)
+        if ok_quantity == 0 or quantity == 0:
             return server.send_error(fd: fd, m: m, status: 400, status_line: "400 Bad Request", code: "invalid_qty", msg: "qty must be a positive integer")
-        if qty > stock:
+        if quantity > stock:
             return server.send_error(fd: fd, m: m, status: 409, status_line: "409 Conflict", code: "insufficient_stock", msg: "requested qty exceeds available stock")
-        remaining_stock := stock - qty
+        remaining_stock := stock - quantity
         schema.set_u64_le(m, STOCK_OFF, remaining_stock)
-        return server.ok_json(fd, m, sale_json(m, qty, remaining_stock))
+        return server.ok_json(fd, m, sale_json(m, quantity, remaining_stock))
 
     return server.send_error(fd: fd, m: m, status: 404, status_line: "404 Not Found", code: "not_found", msg: "route not found")
 

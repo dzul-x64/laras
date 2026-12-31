@@ -99,31 +99,31 @@ fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
     mut path_end: u64 := REQ_OFF + 4
     while path_end < REQ_OFF + got and m[path_end] != 32 and m[path_end] != 63 and m[path_end] != 13 and m[path_end] != 10:
         path_end = path_end + 1
-    mut raw_off: u64 := REQ_OFF + 4
-    mut raw_len: u64 := path_end - raw_off
-    if raw_len == 0 or raw_len > 512:
+    mut raw_offset: u64 := REQ_OFF + 4
+    mut raw_length: u64 := path_end - raw_offset
+    if raw_length == 0 or raw_length > 512:
         send_status(fd, m, "400 Bad Request", "text/plain", 0)
         return 0
-    if has_dotdot(m, raw_off, raw_len) == 1:
+    if has_dotdot(m, raw_offset, raw_length) == 1:
         send_status(fd, m, "403 Forbidden", "text/plain", 0)
         return 0
     mut fp: u64 := PATH_OFF
     fp = fp + put_bytes(m, fp, "site")
-    if m[raw_off] != 47:
+    if m[raw_offset] != 47:
         m[fp] = 47 as u8
         fp = fp + 1
     mut i: u64 := 0
-    while i < raw_len:
-        m[fp + i] = m[raw_off + i]
+    while i < raw_length:
+        m[fp + i] = m[raw_offset + i]
         i = i + 1
-    fp = fp + raw_len
+    fp = fp + raw_length
     if m[fp - 1] == 47:
         fp = fp + put_bytes(m, fp, "index.html")
     m[fp] = 0 as u8
-    mut plen: u64 := fp - PATH_OFF
+    mut path_length: u64 := fp - PATH_OFF
     mut opened: u64 := 0
     mut file_fd: u64 := 0
-    match linux.open_path(slice(m, PATH_OFF, plen)):
+    match linux.open_path(slice(m, PATH_OFF, path_length)):
         ok(f):
             opened = 1
             file_fd = f
@@ -149,7 +149,7 @@ fn handle_client(fd: u64, m: slice<mut u8>) -> u64:
             opened = 0
         err(e):
             opened = 0
-    ctype := content_type(m, PATH_OFF, plen)
+    ctype := content_type(m, PATH_OFF, path_length)
     send_status(fd, m, "200 OK", ctype, total)
     if total > 0:
         net.send_bytes(fd, slice(m, FILE_OFF, total))
