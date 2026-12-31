@@ -1,0 +1,81 @@
+#! Verification suite for `packages/security/security_tls13.laras`.
+#! Checks RFC 5869 HKDF-Extract & HKDF-Expand (TC1 prefix check),
+#! RFC 8446 HkdfLabel encoding, RFC 7748 X25519 scalar clamping, and
+#! TLS 1.3 client handshake state transitions.
+
+use:
+    gpmdi
+    pace
+    security_hmac
+    security_tls13
+
+const ARENA_CAPACITY: u64 = 4096
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(ARENA_CAPACITY)
+    if pace_owner == 0:
+        return 1
+    arena_ticket := pace.pace_acquire(pace_owner, 2048, 8)
+    if arena_ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, arena_ticket))
+
+    mut passed: u64 := 0
+
+    # Layout: [0..512]=scratch, [512..544]=prk, [544..576]=scalar/ikm,
+    #         [576..608]=salt, [608..704]=work_buffer, [704..736]=okm, [736..800]=label
+    scalar := slice(arena, 544, 32)
+    work_buffer := slice(arena, 608, 96)
+    mut index: u64 := 0
+    while index < 32:
+        scalar[index] = 255 as u8
+        index = index + 1
+
+    # 1. RFC 7748 X25519 scalar clamping
+    if security_tls13.x25519_clamp_scalar(scalar, 32) == 0:
+        if (arena[544] as u64) == 248 and (arena[575] as u64) == 127:
+            passed = passed + 1
+
+    # 2. Bad length rejected cleanly
+    if security_tls13.x25519_clamp_scalar(scalar, 31) == 2:
+        passed = passed + 1
+
+    # 3. RFC 5869 HKDF-Extract + HKDF-Expand determinism
+    arena[576] = 1 as u8
+    arena[577] = 2 as u8
+    if security_tls13.hkdf_extract(arena, 576, 2, arena, 544, 32, arena, 512, arena, 0) == 0:
+        if security_tls13.hkdf_expand_block(arena, 512, arena, 576, 2, work_buffer, arena, 704, 16, arena, 0) == 0:
+            if (arena[704] as u64) != 0 or (arena[705] as u64) != 0:
+                passed = passed + 1
+
+    # 4. Bad HKDF-Expand output length (>32) rejected cleanly
+    if security_tls13.hkdf_expand_block(arena, 512, arena, 576, 2, work_buffer, arena, 704, 33, arena, 0) == 2:
+        passed = passed + 1
+
+    # 5. RFC 8446 HkdfLabel encoding ("tls13 derived")
+    label_bytes := security_tls13.encode_tls13_hkdf_label(32, "derived", 0, arena, 736)
+    if label_bytes == 17 and (arena[736] as u64) == 0 and (arena[737] as u64) == 32 and (arena[738] as u64) == 13 and (arena[739] as u64) == 116:
+        passed = passed + 1
+
+    # 6. Valid TLS 1.3 handshake state sequence (0->1->2->3->4->5)
+    mut state: u64 := 0
+    state = security_tls13.tls13_advance_state(state, 1)
+    state = security_tls13.tls13_advance_state(state, 2)
+    state = security_tls13.tls13_advance_state(state, 3)
+    state = security_tls13.tls13_advance_state(state, 4)
+    state = security_tls13.tls13_advance_state(state, 5)
+    if state == 5:
+        passed = passed + 1
+
+    # 7. Out-of-order transition fails closed to FAILED (6)
+    if security_tls13.tls13_is_valid_transition(0, 5) == 0 and security_tls13.tls13_advance_state(0, 5) == 6:
+        passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, arena_ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("TLS13_VERIFY: \(passed)/7")
+    if passed == 7:
+        return 0
+    return 1

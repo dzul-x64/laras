@@ -1,0 +1,60 @@
+#! Bounded finite-state model checker primitives (Blood P1).
+#! Pure Laras, zero raw `linux.alloc`, zero external dependencies.
+#! Always distinguishes:
+#!   MODEL_OK (0)            — all reachable states within budget satisfy invariant
+#!   MODEL_VIOLATION (1)     — counterexample reached; witness trace recorded
+#!   MODEL_INCONCLUSIVE (2)  — exploration budget exhausted (NOT a universal proof)
+#!   MODEL_INVALID (3)       — invalid configuration or empty capacity
+
+const MODEL_OK: u64 = 0
+const MODEL_VIOLATION: u64 = 1
+const MODEL_INCONCLUSIVE: u64 = 2
+const MODEL_INVALID: u64 = 3
+
+## Record whether a state ID has been visited inside a caller-owned `List<u64>` bitmap.
+## Returns 1 if newly marked, 0 if already visited, 2 if state exceeds capacity.
+pub fn mark_visited(mut visited: List<u64>, state_id: u64, capacity: u64) -> u64:
+    if state_id >= capacity or capacity > visited.len():
+        return 2
+    if visited.get(state_id).or(0) == 1:
+        return 0
+    visited.set(state_id, 1)
+    return 1
+
+## Append a state onto a caller-owned FIFO queue (`queue`, `tail_slot` in `meta[1]`).
+## Returns 0 on success, 1 when queue capacity is exhausted.
+pub fn enqueue_state(mut queue: List<u64>, mut meta: List<u64>, state_id: u64, capacity: u64) -> u64:
+    tail := meta.get(1).or(0)
+    if tail >= capacity or capacity > queue.len():
+        return 1
+    queue.set(tail, state_id)
+    meta.set(1, tail + 1)
+    return 0
+
+## Pop the next state from a caller-owned FIFO queue (`head` in `meta[0]`, `tail` in `meta[1]`).
+## Writes popped state to `meta[2]`. Returns 0 on success, 1 when empty.
+pub fn dequeue_state(queue: List<u64>, mut meta: List<u64>) -> u64:
+    head := meta.get(0).or(0)
+    tail := meta.get(1).or(0)
+    if head >= tail:
+        return 1
+    meta.set(2, queue.get(head).or(0))
+    meta.set(0, head + 1)
+    return 0
+
+## Record final model-checking metadata in `summary`:
+## `[0]=verdict, [1]=explored_states, [2]=explored_transitions, [3]=witness_state, [4]=max_states_budget`.
+pub fn record_summary(
+    mut summary: List<u64>,
+    verdict: u64,
+    explored_states: u64,
+    explored_transitions: u64,
+    witness_state: u64,
+    max_states_budget: u64
+) -> u64:
+    summary.set(0, verdict)
+    summary.set(1, explored_states)
+    summary.set(2, explored_transitions)
+    summary.set(3, witness_state)
+    summary.set(4, max_states_budget)
+    return verdict

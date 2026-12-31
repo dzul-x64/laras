@@ -1,0 +1,63 @@
+#! Verification suite for `packages/aethelgard/aethelgard_sstable.laras`.
+#! Checks init, append, checksum verification, lookup, two-way compaction
+#! keeping newest MVCC sequence, and corruption detection.
+#! Uses one caller-owned GPMDI/PACE arena (zero raw `linux.alloc`).
+
+use:
+    aethelgard_sstable
+    gpmdi
+    pace
+
+const ARENA_CAPACITY: u64 = 4096
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(ARENA_CAPACITY)
+    if pace_owner == 0:
+        return 1
+    arena_ticket := pace.pace_acquire(pace_owner, 2048, 8)
+    if arena_ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, arena_ticket))
+    older := slice(arena, 0, 512)
+    newer := slice(arena, 512, 512)
+    target := slice(arena, 1024, 1024)
+
+    mut passed: u64 := 0
+    mut out_value := [0]
+
+    # 1. Init + append sorted entries to older and newer SSTables
+    if aethelgard_sstable.sstable_init(older, 8) == 0 and aethelgard_sstable.sstable_init(newer, 8) == 0:
+        _ := aethelgard_sstable.sstable_append(older, 8, 10, 1, 100)
+        _ := aethelgard_sstable.sstable_append(older, 8, 20, 2, 200)
+        _ := aethelgard_sstable.sstable_append(newer, 8, 20, 5, 250)
+        _ := aethelgard_sstable.sstable_append(newer, 8, 30, 6, 300)
+        passed = passed + 1
+
+    # 2. Checksum verification passes on clean SSTable
+    if aethelgard_sstable.sstable_verify_checksum(older) == 0 and aethelgard_sstable.sstable_verify_checksum(newer) == 0:
+        passed = passed + 1
+
+    # 3. Compaction preserves newest MVCC sequence on key 20 (value=250)
+    if aethelgard_sstable.sstable_compact(older, newer, target, 16) == 0:
+        if aethelgard_sstable.sstable_get(target, 10, out_value) == 0 and out_value.get(0).or(0) == 100:
+            if aethelgard_sstable.sstable_get(target, 20, out_value) == 0 and out_value.get(0).or(0) == 250:
+                if aethelgard_sstable.sstable_get(target, 30, out_value) == 0 and out_value.get(0).or(0) == 300:
+                    passed = passed + 1
+
+    # 4. Missing key returns NOT_FOUND (2)
+    if aethelgard_sstable.sstable_get(target, 99, out_value) == 2:
+        passed = passed + 1
+
+    # 5. Tampering with entry byte triggers CHECKSUM error (3)
+    target[24] = ((target[24] as u64) ^ 255) as u8
+    if aethelgard_sstable.sstable_verify_checksum(target) == 3:
+        passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, arena_ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("AETHELGARD_SSTABLE_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1

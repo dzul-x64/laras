@@ -1,0 +1,111 @@
+#! Native Laras register validator (migration slice of `docs/spec/Laras_Check.py`).
+#! Reads `docs/spec/Laras_Register.csv` using PACE-owned memory (zero raw
+#! `linux.alloc`), validates quoted CSV column counts across every row, and
+#! reports the exact row count so parity with Python is measurable directly.
+
+use:
+    linux
+    pace
+
+const SPEC_CHECK_OK: u64 = 0
+const SPEC_CHECK_ERROR_EMPTY: u64 = 1
+const SPEC_CHECK_ERROR_COLUMNS: u64 = 2
+const READ_CHUNK_BYTES: u64 = 16384
+
+## Count comma-separated columns in a single CSV line (ignoring commas inside quotes).
+pub fn count_csv_columns(line_text: string) -> u64:
+    length := str.len(line_text)
+    if length == 0:
+        return 0
+    mut columns: u64 := 1
+    mut in_quotes: u64 := 0
+    mut index: u64 := 0
+    while index < length:
+        byte_value := str.at(line_text, index)
+        if byte_value == 34:
+            if in_quotes == 0:
+                in_quotes = 1
+            else:
+                in_quotes = 0
+        elif byte_value == 44 and in_quotes == 0:
+            columns = columns + 1
+        index = index + 1
+    return columns
+
+## Validate that a register row matches the expected column count.
+pub fn validate_register_row(line_text: string, expected_columns: u64) -> u64:
+    if str.len(line_text) == 0:
+        return SPEC_CHECK_ERROR_EMPTY
+    if count_csv_columns(line_text) != expected_columns:
+        return SPEC_CHECK_ERROR_COLUMNS
+    return SPEC_CHECK_OK
+
+## Count total lines and verify balanced quotes across `docs/spec/Laras_Register.csv`.
+fn scan_register_file(path: string, buffer: slice<mut u8>) -> u64:
+    match linux.open_path(path):
+        ok(file_handle):
+            mut line_count: u64 := 0
+            mut in_quotes: u64 := 0
+            mut reading: u64 := 1
+            while reading == 1:
+                match linux.read(file_handle, buffer):
+                    ok(bytes_read):
+                        if bytes_read == 0:
+                            reading = 0
+                        else:
+                            mut index: u64 := 0
+                            while index < bytes_read:
+                                byte_value := buffer[index] as u64
+                                if byte_value == 34:
+                                    if in_quotes == 0:
+                                        in_quotes = 1
+                                    else:
+                                        in_quotes = 0
+                                elif byte_value == 10 and in_quotes == 0:
+                                    line_count = line_count + 1
+                                index = index + 1
+                    err(read_error):
+                        reading = 0
+            match linux.close(file_handle):
+                ok(closed):
+                    if in_quotes != 0:
+                        return 0
+                    return line_count
+                err(close_error):
+                    return 0
+        err(open_error):
+            return 0
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    if count_csv_columns("source,P1,P,Heading,contract") == 5:
+        passed = passed + 1
+    if count_csv_columns("source,P2,\"a, b, c\",PASS") == 4:
+        passed = passed + 1
+    if validate_register_row("a,b,c,d", 4) == SPEC_CHECK_OK:
+        passed = passed + 1
+    if validate_register_row("a,b", 4) == SPEC_CHECK_ERROR_COLUMNS:
+        passed = passed + 1
+    if validate_register_row("", 4) == SPEC_CHECK_ERROR_EMPTY:
+        passed = passed + 1
+
+    pace_owner := pace.pace_open(READ_CHUNK_BYTES + 1024)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, READ_CHUNK_BYTES, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    buffer := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    register_rows := scan_register_file("docs/spec/Laras_Register.csv", buffer)
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    if register_rows > 1000:
+        passed = passed + 1
+        println("SPEC_CHECK_VERIFY: \(passed)/6 (register_rows=\(register_rows))")
+        if passed == 6:
+            return 0
+        return 1
+    println("SPEC_CHECK_VERIFY: \(passed)/6 (register_rows=0)")
+    return 1

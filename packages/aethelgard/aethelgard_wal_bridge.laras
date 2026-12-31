@@ -1,0 +1,60 @@
+#! Aethelgard MemTable -> SSTable flush & MVCC replay bridge.
+#! Reuses `aethelgard_sstable` and caller-owned GPMDI/PACE arenas (zero raw
+#! `linux.alloc`) to verify durable record sequencing, flush, and compaction.
+
+use:
+    aethelgard_sstable
+    gpmdi
+    pace
+
+const ARENA_CAPACITY: u64 = 4096
+
+## Flush a `(key, sequence, value)` record batch into an SSTable buffer
+## and verify checksum integrity immediately after flush.
+pub fn flush_batch_verified(
+    target_sstable: slice<mut u8>,
+    capacity_entries: u64,
+    first_key: u64,
+    first_sequence: u64,
+    first_value: u64,
+    second_key: u64,
+    second_sequence: u64,
+    second_value: u64
+) -> u64:
+    if aethelgard_sstable.sstable_init(target_sstable, capacity_entries) != 0:
+        return 1
+    if aethelgard_sstable.sstable_append(target_sstable, capacity_entries, first_key, first_sequence, first_value) != 0:
+        return 1
+    if aethelgard_sstable.sstable_append(target_sstable, capacity_entries, second_key, second_sequence, second_value) != 0:
+        return 1
+    return aethelgard_sstable.sstable_verify_checksum(target_sstable)
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(ARENA_CAPACITY)
+    if pace_owner == 0:
+        return 1
+    arena_ticket := pace.pace_acquire(pace_owner, 2048, 8)
+    if arena_ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, arena_ticket))
+    batch_one := slice(arena, 0, 512)
+    batch_two := slice(arena, 512, 512)
+    merged := slice(arena, 1024, 1024)
+    mut out_value := [0]
+    mut passed: u64 := 0
+
+    if flush_batch_verified(batch_one, 8, 10, 1, 100, 20, 2, 200) == 0:
+        passed = passed + 1
+    if flush_batch_verified(batch_two, 8, 20, 9, 999, 30, 10, 300) == 0:
+        passed = passed + 1
+    if aethelgard_sstable.sstable_compact(batch_one, batch_two, merged, 16) == 0:
+        if aethelgard_sstable.sstable_get(merged, 20, out_value) == 0 and out_value.get(0).or(0) == 999:
+            passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, arena_ticket)
+    _ := pace.pace_close(pace_owner)
+    println("AETHELGARD_WAL_BRIDGE_VERIFY: \(passed)/3")
+    if passed == 3:
+        return 0
+    return 1

@@ -1,0 +1,154 @@
+#! Immutable sorted SSTable foundation for `packages/aethelgard/`.
+#! Uses caller-owned GPMDI/PACE arenas (zero raw `linux.alloc`), deterministic
+#! CRC32-style integrity checksum, sorted key lookup, and two-way merge compaction
+#! preserving newest MVCC version on duplicate keys.
+
+use:
+    gpmdi
+
+const SSTABLE_OK: u64 = 0
+const SSTABLE_ERROR_CAPACITY: u64 = 1
+const SSTABLE_ERROR_NOT_FOUND: u64 = 2
+const SSTABLE_ERROR_CHECKSUM: u64 = 3
+const SSTABLE_ENTRY_BYTES: u64 = 24
+const SSTABLE_HEADER_BYTES: u64 = 24
+
+fn read_u64_le(arena: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        value = value | ((arena[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return value
+
+fn write_u64_le(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        arena[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Compute a deterministic FNV-1a-style 32-bit checksum over `length` bytes.
+pub fn checksum_bytes(arena: slice<u8>, offset: u64, length: u64) -> u64:
+    mut hash_value: u64 := 2166136261
+    mut index: u64 := 0
+    while index < length:
+        hash_value = hash_value ^ (arena[offset + index] as u64)
+        hash_value = (hash_value * 16777619) & 4294967295
+        index = index + 1
+    return hash_value
+
+## Initialize an empty SSTable buffer header: `[0]=magic, [8]=count, [16]=checksum`.
+pub fn sstable_init(arena: slice<mut u8>, capacity_entries: u64) -> u64:
+    if capacity_entries == 0:
+        return SSTABLE_ERROR_CAPACITY
+    write_u64_le(arena, 0, 4702111234474983745) # ASCII "AETHSST\0" tag
+    write_u64_le(arena, 8, 0)
+    write_u64_le(arena, 16, 0)
+    return SSTABLE_OK
+
+## Append a sorted `(key, sequence, value)` entry and update header checksum.
+pub fn sstable_append(
+    arena: slice<mut u8>,
+    capacity_entries: u64,
+    key: u64,
+    sequence: u64,
+    value: u64
+) -> u64:
+    count := read_u64_le(arena, 8)
+    if count >= capacity_entries:
+        return SSTABLE_ERROR_CAPACITY
+    entry_offset := SSTABLE_HEADER_BYTES + (count * SSTABLE_ENTRY_BYTES)
+    write_u64_le(arena, entry_offset, key)
+    write_u64_le(arena, entry_offset + 8, sequence)
+    write_u64_le(arena, entry_offset + 16, value)
+    new_count := count + 1
+    write_u64_le(arena, 8, new_count)
+    digest := checksum_bytes(arena, SSTABLE_HEADER_BYTES, new_count * SSTABLE_ENTRY_BYTES)
+    write_u64_le(arena, 16, digest)
+    return SSTABLE_OK
+
+## Verify the stored SSTable body checksum against the header.
+pub fn sstable_verify_checksum(arena: slice<u8>) -> u64:
+    count := read_u64_le(arena, 8)
+    stored := read_u64_le(arena, 16)
+    computed := checksum_bytes(arena, SSTABLE_HEADER_BYTES, count * SSTABLE_ENTRY_BYTES)
+    if stored != computed:
+        return SSTABLE_ERROR_CHECKSUM
+    return SSTABLE_OK
+
+## Lookup the newest value for `key` by scanning the SSTable (returns SSTABLE_OK or NOT_FOUND).
+pub fn sstable_get(arena: slice<u8>, key: u64, mut out_value: List<u64>) -> u64:
+    if sstable_verify_checksum(arena) != SSTABLE_OK:
+        return SSTABLE_ERROR_CHECKSUM
+    count := read_u64_le(arena, 8)
+    mut found: u64 := 0
+    mut best_sequence: u64 := 0
+    mut best_value: u64 := 0
+    mut index: u64 := 0
+    while index < count:
+        entry_offset := SSTABLE_HEADER_BYTES + (index * SSTABLE_ENTRY_BYTES)
+        entry_key := read_u64_le(arena, entry_offset)
+        entry_sequence := read_u64_le(arena, entry_offset + 8)
+        entry_value := read_u64_le(arena, entry_offset + 16)
+        if entry_key == key and (found == 0 or entry_sequence >= best_sequence):
+            found = 1
+            best_sequence = entry_sequence
+            best_value = entry_value
+        index = index + 1
+    if found == 0:
+        return SSTABLE_ERROR_NOT_FOUND
+    out_value.set(0, best_value)
+    return SSTABLE_OK
+
+## Compact two sorted SSTables (`older`, `newer`) into `target`, keeping newest sequence on key collisions.
+pub fn sstable_compact(
+    older: slice<u8>,
+    newer: slice<u8>,
+    target: slice<mut u8>,
+    target_capacity: u64
+) -> u64:
+    if sstable_verify_checksum(older) != SSTABLE_OK or sstable_verify_checksum(newer) != SSTABLE_OK:
+        return SSTABLE_ERROR_CHECKSUM
+    if sstable_init(target, target_capacity) != SSTABLE_OK:
+        return SSTABLE_ERROR_CAPACITY
+    older_count := read_u64_le(older, 8)
+    newer_count := read_u64_le(newer, 8)
+    mut older_index: u64 := 0
+    mut newer_index: u64 := 0
+    while older_index < older_count or newer_index < newer_count:
+        if older_index >= older_count:
+            offset := SSTABLE_HEADER_BYTES + (newer_index * SSTABLE_ENTRY_BYTES)
+            if sstable_append(target, target_capacity, read_u64_le(newer, offset), read_u64_le(newer, offset + 8), read_u64_le(newer, offset + 16)) != SSTABLE_OK:
+                return SSTABLE_ERROR_CAPACITY
+            newer_index = newer_index + 1
+        elif newer_index >= newer_count:
+            offset := SSTABLE_HEADER_BYTES + (older_index * SSTABLE_ENTRY_BYTES)
+            if sstable_append(target, target_capacity, read_u64_le(older, offset), read_u64_le(older, offset + 8), read_u64_le(older, offset + 16)) != SSTABLE_OK:
+                return SSTABLE_ERROR_CAPACITY
+            older_index = older_index + 1
+        else:
+            older_offset := SSTABLE_HEADER_BYTES + (older_index * SSTABLE_ENTRY_BYTES)
+            newer_offset := SSTABLE_HEADER_BYTES + (newer_index * SSTABLE_ENTRY_BYTES)
+            older_key := read_u64_le(older, older_offset)
+            newer_key := read_u64_le(newer, newer_offset)
+            if older_key < newer_key:
+                if sstable_append(target, target_capacity, older_key, read_u64_le(older, older_offset + 8), read_u64_le(older, older_offset + 16)) != SSTABLE_OK:
+                    return SSTABLE_ERROR_CAPACITY
+                older_index = older_index + 1
+            elif newer_key < older_key:
+                if sstable_append(target, target_capacity, newer_key, read_u64_le(newer, newer_offset + 8), read_u64_le(newer, newer_offset + 16)) != SSTABLE_OK:
+                    return SSTABLE_ERROR_CAPACITY
+                newer_index = newer_index + 1
+            else:
+                older_seq := read_u64_le(older, older_offset + 8)
+                newer_seq := read_u64_le(newer, newer_offset + 8)
+                if newer_seq >= older_seq:
+                    if sstable_append(target, target_capacity, newer_key, newer_seq, read_u64_le(newer, newer_offset + 16)) != SSTABLE_OK:
+                        return SSTABLE_ERROR_CAPACITY
+                else:
+                    if sstable_append(target, target_capacity, older_key, older_seq, read_u64_le(older, older_offset + 16)) != SSTABLE_OK:
+                        return SSTABLE_ERROR_CAPACITY
+                older_index = older_index + 1
+                newer_index = newer_index + 1
+    return SSTABLE_OK

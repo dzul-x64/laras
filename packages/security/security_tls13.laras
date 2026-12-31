@@ -1,0 +1,131 @@
+#! Pure-Laras RFC 5869 HKDF-SHA256 (Extract + Expand), RFC 8446 TLS 1.3
+#! HKDF-Expand-Label helper, RFC 7748 X25519 scalar clamping, and TLS 1.3
+#! handshake state machine.
+#! Reuses `security_hmac.hmac_sha256_digest` inside caller-owned GPMDI/PACE
+#! arenas (zero raw `linux.alloc`, zero external crypto libraries).
+#!
+#! NOTE: Full constant-time Curve25519 ladder, Ed25519 sign/verify, and live
+#! socket TLS 1.3 record I/O require separate independent OpenSSL validation
+#! before production network use.
+
+use:
+    gpmdi
+    security_hmac
+
+const TLS13_STATE_START: u64 = 0
+const TLS13_STATE_CLIENT_HELLO: u64 = 1
+const TLS13_STATE_SERVER_HELLO: u64 = 2
+const TLS13_STATE_ENCRYPTED_EXTENSIONS: u64 = 3
+const TLS13_STATE_FINISHED: u64 = 4
+const TLS13_STATE_CONNECTED: u64 = 5
+const TLS13_STATE_FAILED: u64 = 6
+
+const TLS13_OK: u64 = 0
+const TLS13_ERROR_INVALID_TRANSITION: u64 = 1
+const TLS13_ERROR_BAD_LENGTH: u64 = 2
+
+## RFC 5869 HKDF-Extract: `PRK = HMAC-SHA256(salt, input_key_material)`.
+## Requires `scratch` >= 448 bytes and `out_prk` >= 32 bytes.
+pub fn hkdf_extract(
+    salt: slice<u8>,
+    salt_offset: u64,
+    salt_length: u64,
+    input_key_material: slice<u8>,
+    ikm_offset: u64,
+    ikm_length: u64,
+    out_prk: slice<mut u8>,
+    prk_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    return security_hmac.hmac_sha256_digest(salt, salt_offset, salt_length, input_key_material, ikm_offset, ikm_length, scratch, scratch_offset, out_prk, prk_offset)
+
+## RFC 5869 HKDF-Expand (single 32-byte block `T(1) = HMAC(PRK, info || 0x01)`).
+## Requires `info_length <= 64`, `out_length <= 32`, `work_buffer` >= 96 bytes,
+## and `scratch` >= 448 bytes.
+pub fn hkdf_expand_block(
+    prk: slice<u8>,
+    prk_offset: u64,
+    info: slice<u8>,
+    info_offset: u64,
+    info_length: u64,
+    work_buffer: slice<mut u8>,
+    out_okm: slice<mut u8>,
+    okm_offset: u64,
+    out_length: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    if info_length > 64 or out_length == 0 or out_length > 32:
+        return TLS13_ERROR_BAD_LENGTH
+    mut index: u64 := 0
+    while index < info_length:
+        work_buffer[index] = info[info_offset + index]
+        index = index + 1
+    work_buffer[info_length] = 1 as u8
+    status := security_hmac.hmac_sha256_digest(prk, prk_offset, 32, work_buffer, 0, info_length + 1, scratch, scratch_offset, work_buffer, 64)
+    if status != 0:
+        return status
+    mut copy_index: u64 := 0
+    while copy_index < out_length:
+        out_okm[okm_offset + copy_index] = work_buffer[64 + copy_index]
+        copy_index = copy_index + 1
+    return TLS13_OK
+
+## RFC 8446 Section 7.1 `HkdfLabel` encoding for TLS 1.3 key derivation.
+## Encodes `uint16 length || uint8(6 + label_len) "tls13 " + label || uint8(context_len) context`.
+pub fn encode_tls13_hkdf_label(
+    output_length: u64,
+    label_text: string,
+    context_length: u64,
+    out_buffer: slice<mut u8>,
+    out_offset: u64
+) -> u64:
+    label_length := str.len(label_text)
+    full_label_length := 6 + label_length
+    if full_label_length > 255 or context_length > 255:
+        return 0
+    out_buffer[out_offset + 0] = ((output_length >> 8) & 255) as u8
+    out_buffer[out_offset + 1] = (output_length & 255) as u8
+    out_buffer[out_offset + 2] = full_label_length as u8
+    # ASCII "tls13 "
+    out_buffer[out_offset + 3] = 116 as u8
+    out_buffer[out_offset + 4] = 108 as u8
+    out_buffer[out_offset + 5] = 115 as u8
+    out_buffer[out_offset + 6] = 49 as u8
+    out_buffer[out_offset + 7] = 51 as u8
+    out_buffer[out_offset + 8] = 32 as u8
+    mut index: u64 := 0
+    while index < label_length:
+        out_buffer[out_offset + 9 + index] = str.at(label_text, index) as u8
+        index = index + 1
+    out_buffer[out_offset + 9 + label_length] = context_length as u8
+    return 10 + label_length
+
+## RFC 7748 Section 5 X25519 private scalar clamping (32 bytes in place).
+pub fn x25519_clamp_scalar(scalar: slice<mut u8>, length: u64) -> u64:
+    if length != 32:
+        return TLS13_ERROR_BAD_LENGTH
+    scalar[0] = ((scalar[0] as u64) & 248) as u8
+    scalar[31] = (((scalar[31] as u64) & 127) | 64) as u8
+    return TLS13_OK
+
+## Deterministic TLS 1.3 client handshake state machine guard.
+pub fn tls13_advance_state(current_state: u64, next_state: u64) -> u64:
+    if current_state == TLS13_STATE_START and next_state == TLS13_STATE_CLIENT_HELLO:
+        return next_state
+    if current_state == TLS13_STATE_CLIENT_HELLO and next_state == TLS13_STATE_SERVER_HELLO:
+        return next_state
+    if current_state == TLS13_STATE_SERVER_HELLO and next_state == TLS13_STATE_ENCRYPTED_EXTENSIONS:
+        return next_state
+    if current_state == TLS13_STATE_ENCRYPTED_EXTENSIONS and next_state == TLS13_STATE_FINISHED:
+        return next_state
+    if current_state == TLS13_STATE_FINISHED and next_state == TLS13_STATE_CONNECTED:
+        return next_state
+    return TLS13_STATE_FAILED
+
+## Verify whether a TLS 1.3 state transition succeeded without entering FAILED.
+pub fn tls13_is_valid_transition(current_state: u64, next_state: u64) -> u64:
+    if tls13_advance_state(current_state, next_state) == TLS13_STATE_FAILED:
+        return 0
+    return 1
