@@ -4,9 +4,14 @@
 #!   `30 2a 30 05 06 03 2b 65 70 03 21 00 <32-byte Ed25519 key>`
 #! Zero raw allocation, zero external dependencies.
 
+use:
+    security_ed25519
+
 const X509_OK: u64 = 0
 const X509_ERROR_INVALID_DER: u64 = 1
 const X509_ERROR_KEY_NOT_FOUND: u64 = 2
+const X509_ERROR_INVALID_SIGNATURE: u64 = 3
+const X509_ERROR_HOSTNAME_MISMATCH: u64 = 4
 
 ## Parse a DER length field starting at `offset` inside `buffer[0..buffer_end]`.
 ## Writes decoded length to `out_value[0]` and returns the byte offset after
@@ -72,3 +77,109 @@ pub fn extract_ed25519_public_key(
             return X509_OK
         search_pos = search_pos + 1
     return X509_ERROR_KEY_NOT_FOUND
+
+## Verify an X.509 Ed25519 certificate's `tbsCertificate` signature against a
+## trusted 32-byte Ed25519 CA public key.
+## Requires caller-owned `scratch` >= `512 + tbs_length` bytes.
+pub fn verify_certificate_signature(
+    certificate: slice<u8>,
+    cert_offset: u64,
+    cert_length: u64,
+    ca_public_key: slice<u8>,
+    ca_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    if cert_length < 96:
+        return X509_ERROR_INVALID_DER
+    cert_end := cert_offset + cert_length
+    if (certificate[cert_offset] as u64) != 48:
+        return X509_ERROR_INVALID_DER
+    mut parsed_length := [0]
+    outer_body := read_der_length(certificate, cert_offset + 1, cert_end, parsed_length)
+    if outer_body == 0 or outer_body + parsed_length.get(0).or(0) != cert_end:
+        return X509_ERROR_INVALID_DER
+
+    # Child 1: tbsCertificate (SEQUENCE)
+    tbs_start := outer_body
+    if (certificate[tbs_start] as u64) != 48:
+        return X509_ERROR_INVALID_DER
+    tbs_body := read_der_length(certificate, tbs_start + 1, cert_end, parsed_length)
+    if tbs_body == 0:
+        return X509_ERROR_INVALID_DER
+    tbs_end := tbs_body + parsed_length.get(0).or(0)
+    if tbs_end >= cert_end:
+        return X509_ERROR_INVALID_DER
+    tbs_length := tbs_end - tbs_start
+
+    # Child 2: signatureAlgorithm (SEQUENCE containing Ed25519 OID 06 03 2b 65 70)
+    alg_start := tbs_end
+    if (certificate[alg_start] as u64) != 48:
+        return X509_ERROR_INVALID_DER
+    alg_body := read_der_length(certificate, alg_start + 1, cert_end, parsed_length)
+    if alg_body == 0:
+        return X509_ERROR_INVALID_DER
+    alg_length := parsed_length.get(0).or(0)
+    alg_end := alg_body + alg_length
+    if alg_length != 5 or alg_end >= cert_end:
+        return X509_ERROR_INVALID_DER
+    if (certificate[alg_body] as u64) != 6 or (certificate[alg_body + 1] as u64) != 3 or (certificate[alg_body + 2] as u64) != 43 or (certificate[alg_body + 3] as u64) != 101 or (certificate[alg_body + 4] as u64) != 112:
+        return X509_ERROR_INVALID_SIGNATURE
+
+    # Child 3: signatureValue (BIT STRING: 0x03, len=65, unused_bits=0, 64B signature)
+    sig_tlv := alg_end
+    if sig_tlv + 67 != cert_end:
+        return X509_ERROR_INVALID_DER
+    if (certificate[sig_tlv] as u64) != 3 or (certificate[sig_tlv + 1] as u64) != 65 or (certificate[sig_tlv + 2] as u64) != 0:
+        return X509_ERROR_INVALID_DER
+
+    verify_status := security_ed25519.ed25519_verify(ca_public_key, ca_offset, certificate, tbs_start, tbs_length, certificate, sig_tlv + 3, scratch, scratch_offset)
+    if verify_status != 0:
+        return X509_ERROR_INVALID_SIGNATURE
+    return X509_OK
+
+## Verify exact ASCII match of a certificate Common Name (`CN`, OID 2.5.4.3)
+## or SAN `dNSName` (`0x82`) against `hostname`.
+pub fn verify_certificate_hostname(
+    certificate: slice<u8>,
+    cert_offset: u64,
+    cert_length: u64,
+    hostname: string
+) -> u64:
+    host_length := str.len(hostname)
+    if host_length == 0 or cert_length < 16:
+        return X509_ERROR_HOSTNAME_MISMATCH
+    cert_end := cert_offset + cert_length
+
+    mut scan_pos := cert_offset
+    while scan_pos + 7 + host_length <= cert_end:
+        # Match CN OID (06 03 55 04 03) + string tag (UTF8=12, Printable=19, IA5=22) + exact len
+        if (certificate[scan_pos] as u64) == 6 and (certificate[scan_pos + 1] as u64) == 3 and (certificate[scan_pos + 2] as u64) == 85 and (certificate[scan_pos + 3] as u64) == 4 and (certificate[scan_pos + 4] as u64) == 3:
+            string_tag := certificate[scan_pos + 5] as u64
+            value_length := certificate[scan_pos + 6] as u64
+            if (string_tag == 12 or string_tag == 19 or string_tag == 22) and value_length == host_length:
+                mut matched: u64 := 1
+                mut index: u64 := 0
+                while index < host_length:
+                    if (certificate[scan_pos + 7 + index] as u64) != str.at(hostname, index):
+                        matched = 0
+                    index = index + 1
+                if matched == 1:
+                    return X509_OK
+        scan_pos = scan_pos + 1
+
+    # Also check SAN dNSName tag (0x82) + exact length
+    scan_pos = cert_offset
+    while scan_pos + 2 + host_length <= cert_end:
+        if (certificate[scan_pos] as u64) == 130 and (certificate[scan_pos + 1] as u64) == host_length:
+            mut matched: u64 := 1
+            mut index: u64 := 0
+            while index < host_length:
+                if (certificate[scan_pos + 2 + index] as u64) != str.at(hostname, index):
+                    matched = 0
+                index = index + 1
+            if matched == 1:
+                return X509_OK
+        scan_pos = scan_pos + 1
+
+    return X509_ERROR_HOSTNAME_MISMATCH

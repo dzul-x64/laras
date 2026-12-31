@@ -1,0 +1,83 @@
+#! Web security-header & CSRF/Origin/secret-redaction middleware pipeline.
+#! Reuses `packages/security/security_headers.laras` inside a caller-owned
+#! PACE arena (zero raw `linux.alloc`, zero external dependencies).
+
+use:
+    gpmdi
+    pace
+    security_headers
+
+fn write_ascii(text: string, target: slice<mut u8>, offset: u64) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        target[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn has_substring(text: string, needle: string) -> u64:
+    text_length := str.len(text)
+    needle_length := str.len(needle)
+    if needle_length == 0 or text_length < needle_length:
+        return 0
+    mut start: u64 := 0
+    while start + needle_length <= text_length:
+        mut matched: u64 := 1
+        mut index: u64 := 0
+        while index < needle_length:
+            if str.at(text, start + index) != str.at(needle, index):
+                matched = 0
+                index = needle_length
+            else:
+                index = index + 1
+        if matched == 1:
+            return 1
+        start = start + 1
+    return 0
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(2048)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 512, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+
+    mut passed: u64 := 0
+
+    # 1. Defensive HTTP response headers include nosniff, DENY, and CSP
+    headers := security_headers.defensive_response_headers()
+    if has_substring(headers, "X-Content-Type-Options: nosniff") == 1 and has_substring(headers, "Content-Security-Policy: default-src 'self'") == 1:
+        passed = passed + 1
+
+    # 2. Constant-time CSRF check accepts matching token and rejects mismatch
+    if security_headers.verify_csrf_token(987654321, 987654321) == 0 and security_headers.verify_csrf_token(987654321, 987654320) != 0:
+        passed = passed + 1
+
+    # 3. CORS origin allowlist matches exact origin and rejects lookalike
+    origin_length := write_ascii("https://app.laras.dev", arena, 0)
+    if security_headers.is_origin_allowed(arena, 0, origin_length, "https://app.laras.dev") == 1:
+        if security_headers.is_origin_allowed(arena, 0, origin_length, "https://evil.laras.dev") == 0:
+            passed = passed + 1
+
+    # 4. Sensitive header redaction masks Authorization (case-insensitive)
+    auth_length := write_ascii("Authorization", arena, 64)
+    redacted := security_headers.redact_header_value(arena, 64, auth_length, "Bearer secret-token")
+    if str.len(redacted) == 10 and has_substring(redacted, "[REDACTED]") == 1:
+        passed = passed + 1
+
+    # 5. Non-sensitive header preserves value
+    type_length := write_ascii("Content-Type", arena, 128)
+    preserved := security_headers.redact_header_value(arena, 128, type_length, "application/json")
+    if str.len(preserved) == 16 and has_substring(preserved, "application/json") == 1:
+        passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("WEB_SECURITY_PIPELINE_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1

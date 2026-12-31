@@ -1,0 +1,106 @@
+#! Deterministic TERSE context budget packer.
+#! Selects highest-priority context spans that fit within a strict byte budget
+#! inside a caller-owned PACE arena (zero raw `linux.alloc`).
+#! Writes exact packing metrics to `stats`: `[0]=packed_count, [1]=bytes_used, [2]=dropped_count`.
+
+use:
+    gpmdi
+    pace
+
+const TERSE_PACK_OK: u64 = 0
+const TERSE_PACK_ERROR_ZERO_BUDGET: u64 = 1
+
+## Pack candidate spans (`priorities`, `sizes`) greedily by descending priority
+## without exceeding `byte_budget`. Ties preserve original span order.
+pub fn pack_context_budget(
+    priorities: List<u64>,
+    sizes: List<u64>,
+    span_count: u64,
+    byte_budget: u64,
+    mut selected: List<u64>,
+    mut stats: List<u64>
+) -> u64:
+    if byte_budget == 0:
+        return TERSE_PACK_ERROR_ZERO_BUDGET
+
+    mut used_bytes: u64 := 0
+    mut packed_count: u64 := 0
+    mut dropped_count: u64 := 0
+    mut visited := [0, 0, 0, 0, 0, 0, 0, 0]
+
+    mut step: u64 := 0
+    while step < span_count:
+        mut best_index: u64 := span_count
+        mut best_priority: u64 := 0
+        mut scan_index: u64 := 0
+        while scan_index < span_count:
+            if visited.get(scan_index).or(0) == 0:
+                candidate_priority := priorities.get(scan_index).or(0)
+                if best_index == span_count or candidate_priority > best_priority:
+                    best_index = scan_index
+                    best_priority = candidate_priority
+            scan_index = scan_index + 1
+
+        if best_index == span_count:
+            step = span_count
+        else:
+            visited.set(best_index, 1)
+            candidate_size := sizes.get(best_index).or(0)
+            if used_bytes + candidate_size <= byte_budget:
+                selected.set(best_index, 1)
+                used_bytes = used_bytes + candidate_size
+                packed_count = packed_count + 1
+            else:
+                selected.set(best_index, 0)
+                dropped_count = dropped_count + 1
+            step = step + 1
+
+    stats.set(0, packed_count)
+    stats.set(1, used_bytes)
+    stats.set(2, dropped_count)
+    return TERSE_PACK_OK
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(1024)
+    if pace_owner == 0:
+        return 1
+    ticket := pace.pace_acquire(pace_owner, 256, 8)
+    if ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    _ := pace.pace_borrow(pace_owner, ticket)
+
+    priorities := [20, 100, 60, 80]
+    sizes := [120, 200, 150, 220]
+    mut selected := [0, 0, 0, 0]
+    mut stats := [0, 0, 0]
+    mut passed: u64 := 0
+
+    # 1. Zero budget is explicitly rejected
+    if pack_context_budget(priorities, sizes, 4, 0, selected, stats) == TERSE_PACK_ERROR_ZERO_BUDGET:
+        passed = passed + 1
+
+    # 2. Budget 450 packs priority 100 (200B) + priority 80 (220B) = 420B, drops 60 & 20
+    if pack_context_budget(priorities, sizes, 4, 450, selected, stats) == TERSE_PACK_OK:
+        if stats.get(0).or(0) == 2 and stats.get(1).or(0) == 420 and stats.get(2).or(0) == 2:
+            passed = passed + 1
+        if selected.get(1).or(0) == 1 and selected.get(3).or(0) == 1 and selected.get(0).or(0) == 0 and selected.get(2).or(0) == 0:
+            passed = passed + 1
+
+    # 3. Budget 250 packs priority 100 (200B) only
+    if pack_context_budget(priorities, sizes, 4, 250, selected, stats) == TERSE_PACK_OK:
+        if stats.get(0).or(0) == 1 and stats.get(1).or(0) == 200 and stats.get(2).or(0) == 3:
+            passed = passed + 1
+
+    # 4. Budget 800 packs all 4 spans (690B)
+    if pack_context_budget(priorities, sizes, 4, 800, selected, stats) == TERSE_PACK_OK:
+        if stats.get(0).or(0) == 4 and stats.get(1).or(0) == 690 and stats.get(2).or(0) == 0:
+            passed = passed + 1
+
+    _ := pace.pace_drop(pace_owner, ticket)
+    _ := pace.pace_close(pace_owner)
+
+    println("TERSE_BUDGET_PACKER_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1
