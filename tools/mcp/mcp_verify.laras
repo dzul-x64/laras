@@ -1,0 +1,67 @@
+#! Verification suite for `tools/mcp/main.laras`.
+#! Checks initialize, tools/list, all 4 read-only tools, path traversal
+#! rejection, and forbidden shell execution rejection.
+
+use:
+    main
+
+fn has_substring(haystack: string, needle: string) -> u64:
+    haystack_length := str.len(haystack)
+    needle_length := str.len(needle)
+    if needle_length == 0:
+        return 1
+    if haystack_length < needle_length:
+        return 0
+    limit := haystack_length - needle_length
+    mut outer_index: u64 := 0
+    while outer_index <= limit:
+        mut matched: u64 := 1
+        mut inner_index: u64 := 0
+        while inner_index < needle_length:
+            if str.at(haystack, outer_index + inner_index) != str.at(needle, inner_index):
+                matched = 0
+                break
+            inner_index = inner_index + 1
+        if matched == 1:
+            return 1
+        outer_index = outer_index + 1
+    return 0
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    init_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+    if has_substring(init_reply, "\"name\":\"laras-mcp\"") == 1 and has_substring(init_reply, "0.2.0") == 1:
+        passed = passed + 1
+
+    list_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    if has_substring(list_reply, "laras_terse_context") == 1 and has_substring(list_reply, "laras_inspect") == 1 and has_substring(list_reply, "laras_impact") == 1 and has_substring(list_reply, "laras_explain") == 1:
+        passed = passed + 1
+
+    context_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"laras_terse_context\",\"arguments\":{\"path\":\"compiler/driver/laras.laras\"}}}")
+    if has_substring(context_reply, "TERSE_CONTEXT:") == 1:
+        passed = passed + 1
+
+    inspect_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"laras_inspect\",\"arguments\":{\"path\":\"compiler/semantic/traits.laras\"}}}")
+    if has_substring(inspect_reply, "INSPECT:") == 1:
+        passed = passed + 1
+
+    impact_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"laras_impact\",\"arguments\":{\"path\":\"compiler/semantic/target_select.laras\"}}}")
+    if has_substring(impact_reply, "IMPACT:") == 1:
+        passed = passed + 1
+
+    traversal_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"laras_inspect\",\"arguments\":{\"path\":\"../../etc/passwd\"}}}")
+    if has_substring(traversal_reply, "-32602") == 1 and has_substring(traversal_reply, "traversal") == 1:
+        passed = passed + 1
+
+    shell_reply := main.dispatch_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"shell\",\"arguments\":{\"cmd\":\"id\"}}}")
+    if has_substring(shell_reply, "-32602") == 1 and has_substring(shell_reply, "forbidden") == 1:
+        passed = passed + 1
+
+    if main.is_safe_workspace_path("compiler/driver/laras.laras") == 1 and main.is_safe_workspace_path("../secret") == 0 and main.is_safe_workspace_path("/etc/passwd") == 0:
+        passed = passed + 1
+
+    println("MCP_VERIFY: \(passed)/8")
+    if passed == 8:
+        return 0
+    return 1

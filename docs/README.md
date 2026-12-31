@@ -27,6 +27,3 @@
 - [API Guidelines](spec/Laras_API_Guidelines.md)
 - [Roadmap](spec/Laras_Roadmap.md)
 - [Philosophy](spec/Laras_Philosophy.md)
-
-## Archive
-Historical milestone records and audit ledgers are stored under `docs/archive/`.

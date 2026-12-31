@@ -1,0 +1,49 @@
+#! Lightweight deterministic property-based testing primitives with shrinking.
+#! Pure Laras, reuses `library/std/random.laras` (overflow-safe xorshift64),
+#! zero raw `linux.alloc`, zero global state, zero external dependencies.
+
+use:
+    random
+
+const PROP_TEST_OK: u64 = 0
+const PROP_TEST_FAILED: u64 = 1
+
+## Advance a deterministic PRNG seed using `random.next_u64`.
+pub fn next_seed(state: u64) -> u64:
+    return random.next_u64(state)
+
+## Generate a deterministic integer inside `[minimum, maximum]`.
+## Returns `minimum` when `maximum <= minimum`.
+pub fn generate_range(state: u64, minimum: u64, maximum: u64) -> u64:
+    if maximum <= minimum:
+        return minimum
+    span := (maximum - minimum) + 1
+    return minimum + random.bounded(state, span)
+
+## Produce the next smaller shrink candidate moving strictly toward `target`.
+## Returns `target` when `current <= target`.
+pub fn shrink_toward(current: u64, target: u64) -> u64:
+    if current <= target:
+        return target
+    delta := current - target
+    step := delta / 2
+    if step == 0:
+        return target
+    return current - step
+
+## Record `(status, initial_failure, minimal_failure, shrink_steps, failing_seed)`
+## into a caller-owned `List<u64>` report buffer with at least 5 elements.
+pub fn record_property_result(
+    mut report: List<u64>,
+    status: u64,
+    initial_failure: u64,
+    minimal_failure: u64,
+    shrink_steps: u64,
+    failing_seed: u64
+) -> u64:
+    report.set(0, status)
+    report.set(1, initial_failure)
+    report.set(2, minimal_failure)
+    report.set(3, shrink_steps)
+    report.set(4, failing_seed)
+    return status

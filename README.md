@@ -68,11 +68,11 @@ Laras prioritizes readability, safety, truthful diagnostics, visible cost, deter
 | `bootstrap/` | Pinned C11 seed (`C/`), E1 bootstrap compiler (`E1/`), and recovery/install scripts (`native/`) |
 | `compiler/` | Front-end, semantic analysis, IR/TAC, x86-64/PE/freestanding/WASM backends, driver, and Linux sysroot |
 | `library/` | Core (`core/`), allocation/ownership (`alloc/`, incl. `pace` and `gpmdi`), and standard library modules (`std/`) |
-| `packages/` | Optional standalone packages outside `library/std/` (`web/`, `ops/`) |
+| `packages/` | Optional standalone packages outside `library/std/` (`web/`, `ops/`, `concurrency/`, `queue/`, `security/`, `terse/`, `aethelgard/`) |
 | `tools/` | Language server (`lsp/`), proof checker (`verify/`), layer harness (`harness/`), Tree-sitter grammar (`tree-sitter-laras/`), docs server (`docs/`), and packaging utilities |
 | `examples/` | Layered enterprise examples (`l1_toolchain/`–`l5_app_ux/`), freestanding kernel, and SIMD dispatch (`l2_runtime_os/simd_parallel/`) |
 | `extensions/` | Zed (`zed-laras/`) and VS Code (`vscode-laras/`) editor extensions |
-| `docs/` | Guides, tutorials, cookbook, editor setup, design plans, and archived logs (`docs/archive/`) |
+| `docs/` | Guides, tutorials, cookbook, editor setup, specs (`docs/spec/`), and design notes |
 | `tests/` | Verification suites and corpus fixtures |
 
 ## Documentation

@@ -38,14 +38,14 @@ The left column records the original layout. Follow the target path for complete
 
 | Current path | Target path | Status / Notes |
 |---|---|---|
-| `compiler/laras_lsp/main.laras`, `editor.laras` | `tooling/lsp/` | DONE — Active LSP server |
-| `compiler/proof_checker/kernel.laras`, `main.laras` | `tooling/verify/` | DONE — Native proof checker |
+| `compiler/laras_lsp/main.laras`, `editor.laras` | `tools/lsp/` | DONE — Active LSP server |
+| `compiler/proof_checker/kernel.laras`, `main.laras` | `tools/verify/` | DONE — Native proof checker |
 | `tools/verify_std.py` | `laras verify std` (native CLI) | DONE — Retired after `PATH=/nonexistent laras verify std` (55 checks, `rc=0`) |
 | `tools/bench_laras.py` | `laras bench` (native CLI) | DONE — Retired after `PATH=/nonexistent laras bench examples/business_sim/main.laras` (`runs=5`, `rc=0`) |
 | `tools/verify_http.py` | `playground/inventory` HTTP + `compiler/std/http_verify.laras` | DONE — Retired after live loopback HTTP parity + 14 parser cases PASS |
-| `tools/verify_stage04.py` | `tooling/verify/stage04_verify.laras` | DONE — Retired after native build/run (`rc=0`) + 3 negative compile checks PASS |
-| `tools/verify_wasm.py` | `tooling/verify/wasm_emit.laras` (+ external `node`/`bun`) | DONE — Retired after byte-for-byte 90 B match, `node` & `bun` `(45000,42)` PASS |
-| `tools/verify_e2.py` | `tooling/verify/main.laras` (`proof_checker`) | DONE — Retired after valid (`rc=0`), false hash (`rc=14`), tab indent (`rc=15`) PASS & arch doc updated |
+| `tools/verify_stage04.py` | `tools/verify/stage04_verify.laras` | DONE — Retired after native build/run (`rc=0`) + 3 negative compile checks PASS |
+| `tools/verify_wasm.py` | `tools/verify/wasm_emit.laras` (+ external `node`/`bun`) | DONE — Retired after byte-for-byte 90 B match, `node` & `bun` `(45000,42)` PASS |
+| `tools/verify_e2.py` | `tools/verify/main.laras` (`proof_checker`) | DONE — Retired after valid (`rc=0`), false hash (`rc=14`), tab indent (`rc=15`) PASS & arch doc updated |
 | `tools/verify_sqlite.py`, `tools/verify_business_sim_e2e.py` | External `sqlite3` CLI (3.55.0) + HTTP E2E | KEEP (verified PASS: ACID, rollback, concurrent race `[201, 409]`) |
 | `tools/verify_arm64.py` | `clang -target aarch64-w64-mingw32` | KEEP (cross-compile only; WAIT on non-ARM64 host) |
 | `tools/verify_corpus_inventory.py` | Pinned historical references | KEEP (referenced by frozen HOVA/reaudit specs) |

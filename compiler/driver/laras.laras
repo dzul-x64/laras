@@ -24,7 +24,7 @@ fn put_text(destination: slice<mut u8>, doff: u64, text_value: string) -> u64:
 
 fn text_blob_put(destination: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 1:
-        return put_text(destination, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64|wasm)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  lint <file>                check source and report trailing whitespace\n  fix <file>                 trim trailing whitespace in checked source\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  bench [file|dir]            time five successful runs after one build\n  clean [file|dir]            remove only an exact default build match\n  doctor                     test native execution and installed LSP\n  verify std                 run library and example programs from the source root\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64, windows-x64, or wasm\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
+        return put_text(destination, doff, "usage: laras <command> [args] [options]\ncommands:\n  new <dir>                  create a new Laras project (laras.toml + src/main.laras)\n  lock [dir]                 compute portable laras.lock digest\n  check [file|dir]           parse, typecheck, and check project or file\n  build [file|dir] [out]     build executable (--target linux-x64|windows-x64|wasm|android-arm64)\n  run [file|dir] [-- args]   build to temp, run, clean up temp\n  test [file|dir]            check and run test target with structured verdict\n  emit-c <file> <out.c> [rev] emit portable C11 and v2 metadata pair\n  lint <file>                check source and report trailing whitespace\n  fix <file>                 trim trailing whitespace in checked source\n  fmt [--check] <file>       format Laras source canonically\n  doc [--json|--check] <file> generate offline HTML/JSON docs or validate doc links\n  vcgen <file>               check verification obligations (requires/ensures/invariant)\n  bench [file|dir]            time five successful runs after one build\n  clean [file|dir]            remove only an exact default build match\n  doctor                     test native execution and installed LSP\n  verify std                 run library and example programs from the source root\n  verify lsp [bin]           replay bounded Content-Length LSP session checks\n  repl                       start interactive stateful Laras REPL\n  explain <code>             explain a diagnostic code\noptions:\n  --sysroot <dir>            override auto-detected sysroot directory\n  --target <target>          linux-x64, windows-x64, wasm, or android-arm64\n  --no-cache                 disable incremental build cache reuse\n  --json                     emit structured JSON diagnostics\n  --help, -h                 show this help (no sysroot required)\n  --version, -V              show version (no sysroot required)\n")
     if sid == 2:
         return put_text(destination, doff, "laras 0.9.0-alpha.1\n")
     if sid == 3:
@@ -62,7 +62,7 @@ fn text_blob_put(destination: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 19:
         return put_text(destination, doff, "CLI_ERROR: invalid command or missing arguments (run laras --help)\n")
     if sid == 20:
-        return put_text(destination, doff, "TARGET_ERROR: unsupported target (expected linux-x64, windows-x64, or wasm)\n")
+        return put_text(destination, doff, "TARGET_ERROR: unsupported target (expected linux-x64, windows-x64, wasm, or android-arm64)\n")
     if sid == 21:
         return put_text(destination, doff, "MANIFEST_ERROR: invalid or incomplete manifest\n")
     if sid == 22:
@@ -118,7 +118,7 @@ fn text_blob_put(destination: slice<mut u8>, doff: u64, sid: u64) -> u64:
     if sid == 47:
         return put_text(destination, doff, "E1 46: invalid CLI argument count or path length limit exceeded.\n")
     if sid == 48:
-        return put_text(destination, doff, "E1 47: unsupported --target value. Valid targets: linux-x64, windows-x64, wasm.\n")
+        return put_text(destination, doff, "E1 47: unsupported --target value. Valid targets: linux-x64, windows-x64, wasm, android-arm64.\n")
     if sid == 49:
         return put_text(destination, doff, "E1 49: output-safety refusal (alias of source/sysroot/exe or existing non-artifact file).\n")
     if sid == 50:
@@ -221,6 +221,7 @@ const G_REPL_SP: u64 = 45
 const G_REPL_NO_EXEC: u64 = 46
 const G_REPL_HIST_N: u64 = 47
 const G_NATIVE_LENGTH: u64 = 50
+const G_NO_CACHE: u64 = 51
 const G_E2_LENGTH: u64 = 48
 const G_REPL_SOURCE_LENGTH: u64 = 49
 
@@ -341,6 +342,7 @@ const OPCODE_RUNNABLE: u64 = 421
 const OPCODE_REPLACE_IF_DIFF: u64 = 413
 const OPCODE_READ_BYTE: u64 = 414
 const OPCODE_READ_FILE: u64 = 430
+const OPCODE_MEMFD_EXEC: u64 = 431
 const OPCODE_RUN_CAPTURE: u64 = 415
 const OPCODE_RUN_STDIN_CAPTURE: u64 = 417
 const OPCODE_READ_CAPTURE: u64 = 418
@@ -3270,6 +3272,23 @@ fn command_emit_c_ir(memory: slice<mut u8>, source_offset: u64, source_length: u
         return 1
     return 0
 
+fn command_build_android_arm64(memory: slice<mut u8>, source_offset: u64, source_length: u64, out_offset: u64, out_length: u64) -> u64:
+    if resolve_target_input(memory, source_offset, source_length) != 0:
+        return 1
+    parent_length := path_dirname(memory, B_EXE, gg(memory, G_EXE_LENGTH), B_EXEDIR)
+    tool_name_length := put_text(memory, B_NAME, "native_arm64")
+    tool_path_length := path_join(memory, B_LINE, (B_EXEDIR << 16) | parent_length, (B_NAME << 16) | tool_name_length)
+    if path_exists(memory, B_LINE, tool_path_length) == 0:
+        emit_error(memory, 18)
+        return 98
+    mut cursor: u64 := 0
+    cursor = command_append(memory, cursor, B_LINE, tool_path_length, 1)
+    mode_length := put_text(memory, B_NAME, "compile")
+    cursor = command_append(memory, cursor, B_NAME, mode_length, 0)
+    cursor = command_append(memory, cursor, B_SOURCE, gg(memory, G_SOURCE_LENGTH), 1)
+    cursor = command_append(memory, cursor, out_offset, out_length, 1)
+    return run_command_buffer(memory, cursor)
+
 fn command_build_wasm(memory: slice<mut u8>, source_offset: u64, source_length: u64, out_offset: u64, out_length: u64) -> u64:
     if resolve_target_input(memory, source_offset, source_length) != 0:
         return 1
@@ -3614,6 +3633,27 @@ fn clean_default(memory: slice<mut u8>, source: u64, size: u64, length: u64) -> 
         err(failed):
             return 1
     return 1
+
+fn command_test(memory: slice<mut u8>, target_offset: u64, target_length: u64, first_argument: u64) -> u64:
+    check_status := command_check(memory, target_offset, target_length)
+    if check_status != 0:
+        if gg(memory, G_JSON) == 1:
+            _ := write_message(memory, "{\"command\":\"test\",\"verdict\":\"FAIL\",\"stage\":\"check\"}\n")
+        else:
+            _ := write_message(memory, "TEST_VERDICT: FAIL (stage=check)\n")
+        return check_status
+    run_status := command_run(memory, target_offset, target_length, first_argument, 0)
+    if run_status == 0:
+        if gg(memory, G_JSON) == 1:
+            _ := write_message(memory, "{\"command\":\"test\",\"verdict\":\"PASS\"}\n")
+        else:
+            _ := write_message(memory, "TEST_VERDICT: PASS\n")
+        return 0
+    if gg(memory, G_JSON) == 1:
+        _ := write_message(memory, "{\"command\":\"test\",\"verdict\":\"FAIL\",\"stage\":\"run\"}\n")
+    else:
+        _ := write_message(memory, "TEST_VERDICT: FAIL (stage=run)\n")
+    return run_status
 
 fn command_run(memory: slice<mut u8>, source_offset: u64, source_length: u64, first_argument: u64, measure: u64) -> u64:
     # Build to unique temp path OUTSIDE project directory, run, clean up temp!
@@ -4674,6 +4714,8 @@ fn run_cli(memory: slice<mut u8>) -> u64:
                 return 1
             gs(memory, G_SYS_LENGTH, sl)
             gs(memory, G_HAS_SYS, 1)
+        elif matches_argument(memory, B_NAME, count, "--no-cache") == 1:
+            gs(memory, G_NO_CACHE, 1)
         elif matches_argument(memory, B_NAME, count, "--target") == 1:
             index = index + 1
             if index >= argc:
@@ -4686,6 +4728,8 @@ fn run_cli(memory: slice<mut u8>) -> u64:
                 gs(memory, G_TGT, 2)
             elif matches_argument(memory, B_VALUE, tl, "wasm") == 1:
                 gs(memory, G_TGT, 3)
+            elif matches_argument(memory, B_VALUE, tl, "android-arm64") == 1:
+                gs(memory, G_TGT, 4)
             else:
                 emit_error(memory, 20)
                 return 1
@@ -4772,6 +4816,8 @@ fn run_cli(memory: slice<mut u8>) -> u64:
         if position_a2 == 1:
             if gg(memory, G_TGT) == 3:
                 return command_build_wasm(memory, bso, bsl, B_ARG2, a2_length)
+            if gg(memory, G_TGT) == 4:
+                return command_build_android_arm64(memory, bso, bsl, B_ARG2, a2_length)
             return command_build(memory, bso, bsl, B_ARG2, a2_length)
         memory[B_NAME] = 97
         memory[B_NAME + 1] = 112
@@ -4790,12 +4836,26 @@ fn run_cli(memory: slice<mut u8>) -> u64:
             memory[B_NAME + 6] = 115
             memory[B_NAME + 7] = 109
             on = 8
+        elif gg(memory, G_TGT) == 4:
+            memory[B_NAME + 3] = 45
+            memory[B_NAME + 4] = 97
+            memory[B_NAME + 5] = 114
+            memory[B_NAME + 6] = 109
+            memory[B_NAME + 7] = 54
+            memory[B_NAME + 8] = 52
+            on = 9
         ol := path_join(memory, B_OUT, (B_CWD << 16) | gg(memory, G_CWD_LENGTH), (B_NAME << 16) | on)
         if clean == 1:
             return clean_default(memory, bso, bsl, ol)
         if gg(memory, G_TGT) == 3:
             return command_build_wasm(memory, bso, bsl, B_OUT, ol)
+        if gg(memory, G_TGT) == 4:
+            return command_build_android_arm64(memory, bso, bsl, B_OUT, ol)
         return command_build(memory, bso, bsl, B_OUT, ol)
+    if matches_argument(memory, B_DIRECTORY, command_length, "test") == 1:
+        if position_a1 == 1:
+            return command_test(memory, B_ARG1, a1_length, program_arguments)
+        return command_test(memory, B_CWD, gg(memory, G_CWD_LENGTH), program_arguments)
     if matches_argument(memory, B_DIRECTORY, command_length, "run") == 1:
         if position_a1 == 1:
             return command_run(memory, B_ARG1, a1_length, program_arguments, 0)

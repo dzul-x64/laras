@@ -1,10 +1,10 @@
 # Laras Compiler Architecture
 
-- [Native compiler](compiler/driver/native_cc.laras) → [lowering](compiler/ir/laras_to_tac.laras) → [x64 encoding](compiler/backend/tac_x64.laras) → [image generation](compiler/backend/native_image.laras).
-- The [staging script](bootstrap/native/stage-compiler.sh) lists the exact frontend, diagnostics, semantic, IR, PACE and host dependencies.
-- [CLI](compiler/laras_cli/laras.laras) and [language server](compiler/laras_lsp/main.laras) are native programs. Cold recovery compiles the C host adapter.
+- [Native compiler](../../compiler/driver/native_cc.laras) → [lowering](../../compiler/ir/laras_to_tac.laras) → [x64 encoding](../../compiler/backend/tac_x64.laras) → [image generation](../../compiler/backend/native_image.laras).
+- The [staging script](../../bootstrap/native/stage-compiler.sh) lists the exact frontend, diagnostics, semantic, IR, PACE and host dependencies.
+- [CLI](../../compiler/driver/laras.laras) and [language server](../../tools/lsp/main.laras) are native programs. Cold recovery compiles the C host adapter.
 - **Historical bootstrap / C translator**: `compiler/e2/selfhost/main.laras` (`G2`/`G3` fixed point used in offline recovery `bootstrap/native/recover-linux.sh`)
-- **Active native proof checker**: `compiler/proof_checker/main.laras` (Track V, Lean-free)
+- **Active native proof checker**: `tools/verify/main.laras` (`compiler/proof_checker/kernel_verify.laras`, Lean-free)
 
 ---
 
@@ -62,9 +62,9 @@ Semantic code **never** prints directly to stdout/stderr and **never** calls OS 
 
 ## 4. Migration Design: `97075b1` Gaps -> Target Architecture
 
-1. **Writer integrity (`AUD.F01` / `S00.F01`)**: At `97075b1`, `e2.exe emit-c` must reject hardlink/symlink/spelling aliases of its input before opening the output path (see [publication.laras](reference/compiler/publication.laras)).
+1. **Writer integrity (`AUD.F01` / `S00.F01`)**: At `97075b1`, `e2.exe emit-c` must reject hardlink/symlink/spelling aliases of its input before opening the output path (see [publication.laras](../../reference/compiler/publication.laras)).
 2. **Bootstrap reader limit**: Sealed `G0` (`boot-u64/e2.exe`) emits `static char l_fs_buf[131072]`, truncating `compiler/e2/selfhost/main.laras` (`132246` bytes). Future bootstrap repair must raise or dynamically allocate the source buffer with explicit EOF/size checks so clean builds never depend on a historic intermediate binary.
-3. **Named narrowing propagation**: Wire immutable binding constant tracking (`ValueFact::ConstInt`) into `semantics.assign` so [named_narrowing.laras](reference/examples/named_narrowing.laras) is rejected at `mut limit: u8 := count` with `E2_ERR 40`.
+3. **Named narrowing propagation**: Wire immutable binding constant tracking (`ValueFact::ConstInt`) into `semantics.assign` so [named_narrowing.laras](../../reference/examples/named_narrowing.laras) is rejected at `mut limit: u8 := count` with `E2_ERR 40`.
 4. **Shared client API for LSP/REPL/CLI**: Gradually replace `laras_cli` / `laras_lsp` spawning `e2` subprocesses with direct linked calls to the shared semantic frontend.
 
 ---
@@ -79,7 +79,7 @@ Private verified archive of baseline `formal/` (68 files, 64 `.lean`, `0` `sorry
 
 | Old Module (`formal/`) | `.lean` Files | Scope / Propositions | Affected Product Path | Status (Opsi A) | Replacement Checker |
 |---|---|---|---|---|---|
-| `Source.*` + `SourceCheck.lean` | 6 | Indentation, lexer, parser, format | `E2` `tokens.laras` + `proof_checker` | **REPLACED (native)** | `tooling/verify/main.laras` (tab indentation `rc=15`) |
+| `Source.*` + `SourceCheck.lean` | 6 | Indentation, lexer, parser, format | `E2` `tokens.laras` + `proof_checker` | **REPLACED (native)** | `tools/verify/main.laras` (tab indentation `rc=15`) |
 | `Semantic.*` + `SemCheck.lean` | 5 | Type checking, eval, named narrowing | `G3` `main.laras` + `proof_checker` | **REPLACED (native)** | `G3` (`E2_ERR 40 5:5`) + `proof_checker` (`rc=10`) |
 | `Sir.*` + `SirCheck.lean` | 6 | SIR IR, lowering, validation, eval | HOVA-only Rust `driver.rs` SIR | **RETIRED (HOVA-only)** | Superseded by self-hosted `G3` C11 backend |
 | `Mir.*` + `MirCheck.lean` | 8 | MIR IR, ISA, width/signedness | HOVA-only Rust `driver.rs` MIR | **RETIRED (HOVA-only)** | Superseded by `G3` C11 checked ops & `F04` bounds |

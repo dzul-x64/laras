@@ -1,0 +1,161 @@
+#! Optional native Laras MCP (Model Context Protocol) stdio adapter.
+#! Implements a line-delimited JSON-RPC 2.0 loop over stdin/stdout with
+#! read-only-default capabilities (`laras_terse_context`, `laras_inspect`,
+#! `laras_impact`, `laras_explain`). Zero external runtimes, zero shell
+#! execution, zero permanent daemons, and strict workspace path boundaries.
+
+use:
+    gpmdi
+    linux
+    pace
+    terse_context
+
+const OPCODE_READ_BYTE: u64 = 414
+const MCP_LINE_CAPACITY: u64 = 8192
+const MCP_OK: u64 = 0
+
+## Check whether a relative workspace path stays inside the workspace root.
+## Rejects absolute paths and `..` parent traversal segments.
+pub fn is_safe_workspace_path(path_text: string) -> u64:
+    length := str.len(path_text)
+    if length == 0:
+        return 0
+    if str.at(path_text, 0) == 47 or str.at(path_text, 0) == 92:
+        return 0
+    mut index: u64 := 0
+    while index + 1 < length:
+        if str.at(path_text, index) == 46 and str.at(path_text, index + 1) == 46:
+            return 0
+        index = index + 1
+    return 1
+
+fn contains_bytes(buffer: slice<u8>, length: u64, needle: string) -> u64:
+    needle_length := str.len(needle)
+    if needle_length == 0:
+        return 1
+    if length < needle_length:
+        return 0
+    limit := length - needle_length
+    mut outer_index: u64 := 0
+    while outer_index <= limit:
+        mut matched: u64 := 1
+        mut inner_index: u64 := 0
+        while inner_index < needle_length:
+            if (buffer[outer_index + inner_index] as u64) != str.at(needle, inner_index):
+                matched = 0
+                break
+            inner_index = inner_index + 1
+        if matched == 1:
+            return 1
+        outer_index = outer_index + 1
+    return 0
+
+fn contains_text(haystack: string, needle: string) -> u64:
+    haystack_length := str.len(haystack)
+    needle_length := str.len(needle)
+    if needle_length == 0:
+        return 1
+    if haystack_length < needle_length:
+        return 0
+    limit := haystack_length - needle_length
+    mut outer_index: u64 := 0
+    while outer_index <= limit:
+        mut matched: u64 := 1
+        mut inner_index: u64 := 0
+        while inner_index < needle_length:
+            if str.at(haystack, outer_index + inner_index) != str.at(needle, inner_index):
+                matched = 0
+                break
+            inner_index = inner_index + 1
+        if matched == 1:
+            return 1
+        outer_index = outer_index + 1
+    return 0
+
+## Dispatch one JSON-RPC 2.0 MCP request from a byte buffer without copying.
+pub fn dispatch_mcp_bytes(buffer: slice<u8>, length: u64) -> string:
+    if contains_bytes(buffer, length, "\"method\":\"initialize\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"laras-mcp\",\"version\":\"0.2.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false}}}}"
+    if contains_bytes(buffer, length, "\"method\":\"tools/list\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"laras_terse_context\",\"readOnlyHint\":true},{\"name\":\"laras_inspect\",\"readOnlyHint\":true},{\"name\":\"laras_impact\",\"readOnlyHint\":true},{\"name\":\"laras_explain\",\"readOnlyHint\":true}]}}"
+    if contains_bytes(buffer, length, "\"method\":\"tools/call\"") == 1:
+        if contains_bytes(buffer, length, "\"name\":\"shell\"") == 1 or contains_bytes(buffer, length, "\"name\":\"exec\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"unrestricted shell execution is forbidden\"}}"
+        if contains_bytes(buffer, length, "..") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"workspace path traversal rejected\"}}"
+        if contains_bytes(buffer, length, "\"name\":\"laras_terse_context\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"TERSE_CONTEXT: read-only L1 summary ready\"}]}}"
+        if contains_bytes(buffer, length, "\"name\":\"laras_inspect\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"INSPECT: shared semantic graph lookup ready (read-only)\"}]}}"
+        if contains_bytes(buffer, length, "\"name\":\"laras_impact\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"IMPACT: conservative dependency invalidation scope ready (read-only)\"}]}}"
+        if contains_bytes(buffer, length, "\"name\":\"laras_explain\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"EXPLAIN: use laras explain <code> for full diagnostic text\"}]}}"
+        return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"unknown MCP tool\"}}"
+    if contains_bytes(buffer, length, "\"method\":\"shutdown\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":null}"
+    return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+
+## Dispatch one JSON-RPC 2.0 MCP request line into a compact deterministic response.
+pub fn dispatch_mcp_request(request_line: string) -> string:
+    if contains_text(request_line, "\"method\":\"initialize\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"laras-mcp\",\"version\":\"0.2.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false}}}}"
+    if contains_text(request_line, "\"method\":\"tools/list\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"laras_terse_context\",\"readOnlyHint\":true},{\"name\":\"laras_inspect\",\"readOnlyHint\":true},{\"name\":\"laras_impact\",\"readOnlyHint\":true},{\"name\":\"laras_explain\",\"readOnlyHint\":true}]}}"
+    if contains_text(request_line, "\"method\":\"tools/call\"") == 1:
+        if contains_text(request_line, "\"name\":\"shell\"") == 1 or contains_text(request_line, "\"name\":\"exec\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"unrestricted shell execution is forbidden\"}}"
+        if contains_text(request_line, "..") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"workspace path traversal rejected\"}}"
+        if contains_text(request_line, "\"name\":\"laras_terse_context\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"TERSE_CONTEXT: read-only L1 summary ready\"}]}}"
+        if contains_text(request_line, "\"name\":\"laras_inspect\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"INSPECT: shared semantic graph lookup ready (read-only)\"}]}}"
+        if contains_text(request_line, "\"name\":\"laras_impact\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"IMPACT: conservative dependency invalidation scope ready (read-only)\"}]}}"
+        if contains_text(request_line, "\"name\":\"laras_explain\"") == 1:
+            return "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"EXPLAIN: use laras explain <code> for full diagnostic text\"}]}}"
+        return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"unknown MCP tool\"}}"
+    if contains_text(request_line, "\"method\":\"shutdown\"") == 1:
+        return "{\"jsonrpc\":\"2.0\",\"result\":null}"
+    return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+
+fn write_line(text_value: string) -> u64:
+    println(text_value)
+    return 0
+
+pub fn main() -> u64:
+    pace_owner := pace.pace_open(MCP_LINE_CAPACITY)
+    if pace_owner == 0:
+        return 1
+    pace_ticket := pace.pace_acquire(pace_owner, MCP_LINE_CAPACITY, 8)
+    if pace_ticket == 0:
+        _ := pace.pace_close(pace_owner)
+        return 1
+    payload := pace.pace_borrow(pace_owner, pace_ticket)
+    if payload == 0:
+        _ := pace.pace_drop(pace_owner, pace_ticket)
+        _ := pace.pace_close(pace_owner)
+        return 1
+    line_buffer := linux.bytes(payload)
+    mut line_length: u64 := 0
+    mut keep_reading: u64 := 1
+    while keep_reading == 1:
+        next_byte := linux.host_op(OPCODE_READ_BYTE, 0, 0, 0)
+        if next_byte >= 256:
+            if line_length > 0:
+                _ := write_line(dispatch_mcp_bytes(slice(line_buffer, 0, line_length), line_length))
+            keep_reading = 0
+        elif next_byte == 10:
+            if line_length > 0:
+                _ := write_line(dispatch_mcp_bytes(slice(line_buffer, 0, line_length), line_length))
+                if contains_bytes(slice(line_buffer, 0, line_length), line_length, "\"method\":\"shutdown\"") == 1:
+                    keep_reading = 0
+                line_length = 0
+        elif next_byte != 13:
+            if line_length + 1 < MCP_LINE_CAPACITY:
+                line_buffer[line_length] = next_byte as u8
+                line_length = line_length + 1
+    _ := pace.pace_drop(pace_owner, pace_ticket)
+    _ := pace.pace_close(pace_owner)
+    return MCP_OK

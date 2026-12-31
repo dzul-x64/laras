@@ -800,6 +800,40 @@ uint64_t l_host_op(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
         close(fd);
         return (uint64_t)total;
     }
+    if (n == 431) { /* memfd_exec(elf_buf, elf_len, unused) -> child exit code, or 255 if unsupported/blocked */
+#ifdef __linux__
+        extern long syscall(long, ...);
+        const uint8_t *buf = (const uint8_t *)(uintptr_t)a1;
+        size_t len = (size_t)a2;
+        if (!buf || len < 64) return 255;
+        long mfd = syscall(319 /* SYS_memfd_create */, "laras_run", 1U /* MFD_CLOEXEC */);
+        if (mfd < 0) return 255;
+        size_t written = 0;
+        while (written < len) {
+            ssize_t k = write((int)mfd, buf + written, len - written);
+            if (k < 0) { if (errno == EINTR) continue; close((int)mfd); return 255; }
+            written += (size_t)k;
+        }
+        pid_t pid = fork();
+        if (pid < 0) { close((int)mfd); return 255; }
+        if (pid == 0) {
+            char *const argv_mem[] = { "laras_run", NULL };
+            extern char **environ;
+            fexecve((int)mfd, argv_mem, environ);
+            _exit(255);
+        }
+        close((int)mfd);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return 255;
+        }
+        if (WIFEXITED(status)) return (uint64_t)WEXITSTATUS(status);
+        if (WIFSIGNALED(status)) return 128ULL + (uint64_t)WTERMSIG(status);
+        return 255;
+#else
+        return 255;
+#endif
+    }
     if (n == 415) { /* run_capture(cmd_utf8, out_path_utf8, timeout_ms) -> exit_code (124 on timeout) */
         const char *cmd = (const char *)(uintptr_t)a1;
         const char *outp = (const char *)(uintptr_t)a2;

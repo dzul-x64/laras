@@ -1,0 +1,93 @@
+#! Verification suite for `library/std/prop_test.laras` and trait-based
+#! service substitution (no new `needs`/`provide` language keywords).
+
+use:
+    prop_test
+
+fn holds_threshold(value: u64) -> u64:
+    if value < 42:
+        return 1
+    return 0
+
+fn run_threshold_property(
+    initial_seed: u64,
+    iterations: u64,
+    minimum: u64,
+    maximum: u64,
+    mut report: List<u64>
+) -> u64:
+    mut seed := initial_seed
+    mut iteration: u64 := 0
+    while iteration < iterations:
+        seed = prop_test.next_seed(seed)
+        candidate := prop_test.generate_range(seed, minimum, maximum)
+        if holds_threshold(candidate) == 0:
+            mut minimal := candidate
+            mut steps: u64 := 0
+            mut done: u64 := 0
+            while done == 0:
+                next_candidate := prop_test.shrink_toward(minimal, minimum)
+                if next_candidate == minimal:
+                    done = 1
+                elif holds_threshold(next_candidate) == 0:
+                    minimal = next_candidate
+                    steps = steps + 1
+                else:
+                    # Binary probe halfway back up from passing candidate
+                    probe := next_candidate + ((minimal - next_candidate + 1) / 2)
+                    if probe < minimal and holds_threshold(probe) == 0:
+                        minimal = probe
+                        steps = steps + 1
+                    else:
+                        done = 1
+            return prop_test.record_property_result(report, 1, candidate, minimal, steps, seed)
+        iteration = iteration + 1
+    return prop_test.record_property_result(report, 0, 0, 0, 0, 0)
+
+## Explicit service substitution example: caller passes clock ticks directly
+## instead of binding to a hidden OS clock effect.
+fn is_deadline_expired(current_tick: u64, deadline_tick: u64) -> u64:
+    if current_tick >= deadline_tick:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    mut report := [0, 0, 0, 0, 0]
+
+    # 1. Deterministic generation replay produces identical value for same seed
+    first_value := prop_test.generate_range(prop_test.next_seed(12345), 0, 1000)
+    second_value := prop_test.generate_range(prop_test.next_seed(12345), 0, 1000)
+    if first_value == second_value and first_value <= 1000:
+        passed = passed + 1
+
+    # 2. Range clamping when maximum <= minimum
+    if prop_test.generate_range(99, 50, 50) == 50:
+        passed = passed + 1
+
+    # 3. Passing property returns status 0
+    status_pass := run_threshold_property(7, 25, 0, 41, report)
+    if status_pass == 0 and report.get(0).or(9) == 0:
+        passed = passed + 1
+
+    # 4. Failing property shrinks toward minimal counterexample (42)
+    status_fail := run_threshold_property(12345, 100, 0, 200, report)
+    initial_failure := report.get(1).or(0)
+    minimal_failure := report.get(2).or(0)
+    shrink_steps := report.get(3).or(0)
+    failing_seed := report.get(4).or(0)
+    if status_fail == 1 and initial_failure >= 42 and minimal_failure <= initial_failure and minimal_failure >= 42 and shrink_steps > 0:
+        passed = passed + 1
+
+    # 5. Replay from recorded failing_seed reproduces the exact initial failure
+    if prop_test.generate_range(failing_seed, 0, 200) == initial_failure:
+        passed = passed + 1
+
+    # 6. Explicit service substitution (injected clock tick) is deterministic
+    if is_deadline_expired(99, 100) == 0 and is_deadline_expired(100, 100) == 1:
+        passed = passed + 1
+
+    println("PROP_TEST_VERIFY: \(passed)/6 (minimal=\(minimal_failure), steps=\(shrink_steps))")
+    if passed == 6:
+        return 0
+    return 1

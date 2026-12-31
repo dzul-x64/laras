@@ -11,7 +11,7 @@
 | [ui.laras](../../packages/web/ui.laras) | Declarative HTML5 builder, auto-escape XSS guard, explicit `raw` escape hatch | Missing layout primitives (`nav`, `form`, `input`, `table`, `aria-*`), reusable component slots, hydration markers |
 | [css.laras](../../packages/web/css.laras) | Declarative CSS tokens, typed `px`/`rem`, `var(--token)`, `@media`, `raw_decl` | Missing pseudo-classes (`:hover`, `:focus-visible`), `@keyframes`, CSS nesting/scope hashing |
 | [server.laras](../../packages/web/server.laras) | HTTP/1.1 GET/POST, traversal guard, bounded bodies, static file serving | Single-threaded blocking accept loop, no `PUT`/`DELETE`/`PATCH`/`OPTIONS`, no dynamic path params (`/users/:id`), no middleware chain, no query parser |
-| [wasm_host.js](../../packages/web/wasm_host.js) & [dom_wasm.laras](../../packages/web/dom_wasm.laras) | Explicit `env` WASM-to-DOM host imports, bounded 64 KB linear memory | `laras build --target wasm` is not yet wired in CLI (`compiler/laras_cli/laras.laras`); `tac_wasm.laras` is not exposed to users |
+| [wasm_host.js](../../packages/web/wasm_host.js) & [dom_wasm.laras](../../packages/web/dom_wasm.laras) | Explicit `env` WASM-to-DOM host imports, bounded 64 KB linear memory | `laras build --target wasm` is wired in [laras.laras](../../compiler/driver/laras.laras) (`command_build_wasm`) and verified end-to-end with Node.js |
 | [app_demo.laras](../../packages/web/app_demo.laras) | Declarative full-stack demo on `gpmdi` → `pace` (zero `linux.alloc`) | Still imports `linux` solely for `linux.bytes(payload)` due to compiler `LARAS_93` (`-> slice<mut u8>` return) |
 
 ---
@@ -32,7 +32,7 @@
 - **Exit criteria:** fuzz/adversarial test suite (malformed UTF-8, deep nesting, oversized strings, duplicate keys, missing required fields, integer overflow > `u64::MAX`).
 
 ### Phase W3 — Compiler WASM Pipeline (`--target wasm` End-to-End)
-- Expose `compiler/backend/tac_wasm.laras` via `laras build <file> [out.wasm] --target wasm` in `compiler/laras_cli/laras.laras`.
+- Exposed `compiler/backend/tac_wasm.laras` via `laras build <file> [out.wasm] --target wasm` in `compiler/driver/laras.laras` (`command_build_wasm`).
 - Add explicit `env.dom_set_text`, `env.dom_set_attr`, and `env.dom_set_counter_u64` import lowering when web DOM builtins are used.
 - Enforce bounded linear memory (`min`/`max` pages declared explicitly) and reject unsupported host syscalls at compile time with truthful spans.
 - **Exit criteria:** `laras build packages/web/dom_wasm.laras /tmp/dom_wasm.wasm --target wasm` → loaded directly by `packages/web/wasm_host.js` in Node.js (and browser) with verified DOM state updates and zero GC/runtime bloat.
