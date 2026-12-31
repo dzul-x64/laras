@@ -1,0 +1,106 @@
+#! Verification suite for `packages/concurrency/` (M12 / D23 / S18).
+#! Exercises Mutex deadlock/timeout, RwLock exclusion, stale generation handles,
+#! lazy WorkerPool startup, queued cancellation, deterministic stop, and Linux stack validation.
+
+use:
+    gpmdi
+    linux_thread
+    concurrency_sync
+    concurrency_pool
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 4096)
+    if owner == 0:
+        return 2
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 512, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+    arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    # 1. Linux x64 stack validation & gettid sanity
+    if linux_thread.validate_stack_region(0, 16384) == linux_thread.thread_os_error_invalid_stack():
+        passed = passed + 1
+    if linux_thread.validate_stack_region(65536, 16384) == linux_thread.thread_os_ok():
+        passed = passed + 1
+    if linux_thread.clone_syscall_number() == 56 and linux_thread.futex_syscall_number() == 202 and linux_thread.spawn_linux_thread(65536, 16384, 0) == linux_thread.thread_os_error_syscall():
+        passed = passed + 1
+
+    # 2. Mutex mutual exclusion, self-deadlock detection, non-owner unlock rejection
+    concurrency_sync.mutex_initialize(arena, 0)
+    if concurrency_sync.mutex_try_lock(arena, 0, 101) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    if concurrency_sync.mutex_try_lock(arena, 0, 101) == concurrency_sync.concurrency_error_deadlock():
+        passed = passed + 1
+    if concurrency_sync.mutex_lock_bounded(arena, 0, 202, 5) == concurrency_sync.concurrency_error_timeout():
+        passed = passed + 1
+    if concurrency_sync.mutex_unlock(arena, 0, 202) == concurrency_sync.concurrency_error_not_owner():
+        passed = passed + 1
+    if concurrency_sync.mutex_unlock(arena, 0, 101) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+
+    # 3. RwLock multiple readers & exclusive writer
+    concurrency_sync.rwlock_initialize(arena, 32)
+    if concurrency_sync.rwlock_try_read_lock(arena, 32) == concurrency_sync.concurrency_ok() and concurrency_sync.rwlock_try_read_lock(arena, 32) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    if concurrency_sync.rwlock_try_write_lock(arena, 32, 301) == concurrency_sync.concurrency_error_locked():
+        passed = passed + 1
+    concurrency_sync.rwlock_read_unlock(arena, 32)
+    concurrency_sync.rwlock_read_unlock(arena, 32)
+    if concurrency_sync.rwlock_try_write_lock(arena, 32, 301) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    if concurrency_sync.rwlock_try_write_lock(arena, 32, 301) == concurrency_sync.concurrency_error_deadlock():
+        passed = passed + 1
+    if concurrency_sync.rwlock_write_unlock(arena, 32, 301) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+
+    # 4. Stale generation handle rejection
+    concurrency_sync.handle_initialize(arena, 64, 7)
+    if concurrency_sync.handle_validate(arena, 64, 7) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    _next_generation := concurrency_sync.handle_revoke(arena, 64)
+    if concurrency_sync.handle_validate(arena, 64, 7) == concurrency_sync.concurrency_error_stale_handle():
+        passed = passed + 1
+
+    # 5. Lazy WorkerPool: zero startup cost before submit, queued cancel, stale gen, worker stop
+    concurrency_pool.pool_initialize(arena, 128, 4)
+    if concurrency_pool.pool_workers_started(arena, 128) == 0:
+        passed = passed + 1
+    concurrency_pool.pool_submit_task(arena, 128, 1001, 1, 2)
+    concurrency_pool.pool_submit_task(arena, 128, 1002, 1, 2)
+    if concurrency_pool.pool_workers_started(arena, 128) == 2:
+        passed = passed + 1
+    if concurrency_pool.pool_cancel_queued_task(arena, 128, 1001, 99) == concurrency_sync.concurrency_error_stale_handle():
+        passed = passed + 1
+    if concurrency_pool.pool_cancel_queued_task(arena, 128, 1001, 1) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    if concurrency_pool.pool_claim_next_task(arena, 128, 96) == concurrency_sync.concurrency_ok() and read_word(arena, 96) == 1002:
+        passed = passed + 1
+    if concurrency_pool.pool_complete_task(arena, 128, 1002, 1) == concurrency_sync.concurrency_ok():
+        passed = passed + 1
+    concurrency_pool.pool_stop_workers(arena, 128)
+    if concurrency_pool.pool_workers_started(arena, 128) == 0:
+        passed = passed + 1
+    if concurrency_pool.pool_submit_task(arena, 128, 1003, 1, 2) == concurrency_sync.concurrency_error_cancelled():
+        passed = passed + 1
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("CONCURRENCY_VERIFY: \(passed)/23")
+    if passed == 23:
+        return 0
+    return 1

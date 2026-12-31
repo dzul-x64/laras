@@ -14,10 +14,11 @@
 |---|---|---|
 | **Deployment & Observability (`packages/ops/`)** | **Active** | Preflight config, liveness/readiness probes, bounded Prometheus metrics, structured JSON logs, trace/build-ID linking |
 | **Native Database (`aethelgard`)** | Reference mapped | Replaces earlier `larasdb` placeholder. Key architecture: ART MemTable + slab pools (`gpmdi`+`PACE`), MVCC snapshot isolation, segmented `.wal` (XXH3-64), WiscKey `.vlog` (blobs >= 4 KiB), two-level SSTables + `TableCache`, TinyLFU block cache, leveled compaction L0–L3, atomic `MANIFEST` rename |
-| **Message Queue** | Keep (deferred) | Planned optional package `packages/queue/` |
-| **Security** | Keep (deferred) | Planned optional package `packages/security/` |
+| **Message Queue (`packages/queue/`)** | **Active** | Bounded ring, `Mutex`, exclusive lease/generation, idempotency, retry/DLQ, checksummed WAL |
+| **Security (`packages/security/`)** | **Active** | Token auth wrapper, default-deny RBAC, bounded `Mutex` token bucket, CSRF/headers/redaction, JSON audit log |
+| **Concurrency (`packages/concurrency/`)** | **Active** | `SeqCst` atomic TAC/x64/C11 opcodes, Linux x64 `clone`/`futex`, `Mutex`, `RwLock`, lazy `WorkerPool` |
 | **TERSE** | Keep (deferred) | Governed by `Laras_Roadmap.md#terse` (Stages 1–3), independent of B12 and CVN |
-| **Remaining Naming Audit** | Keep (deferred) | Canonical 36-token audit outside `bootstrap/` and gitignored `grammars/`: 1 private `fn` (`tok_ln` in `compiler/e2/main.laras:309`), 136 `pub fn` (incl. `machine.*` and `addr_of`), 85 `const` (collision-skipped) |
+| **Remaining Naming Audit** | **Done (`2b4bcd4`)** | 0 violations outside `bootstrap/`, `.github/laras-v01/frozen/`, `compiler/sysroot/linux/linux.laras` (`pair_pin.txt`), `machine.laras` intrinsics, `slice_len`, and CSS unit `rem` |
 
 ## 2. Architecture Principles
 

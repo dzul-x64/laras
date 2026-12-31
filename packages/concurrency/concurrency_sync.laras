@@ -1,0 +1,196 @@
+#! Synchronization primitives for `packages/concurrency/`.
+#! Provides Mutex, RwLock, generation-checked handles, and bounded deadlock/timeout guards.
+#! Uses explicit caller-owned PACE-backed slices (zero raw linux.alloc).
+
+const CONCURRENCY_OK: u64 = 0
+const CONCURRENCY_ERROR_LOCKED: u64 = 1
+const CONCURRENCY_ERROR_NOT_OWNER: u64 = 2
+const CONCURRENCY_ERROR_DEADLOCK: u64 = 3
+const CONCURRENCY_ERROR_TIMEOUT: u64 = 4
+const CONCURRENCY_ERROR_STALE_HANDLE: u64 = 5
+const CONCURRENCY_ERROR_READER_LIMIT: u64 = 6
+const CONCURRENCY_ERROR_QUEUE_FULL: u64 = 7
+const CONCURRENCY_ERROR_QUEUE_EMPTY: u64 = 8
+const CONCURRENCY_ERROR_CANCELLED: u64 = 9
+
+# Mutex layout (24 bytes): [0..7] state (0=unlocked, 1=locked), [8..15] owner_identifier, [16..23] acquisition_count
+const MUTEX_STATE_OFFSET: u64 = 0
+const MUTEX_OWNER_OFFSET: u64 = 8
+const MUTEX_COUNT_OFFSET: u64 = 16
+
+# RwLock layout (32 bytes): [0..7] active_readers, [8..15] writer_active, [16..23] writer_owner, [24..31] writers_waiting
+const RWLOCK_READERS_OFFSET: u64 = 0
+const RWLOCK_WRITER_ACTIVE_OFFSET: u64 = 8
+const RWLOCK_WRITER_OWNER_OFFSET: u64 = 16
+const RWLOCK_WRITERS_WAITING_OFFSET: u64 = 24
+const MAXIMUM_ACTIVE_READERS: u64 = 65536
+
+# Generation handle layout (16 bytes): [0..7] generation, [8..15] alive_flag
+const HANDLE_GENERATION_OFFSET: u64 = 0
+const HANDLE_ALIVE_OFFSET: u64 = 8
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize a Mutex slot at `mutex_offset` (requires 24 bytes).
+pub fn mutex_initialize(memory: slice<mut u8>, mutex_offset: u64) -> u64:
+    write_word(memory, mutex_offset + MUTEX_STATE_OFFSET, 0)
+    write_word(memory, mutex_offset + MUTEX_OWNER_OFFSET, 0)
+    write_word(memory, mutex_offset + MUTEX_COUNT_OFFSET, 0)
+    return CONCURRENCY_OK
+
+## Try to acquire a Mutex for `worker_identifier`.
+## Detects re-entrant self-lock immediately as CONCURRENCY_ERROR_DEADLOCK.
+pub fn mutex_try_lock(memory: slice<mut u8>, mutex_offset: u64, worker_identifier: u64) -> u64:
+    state := read_word(memory, mutex_offset + MUTEX_STATE_OFFSET)
+    if state != 0:
+        owner := read_word(memory, mutex_offset + MUTEX_OWNER_OFFSET)
+        if owner == worker_identifier and worker_identifier != 0:
+            return CONCURRENCY_ERROR_DEADLOCK
+        return CONCURRENCY_ERROR_LOCKED
+    write_word(memory, mutex_offset + MUTEX_STATE_OFFSET, 1)
+    write_word(memory, mutex_offset + MUTEX_OWNER_OFFSET, worker_identifier)
+    count := read_word(memory, mutex_offset + MUTEX_COUNT_OFFSET)
+    write_word(memory, mutex_offset + MUTEX_COUNT_OFFSET, count + 1)
+    return CONCURRENCY_OK
+
+## Acquire a Mutex with a bounded spin/timeout step budget.
+pub fn mutex_lock_bounded(memory: slice<mut u8>, mutex_offset: u64, worker_identifier: u64, maximum_attempts: u64) -> u64:
+    mut attempt: u64 := 0
+    while attempt < maximum_attempts:
+        status := mutex_try_lock(memory, mutex_offset, worker_identifier)
+        if status == CONCURRENCY_OK:
+            return CONCURRENCY_OK
+        if status == CONCURRENCY_ERROR_DEADLOCK:
+            return CONCURRENCY_ERROR_DEADLOCK
+        attempt = attempt + 1
+    return CONCURRENCY_ERROR_TIMEOUT
+
+## Release a Mutex owned by `worker_identifier`.
+pub fn mutex_unlock(memory: slice<mut u8>, mutex_offset: u64, worker_identifier: u64) -> u64:
+    state := read_word(memory, mutex_offset + MUTEX_STATE_OFFSET)
+    if state == 0:
+        return CONCURRENCY_ERROR_NOT_OWNER
+    owner := read_word(memory, mutex_offset + MUTEX_OWNER_OFFSET)
+    if owner != worker_identifier:
+        return CONCURRENCY_ERROR_NOT_OWNER
+    write_word(memory, mutex_offset + MUTEX_STATE_OFFSET, 0)
+    write_word(memory, mutex_offset + MUTEX_OWNER_OFFSET, 0)
+    return CONCURRENCY_OK
+
+## Initialize an RwLock slot at `rwlock_offset` (requires 32 bytes).
+pub fn rwlock_initialize(memory: slice<mut u8>, rwlock_offset: u64) -> u64:
+    write_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET, 0)
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET, 0)
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_OWNER_OFFSET, 0)
+    write_word(memory, rwlock_offset + RWLOCK_WRITERS_WAITING_OFFSET, 0)
+    return CONCURRENCY_OK
+
+## Acquire a shared read lock (yields to waiting writers to prevent starvation).
+pub fn rwlock_try_read_lock(memory: slice<mut u8>, rwlock_offset: u64) -> u64:
+    if read_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET) != 0:
+        return CONCURRENCY_ERROR_LOCKED
+    if read_word(memory, rwlock_offset + RWLOCK_WRITERS_WAITING_OFFSET) != 0:
+        return CONCURRENCY_ERROR_LOCKED
+    readers := read_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET)
+    if readers >= MAXIMUM_ACTIVE_READERS:
+        return CONCURRENCY_ERROR_READER_LIMIT
+    write_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET, readers + 1)
+    return CONCURRENCY_OK
+
+## Release a shared read lock.
+pub fn rwlock_read_unlock(memory: slice<mut u8>, rwlock_offset: u64) -> u64:
+    readers := read_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET)
+    if readers == 0:
+        return CONCURRENCY_ERROR_NOT_OWNER
+    write_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET, readers - 1)
+    return CONCURRENCY_OK
+
+## Acquire an exclusive write lock, rejecting self-deadlock.
+pub fn rwlock_try_write_lock(memory: slice<mut u8>, rwlock_offset: u64, writer_identifier: u64) -> u64:
+    if read_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET) != 0:
+        if read_word(memory, rwlock_offset + RWLOCK_WRITER_OWNER_OFFSET) == writer_identifier and writer_identifier != 0:
+            return CONCURRENCY_ERROR_DEADLOCK
+        return CONCURRENCY_ERROR_LOCKED
+    if read_word(memory, rwlock_offset + RWLOCK_READERS_OFFSET) != 0:
+        return CONCURRENCY_ERROR_LOCKED
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET, 1)
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_OWNER_OFFSET, writer_identifier)
+    return CONCURRENCY_OK
+
+## Release an exclusive write lock held by `writer_identifier`.
+pub fn rwlock_write_unlock(memory: slice<mut u8>, rwlock_offset: u64, writer_identifier: u64) -> u64:
+    if read_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET) == 0:
+        return CONCURRENCY_ERROR_NOT_OWNER
+    if read_word(memory, rwlock_offset + RWLOCK_WRITER_OWNER_OFFSET) != writer_identifier:
+        return CONCURRENCY_ERROR_NOT_OWNER
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_ACTIVE_OFFSET, 0)
+    write_word(memory, rwlock_offset + RWLOCK_WRITER_OWNER_OFFSET, 0)
+    return CONCURRENCY_OK
+
+## Initialize a generation-checked handle slot (16 bytes).
+pub fn handle_initialize(memory: slice<mut u8>, handle_offset: u64, initial_generation: u64) -> u64:
+    write_word(memory, handle_offset + HANDLE_GENERATION_OFFSET, initial_generation)
+    write_word(memory, handle_offset + HANDLE_ALIVE_OFFSET, 1)
+    return CONCURRENCY_OK
+
+## Validate that a handle is still alive and matches the expected generation.
+pub fn handle_validate(memory: slice<u8>, handle_offset: u64, expected_generation: u64) -> u64:
+    if read_word(memory, handle_offset + HANDLE_ALIVE_OFFSET) == 0:
+        return CONCURRENCY_ERROR_STALE_HANDLE
+    if read_word(memory, handle_offset + HANDLE_GENERATION_OFFSET) != expected_generation:
+        return CONCURRENCY_ERROR_STALE_HANDLE
+    return CONCURRENCY_OK
+
+## Revoke a handle and advance its generation counter so stale copies are rejected.
+pub fn handle_revoke(memory: slice<mut u8>, handle_offset: u64) -> u64:
+    current_generation := read_word(memory, handle_offset + HANDLE_GENERATION_OFFSET)
+    write_word(memory, handle_offset + HANDLE_GENERATION_OFFSET, current_generation + 1)
+    write_word(memory, handle_offset + HANDLE_ALIVE_OFFSET, 0)
+    return current_generation + 1
+
+## Read total successful Mutex acquisitions (for contention/observability checks).
+pub fn mutex_acquisition_count(memory: slice<u8>, mutex_offset: u64) -> u64:
+    return read_word(memory, mutex_offset + MUTEX_COUNT_OFFSET)
+
+pub fn concurrency_ok() -> u64:
+    return CONCURRENCY_OK
+
+pub fn concurrency_error_locked() -> u64:
+    return CONCURRENCY_ERROR_LOCKED
+
+pub fn concurrency_error_not_owner() -> u64:
+    return CONCURRENCY_ERROR_NOT_OWNER
+
+pub fn concurrency_error_deadlock() -> u64:
+    return CONCURRENCY_ERROR_DEADLOCK
+
+pub fn concurrency_error_timeout() -> u64:
+    return CONCURRENCY_ERROR_TIMEOUT
+
+pub fn concurrency_error_stale_handle() -> u64:
+    return CONCURRENCY_ERROR_STALE_HANDLE
+
+pub fn concurrency_error_reader_limit() -> u64:
+    return CONCURRENCY_ERROR_READER_LIMIT
+
+pub fn concurrency_error_queue_full() -> u64:
+    return CONCURRENCY_ERROR_QUEUE_FULL
+
+pub fn concurrency_error_queue_empty() -> u64:
+    return CONCURRENCY_ERROR_QUEUE_EMPTY
+
+pub fn concurrency_error_cancelled() -> u64:
+    return CONCURRENCY_ERROR_CANCELLED

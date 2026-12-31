@@ -1,0 +1,97 @@
+#! Isolated Linux x64 OS thread (clone SYS 56) and futex (SYS 202) contract adapter.
+#! Kept outside compiler/sysroot/linux/linux.laras to preserve bootstrap pair_pin.txt.
+#! NOTE: direct `machine.syscall` is restricted to `sysroot/linux/linux.laras`.
+#! Functions that require kernel trap emission return THREAD_OS_ERROR_SYSCALL until
+#! the owner authorizes a `sysroot/linux/linux.laras` trust-pin update or a compiler
+#! thread/futex intrinsic.
+
+const SYSTEM_CALL_CLONE: u64 = 56
+const SYSTEM_CALL_FUTEX: u64 = 202
+const SYSTEM_CALL_SCHED_YIELD: u64 = 24
+const SYSTEM_CALL_GETTID: u64 = 186
+
+const CLONE_VM: u64 = 256
+const CLONE_FS: u64 = 512
+const CLONE_FILES: u64 = 1024
+const CLONE_SIGHAND: u64 = 2048
+const CLONE_THREAD: u64 = 65536
+const CLONE_SYSVSEM: u64 = 262144
+const CLONE_CHILD_CLEARTID: u64 = 2097152
+
+const FUTEX_WAIT_PRIVATE: u64 = 128
+const FUTEX_WAKE_PRIVATE: u64 = 129
+
+const THREAD_OS_OK: u64 = 0
+const THREAD_OS_ERROR_INVALID_STACK: u64 = 1
+const THREAD_OS_ERROR_SYSCALL: u64 = 2
+const THREAD_OS_ERROR_TIMEOUT: u64 = 3
+
+## Default Linux x64 thread clone flags sharing address space, files, and signal handlers.
+pub fn thread_clone_flags() -> u64:
+    return CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID
+
+## Return the Linux x64 SYS_gettid syscall number (186).
+pub fn gettid_syscall_number() -> u64:
+    return SYSTEM_CALL_GETTID
+
+## Return the Linux x64 SYS_clone syscall number (56).
+pub fn clone_syscall_number() -> u64:
+    return SYSTEM_CALL_CLONE
+
+## Return the Linux x64 SYS_futex syscall number (202).
+pub fn futex_syscall_number() -> u64:
+    return SYSTEM_CALL_FUTEX
+
+## Yield execution cooperatively (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+pub fn yield_current_thread() -> u64:
+    return THREAD_OS_ERROR_SYSCALL
+
+## Wait on a private futex word (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+pub fn futex_wait_private(word_pointer: u64, expected_value: u64, timeout_pointer: u64) -> u64:
+    return THREAD_OS_ERROR_SYSCALL
+
+## Wake threads blocked on a private futex word (returns THREAD_OS_ERROR_SYSCALL without sysroot hook).
+pub fn futex_wake_private(word_pointer: u64, wake_count: u64) -> u64:
+    return THREAD_OS_ERROR_SYSCALL
+
+## Validate a 16-byte-aligned child stack region before issuing SYS_clone.
+pub fn validate_stack_region(stack_base_pointer: u64, stack_size_bytes: u64) -> u64:
+    if stack_base_pointer == 0 or stack_size_bytes < 16384:
+        return THREAD_OS_ERROR_INVALID_STACK
+    if (stack_base_pointer & 15) != 0 or (stack_size_bytes & 15) != 0:
+        return THREAD_OS_ERROR_INVALID_STACK
+    return THREAD_OS_OK
+
+## Validate stack and report THREAD_OS_ERROR_SYSCALL until sysroot exposes SYS_clone.
+pub fn spawn_linux_thread(stack_base_pointer: u64, stack_size_bytes: u64, clear_tid_pointer: u64) -> u64:
+    validation := validate_stack_region(stack_base_pointer, stack_size_bytes)
+    if validation != THREAD_OS_OK:
+        return validation
+    return THREAD_OS_ERROR_SYSCALL
+
+## Poll a clear-tid slot until it reaches zero or `maximum_wait_steps` is exhausted.
+pub fn wait_thread_exit_bounded(arena: slice<u8>, tid_offset: u64, maximum_wait_steps: u64) -> u64:
+    mut step: u64 := 0
+    while step < maximum_wait_steps:
+        mut word: u64 := 0
+        mut byte_index: u64 := 0
+        while byte_index < 8:
+            word = word | ((arena[tid_offset + byte_index] as u64) << (byte_index * 8))
+            byte_index = byte_index + 1
+        if word == 0:
+            return THREAD_OS_OK
+        _yield := yield_current_thread()
+        step = step + 1
+    return THREAD_OS_ERROR_TIMEOUT
+
+pub fn thread_os_ok() -> u64:
+    return THREAD_OS_OK
+
+pub fn thread_os_error_invalid_stack() -> u64:
+    return THREAD_OS_ERROR_INVALID_STACK
+
+pub fn thread_os_error_syscall() -> u64:
+    return THREAD_OS_ERROR_SYSCALL
+
+pub fn thread_os_error_timeout() -> u64:
+    return THREAD_OS_ERROR_TIMEOUT

@@ -1,0 +1,58 @@
+#! Defensive HTTP headers, constant-time CSRF check, origin check, and secret redaction.
+
+use:
+    net_auth
+    security_auth
+
+## Standard defensive HTTP security headers for web responses.
+pub fn defensive_response_headers() -> string:
+    return "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'\r\n"
+
+## Compare CSRF token tags in constant time.
+pub fn verify_csrf_token(expected_token: u64, supplied_token: u64) -> u64:
+    if net_auth.auth_ct_eq(expected_token, supplied_token) == 1:
+        return security_auth.security_ok()
+    return security_auth.security_error_csrf()
+
+## Exact ASCII match check for an allowed CORS Origin header value.
+pub fn is_origin_allowed(origin_bytes: slice<u8>, origin_offset: u64, origin_length: u64, allowed_origin: string) -> u64:
+    allowed_length := str.len(allowed_origin)
+    if origin_length != allowed_length:
+        return 0
+    mut byte_index: u64 := 0
+    while byte_index < origin_length:
+        if (origin_bytes[origin_offset + byte_index] as u64) != str.at(allowed_origin, byte_index):
+            return 0
+        byte_index = byte_index + 1
+    return 1
+
+fn equals_lowercase_ascii(source_bytes: slice<u8>, offset: u64, length: u64, pattern: string) -> u64:
+    if length != str.len(pattern):
+        return 0
+    mut byte_index: u64 := 0
+    while byte_index < length:
+        mut code: u64 := source_bytes[offset + byte_index] as u64
+        if code >= 65 and code <= 90:
+            code = code + 32
+        if code != str.at(pattern, byte_index):
+            return 0
+        byte_index = byte_index + 1
+    return 1
+
+## Return 1 when the header name holds credentials or secrets and must be redacted.
+pub fn is_sensitive_header(header_name_bytes: slice<u8>, offset: u64, length: u64) -> u64:
+    if equals_lowercase_ascii(header_name_bytes, offset, length, "authorization") == 1:
+        return 1
+    if equals_lowercase_ascii(header_name_bytes, offset, length, "cookie") == 1:
+        return 1
+    if equals_lowercase_ascii(header_name_bytes, offset, length, "set-cookie") == 1:
+        return 1
+    if equals_lowercase_ascii(header_name_bytes, offset, length, "x-api-key") == 1:
+        return 1
+    return 0
+
+## Return "[REDACTED]" for sensitive header values, otherwise return `raw_value`.
+pub fn redact_header_value(header_name_bytes: slice<u8>, offset: u64, length: u64, raw_value: string) -> string:
+    if is_sensitive_header(header_name_bytes, offset, length) == 1:
+        return "[REDACTED]"
+    return raw_value

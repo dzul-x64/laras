@@ -1,0 +1,106 @@
+#! Verification suite for `packages/queue/`.
+#! Covers bounded capacity, idempotency, exclusive leases, stale worker ack rejection,
+#! retry to DEAD_LETTER, metrics, and WAL checksum/truncation/replay.
+
+use:
+    gpmdi
+    queue_core
+    queue_wal
+    queue_metrics
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 4096)
+    if owner == 0:
+        return 2
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 2048, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+    arena := gpmdi.bytes(payload_handle)
+    # Partition single PACE-backed GPMDI region: [0..1023] queue, [1024..1039] payload, [1040..1295] wal_buffer
+    arena[1024] = 65
+    arena[1025] = 66
+    mut passed: u64 := 0
+
+    # 1. Initialize bounded queue: capacity=2, payload_cap=16, max_attempts=2, lease=100ms
+    queue_core.initialize_queue(arena, 0, 2, 16, 2, 100)
+    if queue_core.enqueue_message(arena, 0, 1, 10, 9001, 1000, arena, 1024, 2) == queue_core.queue_ok():
+        passed = passed + 1
+    # Duplicate idempotency key rejected
+    if queue_core.enqueue_message(arena, 0, 1, 11, 9001, 1001, arena, 1024, 2) == queue_core.queue_error_duplicate_idempotency():
+        passed = passed + 1
+    if queue_core.enqueue_message(arena, 0, 1, 12, 9002, 1002, arena, 1024, 2) == queue_core.queue_ok():
+        passed = passed + 1
+    # Bounded backpressure
+    if queue_core.enqueue_message(arena, 0, 1, 13, 9003, 1003, arena, 1024, 2) == queue_core.queue_error_full():
+        passed = passed + 1
+
+    # 2. Dequeue message 10 by worker 77, reject stale ack from worker 88
+    if queue_core.dequeue_message(arena, 0, 77, 1010, 512, 544) == queue_core.queue_ok():
+        passed = passed + 1
+    first_id := read_word(arena, 512)
+    first_generation := read_word(arena, 520)
+    if first_id == 10 and arena[544] == 65 and arena[545] == 66:
+        passed = passed + 1
+    if queue_core.acknowledge_message(arena, 0, 88, first_id, first_generation, 1020) == queue_core.queue_error_lease_expired():
+        passed = passed + 1
+    # Lease expires at 1110; worker 99 reclaims it
+    if queue_core.dequeue_message(arena, 0, 99, 1150, 512, 544) == queue_core.queue_ok() and read_word(arena, 512) == 10:
+        passed = passed + 1
+    second_generation := read_word(arena, 520)
+    # Old worker 77 ack with old generation must fail
+    if queue_core.acknowledge_message(arena, 0, 77, 10, first_generation, 1160) == queue_core.queue_error_lease_expired():
+        passed = passed + 1
+    # Worker 99 acknowledges validly
+    if queue_core.acknowledge_message(arena, 0, 99, 10, second_generation, 1160) == queue_core.queue_ok():
+        passed = passed + 1
+
+    # 3. Retry -> DEAD_LETTER on message 12 (max_attempts=2)
+    queue_core.dequeue_message(arena, 0, 50, 1200, 512, 544)
+    gen_a := read_word(arena, 520)
+    if queue_core.reject_message(arena, 0, 50, 12, gen_a, 1210, 20) == queue_core.queue_ok():
+        passed = passed + 1
+    queue_core.dequeue_message(arena, 0, 50, 1250, 512, 544)
+    gen_b := read_word(arena, 520)
+    if queue_core.reject_message(arena, 0, 50, 12, gen_b, 1260, 20) == queue_core.queue_error_dead_letter():
+        passed = passed + 1
+    if queue_core.read_dead_letter_count(arena, 0) == 1:
+        passed = passed + 1
+
+    # 4. Metrics sanity
+    if queue_metrics.read_enqueued_total(arena, 0) == 2 and queue_metrics.read_acknowledged_total(arena, 0) == 1 and queue_metrics.read_duplicate_total(arena, 0) == 1:
+        passed = passed + 1
+
+    # 5. WAL append, verify, replay, truncation & corruption rejection
+    queue_wal.append_wal_record(arena, 1040, 1296, queue_wal.queue_wal_event_enqueue(), 10, 9001)
+    queue_wal.append_wal_record(arena, 1080, 1296, queue_wal.queue_wal_event_enqueue(), 12, 9002)
+    queue_wal.append_wal_record(arena, 1120, 1296, queue_wal.queue_wal_event_acknowledge(), 10, 9001)
+    if queue_wal.verify_wal_stream(arena, 1040, 120) == queue_wal.queue_wal_ok():
+        passed = passed + 1
+    if queue_wal.replay_pending_count(arena, 1040, 120) == 1:
+        passed = passed + 1
+    if queue_wal.verify_wal_stream(arena, 1040, 100) == queue_wal.queue_wal_error_corrupt():
+        passed = passed + 1
+    arena[1090] = ((arena[1090] as u64) ^ 1) as u8
+    if queue_wal.verify_wal_stream(arena, 1040, 120) == queue_wal.queue_wal_error_corrupt():
+        passed = passed + 1
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("QUEUE_VERIFY: \(passed)/18")
+    if passed == 18:
+        return 0
+    return 1

@@ -1,0 +1,90 @@
+#! Application authentication and least-privilege authorization (`packages/security/`).
+#! Reuses `library/std/net_auth.laras` and `library/std/security.laras`.
+#! NOTE: underlying tag mixing in net_auth is 64-bit keyed hash (not production HMAC-SHA256).
+
+use:
+    security
+    net_auth
+
+const SECURITY_OK: u64 = 0
+const SECURITY_ERROR_UNAUTHORIZED: u64 = 1
+const SECURITY_ERROR_FORBIDDEN: u64 = 2
+const SECURITY_ERROR_EXPIRED: u64 = 3
+const SECURITY_ERROR_REPLAY: u64 = 4
+const SECURITY_ERROR_RATE_LIMITED: u64 = 5
+const SECURITY_ERROR_CSRF: u64 = 6
+const SECURITY_ERROR_CAPACITY_EXCEEDED: u64 = 7
+
+## Issue a keyed authentication tag over (secret_key, resource_identifier, capability_mask, nonce).
+pub fn issue_session_tag(secret_key: u64, resource_identifier: u64, capability_mask: u64, nonce: u64) -> u64:
+    return net_auth.auth_compute_tag(secret_key, resource_identifier, capability_mask, nonce)
+
+## Narrow a role grant with a ceiling capability mask (least privilege).
+pub fn narrow_capabilities(grant_mask: u64, ceiling_mask: u64) -> u64:
+    return security.narrow_grant(grant_mask, ceiling_mask)
+
+## Verify token authenticity, expiry, replay nonce, and resource/capability authorization.
+## Default deny: returns explicit SECURITY_ERROR_* on any failure.
+pub fn verify_session_request(secret_key: u64, granted_resource: u64, granted_capabilities: u64, requested_resource: u64, requested_capabilities: u64, nonce: u64, supplied_tag: u64, current_time_seconds: u64, expires_at_seconds: u64, mut seen_nonces: List<u64>) -> u64:
+    result := net_auth.auth_verify_request(secret_key, granted_resource, granted_capabilities, requested_resource, requested_capabilities, nonce, supplied_tag, current_time_seconds, expires_at_seconds, seen_nonces)
+    if result == 0:
+        return SECURITY_OK
+    if result == 3:
+        return SECURITY_ERROR_EXPIRED
+    if result == 2:
+        return SECURITY_ERROR_REPLAY
+    if result == 4:
+        return SECURITY_ERROR_FORBIDDEN
+    return SECURITY_ERROR_UNAUTHORIZED
+
+## Check default-deny policy without touching token state.
+pub fn evaluate_access_policy(granted_resource: u64, granted_capabilities: u64, requested_resource: u64, requested_capabilities: u64) -> u64:
+    if security.check_grant(granted_resource, granted_capabilities, requested_resource, requested_capabilities) == 0:
+        return SECURITY_OK
+    return SECURITY_ERROR_FORBIDDEN
+
+## Return a safe diagnostic label; secrets are always redacted.
+pub fn safe_status_label(status_code: u64, is_secret: u64) -> string:
+    if is_secret != 0:
+        return security.diag_label(0, 1)
+    if status_code == SECURITY_OK:
+        return "ALLOWED"
+    if status_code == SECURITY_ERROR_UNAUTHORIZED:
+        return "UNAUTHORIZED"
+    if status_code == SECURITY_ERROR_FORBIDDEN:
+        return "FORBIDDEN"
+    if status_code == SECURITY_ERROR_EXPIRED:
+        return "EXPIRED"
+    if status_code == SECURITY_ERROR_REPLAY:
+        return "REPLAY_REJECTED"
+    if status_code == SECURITY_ERROR_RATE_LIMITED:
+        return "RATE_LIMITED"
+    if status_code == SECURITY_ERROR_CSRF:
+        return "CSRF_REJECTED"
+    if status_code == SECURITY_ERROR_CAPACITY_EXCEEDED:
+        return "CAPACITY_EXCEEDED"
+    return "UNKNOWN"
+
+pub fn security_ok() -> u64:
+    return SECURITY_OK
+
+pub fn security_error_unauthorized() -> u64:
+    return SECURITY_ERROR_UNAUTHORIZED
+
+pub fn security_error_forbidden() -> u64:
+    return SECURITY_ERROR_FORBIDDEN
+
+pub fn security_error_expired() -> u64:
+    return SECURITY_ERROR_EXPIRED
+
+pub fn security_error_replay() -> u64:
+    return SECURITY_ERROR_REPLAY
+
+pub fn security_error_rate_limited() -> u64:
+    return SECURITY_ERROR_RATE_LIMITED
+
+pub fn security_error_csrf() -> u64:
+    return SECURITY_ERROR_CSRF
+
+pub fn security_error_capacity_exceeded() -> u64:
+    return SECURITY_ERROR_CAPACITY_EXCEEDED

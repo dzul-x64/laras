@@ -1,0 +1,102 @@
+#! Bounded Mutex-guarded token-bucket rate limiter (`packages/security/`).
+#! Operates inside a caller-owned PACE-backed arena (zero raw linux.alloc).
+
+use:
+    concurrency_sync
+    security_auth
+
+# Header layout (56 bytes at limiter_offset):
+#   [0..23]  Mutex (concurrency_sync)
+#   [24..31] bucket_capacity
+#   [32..39] refill_tokens_per_second
+#   [40..47] maximum_clients
+#   [48..55] active_clients
+# Client slot layout (24 bytes starting at limiter_offset + 56):
+#   [0..7]   client_identifier
+#   [8..15]  available_tokens
+#   [16..23] last_refill_seconds
+
+const LIMITER_HEADER_BYTES: u64 = 56
+const CLIENT_SLOT_BYTES: u64 = 24
+const OFFSET_BUCKET_CAPACITY: u64 = 24
+const OFFSET_REFILL_RATE: u64 = 32
+const OFFSET_MAXIMUM_CLIENTS: u64 = 40
+const OFFSET_ACTIVE_CLIENTS: u64 = 48
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Calculate exact byte footprint for a bounded rate limiter table.
+pub fn rate_limiter_required_bytes(maximum_clients: u64) -> u64:
+    return LIMITER_HEADER_BYTES + maximum_clients * CLIENT_SLOT_BYTES
+
+## Initialize a bounded token-bucket rate limiter.
+pub fn initialize_rate_limiter(memory: slice<mut u8>, limiter_offset: u64, bucket_capacity: u64, refill_tokens_per_second: u64, maximum_clients: u64) -> u64:
+    concurrency_sync.mutex_initialize(memory, limiter_offset)
+    write_word(memory, limiter_offset + OFFSET_BUCKET_CAPACITY, bucket_capacity)
+    write_word(memory, limiter_offset + OFFSET_REFILL_RATE, refill_tokens_per_second)
+    write_word(memory, limiter_offset + OFFSET_MAXIMUM_CLIENTS, maximum_clients)
+    write_word(memory, limiter_offset + OFFSET_ACTIVE_CLIENTS, 0)
+    return security_auth.security_ok()
+
+## Consume one request token for `client_identifier` at `current_time_seconds`.
+## Rejects with SECURITY_ERROR_RATE_LIMITED when empty, or SECURITY_ERROR_CAPACITY_EXCEEDED
+## when the client cardinality table is full (never silently evicts live clients).
+pub fn consume_request_token(memory: slice<mut u8>, limiter_offset: u64, worker_identifier: u64, client_identifier: u64, current_time_seconds: u64) -> u64:
+    if concurrency_sync.mutex_try_lock(memory, limiter_offset, worker_identifier) != concurrency_sync.concurrency_ok():
+        return security_auth.security_error_rate_limited()
+    bucket_capacity := read_word(memory, limiter_offset + OFFSET_BUCKET_CAPACITY)
+    refill_rate := read_word(memory, limiter_offset + OFFSET_REFILL_RATE)
+    maximum_clients := read_word(memory, limiter_offset + OFFSET_MAXIMUM_CLIENTS)
+    active_clients := read_word(memory, limiter_offset + OFFSET_ACTIVE_CLIENTS)
+
+    mut found_index: u64 := maximum_clients
+    mut scan_index: u64 := 0
+    while scan_index < active_clients:
+        slot_offset := limiter_offset + LIMITER_HEADER_BYTES + scan_index * CLIENT_SLOT_BYTES
+        if read_word(memory, slot_offset) == client_identifier:
+            found_index = scan_index
+            break
+        scan_index = scan_index + 1
+
+    if found_index == maximum_clients:
+        if active_clients >= maximum_clients:
+            concurrency_sync.mutex_unlock(memory, limiter_offset, worker_identifier)
+            return security_auth.security_error_capacity_exceeded()
+        new_slot := limiter_offset + LIMITER_HEADER_BYTES + active_clients * CLIENT_SLOT_BYTES
+        write_word(memory, new_slot, client_identifier)
+        write_word(memory, new_slot + 8, bucket_capacity - 1)
+        write_word(memory, new_slot + 16, current_time_seconds)
+        write_word(memory, limiter_offset + OFFSET_ACTIVE_CLIENTS, active_clients + 1)
+        concurrency_sync.mutex_unlock(memory, limiter_offset, worker_identifier)
+        return security_auth.security_ok()
+
+    slot_offset := limiter_offset + LIMITER_HEADER_BYTES + found_index * CLIENT_SLOT_BYTES
+    mut available := read_word(memory, slot_offset + 8)
+    last_refill := read_word(memory, slot_offset + 16)
+    if current_time_seconds > last_refill:
+        elapsed := current_time_seconds - last_refill
+        mut refilled := available + elapsed * refill_rate
+        if refilled > bucket_capacity:
+            refilled = bucket_capacity
+        available = refilled
+        write_word(memory, slot_offset + 16, current_time_seconds)
+
+    if available == 0:
+        concurrency_sync.mutex_unlock(memory, limiter_offset, worker_identifier)
+        return security_auth.security_error_rate_limited()
+    write_word(memory, slot_offset + 8, available - 1)
+    concurrency_sync.mutex_unlock(memory, limiter_offset, worker_identifier)
+    return security_auth.security_ok()

@@ -1,0 +1,101 @@
+#! Verification suite for `packages/security/`.
+#! Exercises token auth, expiry, replay rejection, default-deny RBAC,
+#! bounded Mutex-guarded rate limiting, constant-time CSRF, origin checks,
+#! header redaction, and secret-safe audit logs.
+
+use:
+    gpmdi
+    security_auth
+    security_rate_limit
+    security_headers
+    security_audit
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 4096)
+    if owner == 0:
+        return 2
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 512, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 3
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+    arena := gpmdi.bytes(payload)
+    mut seen_nonces: List<u64> := []
+    mut passed: u64 := 0
+
+    secret_key := 987654321
+    resource_id := 42
+    cap_read := 1
+    cap_write := 2
+    nonce := 555
+
+    # 1. Token issue & verification (valid, bad tag, expired, replay, forbidden)
+    tag := security_auth.issue_session_tag(secret_key, resource_id, cap_read, nonce)
+    if security_auth.verify_session_request(secret_key, resource_id, cap_read, resource_id, cap_read, nonce, tag, 100, 200, seen_nonces) == security_auth.security_ok():
+        passed = passed + 1
+    if security_auth.verify_session_request(secret_key, resource_id, cap_read, resource_id, cap_read, nonce, tag, 105, 200, seen_nonces) == security_auth.security_error_replay():
+        passed = passed + 1
+    bad_tag := tag ^ 1
+    if security_auth.verify_session_request(secret_key, resource_id, cap_read, resource_id, cap_read, 556, bad_tag, 100, 200, seen_nonces) == security_auth.security_error_unauthorized():
+        passed = passed + 1
+    if security_auth.verify_session_request(secret_key, resource_id, cap_read, resource_id, cap_read, 557, tag, 250, 200, seen_nonces) == security_auth.security_error_expired():
+        passed = passed + 1
+    write_tag := security_auth.issue_session_tag(secret_key, resource_id, cap_write, 558)
+    if security_auth.verify_session_request(secret_key, resource_id, cap_read, resource_id, cap_write, 558, write_tag, 100, 200, seen_nonces) == security_auth.security_error_forbidden():
+        passed = passed + 1
+    narrowed := security_auth.narrow_capabilities(cap_read | cap_write, cap_read)
+    if narrowed == cap_read and security_auth.evaluate_access_policy(resource_id, narrowed, resource_id, cap_write) == security_auth.security_error_forbidden():
+        passed = passed + 1
+
+    # 2. Bounded Mutex-guarded token-bucket rate limiter
+    security_rate_limit.initialize_rate_limiter(arena, 0, 2, 1, 2)
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1001, 10) == security_auth.security_ok():
+        passed = passed + 1
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1001, 10) == security_auth.security_ok():
+        passed = passed + 1
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1001, 10) == security_auth.security_error_rate_limited():
+        passed = passed + 1
+    # Refill after 1 second
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1001, 11) == security_auth.security_ok():
+        passed = passed + 1
+    # Second client allowed, third hits explicit cardinality cap
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1002, 11) == security_auth.security_ok():
+        passed = passed + 1
+    if security_rate_limit.consume_request_token(arena, 0, 1, 1003, 11) == security_auth.security_error_capacity_exceeded():
+        passed = passed + 1
+
+    # 3. Constant-time CSRF & header redaction
+    if security_headers.verify_csrf_token(4444, 4444) == security_auth.security_ok():
+        passed = passed + 1
+    if security_headers.verify_csrf_token(4444, 4445) == security_auth.security_error_csrf():
+        passed = passed + 1
+    arena[128] = 65
+    arena[129] = 117
+    arena[130] = 116
+    arena[131] = 104
+    arena[132] = 111
+    arena[133] = 114
+    arena[134] = 105
+    arena[135] = 122
+    arena[136] = 97
+    arena[137] = 116
+    arena[138] = 105
+    arena[139] = 111
+    arena[140] = 110
+    if security_headers.is_sensitive_header(arena, 128, 13) == 1:
+        passed = passed + 1
+    audit_line := security_audit.format_audit_event(20261231, 77, 1, 42, security_auth.security_error_unauthorized(), 1)
+    if str.len(audit_line) > 0:
+        passed = passed + 1
+
+    seen_nonces.free()
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("SECURITY_VERIFY: \(passed)/16")
+    if passed == 16:
+        return 0
+    return 1

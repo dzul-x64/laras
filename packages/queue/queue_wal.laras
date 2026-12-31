@@ -1,0 +1,114 @@
+#! WAL framing and checksummed replay adapter for `packages/queue/`.
+#! Reuses the 40-byte framed format and FNV-1a integrity check from `library/std/wal.laras`.
+
+const QUEUE_WAL_RECORD_BYTES: u64 = 40
+const QUEUE_WAL_VERSION: u64 = 1
+const QUEUE_WAL_MAGIC: u64 = 1280200529
+
+const QUEUE_WAL_EVENT_ENQUEUE: u64 = 1
+const QUEUE_WAL_EVENT_ACKNOWLEDGE: u64 = 2
+const QUEUE_WAL_EVENT_RETRY: u64 = 3
+const QUEUE_WAL_EVENT_DEAD_LETTER: u64 = 4
+
+const QUEUE_WAL_OK: u64 = 0
+const QUEUE_WAL_ERROR_FULL: u64 = 1
+const QUEUE_WAL_ERROR_CORRUPT: u64 = 2
+
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV_PRIME_VALUE: u64 = 1099511628211
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn checksum_record(memory: slice<u8>, offset: u64) -> u64:
+    # Overflow-safe 64-bit xorshift mixing matching library/std/wal.laras wal_fnv1a.
+    mut hash_value: u64 := 1469598103934665603
+    mut byte_index: u64 := 0
+    while byte_index < 32:
+        byte_value := memory[offset + byte_index] as u64
+        mut mixed: u64 := hash_value ^ (byte_value & 255)
+        mixed = mixed ^ (mixed >> 12)
+        mixed = mixed ^ ((mixed & 33554431) << 25)
+        mixed = mixed ^ (mixed >> 27)
+        hash_value = mixed
+        byte_index = byte_index + 1
+    return hash_value
+
+## Append one 40-byte checksummed queue WAL record to `wal_buffer`.
+pub fn append_wal_record(wal_buffer: slice<mut u8>, write_offset: u64, capacity_bytes: u64, event_kind: u64, message_identifier: u64, idempotency_key: u64) -> u64:
+    if write_offset + QUEUE_WAL_RECORD_BYTES > capacity_bytes:
+        return QUEUE_WAL_ERROR_FULL
+    write_word(wal_buffer, write_offset, QUEUE_WAL_MAGIC | (QUEUE_WAL_VERSION << 32))
+    write_word(wal_buffer, write_offset + 8, event_kind)
+    write_word(wal_buffer, write_offset + 16, message_identifier)
+    write_word(wal_buffer, write_offset + 24, idempotency_key)
+    checksum := checksum_record(wal_buffer, write_offset)
+    write_word(wal_buffer, write_offset + 32, checksum)
+    return QUEUE_WAL_OK
+
+## Verify integrity of every 40-byte record in `wal_buffer[base_offset..base_offset + used_bytes)`.
+## Rejects truncated tails and checksum mismatches explicitly.
+pub fn verify_wal_stream(wal_buffer: slice<u8>, base_offset: u64, used_bytes: u64) -> u64:
+    if (used_bytes % QUEUE_WAL_RECORD_BYTES) != 0:
+        return QUEUE_WAL_ERROR_CORRUPT
+    mut offset: u64 := base_offset
+    end_offset := base_offset + used_bytes
+    while offset < end_offset:
+        header := read_word(wal_buffer, offset)
+        if header != (QUEUE_WAL_MAGIC | (QUEUE_WAL_VERSION << 32)):
+            return QUEUE_WAL_ERROR_CORRUPT
+        expected := checksum_record(wal_buffer, offset)
+        if read_word(wal_buffer, offset + 32) != expected:
+            return QUEUE_WAL_ERROR_CORRUPT
+        offset = offset + QUEUE_WAL_RECORD_BYTES
+    return QUEUE_WAL_OK
+
+## Count unacknowledged (still live) messages after replaying a verified WAL stream.
+pub fn replay_pending_count(wal_buffer: slice<u8>, base_offset: u64, used_bytes: u64) -> u64:
+    if verify_wal_stream(wal_buffer, base_offset, used_bytes) != QUEUE_WAL_OK:
+        return 0
+    mut pending: u64 := 0
+    mut offset: u64 := base_offset
+    end_offset := base_offset + used_bytes
+    while offset < end_offset:
+        event_kind := read_word(wal_buffer, offset + 8)
+        if event_kind == QUEUE_WAL_EVENT_ENQUEUE:
+            pending = pending + 1
+        elif event_kind == QUEUE_WAL_EVENT_ACKNOWLEDGE or event_kind == QUEUE_WAL_EVENT_DEAD_LETTER:
+            if pending > 0:
+                pending = pending - 1
+        offset = offset + QUEUE_WAL_RECORD_BYTES
+    return pending
+
+pub fn queue_wal_ok() -> u64:
+    return QUEUE_WAL_OK
+
+pub fn queue_wal_error_full() -> u64:
+    return QUEUE_WAL_ERROR_FULL
+
+pub fn queue_wal_error_corrupt() -> u64:
+    return QUEUE_WAL_ERROR_CORRUPT
+
+pub fn queue_wal_event_enqueue() -> u64:
+    return QUEUE_WAL_EVENT_ENQUEUE
+
+pub fn queue_wal_event_acknowledge() -> u64:
+    return QUEUE_WAL_EVENT_ACKNOWLEDGE
+
+pub fn queue_wal_event_retry() -> u64:
+    return QUEUE_WAL_EVENT_RETRY
+
+pub fn queue_wal_event_dead_letter() -> u64:
+    return QUEUE_WAL_EVENT_DEAD_LETTER

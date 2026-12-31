@@ -1,0 +1,290 @@
+#! Bounded in-memory message queue (`packages/queue/`) with Mutex guard,
+#! exclusive leases, generation checking, idempotency window, retries, and DLQ.
+#! Operates over caller-owned PACE-backed slices (zero raw linux.alloc).
+
+use:
+    concurrency_sync
+
+const QUEUE_OK: u64 = 0
+const QUEUE_ERROR_FULL: u64 = 1
+const QUEUE_ERROR_EMPTY: u64 = 2
+const QUEUE_ERROR_INVALID_MESSAGE: u64 = 3
+const QUEUE_ERROR_DUPLICATE_IDEMPOTENCY: u64 = 4
+const QUEUE_ERROR_LEASE_EXPIRED: u64 = 5
+const QUEUE_ERROR_UNKNOWN_MESSAGE: u64 = 6
+const QUEUE_ERROR_DEAD_LETTER: u64 = 7
+const QUEUE_ERROR_LOCKED: u64 = 8
+
+const STATE_EMPTY: u64 = 0
+const STATE_READY: u64 = 1
+const STATE_IN_FLIGHT: u64 = 2
+const STATE_ACKNOWLEDGED: u64 = 3
+const STATE_DEAD_LETTER: u64 = 4
+
+# Header layout (128 bytes at queue_offset):
+#   [0..23]   Mutex (concurrency_sync)
+#   [24..31]  capacity
+#   [32..39]  maximum_attempts
+#   [40..47]  lease_duration_ms
+#   [48..55]  payload_capacity
+#   [56..63]  enqueued_total
+#   [64..71]  acknowledged_total
+#   [72..79]  retried_total
+#   [80..87]  rejected_full_total
+#   [88..95]  duplicate_total
+#   [96..103] dead_letter_total
+#   [104..111] next_generation
+# Slot header (64 bytes) + payload_capacity bytes per slot starting at queue_offset + 128:
+#   [0..7]   message_identifier
+#   [8..15]  idempotency_key
+#   [16..23] state
+#   [24..31] attempt_count
+#   [32..39] available_at_ms
+#   [40..47] lease_expires_at_ms
+#   [48..55] worker_identifier
+#   [56..63] lease_generation / payload_length packed (32-bit each)
+
+const QUEUE_HEADER_BYTES: u64 = 128
+const SLOT_HEADER_BYTES: u64 = 64
+
+const OFFSET_CAPACITY: u64 = 24
+const OFFSET_MAXIMUM_ATTEMPTS: u64 = 32
+const OFFSET_LEASE_DURATION: u64 = 40
+const OFFSET_PAYLOAD_CAPACITY: u64 = 48
+const OFFSET_ENQUEUED_TOTAL: u64 = 56
+const OFFSET_ACKNOWLEDGED_TOTAL: u64 = 64
+const OFFSET_RETRIED_TOTAL: u64 = 72
+const OFFSET_REJECTED_FULL_TOTAL: u64 = 80
+const OFFSET_DUPLICATE_TOTAL: u64 = 88
+const OFFSET_DEAD_LETTER_TOTAL: u64 = 96
+const OFFSET_NEXT_GENERATION: u64 = 104
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+fn slot_stride(memory: slice<u8>, queue_offset: u64) -> u64:
+    return SLOT_HEADER_BYTES + read_word(memory, queue_offset + OFFSET_PAYLOAD_CAPACITY)
+
+fn slot_base(memory: slice<u8>, queue_offset: u64, slot_index: u64) -> u64:
+    return queue_offset + QUEUE_HEADER_BYTES + slot_index * slot_stride(memory, queue_offset)
+
+## Calculate exact byte footprint required for a bounded queue arena.
+pub fn queue_required_bytes(capacity: u64, payload_capacity: u64) -> u64:
+    return QUEUE_HEADER_BYTES + capacity * (SLOT_HEADER_BYTES + payload_capacity)
+
+## Initialize a bounded queue inside a caller-owned PACE-backed arena.
+pub fn initialize_queue(memory: slice<mut u8>, queue_offset: u64, capacity: u64, payload_capacity: u64, maximum_attempts: u64, lease_duration_ms: u64) -> u64:
+    concurrency_sync.mutex_initialize(memory, queue_offset)
+    write_word(memory, queue_offset + OFFSET_CAPACITY, capacity)
+    write_word(memory, queue_offset + OFFSET_MAXIMUM_ATTEMPTS, maximum_attempts)
+    write_word(memory, queue_offset + OFFSET_LEASE_DURATION, lease_duration_ms)
+    write_word(memory, queue_offset + OFFSET_PAYLOAD_CAPACITY, payload_capacity)
+    write_word(memory, queue_offset + OFFSET_ENQUEUED_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_ACKNOWLEDGED_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_RETRIED_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_REJECTED_FULL_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_DUPLICATE_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_DEAD_LETTER_TOTAL, 0)
+    write_word(memory, queue_offset + OFFSET_NEXT_GENERATION, 1)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        base := slot_base(memory, queue_offset, slot_index)
+        write_word(memory, base + 16, STATE_EMPTY)
+        write_word(memory, base + 24, 0)
+        slot_index = slot_index + 1
+    return QUEUE_OK
+
+## Enqueue a message with idempotency checking and explicit backpressure.
+pub fn enqueue_message(memory: slice<mut u8>, queue_offset: u64, caller_identifier: u64, message_identifier: u64, idempotency_key: u64, current_time_ms: u64, payload_bytes: slice<u8>, payload_offset: u64, payload_length: u64) -> u64:
+    payload_capacity := read_word(memory, queue_offset + OFFSET_PAYLOAD_CAPACITY)
+    if message_identifier == 0 or payload_length > payload_capacity:
+        return QUEUE_ERROR_INVALID_MESSAGE
+    lock_status := concurrency_sync.mutex_try_lock(memory, queue_offset, caller_identifier)
+    if lock_status != concurrency_sync.concurrency_ok():
+        return QUEUE_ERROR_LOCKED
+    capacity := read_word(memory, queue_offset + OFFSET_CAPACITY)
+    mut free_slot: u64 := capacity
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        base := slot_base(memory, queue_offset, slot_index)
+        state := read_word(memory, base + 16)
+        if state != STATE_EMPTY and state != STATE_ACKNOWLEDGED:
+            if idempotency_key != 0 and read_word(memory, base + 8) == idempotency_key:
+                duplicates := read_word(memory, queue_offset + OFFSET_DUPLICATE_TOTAL)
+                write_word(memory, queue_offset + OFFSET_DUPLICATE_TOTAL, duplicates + 1)
+                concurrency_sync.mutex_unlock(memory, queue_offset, caller_identifier)
+                return QUEUE_ERROR_DUPLICATE_IDEMPOTENCY
+        elif free_slot == capacity:
+            free_slot = slot_index
+        slot_index = slot_index + 1
+    if free_slot == capacity:
+        rejected := read_word(memory, queue_offset + OFFSET_REJECTED_FULL_TOTAL)
+        write_word(memory, queue_offset + OFFSET_REJECTED_FULL_TOTAL, rejected + 1)
+        concurrency_sync.mutex_unlock(memory, queue_offset, caller_identifier)
+        return QUEUE_ERROR_FULL
+    target := slot_base(memory, queue_offset, free_slot)
+    write_word(memory, target, message_identifier)
+    write_word(memory, target + 8, idempotency_key)
+    write_word(memory, target + 16, STATE_READY)
+    write_word(memory, target + 24, 0)
+    write_word(memory, target + 32, current_time_ms)
+    write_word(memory, target + 40, 0)
+    write_word(memory, target + 48, 0)
+    write_word(memory, target + 56, payload_length & 4294967295)
+    mut byte_index: u64 := 0
+    while byte_index < payload_length:
+        memory[target + SLOT_HEADER_BYTES + byte_index] = payload_bytes[payload_offset + byte_index]
+        byte_index = byte_index + 1
+    enqueued := read_word(memory, queue_offset + OFFSET_ENQUEUED_TOTAL)
+    write_word(memory, queue_offset + OFFSET_ENQUEUED_TOTAL, enqueued + 1)
+    concurrency_sync.mutex_unlock(memory, queue_offset, caller_identifier)
+    return QUEUE_OK
+
+## Dequeue the oldest ready (or lease-expired) message for `worker_identifier`.
+## Writes [message_identifier, lease_generation, payload_length] at `metadata_offset` (24 bytes).
+pub fn dequeue_message(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, current_time_ms: u64, metadata_offset: u64, output_payload_offset: u64) -> u64:
+    lock_status := concurrency_sync.mutex_try_lock(memory, queue_offset, worker_identifier)
+    if lock_status != concurrency_sync.concurrency_ok():
+        return QUEUE_ERROR_LOCKED
+    capacity := read_word(memory, queue_offset + OFFSET_CAPACITY)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        base := slot_base(memory, queue_offset, slot_index)
+        state := read_word(memory, base + 16)
+        ready_now := (state == STATE_READY and read_word(memory, base + 32) <= current_time_ms)
+        expired_now := (state == STATE_IN_FLIGHT and read_word(memory, base + 40) <= current_time_ms)
+        if ready_now or expired_now:
+            generation := read_word(memory, queue_offset + OFFSET_NEXT_GENERATION)
+            write_word(memory, queue_offset + OFFSET_NEXT_GENERATION, generation + 1)
+            lease_duration := read_word(memory, queue_offset + OFFSET_LEASE_DURATION)
+            packed := read_word(memory, base + 56)
+            payload_length := packed & 4294967295
+            write_word(memory, base + 16, STATE_IN_FLIGHT)
+            write_word(memory, base + 40, current_time_ms + lease_duration)
+            write_word(memory, base + 48, worker_identifier)
+            write_word(memory, base + 56, payload_length | (generation << 32))
+            write_word(memory, metadata_offset, read_word(memory, base))
+            write_word(memory, metadata_offset + 8, generation)
+            write_word(memory, metadata_offset + 16, payload_length)
+            mut byte_index: u64 := 0
+            while byte_index < payload_length:
+                memory[output_payload_offset + byte_index] = memory[base + SLOT_HEADER_BYTES + byte_index]
+                byte_index = byte_index + 1
+            concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+            return QUEUE_OK
+        slot_index = slot_index + 1
+    concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+    return QUEUE_ERROR_EMPTY
+
+## Acknowledge an in-flight message only if worker and lease generation still match.
+pub fn acknowledge_message(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, message_identifier: u64, lease_generation: u64, current_time_ms: u64) -> u64:
+    lock_status := concurrency_sync.mutex_try_lock(memory, queue_offset, worker_identifier)
+    if lock_status != concurrency_sync.concurrency_ok():
+        return QUEUE_ERROR_LOCKED
+    capacity := read_word(memory, queue_offset + OFFSET_CAPACITY)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        base := slot_base(memory, queue_offset, slot_index)
+        if read_word(memory, base) == message_identifier:
+            state := read_word(memory, base + 16)
+            stored_generation := read_word(memory, base + 56) >> 32
+            if state != STATE_IN_FLIGHT or stored_generation != lease_generation or read_word(memory, base + 48) != worker_identifier or read_word(memory, base + 40) <= current_time_ms:
+                concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+                return QUEUE_ERROR_LEASE_EXPIRED
+            write_word(memory, base + 16, STATE_ACKNOWLEDGED)
+            acknowledged := read_word(memory, queue_offset + OFFSET_ACKNOWLEDGED_TOTAL)
+            write_word(memory, queue_offset + OFFSET_ACKNOWLEDGED_TOTAL, acknowledged + 1)
+            concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+            return QUEUE_OK
+        slot_index = slot_index + 1
+    concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+    return QUEUE_ERROR_UNKNOWN_MESSAGE
+
+## Reject (nack) an in-flight message: retry with delay or move to DEAD_LETTER when exhausted.
+pub fn reject_message(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, message_identifier: u64, lease_generation: u64, current_time_ms: u64, retry_delay_ms: u64) -> u64:
+    lock_status := concurrency_sync.mutex_try_lock(memory, queue_offset, worker_identifier)
+    if lock_status != concurrency_sync.concurrency_ok():
+        return QUEUE_ERROR_LOCKED
+    capacity := read_word(memory, queue_offset + OFFSET_CAPACITY)
+    maximum_attempts := read_word(memory, queue_offset + OFFSET_MAXIMUM_ATTEMPTS)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        base := slot_base(memory, queue_offset, slot_index)
+        if read_word(memory, base) == message_identifier:
+            state := read_word(memory, base + 16)
+            stored_generation := read_word(memory, base + 56) >> 32
+            if state != STATE_IN_FLIGHT or stored_generation != lease_generation or read_word(memory, base + 48) != worker_identifier:
+                concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+                return QUEUE_ERROR_LEASE_EXPIRED
+            attempts := read_word(memory, base + 24) + 1
+            write_word(memory, base + 24, attempts)
+            if attempts >= maximum_attempts:
+                write_word(memory, base + 16, STATE_DEAD_LETTER)
+                dead_total := read_word(memory, queue_offset + OFFSET_DEAD_LETTER_TOTAL)
+                write_word(memory, queue_offset + OFFSET_DEAD_LETTER_TOTAL, dead_total + 1)
+                concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+                return QUEUE_ERROR_DEAD_LETTER
+            write_word(memory, base + 16, STATE_READY)
+            write_word(memory, base + 32, current_time_ms + retry_delay_ms)
+            write_word(memory, base + 40, 0)
+            write_word(memory, base + 48, 0)
+            retried := read_word(memory, queue_offset + OFFSET_RETRIED_TOTAL)
+            write_word(memory, queue_offset + OFFSET_RETRIED_TOTAL, retried + 1)
+            concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+            return QUEUE_OK
+        slot_index = slot_index + 1
+    concurrency_sync.mutex_unlock(memory, queue_offset, worker_identifier)
+    return QUEUE_ERROR_UNKNOWN_MESSAGE
+
+## Count messages currently parked in DEAD_LETTER state.
+pub fn read_dead_letter_count(memory: slice<u8>, queue_offset: u64) -> u64:
+    capacity := read_word(memory, queue_offset + OFFSET_CAPACITY)
+    mut count: u64 := 0
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        if read_word(memory, slot_base(memory, queue_offset, slot_index) + 16) == STATE_DEAD_LETTER:
+            count = count + 1
+        slot_index = slot_index + 1
+    return count
+
+pub fn read_queue_metric(memory: slice<u8>, queue_offset: u64, metric_offset: u64) -> u64:
+    return read_word(memory, queue_offset + metric_offset)
+
+pub fn queue_ok() -> u64:
+    return QUEUE_OK
+
+pub fn queue_error_full() -> u64:
+    return QUEUE_ERROR_FULL
+
+pub fn queue_error_empty() -> u64:
+    return QUEUE_ERROR_EMPTY
+
+pub fn queue_error_invalid_message() -> u64:
+    return QUEUE_ERROR_INVALID_MESSAGE
+
+pub fn queue_error_duplicate_idempotency() -> u64:
+    return QUEUE_ERROR_DUPLICATE_IDEMPOTENCY
+
+pub fn queue_error_lease_expired() -> u64:
+    return QUEUE_ERROR_LEASE_EXPIRED
+
+pub fn queue_error_unknown_message() -> u64:
+    return QUEUE_ERROR_UNKNOWN_MESSAGE
+
+pub fn queue_error_dead_letter() -> u64:
+    return QUEUE_ERROR_DEAD_LETTER
+
+pub fn queue_error_locked() -> u64:
+    return QUEUE_ERROR_LOCKED

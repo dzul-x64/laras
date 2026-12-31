@@ -1,0 +1,181 @@
+#! Lazy WorkerPool and structured TaskGroup (`packages/concurrency/`).
+#! Enforces M12 contracts: zero sequential startup cost, queued cancellation,
+#! stale handle rejection, and deterministic worker stop ordering.
+
+use:
+    concurrency_sync
+
+# Pool header layout (64 bytes):
+#   [0..7]   capacity
+#   [8..15]  head
+#   [16..23] tail
+#   [24..31] count
+#   [32..39] workers_started (lazy: stays 0 until first task is submitted!)
+#   [40..47] stopping_flag (0=running, 1=stopping)
+#   [48..55] cancelled_total
+#   [56..63] completed_total
+# Task slot layout (24 bytes starting at pool_offset + 64):
+#   [0..7]   task_identifier
+#   [8..15]  state (0=empty, 1=queued, 2=running, 3=cancelled, 4=completed)
+#   [16..23] generation
+
+const POOL_CAPACITY_OFFSET: u64 = 0
+const POOL_HEAD_OFFSET: u64 = 8
+const POOL_TAIL_OFFSET: u64 = 16
+const POOL_COUNT_OFFSET: u64 = 24
+const POOL_WORKERS_STARTED_OFFSET: u64 = 32
+const POOL_STOPPING_OFFSET: u64 = 40
+const POOL_CANCELLED_OFFSET: u64 = 48
+const POOL_COMPLETED_OFFSET: u64 = 56
+const POOL_SLOTS_OFFSET: u64 = 64
+const TASK_SLOT_BYTES: u64 = 24
+
+pub const TASK_EMPTY: u64 = 0
+pub const TASK_QUEUED: u64 = 1
+pub const TASK_RUNNING: u64 = 2
+pub const TASK_CANCELLED: u64 = 3
+pub const TASK_COMPLETED: u64 = 4
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize a lazy WorkerPool. Starts ZERO workers so sequential consumers pay zero cost.
+pub fn pool_initialize(memory: slice<mut u8>, pool_offset: u64, capacity: u64) -> u64:
+    write_word(memory, pool_offset + POOL_CAPACITY_OFFSET, capacity)
+    write_word(memory, pool_offset + POOL_HEAD_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_TAIL_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_COUNT_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_WORKERS_STARTED_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_STOPPING_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_CANCELLED_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_COMPLETED_OFFSET, 0)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        slot_offset := pool_offset + POOL_SLOTS_OFFSET + slot_index * TASK_SLOT_BYTES
+        write_word(memory, slot_offset, 0)
+        write_word(memory, slot_offset + 8, TASK_EMPTY)
+        write_word(memory, slot_offset + 16, 0)
+        slot_index = slot_index + 1
+    return concurrency_sync.concurrency_ok()
+
+## Returns the number of started workers (0 until the first task is submitted).
+pub fn pool_workers_started(memory: slice<u8>, pool_offset: u64) -> u64:
+    return read_word(memory, pool_offset + POOL_WORKERS_STARTED_OFFSET)
+
+## Submit a task to the pool. Lazily marks worker startup on the first submission.
+pub fn pool_submit_task(memory: slice<mut u8>, pool_offset: u64, task_identifier: u64, generation: u64, target_workers: u64) -> u64:
+    if read_word(memory, pool_offset + POOL_STOPPING_OFFSET) != 0:
+        return concurrency_sync.concurrency_error_cancelled()
+    capacity := read_word(memory, pool_offset + POOL_CAPACITY_OFFSET)
+    count := read_word(memory, pool_offset + POOL_COUNT_OFFSET)
+    if count >= capacity:
+        return concurrency_sync.concurrency_error_queue_full()
+    if read_word(memory, pool_offset + POOL_WORKERS_STARTED_OFFSET) == 0:
+        mut started: u64 := target_workers
+        if started == 0:
+            started = 1
+        write_word(memory, pool_offset + POOL_WORKERS_STARTED_OFFSET, started)
+    tail := read_word(memory, pool_offset + POOL_TAIL_OFFSET)
+    slot_offset := pool_offset + POOL_SLOTS_OFFSET + tail * TASK_SLOT_BYTES
+    write_word(memory, slot_offset, task_identifier)
+    write_word(memory, slot_offset + 8, TASK_QUEUED)
+    write_word(memory, slot_offset + 16, generation)
+    mut next_tail: u64 := tail + 1
+    if next_tail >= capacity:
+        next_tail = 0
+    write_word(memory, pool_offset + POOL_TAIL_OFFSET, next_tail)
+    write_word(memory, pool_offset + POOL_COUNT_OFFSET, count + 1)
+    return concurrency_sync.concurrency_ok()
+
+## Cancel a queued task by identifier and generation (rejects stale generation).
+pub fn pool_cancel_queued_task(memory: slice<mut u8>, pool_offset: u64, task_identifier: u64, expected_generation: u64) -> u64:
+    capacity := read_word(memory, pool_offset + POOL_CAPACITY_OFFSET)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        slot_offset := pool_offset + POOL_SLOTS_OFFSET + slot_index * TASK_SLOT_BYTES
+        if read_word(memory, slot_offset) == task_identifier:
+            if read_word(memory, slot_offset + 16) != expected_generation:
+                return concurrency_sync.concurrency_error_stale_handle()
+            if read_word(memory, slot_offset + 8) == TASK_QUEUED:
+                write_word(memory, slot_offset + 8, TASK_CANCELLED)
+                cancelled := read_word(memory, pool_offset + POOL_CANCELLED_OFFSET)
+                write_word(memory, pool_offset + POOL_CANCELLED_OFFSET, cancelled + 1)
+                return concurrency_sync.concurrency_ok()
+            return concurrency_sync.concurrency_error_locked()
+        slot_index = slot_index + 1
+    return concurrency_sync.concurrency_error_stale_handle()
+
+## Claim the next queued task deterministically (skips cancelled tasks).
+pub fn pool_claim_next_task(memory: slice<mut u8>, pool_offset: u64, output_offset: u64) -> u64:
+    capacity := read_word(memory, pool_offset + POOL_CAPACITY_OFFSET)
+    mut count := read_word(memory, pool_offset + POOL_COUNT_OFFSET)
+    mut head := read_word(memory, pool_offset + POOL_HEAD_OFFSET)
+    while count > 0:
+        slot_offset := pool_offset + POOL_SLOTS_OFFSET + head * TASK_SLOT_BYTES
+        state := read_word(memory, slot_offset + 8)
+        mut next_head: u64 := head + 1
+        if next_head >= capacity:
+            next_head = 0
+        count = count - 1
+        head = next_head
+        if state == TASK_QUEUED:
+            write_word(memory, slot_offset + 8, TASK_RUNNING)
+            write_word(memory, output_offset, read_word(memory, slot_offset))
+            write_word(memory, output_offset + 8, read_word(memory, slot_offset + 16))
+            write_word(memory, pool_offset + POOL_HEAD_OFFSET, head)
+            write_word(memory, pool_offset + POOL_COUNT_OFFSET, count)
+            return concurrency_sync.concurrency_ok()
+    write_word(memory, pool_offset + POOL_HEAD_OFFSET, head)
+    write_word(memory, pool_offset + POOL_COUNT_OFFSET, 0)
+    return concurrency_sync.concurrency_error_queue_empty()
+
+## Mark a running task complete.
+pub fn pool_complete_task(memory: slice<mut u8>, pool_offset: u64, task_identifier: u64, expected_generation: u64) -> u64:
+    capacity := read_word(memory, pool_offset + POOL_CAPACITY_OFFSET)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        slot_offset := pool_offset + POOL_SLOTS_OFFSET + slot_index * TASK_SLOT_BYTES
+        if read_word(memory, slot_offset) == task_identifier:
+            if read_word(memory, slot_offset + 16) != expected_generation:
+                return concurrency_sync.concurrency_error_stale_handle()
+            write_word(memory, slot_offset + 8, TASK_COMPLETED)
+            completed := read_word(memory, pool_offset + POOL_COMPLETED_OFFSET)
+            write_word(memory, pool_offset + POOL_COMPLETED_OFFSET, completed + 1)
+            return concurrency_sync.concurrency_ok()
+        slot_index = slot_index + 1
+    return concurrency_sync.concurrency_error_stale_handle()
+
+## Stop the pool deterministically: reject new tasks, cancel queued tasks, mark workers stopped.
+pub fn pool_stop_workers(memory: slice<mut u8>, pool_offset: u64) -> u64:
+    write_word(memory, pool_offset + POOL_STOPPING_OFFSET, 1)
+    capacity := read_word(memory, pool_offset + POOL_CAPACITY_OFFSET)
+    mut cancelled := read_word(memory, pool_offset + POOL_CANCELLED_OFFSET)
+    mut slot_index: u64 := 0
+    while slot_index < capacity:
+        slot_offset := pool_offset + POOL_SLOTS_OFFSET + slot_index * TASK_SLOT_BYTES
+        if read_word(memory, slot_offset + 8) == TASK_QUEUED:
+            write_word(memory, slot_offset + 8, TASK_CANCELLED)
+            cancelled = cancelled + 1
+        slot_index = slot_index + 1
+    write_word(memory, pool_offset + POOL_CANCELLED_OFFSET, cancelled)
+    write_word(memory, pool_offset + POOL_COUNT_OFFSET, 0)
+    write_word(memory, pool_offset + POOL_WORKERS_STARTED_OFFSET, 0)
+    return concurrency_sync.concurrency_ok()
+
+pub fn pool_cancelled_count(memory: slice<u8>, pool_offset: u64) -> u64:
+    return read_word(memory, pool_offset + POOL_CANCELLED_OFFSET)
+
+pub fn pool_completed_count(memory: slice<u8>, pool_offset: u64) -> u64:
+    return read_word(memory, pool_offset + POOL_COMPLETED_OFFSET)
