@@ -1,0 +1,55 @@
+#! Pure inventory domain rules (D51.02) decoupled from HTTP, SSR, and storage adapters.
+#! All arithmetic is overflow-checked and every operation produces an explicit status code.
+
+const INVENTORY_STATUS_OK: u64 = 0
+const INVENTORY_STATUS_INVALID_QUANTITY: u64 = 1
+const INVENTORY_STATUS_INSUFFICIENT_STOCK: u64 = 2
+const INVENTORY_STATUS_CONFLICT_KEY: u64 = 4
+const INVENTORY_STATUS_OVERFLOW: u64 = 5
+
+const MAXIMUM_UINT64: u64 = 18446744073709551615
+
+pub fn status_ok() -> u64:
+    return INVENTORY_STATUS_OK
+
+pub fn status_invalid_quantity() -> u64:
+    return INVENTORY_STATUS_INVALID_QUANTITY
+
+pub fn status_insufficient_stock() -> u64:
+    return INVENTORY_STATUS_INSUFFICIENT_STOCK
+
+pub fn status_conflict_key() -> u64:
+    return INVENTORY_STATUS_CONFLICT_KEY
+
+pub fn status_overflow() -> u64:
+    return INVENTORY_STATUS_OVERFLOW
+
+## Compute the total charge for quantity * unit_price_idr with explicit overflow checking.
+pub fn compute_purchase_charge(quantity: u64, unit_price_idr: u64) -> u64:
+    if quantity == 0:
+        return 0
+    if unit_price_idr != 0 and MAXIMUM_UINT64 / unit_price_idr < quantity:
+        return MAXIMUM_UINT64
+    return quantity * unit_price_idr
+
+## Evaluate whether a purchase request against current stock is valid.
+## Returns INVENTORY_STATUS_OK, INVENTORY_STATUS_INVALID_QUANTITY,
+## INVENTORY_STATUS_INSUFFICIENT_STOCK, or INVENTORY_STATUS_OVERFLOW.
+pub fn validate_purchase(current_stock: u64, current_revenue: u64, unit_price_idr: u64, quantity: u64) -> u64:
+    if quantity == 0:
+        return INVENTORY_STATUS_INVALID_QUANTITY
+    if quantity > current_stock:
+        return INVENTORY_STATUS_INSUFFICIENT_STOCK
+    if unit_price_idr != 0 and MAXIMUM_UINT64 / unit_price_idr < quantity:
+        return INVENTORY_STATUS_OVERFLOW
+    charge := quantity * unit_price_idr
+    if MAXIMUM_UINT64 - current_revenue < charge:
+        return INVENTORY_STATUS_OVERFLOW
+    return INVENTORY_STATUS_OK
+
+## Evaluate an idempotency key lookup: returns OK if matching quantity,
+## CONFLICT_KEY if reused with a different quantity.
+pub fn evaluate_idempotency(recorded_quantity: u64, requested_quantity: u64) -> u64:
+    if recorded_quantity == requested_quantity:
+        return INVENTORY_STATUS_OK
+    return INVENTORY_STATUS_CONFLICT_KEY

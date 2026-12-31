@@ -1,0 +1,114 @@
+#! Unified contract verification suite for `packages/web_inventory/`:
+#!   1. Dual swappable adapter parity (`journal` vs `wal_btree`) on stock 5 / two buys of 4
+#!   2. Idempotent retry & conflict rejection
+#!   3. WAL checksum integrity verification
+#!   4. Progressive enhancement SSR HTML (no JS required) + HTTP 401/403/409/422 mapping
+#!   5. Optional D47 transactional outbox (redelivery with stable ID, ack once)
+#!   6. Optional D50 double-entry balanced ledger (unbalanced rejected, reversal provenance, idempotent replay)
+
+use:
+    gpmdi
+    queue_core
+    domain_inventory
+    storage_adapter
+    ledger_adapter
+    outbox_adapter
+    controller_ssr
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn run_adapter_contract(memory: slice<mut u8>, base_offset: u64, adapter_kind: u64) -> u64:
+    mut score: u64 := 0
+    _ := storage_adapter.store_init(memory, base_offset, adapter_kind, 5, 15000)
+    # First buy of 4 succeeds -> stock 1, sales 1, revenue 60000
+    if storage_adapter.store_buy(memory, base_offset, 101, 4) == domain_inventory.status_ok():
+        score = score + 1
+    # Second buy of 4 fails -> insufficient stock, state unchanged
+    if storage_adapter.store_buy(memory, base_offset, 102, 4) == domain_inventory.status_insufficient_stock():
+        score = score + 1
+    if storage_adapter.store_stock(memory, base_offset) == 1 and storage_adapter.store_sales_count(memory, base_offset) == 1 and storage_adapter.store_revenue_idr(memory, base_offset) == 60000:
+        score = score + 1
+    # Idempotent retry of winning key 101 with qty 4 succeeds without charging again
+    if storage_adapter.store_buy(memory, base_offset, 101, 4) == domain_inventory.status_ok() and storage_adapter.store_sales_count(memory, base_offset) == 1:
+        score = score + 1
+    # Conflict retry of winning key 101 with qty 2 rejected
+    if storage_adapter.store_buy(memory, base_offset, 101, 2) == domain_inventory.status_conflict_key():
+        score = score + 1
+    if storage_adapter.store_verify_wal_integrity(memory, base_offset) == 0:
+        score = score + 1
+    return score
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 16384)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 8192, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. Dual adapter parity: Journal [0..1023] & WAL+B-tree [1024..2047]
+    if run_adapter_contract(arena, 0, storage_adapter.adapter_journal()) == 6:
+        passed = passed + 1
+    if run_adapter_contract(arena, 1024, storage_adapter.adapter_wal_btree()) == 6:
+        passed = passed + 1
+
+    # 2. SSR HTML form & JSON snapshot + D06 security boundary (401/403/409/422)
+    html_page := controller_ssr.render_inventory_html(arena, 1024, 98765)
+    if str.len(html_page) > 100:
+        passed = passed + 1
+    json_body := controller_ssr.render_stock_json(arena, 1024)
+    if str.len(json_body) == str.len("{\"stock\":1,\"sales\":1,\"revenue_idr\":60000}"):
+        passed = passed + 1
+    if controller_ssr.handle_buy_request(arena, 1024, 0, 98765, 98765, 103, 1) == controller_ssr.http_unauthorized():
+        passed = passed + 1
+    if controller_ssr.handle_buy_request(arena, 1024, 1, 98765, 11111, 103, 1) == controller_ssr.http_forbidden():
+        passed = passed + 1
+    if controller_ssr.handle_buy_request(arena, 1024, 1, 98765, 98765, 103, 0) == controller_ssr.http_unprocessable_entity():
+        passed = passed + 1
+    if controller_ssr.handle_buy_request(arena, 1024, 1, 98765, 98765, 103, 2) == controller_ssr.http_conflict():
+        passed = passed + 1
+    if controller_ssr.handle_buy_request(arena, 1024, 1, 98765, 98765, 103, 1) == controller_ssr.http_ok() and storage_adapter.store_stock(arena, 1024) == 0:
+        passed = passed + 1
+
+    # 3. Optional D47 transactional outbox: crash/retry preserves message ID & single ack
+    _ := outbox_adapter.outbox_init(arena, 3072, 2, 2, 100)
+    if outbox_adapter.outbox_publish_sale(arena, 3072, 2048, 101, 4, 1000) == queue_core.queue_ok():
+        passed = passed + 1
+    if outbox_adapter.outbox_dequeue(arena, 3072, 1, 1010, 2112, 2176) == queue_core.queue_ok():
+        lease_first := read_word(arena, 2120)
+        _ := outbox_adapter.outbox_reject_for_retry(arena, 3072, 1, 101, lease_first, 1020, 10)
+        if outbox_adapter.outbox_dequeue(arena, 3072, 2, 1050, 2112, 2176) == queue_core.queue_ok():
+            lease_second := read_word(arena, 2120)
+            if outbox_adapter.outbox_acknowledge(arena, 3072, 2, 101, lease_second, 1060) == queue_core.queue_ok():
+                passed = passed + 1
+
+    # 4. Optional D50 double-entry balanced ledger: unbalanced rejected, idempotent replay, reversal
+    _ := ledger_adapter.ledger_init(arena, 5120)
+    if ledger_adapter.ledger_post_sale(arena, 5120, 101, 60000, 50000) == ledger_adapter.status_unbalanced():
+        passed = passed + 1
+    if ledger_adapter.ledger_post_sale(arena, 5120, 101, 60000, 60000) == ledger_adapter.status_ok() and ledger_adapter.ledger_post_sale(arena, 5120, 101, 60000, 60000) == ledger_adapter.status_duplicate_ignored():
+        passed = passed + 1
+    if ledger_adapter.ledger_reverse_sale(arena, 5120, 201, 101) == ledger_adapter.status_ok() and ledger_adapter.ledger_net_balance(arena, 5120) == 0 and ledger_adapter.ledger_total_debit(arena, 5120) == ledger_adapter.ledger_total_credit(arena, 5120):
+        passed = passed + 1
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+
+    println("WEB_INVENTORY_VERIFY: \(passed)/14")
+    if passed == 14:
+        return 0
+    return 1

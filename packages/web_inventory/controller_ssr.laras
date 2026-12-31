@@ -1,0 +1,62 @@
+#! Progressive-enhancement SSR HTML & JSON controller (D38.03, D38.05, D38.08)
+#! guarded by single-tenant security boundaries (D06 auth token, constant-time CSRF,
+#! and defensive response headers) from `packages/security/`.
+
+use:
+    security_headers
+    domain_inventory
+    storage_adapter
+
+const HTTP_OK: u64 = 200
+const HTTP_UNAUTHORIZED: u64 = 401
+const HTTP_FORBIDDEN: u64 = 403
+const HTTP_CONFLICT: u64 = 409
+const HTTP_UNPROCESSABLE_ENTITY: u64 = 422
+
+pub fn http_ok() -> u64:
+    return HTTP_OK
+
+pub fn http_unauthorized() -> u64:
+    return HTTP_UNAUTHORIZED
+
+pub fn http_forbidden() -> u64:
+    return HTTP_FORBIDDEN
+
+pub fn http_conflict() -> u64:
+    return HTTP_CONFLICT
+
+pub fn http_unprocessable_entity() -> u64:
+    return HTTP_UNPROCESSABLE_ENTITY
+
+## Render a complete progressive-enhancement HTML form that works with zero JavaScript.
+pub fn render_inventory_html(memory: slice<u8>, base_offset: u64, csrf_token: u64) -> string:
+    stock := storage_adapter.store_stock(memory, base_offset)
+    sales := storage_adapter.store_sales_count(memory, base_offset)
+    revenue := storage_adapter.store_revenue_idr(memory, base_offset)
+    return "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Laras Inventori</title></head><body><h1>Inventori</h1><p>Stok: \(stock) | Penjualan: \(sales) | Pendapatan: Rp\(revenue)</p><form method=\"post\" action=\"/buy\"><input type=\"hidden\" name=\"csrf\" value=\"\(csrf_token)\"><label>ID Transaksi <input name=\"request_key\" required></label><label>Jumlah <input name=\"quantity\" type=\"number\" min=\"1\" required></label><button type=\"submit\">Beli</button></form></body></html>"
+
+## Render the JSON stock snapshot matching the CLI/B12 inventory format.
+pub fn render_stock_json(memory: slice<u8>, base_offset: u64) -> string:
+    stock := storage_adapter.store_stock(memory, base_offset)
+    sales := storage_adapter.store_sales_count(memory, base_offset)
+    revenue := storage_adapter.store_revenue_idr(memory, base_offset)
+    return "{\"stock\":\(stock),\"sales\":\(sales),\"revenue_idr\":\(revenue)}"
+
+pub fn response_security_headers() -> string:
+    return security_headers.defensive_response_headers()
+
+## Handle a state-changing purchase request after verifying session token presence
+## and constant-time CSRF equality. Maps domain errors to explicit HTTP statuses.
+pub fn handle_buy_request(memory: slice<mut u8>, base_offset: u64, has_valid_auth: u64, expected_csrf: u64, supplied_csrf: u64, request_key: u64, quantity: u64) -> u64:
+    if has_valid_auth != 1:
+        return HTTP_UNAUTHORIZED
+    if security_headers.verify_csrf_token(expected_csrf, supplied_csrf) != 0:
+        return HTTP_FORBIDDEN
+    if quantity == 0 or request_key == 0:
+        return HTTP_UNPROCESSABLE_ENTITY
+    status := storage_adapter.store_buy(memory, base_offset, request_key, quantity)
+    if status == domain_inventory.status_ok():
+        return HTTP_OK
+    if status == domain_inventory.status_insufficient_stock() or status == domain_inventory.status_conflict_key():
+        return HTTP_CONFLICT
+    return HTTP_UNPROCESSABLE_ENTITY

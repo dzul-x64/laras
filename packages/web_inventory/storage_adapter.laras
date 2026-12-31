@@ -1,0 +1,146 @@
+#! Dual swappable storage adapter (D43.07 / D21.01) for Web Inventory.
+#! Exposes identical semantics across:
+#!   1. Adapter `ADAPTER_JOURNAL` (1): compact append-only in-arena journal
+#!   2. Adapter `ADAPTER_WAL_BTREE` (2): checksummed `wal.laras` records + `btree_store.laras` page encoding
+#! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
+
+use:
+    wal
+    btree_store
+    domain_inventory
+
+const ADAPTER_JOURNAL: u64 = 1
+const ADAPTER_WAL_BTREE: u64 = 2
+
+const WAL_RECORD_BYTES: u64 = 40
+const WAL_KIND_SALE: u64 = 1
+const MAXIMUM_RECORDS: u64 = 12
+
+pub fn adapter_journal() -> u64:
+    return ADAPTER_JOURNAL
+
+pub fn adapter_wal_btree() -> u64:
+    return ADAPTER_WAL_BTREE
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+# Layout at base_offset (1024 bytes):
+#   [0..7]     adapter_kind (1=journal, 2=wal_btree)
+#   [8..15]    stock
+#   [16..23]   sales_count
+#   [24..31]   revenue_idr
+#   [32..39]   unit_price_idr
+#   [40..47]   record_count
+#   [48..55]   last_wal_bytes
+#   [64..543]  journal/WAL record buffer (12 * 40 = 480 bytes)
+#   [544..799] B-tree encoded snapshot page (256 bytes, used by ADAPTER_WAL_BTREE)
+
+pub fn store_init(memory: slice<mut u8>, base_offset: u64, adapter_kind: u64, initial_stock: u64, unit_price_idr: u64) -> u64:
+    _ := write_word(memory, base_offset, adapter_kind)
+    _ := write_word(memory, base_offset + 8, initial_stock)
+    _ := write_word(memory, base_offset + 16, 0)
+    _ := write_word(memory, base_offset + 24, 0)
+    _ := write_word(memory, base_offset + 32, unit_price_idr)
+    _ := write_word(memory, base_offset + 40, 0)
+    _ := write_word(memory, base_offset + 48, 0)
+    return domain_inventory.status_ok()
+
+pub fn store_stock(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 8)
+
+pub fn store_sales_count(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 16)
+
+pub fn store_revenue_idr(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 24)
+
+pub fn store_record_count(memory: slice<u8>, base_offset: u64) -> u64:
+    return read_word(memory, base_offset + 40)
+
+## Atomically apply a purchase across whichever storage adapter is selected.
+## Both adapters enforce identical validation, idempotency, conflict, and balance rules.
+pub fn store_buy(memory: slice<mut u8>, base_offset: u64, request_key: u64, quantity: u64) -> u64:
+    adapter_kind := read_word(memory, base_offset)
+    current_stock := read_word(memory, base_offset + 8)
+    current_sales := read_word(memory, base_offset + 16)
+    current_revenue := read_word(memory, base_offset + 24)
+    unit_price_idr := read_word(memory, base_offset + 32)
+    record_count := read_word(memory, base_offset + 40)
+
+    if quantity == 0:
+        return domain_inventory.status_invalid_quantity()
+
+    # Check idempotency key first so retries after commit return OK without charging twice.
+    mut record_index: u64 := 0
+    while record_index < record_count:
+        entry_offset := base_offset + 64 + record_index * WAL_RECORD_BYTES
+        mut key_match: u64 := 0
+        mut recorded_quantity: u64 := 0
+        if adapter_kind == ADAPTER_WAL_BTREE:
+            if wal.wal_verify_record(memory, entry_offset, WAL_RECORD_BYTES) == 0 and wal.wal_rec_op_id(memory, entry_offset) == request_key:
+                key_match = 1
+                recorded_quantity = wal.wal_rec_arg(memory, entry_offset)
+        else:
+            if read_word(memory, entry_offset) == request_key:
+                key_match = 1
+                recorded_quantity = read_word(memory, entry_offset + 8)
+        if key_match == 1:
+            return domain_inventory.evaluate_idempotency(recorded_quantity, quantity)
+        record_index = record_index + 1
+
+    validation_status := domain_inventory.validate_purchase(current_stock, current_revenue, unit_price_idr, quantity)
+    if validation_status != domain_inventory.status_ok():
+        return validation_status
+    if record_count >= MAXIMUM_RECORDS:
+        return domain_inventory.status_overflow()
+
+    entry_offset := base_offset + 64 + record_count * WAL_RECORD_BYTES
+    if adapter_kind == ADAPTER_WAL_BTREE:
+        encode_status := wal.wal_encode_record(memory, entry_offset, request_key, WAL_KIND_SALE, quantity)
+        if encode_status != 0:
+            return domain_inventory.status_overflow()
+        _ := write_word(memory, base_offset + 48, read_word(memory, base_offset + 48) + WAL_RECORD_BYTES)
+        # Also refresh checksummed B-tree snapshot page metadata (stock, sales, revenue).
+        mut snapshot_keys: List<u64> := [1, 2, 3]
+        mut snapshot_values: List<u64> := [current_stock - quantity, current_sales + 1, current_revenue + quantity * unit_price_idr]
+        _ := btree_store.bt_encode_page(snapshot_keys, snapshot_values, slice(memory, base_offset + 544, 256))
+        snapshot_keys.free()
+        snapshot_values.free()
+    else:
+        _ := write_word(memory, entry_offset, request_key)
+        _ := write_word(memory, entry_offset + 8, quantity)
+        _ := write_word(memory, entry_offset + 16, quantity * unit_price_idr)
+        _ := write_word(memory, entry_offset + 24, WAL_KIND_SALE)
+
+    _ := write_word(memory, base_offset + 8, current_stock - quantity)
+    _ := write_word(memory, base_offset + 16, current_sales + 1)
+    _ := write_word(memory, base_offset + 24, current_revenue + quantity * unit_price_idr)
+    _ := write_word(memory, base_offset + 40, record_count + 1)
+    return domain_inventory.status_ok()
+
+## Verify WAL checksum integrity on every committed record (returns 0 when intact).
+pub fn store_verify_wal_integrity(memory: slice<u8>, base_offset: u64) -> u64:
+    adapter_kind := read_word(memory, base_offset)
+    if adapter_kind != ADAPTER_WAL_BTREE:
+        return 0
+    record_count := read_word(memory, base_offset + 40)
+    mut record_index: u64 := 0
+    while record_index < record_count:
+        entry_offset := base_offset + 64 + record_index * WAL_RECORD_BYTES
+        if wal.wal_verify_record(memory, entry_offset, WAL_RECORD_BYTES) != 0:
+            return 1
+        record_index = record_index + 1
+    return 0

@@ -1,0 +1,33 @@
+#! Optional transactional outbox adapter (D47.07) backed by `packages/queue/queue_core.laras`.
+#! Ensures committed purchase events carry a stable idempotency key so consumer
+#! redelivery after a crash before ack never duplicates business side effects.
+
+use:
+    queue_core
+
+const OUTBOX_PAYLOAD_BYTES: u64 = 16
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+pub fn outbox_init(memory: slice<mut u8>, queue_offset: u64, capacity: u64, maximum_attempts: u64, lease_duration_ms: u64) -> u64:
+    return queue_core.initialize_queue(memory, queue_offset, capacity, OUTBOX_PAYLOAD_BYTES, maximum_attempts, lease_duration_ms)
+
+## Enqueue a committed sale event using request_key as the idempotency key.
+pub fn outbox_publish_sale(memory: slice<mut u8>, queue_offset: u64, scratch_offset: u64, request_key: u64, quantity: u64, current_time_ms: u64) -> u64:
+    _ := write_word(memory, scratch_offset, request_key)
+    _ := write_word(memory, scratch_offset + 8, quantity)
+    return queue_core.enqueue_message(memory, queue_offset, 1, request_key, request_key, current_time_ms, memory, scratch_offset, OUTBOX_PAYLOAD_BYTES)
+
+pub fn outbox_dequeue(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, current_time_ms: u64, metadata_offset: u64, payload_offset: u64) -> u64:
+    return queue_core.dequeue_message(memory, queue_offset, worker_identifier, current_time_ms, metadata_offset, payload_offset)
+
+pub fn outbox_acknowledge(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, message_identifier: u64, lease_generation: u64, current_time_ms: u64) -> u64:
+    return queue_core.acknowledge_message(memory, queue_offset, worker_identifier, message_identifier, lease_generation, current_time_ms)
+
+pub fn outbox_reject_for_retry(memory: slice<mut u8>, queue_offset: u64, worker_identifier: u64, message_identifier: u64, lease_generation: u64, current_time_ms: u64, retry_delay_ms: u64) -> u64:
+    return queue_core.reject_message(memory, queue_offset, worker_identifier, message_identifier, lease_generation, current_time_ms, retry_delay_ms)
