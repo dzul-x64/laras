@@ -1,0 +1,81 @@
+#! Minimal Laras Native Web Meta-Framework Starter Template (M4).
+#! Zero mandatory JS (progressive-enhancement SSR + PRG `303 See Other`),
+#! zero raw `linux.alloc(` (100% GPMDI/PACE), security headers & path-encoding guard enabled.
+
+use:
+    gpmdi
+    std: net
+    schema
+    router
+    ui
+    css
+    server
+    middleware
+    sse
+
+const HTTP_METHOD_GET: u64 = 1
+const HEADER_OFFSET: u64 = 16384
+const REQUEST_OFFSET: u64 = 0
+const REQUEST_CAPACITY: u64 = 16384
+const BODY_OFFSET: u64 = 32768
+
+fn render_home(arena: slice<mut u8>) -> u64:
+    _ := ui.begin(arena, BODY_OFFSET)
+    _ := ui.document(arena, "Laras Web App", "/styles.css")
+    _ := ui.open_tag(arena, "main", "card")
+    _ := ui.heading(arena, "title", "Halo dari Laras Native Web!")
+    _ := ui.hydrated_metric(arena, 1, "metric", "Status Server", 200)
+    _ := ui.close_tag(arena, "main")
+    _ := ui.document_end(arena, "")
+    return ui.finish(arena)
+
+fn handle_request(client_fd: u64, arena: slice<mut u8>) -> u64:
+    received := server.receive_request(client_fd, arena, REQUEST_OFFSET, REQUEST_CAPACITY)
+    if received < 5:
+        return 0
+    method := router.parse_method(arena, received)
+    path_start := router.path_start_for_method(method)
+    path_end := server.parse_path_end(arena, path_start, received)
+    # Reject invalid / double-encoded paths BEFORE routing (Astro invalid-encoding.ts invariant).
+    if middleware.validate_path_encoding(arena, path_start, path_end) != middleware.status_ok():
+        return server.send_error(client_fd, arena, 400, "400 Bad Request", "invalid_encoding", "invalid percent-encoded path")
+    path_length := path_end - path_start
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/") == 1:
+        return server.ok_html(client_fd, arena, render_home(arena))
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/events") == 1:
+        header_length := sse.emit_sse_headers(arena, HEADER_OFFSET)
+        _ := net.send_bytes(client_fd, slice(arena, HEADER_OFFSET, header_length))
+        event_length := sse.emit_patch_signal_u64(arena, BODY_OFFSET, 1, 200, 1, 1000)
+        return net.send_bytes(client_fd, slice(arena, BODY_OFFSET, event_length))
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/health") == 1:
+        return server.ok_json(client_fd, arena, schema.put_string(arena, BODY_OFFSET, "{\"ok\":true}"))
+    return server.send_error(client_fd, arena, 404, "404 Not Found", "not_found", "route not found")
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 262144)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 131072, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    listen_fd := net.listen_localhost(8092)
+    if net.net_error(listen_fd) != 0:
+        gpmdi.release_region(owner: owner, ticket: ticket)
+        gpmdi.close_store(owner)
+        return 4
+    println("LARAS_WEB_TEMPLATE: listening on http://127.0.0.1:8092")
+    client_fd := net.accept_stream(listen_fd)
+    if net.net_error(client_fd) == 0:
+        _ := handle_request(client_fd, arena)
+        net.close_stream(client_fd)
+    net.close_stream(listen_fd)
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    return 0

@@ -1,0 +1,44 @@
+#! Build-time Static Site Generation (SSG) & epoch-gated incremental prerender (M1/M2).
+#! Writes prerendered HTML files only when a page's `cache_invalidation_epoch` advances
+#! (matching `packages/cms/cms_model.laras` selective invalidation semantics).
+#! Zero raw `linux.alloc(`; operates inside caller-owned PACE/GPMDI slices.
+
+use:
+    linux
+
+const SSG_OK: u64 = 0
+const SSG_SKIPPED_UNCHANGED: u64 = 1
+const SSG_ERROR_IO: u64 = 2
+
+pub fn status_ok() -> u64:
+    return SSG_OK
+
+pub fn status_skipped_unchanged() -> u64:
+    return SSG_SKIPPED_UNCHANGED
+
+pub fn status_error_io() -> u64:
+    return SSG_ERROR_IO
+
+## Write `html_bytes[0..html_length)` to `output_path` atomically when
+## `current_epoch != last_rendered_epoch`.
+## Returns `SSG_OK` (0) when written, `SSG_SKIPPED_UNCHANGED` (1) when skipped,
+## or `SSG_ERROR_IO` (2) on file I/O failure.
+pub fn prerender_if_changed(output_path: slice<u8>, html_bytes: slice<u8>, html_length: u64, last_rendered_epoch: u64, current_epoch: u64) -> u64:
+    if current_epoch == last_rendered_epoch and last_rendered_epoch != 0:
+        return SSG_SKIPPED_UNCHANGED
+    mut write_status: u64 := SSG_ERROR_IO
+    match linux.create_file(output_path):
+        ok(file_descriptor):
+            match linux.write_all(file_descriptor, slice(html_bytes, 0, html_length)):
+                ok(bytes_written):
+                    write_status = SSG_OK
+                err(write_error):
+                    write_status = SSG_ERROR_IO
+            match linux.close(file_descriptor):
+                ok(closed):
+                    write_status = write_status
+                err(close_error):
+                    write_status = SSG_ERROR_IO
+        err(open_error):
+            write_status = SSG_ERROR_IO
+    return write_status

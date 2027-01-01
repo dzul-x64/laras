@@ -13,6 +13,8 @@ use:
     ui
     css
     server
+    middleware
+    sse
     domain_inventory
     storage_adapter
     ledger_adapter
@@ -26,6 +28,7 @@ const CSRF_TOKEN_VALUE: u64 = 98765
 
 const HTTP_METHOD_GET: u64 = 1
 const HTTP_METHOD_POST: u64 = 2
+const HEADER_OFFSET: u64 = 16384
 const REQUEST_OFFSET: u64 = 0
 const REQUEST_CAPACITY: u64 = 16384
 const BODY_OFFSET: u64 = 32768
@@ -36,6 +39,7 @@ const OUTBOX_OFFSET: u64 = 106496
 const OUTBOX_SCRATCH_OFFSET: u64 = 108544
 const CMS_OFFSET: u64 = 110592
 const PARSE_SCRATCH_OFFSET: u64 = 112640
+const SNAPSHOT_PATH_OFFSET: u64 = 114688
 
 fn emit_inventory_page(arena: slice<mut u8>) -> u64:
     stock := storage_adapter.store_stock(arena, STORE_OFFSET)
@@ -97,6 +101,9 @@ fn handle_client(client_fd: u64, arena: slice<mut u8>) -> u64:
     method := router.parse_method(arena, received)
     path_start := router.path_start_for_method(method)
     path_end := server.parse_path_end(arena, path_start, received)
+    # Reject invalid / double-encoded paths BEFORE routing (Astro invalid-encoding.ts invariant).
+    if middleware.validate_path_encoding(arena, path_start, path_end) != middleware.status_ok():
+        return server.send_error(client_fd, arena, 400, "400 Bad Request", "invalid_encoding", "invalid percent-encoded path")
     path_length := path_end - path_start
     if server.has_traversal(arena, path_start, path_length) == 1:
         return server.send_error(client_fd, arena, 400, "400 Bad Request", "invalid_path", "path traversal rejected")
@@ -107,6 +114,13 @@ fn handle_client(client_fd: u64, arena: slice<mut u8>) -> u64:
 
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/styles.css") == 1:
         return server.ok_css(client_fd, arena, emit_stylesheet(arena))
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/events") == 1:
+        stock_now := storage_adapter.store_stock(arena, STORE_OFFSET)
+        sse_header_length := sse.emit_sse_headers(arena, HEADER_OFFSET)
+        _ := net.send_bytes(client_fd, slice(arena, HEADER_OFFSET, sse_header_length))
+        sse_event_length := sse.emit_patch_signal_u64(arena, BODY_OFFSET, 1, stock_now, 1, 1000)
+        return net.send_bytes(client_fd, slice(arena, BODY_OFFSET, sse_event_length))
 
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/health") == 1:
         return server.ok_json(client_fd, arena, schema.put_string(arena, BODY_OFFSET, "{\"ok\":true}"))
@@ -145,6 +159,9 @@ fn handle_client(client_fd: u64, arena: slice<mut u8>) -> u64:
             charge := domain_inventory.compute_purchase_charge(quantity, 15000)
             _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
             _ := outbox_adapter.outbox_publish_sale(arena, OUTBOX_OFFSET, OUTBOX_SCRATCH_OFFSET, request_key, quantity, 1000)
+            path_length_save := schema.put_string(arena, SNAPSHOT_PATH_OFFSET, "/tmp/laras_web_inventory_wal.bin")
+            arena[SNAPSHOT_PATH_OFFSET + path_length_save] = 0
+            _ := storage_adapter.store_save_snapshot(arena, STORE_OFFSET, slice(arena, SNAPSHOT_PATH_OFFSET, path_length_save))
             return server.send_redirect(client_fd, arena, "/")
         if http_status == controller_ssr.http_forbidden():
             return server.send_error(client_fd, arena, 403, "403 Forbidden", "csrf_invalid", "invalid csrf token")
@@ -169,7 +186,10 @@ pub fn main() -> u64:
         return 3
     arena := gpmdi.bytes(payload_handle)
 
-    _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
+    snapshot_path_length := schema.put_string(arena, SNAPSHOT_PATH_OFFSET, "/tmp/laras_web_inventory_wal.bin")
+    arena[SNAPSHOT_PATH_OFFSET + snapshot_path_length] = 0
+    if storage_adapter.store_load_snapshot(arena, STORE_OFFSET, slice(arena, SNAPSHOT_PATH_OFFSET, snapshot_path_length)) != 0:
+        _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
     _ := ledger_adapter.ledger_init(arena, LEDGER_OFFSET)
     _ := outbox_adapter.outbox_init(arena, OUTBOX_OFFSET, 8, 2, 100)
     _ := cms_model.cms_init(arena, CMS_OFFSET)

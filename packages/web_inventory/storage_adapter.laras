@@ -5,6 +5,7 @@
 #! Operates inside caller-owned PACE/GPMDI slices (zero raw `linux.alloc`).
 
 use:
+    linux
     wal
     btree_store
     domain_inventory
@@ -144,3 +145,44 @@ pub fn store_verify_wal_integrity(memory: slice<u8>, base_offset: u64) -> u64:
             return 1
         record_index = record_index + 1
     return 0
+
+## Persist the full 1024-byte store arena (header + checksummed WAL records + B-tree page)
+## to `snapshot_path` so server restarts preserve committed sales and idempotency keys.
+pub fn store_save_snapshot(memory: slice<u8>, base_offset: u64, snapshot_path: slice<u8>) -> u64:
+    mut status: u64 := 1
+    match linux.create_file(snapshot_path):
+        ok(file_descriptor):
+            match linux.write_all(file_descriptor, slice(memory, base_offset, 1024)):
+                ok(bytes_written):
+                    status = 0
+                err(write_error):
+                    status = 1
+            match linux.close(file_descriptor):
+                ok(closed):
+                    status = status
+                err(close_error):
+                    status = 1
+        err(open_error):
+            status = 1
+    return status
+
+## Load a persisted 1024-byte store snapshot from `snapshot_path` and verify WAL checksums.
+## Returns 0 on verified recovery, 1 if absent/corrupt/truncated.
+pub fn store_load_snapshot(memory: slice<mut u8>, base_offset: u64, snapshot_path: slice<u8>) -> u64:
+    mut status: u64 := 1
+    match linux.open_path(snapshot_path):
+        ok(file_descriptor):
+            match linux.read(file_descriptor, slice(memory, base_offset, 1024)):
+                ok(bytes_read):
+                    if bytes_read == 1024 and store_verify_wal_integrity(memory, base_offset) == 0:
+                        status = 0
+                err(read_error):
+                    status = 1
+            match linux.close(file_descriptor):
+                ok(closed):
+                    status = status
+                err(close_error):
+                    status = 1
+        err(open_error):
+            status = 1
+    return status
