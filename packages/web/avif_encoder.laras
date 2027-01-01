@@ -383,12 +383,12 @@ fn dc_pred_4x4(arena: slice<mut u8>, plane_off: u64, stride: u64, px: u64, py: u
 #   +472  : coef0_skip_cdf[13] (26 B)
 #   +498  : coef0_eob_bin16_cdf[2][5] (20 B)
 #   +518  : coef0_eob_hi_cdf[2][3] (12 B)
-#   +530  : coef0_eob_base_cdf[2][3][3] (36 B)
-#   +566  : coef0_base_tok_cdf[2][26][4] (416 B)
-#   +982  : coef0_br_tok_cdf[2][21][4] (336 B)
-#   +1318 : scan_4x4[16] (16 B)
-#   +1334 : skip_ctx_5x5[25] (25 B)
-#   +1359 : lo_ctx_4x4[25] (25 B)
+#   +530  : coef0_eob_base_cdf[2][4][3] (48 B)
+#   +578  : coef0_base_tok_cdf[2][26][4] (416 B)
+#   +994  : coef0_br_tok_cdf[2][21][4] (336 B)
+#   +1330 : scan_4x4[16] (16 B)
+#   +1346 : skip_ctx_5x5[25] (25 B)
+#   +1371 : lo_ctx_4x4[25] (25 B)
 fn load_av1_tables(arena: slice<mut u8>, tbl_off: u64) -> u64:
     _ := avif_tables.fill_partition_cdf(arena, tbl_off + 0)
     _ := avif_tables.fill_skip_cdf(arena, tbl_off + 400)
@@ -399,11 +399,11 @@ fn load_av1_tables(arena: slice<mut u8>, tbl_off: u64) -> u64:
     _ := avif_tables.fill_coef0_eob_bin16_cdf(arena, tbl_off + 498)
     _ := avif_tables.fill_coef0_eob_hi_cdf(arena, tbl_off + 518)
     _ := avif_tables.fill_coef0_eob_base_cdf(arena, tbl_off + 530)
-    _ := avif_tables.fill_coef0_base_tok_cdf(arena, tbl_off + 566)
-    _ := avif_tables.fill_coef0_br_tok_cdf(arena, tbl_off + 982)
-    _ := avif_tables.fill_scan_4x4(arena, tbl_off + 1318)
-    _ := avif_tables.fill_skip_ctx_5x5(arena, tbl_off + 1334)
-    _ := avif_tables.fill_lo_ctx_4x4(arena, tbl_off + 1359)
+    _ := avif_tables.fill_coef0_base_tok_cdf(arena, tbl_off + 578)
+    _ := avif_tables.fill_coef0_br_tok_cdf(arena, tbl_off + 994)
+    _ := avif_tables.fill_scan_4x4(arena, tbl_off + 1330)
+    _ := avif_tables.fill_skip_ctx_5x5(arena, tbl_off + 1346)
+    _ := avif_tables.fill_lo_ctx_4x4(arena, tbl_off + 1371)
     return 1384
 
 fn min_u64(a: u64, b: u64) -> u64:
@@ -415,7 +415,7 @@ fn min_u64(a: u64, b: u64) -> u64:
 fn encode_4x4_wht_coeffs(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, chroma: u64, mut res: List<u64>, a_nz: u64, l_nz: u64, a_dcs: u64, l_dcs: u64, have_t: u64, have_l: u64) -> u64:
     mut qcoeffs: List<u64> := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     _ := fwht4x4(arena, res, qcoeffs)
-    scan_off := tbl_off + 1318
+    scan_off := tbl_off + 1330
     # Find EOB
     mut eob_plus1: u64 := 0
     mut i: u64 := 16
@@ -438,7 +438,7 @@ fn encode_4x4_wht_coeffs(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, 
     else:
         ma := min_u64(a_nz, 4)
         ml := min_u64(l_nz, 4)
-        sctx = arena[tbl_off + 1334 + ma * 5 + ml] as u64
+        sctx = arena[tbl_off + 1346 + ma * 5 + ml] as u64
     f_skip := avif_tables.rd_u16_le(arena, tbl_off + 472 + sctx * 2)
     if eob_plus1 == 0:
         _ := ec_encode_bool_prob(arena, ec, 1, f_skip)
@@ -466,10 +466,10 @@ fn encode_4x4_wht_coeffs(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, 
             _ := ec_encode_bools(arena, ec, eob & ((1 << eb) - 1), eb)
 
     mut levels: List<u64> := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    eob_cdf_base := tbl_off + 530 + chroma * 18
-    lo_cdf_base := tbl_off + 566 + chroma * 208
-    hi_cdf_base := tbl_off + 982 + chroma * 168
-    lo_off_base := tbl_off + 1359
+    eob_cdf_base := tbl_off + 530 + chroma * 24
+    lo_cdf_base := tbl_off + 578 + chroma * 208
+    hi_cdf_base := tbl_off + 994 + chroma * 168
+    lo_off_base := tbl_off + 1371
 
     if eob > 0:
         mut ectx: u64 := 1
@@ -581,8 +581,8 @@ fn encode_4x4_wht_coeffs(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, 
         if dc_abs >= 15:
             _ := ec_encode_golomb(arena, ec, dc_abs - 15)
 
-    mut j: u64 := eob
-    while j > 0:
+    mut j: u64 := 1
+    while j <= eob:
         rc_j := arena[scan_off + j] as u64
         vj := qcoeffs.get(rc_j).or(sbias())
         aj := s_abs(vj)
@@ -593,7 +593,7 @@ fn encode_4x4_wht_coeffs(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, 
             _ := ec_encode_bool_equi(arena, ec, sb)
             if aj >= 15:
                 _ := ec_encode_golomb(arena, ec, aj - 15)
-        j = j - 1
+        j = j + 1
 
     mut cul: u64 := 0
     mut ci: u64 := 0
