@@ -88,6 +88,9 @@ const OUTBOX_OFFSET: u64 = 106496  # 2048
 const OUTBOX_SCRATCH: u64 = 108544 # 2048
 const CMS_OFFSET: u64 = 110592     # 2048
 const PARSE_SCRATCH: u64 = 112640  # 2048
+const CERT_TMP: u64 = 114688       # 4096 (hot reload staging)
+const SEED_TMP: u64 = 118784       # 32   (hot reload staging)
+const SNI_HOST: u64 = 118816       # 256  (parsed ClientHello SNI)
 
 fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
     buffer[offset] = ((value >> 8) & 255) as u8
@@ -324,6 +327,15 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
     mut transcript_length: u64 := 0
     transcript_length = append_transcript(arena, transcript_length, RX_BUF + 5, client_hello_length - 5)
 
+    mut ext_meta: List<u64> := []
+    _ := security_tls13_server.parse_client_hello_sni_alpn(slice(arena, RX_BUF, 4096), client_hello_length, slice(arena, SNI_HOST, 256), 256, ext_meta)
+    offered_http11 := ext_meta.get(1).or(0)
+    offered_h2 := ext_meta.get(2).or(0)
+    ext_meta.free()
+    if offered_h2 == 1 and offered_http11 == 0:
+        println("TLS_ERR: client requires h2 only (HTTP/2 framing is a separate project)")
+        return 13
+
     mut zero_index: u64 := 0
     while zero_index < 32:
         arena[X25519_BASE + zero_index] = 0 as u8
@@ -364,11 +376,9 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
     _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, S_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, C_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
 
-    arena[MSG_BUF + 0] = 8 as u8
-    _ := write_be_u24(arena, MSG_BUF + 1, 2)
-    _ := write_be_u16(arena, MSG_BUF + 4, 0)
-    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, 6)
-    if send_handshake_flight_msg(client_fd, arena, 6, 0) == 0:
+    extensions_length := security_tls13_server.build_encrypted_extensions_alpn(slice(arena, MSG_BUF, 4096), offered_http11)
+    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, extensions_length)
+    if send_handshake_flight_msg(client_fd, arena, extensions_length, 0) == 0:
         return 4
 
     certificate_list_length := certificate_length + 5
@@ -456,6 +466,18 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
             return 0
     return 11
 
+fn fingerprint_credentials(arena: slice<u8>, seed_offset: u64, cert_offset: u64, cert_length: u64) -> u64:
+    mut hash_value: u64 := 2166136261
+    mut index: u64 := 0
+    while index < 32:
+        hash_value = (((hash_value ^ (arena[seed_offset + index] as u64)) & 4294967295) * 16777619) & 4294967295
+        index = index + 1
+    mut cert_index: u64 := 0
+    while cert_index < cert_length:
+        hash_value = (((hash_value ^ (arena[cert_offset + cert_index] as u64)) & 4294967295) * 16777619) & 4294967295
+        cert_index = cert_index + 1
+    return hash_value
+
 pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: 524288)
     if owner == 0:
@@ -495,12 +517,25 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 5
 
+    mut active_cert_length: u64 := certificate_length
+    mut active_cred_hash: u64 := fingerprint_credentials(arena, ED_SEED, CERT_DER, active_cert_length)
+
     println("WEB_INVENTORY_HTTPS_SERVER: listening on https://127.0.0.1:8443")
     mut running: u64 := 1
     while running == 1:
         client_fd := net.accept_stream(listen_fd)
         if net.net_error(client_fd) == 0:
-            _ := handle_tls_connection(client_fd, arena, certificate_length)
+            next_seed_length := load_file_bytes("/tmp/laras_tls_seed.bin", arena, SEED_TMP, 32)
+            next_cert_length := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_TMP, 4096)
+            if next_seed_length == 32 and next_cert_length > 0:
+                next_hash := fingerprint_credentials(arena, SEED_TMP, CERT_TMP, next_cert_length)
+                if next_hash != active_cred_hash:
+                    _ := copy_bytes(arena, SEED_TMP, ED_SEED, 32)
+                    _ := copy_bytes(arena, CERT_TMP, CERT_DER, next_cert_length)
+                    active_cert_length = next_cert_length
+                    active_cred_hash = next_hash
+                    println("TLS_CERT_RELOADED: len=\(active_cert_length) hash=\(active_cred_hash)")
+            _ := handle_tls_connection(client_fd, arena, active_cert_length)
             net.close_stream(client_fd)
         else:
             running = 0

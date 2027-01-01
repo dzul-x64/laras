@@ -1,0 +1,138 @@
+#! Standalone verification suite for Bullet 3 advanced meta-framework modules:
+#!   1. `i18n.laras` (default `en`, URL prefix `/en/` & `/id/`, `Accept-Language`, priority)
+#!   2. `assets.laras` (MIME, 32-bit safe hash, `Link` preload, `<picture>`)
+#!   3. `deploy.laras` (`Dockerfile` ONLY minimal scratch image)
+#!   4. `session.laras` (HMAC-SHA256 + `linux.getrandom` nonce, roundtrip, tamper & expiry reject)
+#!   5. `telemetry.laras` (W3C `traceparent` format/validate + JSON access log)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    i18n
+    assets
+    deploy
+    session
+    telemetry
+
+fn put_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn has_substring(arena: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    needle_length := str.len(needle)
+    if needle_length == 0 or needle_length > length:
+        return 0
+    mut offset: u64 := 0
+    while offset + needle_length <= length:
+        mut matched: u64 := 1
+        mut index: u64 := 0
+        while index < needle_length:
+            if (arena[start + offset + index] as u64) != (str.at(needle, index) as u64):
+                matched = 0
+                break
+            index = index + 1
+        if matched == 1:
+            return 1
+        offset = offset + 1
+    return 0
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 16384, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. i18n (default locale: en)
+    len_id := put_text(arena, 0, "/id/products")
+    len_en := put_text(arena, 64, "/en/products")
+    len_al := put_text(arena, 128, "fr-FR,id-ID;q=0.9,en;q=0.8")
+    if i18n.default_locale() == i18n.locale_en() and i18n.parse_url_prefix(arena, 0, len_id) == i18n.locale_id() and i18n.parse_url_prefix(arena, 64, len_en) == i18n.locale_en() and i18n.negotiate_accept_language(arena, 128, len_al) == i18n.locale_id() and i18n.resolve_locale(0, 0, 0) == i18n.locale_en():
+        passed = passed + 1
+    else:
+        println("FAIL: i18n")
+
+    # 2. assets
+    hash_a := assets.content_hash32(slice(arena, 0, len_id), len_id)
+    hash_b := assets.content_hash32(slice(arena, 64, len_en), len_en)
+    preload_len := assets.write_preload_header(arena, 256, "/fonts/inter.woff2", "font")
+    pic_len := assets.write_picture_html(arena, 512, "/a.avif", "/a.webp", "/a.png", "Hero")
+    if hash_a != hash_b and has_substring(arena, 256, preload_len, "rel=preload; as=font") == 1 and has_substring(arena, 512, pic_len, "type=\"image/avif\"") == 1 and has_substring(arena, 512, pic_len, "loading=\"lazy\"") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: assets")
+
+    # 3. deploy (Dockerfile ONLY)
+    df_len := deploy.emit_dockerfile(arena, 1024, "laras_web_https", 8443)
+    if has_substring(arena, 1024, df_len, "FROM scratch") == 1 and has_substring(arena, 1024, df_len, "EXPOSE 8443") == 1 and has_substring(arena, 1024, df_len, "USER 65532:65532") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: deploy_dockerfile")
+
+    # 4. session (issue + verify + tamper + expiry)
+    mut secret_index: u64 := 0
+    while secret_index < 32:
+        arena[2048 + secret_index] = (secret_index * 7 + 11) as u8
+        secret_index = secret_index + 1
+    issue_rc := session.issue_token(slice(arena, 2048, 32), 42, 7, 1700000000, 3600, slice(arena, 2112, 72), slice(arena, 4096, 512))
+    mut claims: List<u64> := []
+    verify_rc := session.verify_token(slice(arena, 2048, 32), slice(arena, 2112, 72), 72, 1700000100, claims, slice(arena, 4096, 512))
+    claim_user := claims.get(0).or(0)
+    claim_role := claims.get(1).or(0)
+    claims.free()
+    if issue_rc == 0 and verify_rc == 0 and claim_user == 42 and claim_role == 7:
+        passed = passed + 1
+    else:
+        println("FAIL: session_roundtrip")
+
+    mut exp_claims: List<u64> := []
+    exp_rc := session.verify_token(slice(arena, 2048, 32), slice(arena, 2112, 72), 72, 1700009999, exp_claims, slice(arena, 4096, 512))
+    exp_claims.free()
+    arena[2112 + 5] = ((arena[2112 + 5] as u64) ^ 1) as u8
+    mut tamper_claims: List<u64> := []
+    tamper_rc := session.verify_token(slice(arena, 2048, 32), slice(arena, 2112, 72), 72, 1700000100, tamper_claims, slice(arena, 4096, 512))
+    tamper_claims.free()
+    if exp_rc == session.err_expired() and tamper_rc == session.err_bad_signature():
+        passed = passed + 1
+    else:
+        println("FAIL: session_adverse exp=\(exp_rc) tamper=\(tamper_rc)")
+
+    # 5. telemetry (W3C traceparent + JSON log)
+    mut tb_index: u64 := 0
+    while tb_index < 16:
+        arena[3072 + tb_index] = (tb_index + 16) as u8
+        tb_index = tb_index + 1
+    mut sb_index: u64 := 0
+    while sb_index < 8:
+        arena[3088 + sb_index] = (sb_index + 1) as u8
+        sb_index = sb_index + 1
+    tp_len := telemetry.format_traceparent(slice(arena, 3072, 16), slice(arena, 3088, 8), 1, arena, 3104)
+    tp_valid := telemetry.validate_traceparent(arena, 3104, tp_len)
+    arena[3104 + 10] = 90 as u8 # 'Z' invalid hex
+    tp_bad := telemetry.validate_traceparent(arena, 3104, tp_len)
+    arena[3104 + 10] = 97 as u8 # restore valid lowercase hex
+    log_len := telemetry.write_access_log_json(arena, 3200, "GET", "/health", 200, 1250, slice(arena, 3107, 32))
+    if tp_len == 55 and tp_valid == 1 and tp_bad == 0 and has_substring(arena, 3200, log_len, "\"status\":200") == 1 and has_substring(arena, 3200, log_len, "\"trace_id\":\"") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: telemetry")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("METAFRAMEWORK_PROD_VERIFY: \(passed)/6")
+    if passed == 6:
+        return 0
+    return 1

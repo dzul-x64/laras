@@ -1,0 +1,114 @@
+#! Pure-Laras W3C Trace Context (`traceparent`) & structured JSON log helper.
+#! Format: `00-<32 lowercase hex trace_id>-<16 lowercase hex span_id>-<2 hex flags>` (55 bytes).
+#! Zero raw `linux.alloc(`.
+
+const TRACEPARENT_LEN: u64 = 55
+
+fn is_lower_hex(byte_value: u64) -> u64:
+    if byte_value >= 48 and byte_value <= 57:
+        return 1
+    if byte_value >= 97 and byte_value <= 102:
+        return 1
+    return 0
+
+fn write_hex_byte(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    hi := (value >> 4) & 15
+    lo := value & 15
+    if hi < 10:
+        buffer[offset] = (48 + hi) as u8
+    else:
+        buffer[offset] = (87 + hi) as u8
+    if lo < 10:
+        buffer[offset + 1] = (48 + lo) as u8
+    else:
+        buffer[offset + 1] = (87 + lo) as u8
+    return offset + 2
+
+fn append_text(buffer: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        buffer[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return offset + length
+
+fn append_u64(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        buffer[offset] = 48 as u8
+        return offset + 1
+    mut digits: List<u64> := []
+    mut remaining: u64 := value
+    while remaining > 0:
+        digits.add(48 + (remaining % 10))
+        remaining = remaining / 10
+    mut cursor: u64 := offset
+    mut count: u64 := digits.len()
+    while count > 0:
+        count = count - 1
+        buffer[cursor] = digits.get(count).or(48) as u8
+        cursor = cursor + 1
+    digits.free()
+    return cursor
+
+## Validate a W3C `traceparent` header value (version `00`, exact length 55, valid hex).
+## Returns `1` if valid, `0` otherwise.
+pub fn validate_traceparent(buffer: slice<u8>, start_offset: u64, length: u64) -> u64:
+    if length != TRACEPARENT_LEN:
+        return 0
+    if (buffer[start_offset + 0] as u64) != 48 or (buffer[start_offset + 1] as u64) != 48 or (buffer[start_offset + 2] as u64) != 45:
+        return 0
+    if (buffer[start_offset + 35] as u64) != 45 or (buffer[start_offset + 52] as u64) != 45:
+        return 0
+    mut index: u64 := 3
+    while index < 55:
+        if index != 35 and index != 52:
+            if is_lower_hex(buffer[start_offset + index] as u64) != 1:
+                return 0
+        index = index + 1
+    return 1
+
+## Format a W3C `traceparent` header value from 16 trace bytes and 8 span bytes.
+## Writes 55 bytes to `out_buffer[offset..offset+55]` and returns `55`.
+pub fn format_traceparent(trace_bytes: slice<u8>, span_bytes: slice<u8>, sampled: u64, out_buffer: slice<mut u8>, offset: u64) -> u64:
+    mut cursor: u64 := offset
+    out_buffer[cursor] = 48 as u8
+    out_buffer[cursor + 1] = 48 as u8
+    out_buffer[cursor + 2] = 45 as u8
+    cursor = cursor + 3
+    mut trace_index: u64 := 0
+    while trace_index < 16:
+        cursor = write_hex_byte(out_buffer, cursor, trace_bytes[trace_index] as u64)
+        trace_index = trace_index + 1
+    out_buffer[cursor] = 45 as u8
+    cursor = cursor + 1
+    mut span_index: u64 := 0
+    while span_index < 8:
+        cursor = write_hex_byte(out_buffer, cursor, span_bytes[span_index] as u64)
+        span_index = span_index + 1
+    out_buffer[cursor] = 45 as u8
+    cursor = cursor + 1
+    if sampled == 1:
+        cursor = write_hex_byte(out_buffer, cursor, 1)
+    else:
+        cursor = write_hex_byte(out_buffer, cursor, 0)
+    return cursor - offset
+
+## Emit one-line structured JSON HTTP access log with W3C `traceparent` context.
+pub fn write_access_log_json(out_buffer: slice<mut u8>, offset: u64, method: string, path: string, status: u64, latency_us: u64, trace_id: slice<u8>) -> u64:
+    mut cursor: u64 := offset
+    cursor = append_text(out_buffer, cursor, "{\"method\":\"")
+    cursor = append_text(out_buffer, cursor, method)
+    cursor = append_text(out_buffer, cursor, "\",\"path\":\"")
+    cursor = append_text(out_buffer, cursor, path)
+    cursor = append_text(out_buffer, cursor, "\",\"status\":")
+    cursor = append_u64(out_buffer, cursor, status)
+    cursor = append_text(out_buffer, cursor, ",\"latency_us\":")
+    cursor = append_u64(out_buffer, cursor, latency_us)
+    cursor = append_text(out_buffer, cursor, ",\"trace_id\":\"")
+    mut index: u64 := 0
+    while index < 32:
+        out_buffer[cursor + index] = trace_id[index]
+        index = index + 1
+    cursor = cursor + 32
+    cursor = append_text(out_buffer, cursor, "\"}\n")
+    return cursor - offset

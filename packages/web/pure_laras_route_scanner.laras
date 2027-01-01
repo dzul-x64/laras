@@ -1,0 +1,188 @@
+#! Pure-Laras recursive `routes/` scanner & OpenAPI 3.1.0 JSON emitter.
+#! Replaces `dev_runner.py scan-routes --openapi` with zero Python dependency,
+#! built on `SYS_getdents64` (`linux.list_dir`) and caller-owned GPMDI/PACE memory.
+#! Supports static segments, dynamic `[id]`, prefix `game-[title]`, and catch-all `[...rest]`.
+
+use:
+    linux
+    gpmdi
+
+const DIR_DT_DIR: u64 = 4
+const DIR_DT_REG: u64 = 8
+const MAX_DEPTH: u64 = 6
+
+fn read_cstr_length(arena: slice<u8>, start: u64, max_length: u64) -> u64:
+    mut length: u64 := 0
+    while length < max_length and (arena[start + length] as u64) != 0:
+        length = length + 1
+    return length
+
+fn copy_bytes(arena: slice<mut u8>, src_offset: u64, dst_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[dst_offset + index] = arena[src_offset + index]
+        index = index + 1
+    return count
+
+fn append_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return offset + length
+
+fn ends_with_laras(arena: slice<u8>, name_offset: u64, name_length: u64) -> u64:
+    if name_length < 6:
+        return 0
+    start := name_offset + name_length - 6
+    if (arena[start + 0] as u64) == 46 and (arena[start + 1] as u64) == 108 and (arena[start + 2] as u64) == 97 and (arena[start + 3] as u64) == 114 and (arena[start + 4] as u64) == 97 and (arena[start + 5] as u64) == 115:
+        return 1
+    return 0
+
+fn is_dot_or_git(arena: slice<u8>, name_offset: u64, name_length: u64) -> u64:
+    if name_length == 1 and (arena[name_offset] as u64) == 46:
+        return 1
+    if name_length == 2 and (arena[name_offset] as u64) == 46 and (arena[name_offset + 1] as u64) == 46:
+        return 1
+    if name_length == 4 and (arena[name_offset] as u64) == 46 and (arena[name_offset + 1] as u64) == 103 and (arena[name_offset + 2] as u64) == 105 and (arena[name_offset + 3] as u64) == 116:
+        return 1
+    return 0
+
+## Emit a single OpenAPI 3.1.0 path entry by converting `[id]` -> `{id}` and `[...rest]` -> `{rest}`.
+fn emit_openapi_path(arena: slice<mut u8>, out_cursor: u64, route_offset: u64, route_length: u64) -> u64:
+    mut cursor: u64 := out_cursor
+    mut index: u64 := 0
+    while index < route_length:
+        ch := arena[route_offset + index] as u64
+        if ch == 91: # '['
+            arena[cursor] = 123 as u8 # '{'
+            cursor = cursor + 1
+            if index + 3 < route_length and (arena[route_offset + index + 1] as u64) == 46 and (arena[route_offset + index + 2] as u64) == 46 and (arena[route_offset + index + 3] as u64) == 46:
+                index = index + 3
+        elif ch == 93: # ']'
+            arena[cursor] = 125 as u8 # '}'
+            cursor = cursor + 1
+        else:
+            arena[cursor] = ch as u8
+            cursor = cursor + 1
+        index = index + 1
+    return cursor
+
+## Recursively scan `routes_dir` and append OpenAPI 3.1.0 path items into `out_buf`.
+## `state[0]` = route count, `state[1]` = output cursor offset inside `arena`.
+pub fn scan_routes_to_openapi(
+    arena: slice<mut u8>,
+    dir_offset: u64,
+    dir_length: u64,
+    rel_offset: u64,
+    rel_length: u64,
+    depth: u64,
+    dirent_base: u64,
+    path_scratch: u64,
+    rel_scratch: u64,
+    mut state: List<u64>
+) -> u64:
+    if depth >= MAX_DEPTH:
+        return 0
+    mut directory_fd: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(slice(arena, dir_offset, dir_length)):
+        ok(fd):
+            directory_fd = fd
+            opened = 1
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        return 0
+
+    level_buf := dirent_base + depth * 4096
+    mut reading: u64 := 1
+    while reading == 1:
+        bytes_read := linux.list_dir(directory_fd, slice(arena, level_buf, 4096))
+        if bytes_read == 0 or bytes_read > 4096:
+            reading = 0
+        else:
+            mut offset: u64 := 0
+            while offset + 19 < bytes_read:
+                record_length := (arena[level_buf + offset + 16] as u64) | ((arena[level_buf + offset + 17] as u64) << 8)
+                if record_length == 0 or offset + record_length > bytes_read:
+                    break
+                entry_type := arena[level_buf + offset + 18] as u64
+                name_offset := level_buf + offset + 19
+                name_length := read_cstr_length(arena, name_offset, record_length - 19)
+                if name_length > 0 and is_dot_or_git(arena, name_offset, name_length) == 0:
+                    next_dir := path_scratch + depth * 512
+                    _ := copy_bytes(arena, dir_offset, next_dir, dir_length)
+                    arena[next_dir + dir_length] = 47 as u8
+                    _ := copy_bytes(arena, name_offset, next_dir + dir_length + 1, name_length)
+                    next_dir_len := dir_length + 1 + name_length
+
+                    next_rel := rel_scratch + depth * 512
+                    _ := copy_bytes(arena, rel_offset, next_rel, rel_length)
+                    arena[next_rel + rel_length] = 47 as u8
+                    _ := copy_bytes(arena, name_offset, next_rel + rel_length + 1, name_length)
+                    next_rel_len := rel_length + 1 + name_length
+
+                    if entry_type == DIR_DT_DIR:
+                        _ := scan_routes_to_openapi(arena, next_dir, next_dir_len, next_rel, next_rel_len, depth + 1, dirent_base, path_scratch, rel_scratch, state)
+                    else:
+                        if (entry_type == DIR_DT_REG or entry_type == 0) and ends_with_laras(arena, name_offset, name_length) == 1:
+                            route_len := next_rel_len - 6 # strip ".laras"
+                            count := state.get(0).or(0)
+                            mut out_cursor: u64 := state.get(1).or(0)
+                            if count > 0:
+                                arena[out_cursor] = 44 as u8 # ','
+                                out_cursor = out_cursor + 1
+                            out_cursor = append_text(arena, out_cursor, "\"")
+                            out_cursor = emit_openapi_path(arena, out_cursor, next_rel, route_len)
+                            out_cursor = append_text(arena, out_cursor, "\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}")
+                            state.set(0, count + 1)
+                            state.set(1, out_cursor)
+                offset = offset + record_length
+
+    match linux.close(directory_fd):
+        ok(done):
+            opened = 0
+        err(close_error):
+            opened = 0
+    return state.get(0).or(0)
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+
+    # Arena layout (64 KB):
+    # [0..24576]     dirent buffers (6 levels * 4096)
+    # [24576..27648] dir path scratch (6 * 512)
+    # [27648..30720] rel route scratch (6 * 512)
+    # [30720..31232] root dir buffer (512)
+    # [32768..65536] OpenAPI 3.1.0 JSON output
+    root_end := append_text(arena, 30720, "packages/web/template")
+    root_len := root_end - 30720
+    mut out_cursor: u64 := append_text(arena, 32768, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Laras Routes\",\"version\":\"1.0.0\"},\"paths\":{")
+    mut state: List<u64> := [0, out_cursor]
+    count := scan_routes_to_openapi(arena, 30720, root_len, 31232, 0, 0, 0, 24576, 27648, state)
+    out_cursor = state.get(1).or(out_cursor)
+    state.free()
+    out_cursor = append_text(arena, out_cursor, "}}")
+    total_bytes := out_cursor - 32768
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    if count >= 1 and total_bytes > 80:
+        println("PURE_LARAS_ROUTE_SCANNER_OK: routes=\(count) openapi_bytes=\(total_bytes)")
+        return 0
+    println("PURE_LARAS_ROUTE_SCANNER_FAIL: routes=\(count) openapi_bytes=\(total_bytes)")
+    return 4

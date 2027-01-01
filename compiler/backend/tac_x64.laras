@@ -3229,7 +3229,7 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
         if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:
@@ -6846,6 +6846,182 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
             b_u8(code, 129)
             b_u8(code, 196)
             b_u32(code, 1024)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_spawn_argv():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            # sub rsp, 0x900
+            b_u8(code, 72)
+            b_u8(code, 129)
+            b_u8(code, 236)
+            b_u32(code, 2304)
+            # mov rdi, rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            sargv_copy_patch := emit_path_copy(code)
+            # copy a2 (NUL-separated argv slice) into [rsp+0x400 .. rsp+0x800)
+            emit_mov_rcx_slot(code, a2)
+            # mov rsi, [rcx]
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 49)
+            # mov rcx, [rcx+8]
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 73)
+            b_u8(code, 8)
+            # cmp rcx, 1023
+            b_u8(code, 72)
+            b_u8(code, 129)
+            b_u8(code, 249)
+            b_u32(code, 1023)
+            # jbe +5
+            b_u8(code, 118)
+            b_u8(code, 5)
+            # mov ecx, 1023
+            b_u8(code, 185)
+            b_u32(code, 1023)
+            # lea rdi, [rsp+0x400]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 188)
+            b_u8(code, 36)
+            b_u32(code, 1024)
+            # mov r8, rcx (save arg byte count across fork)
+            b_u8(code, 73)
+            b_u8(code, 137)
+            b_u8(code, 200)
+            # rep movsb
+            b_u8(code, 243)
+            b_u8(code, 164)
+            # mov byte [rdi], 0
+            b_u8(code, 198)
+            b_u8(code, 7)
+            b_u8(code, 0)
+            # mov eax, 57 (SYS_fork); syscall
+            b_u8(code, 184)
+            b_u32(code, 57)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # test rax, rax; jne parent
+            b_u8(code, 72)
+            b_u8(code, 133)
+            b_u8(code, 192)
+            b_u8(code, 15)
+            b_u8(code, 133)
+            sargv_parent_patch := code.len()
+            b_u32(code, 0)
+            # child: build argv[] at [rsp+0x800]
+            # lea rdi, [rsp+0x800]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 188)
+            b_u8(code, 36)
+            b_u32(code, 2048)
+            # mov [rdi], rsp (argv[0] = path); add rdi, 8
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 39)
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 199)
+            b_u8(code, 8)
+            # lea rsi, [rsp+0x400]
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 180)
+            b_u8(code, 36)
+            b_u32(code, 1024)
+            # mov r9, rsi; add r9, r8 (end ptr)
+            b_u8(code, 73)
+            b_u8(code, 137)
+            b_u8(code, 241)
+            b_u8(code, 77)
+            b_u8(code, 1)
+            b_u8(code, 193)
+            # mov r10d, 30
+            b_u8(code, 65)
+            b_u8(code, 186)
+            b_u32(code, 30)
+            sargv_loop_start := code.len()
+            # cmp rsi, r9; jae done
+            b_u8(code, 76)
+            b_u8(code, 57)
+            b_u8(code, 206)
+            b_u8(code, 115)
+            sargv_done_patch1 := code.len()
+            b_u8(code, 0)
+            # test r10d, r10d; je done
+            b_u8(code, 69)
+            b_u8(code, 133)
+            b_u8(code, 210)
+            b_u8(code, 116)
+            sargv_done_patch2 := code.len()
+            b_u8(code, 0)
+            # mov [rdi], rsi; add rdi, 8; dec r10d
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 55)
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 199)
+            b_u8(code, 8)
+            b_u8(code, 65)
+            b_u8(code, 255)
+            b_u8(code, 202)
+            # skip to NUL: lodsb; test al, al; jne -5
+            b_u8(code, 172)
+            b_u8(code, 132)
+            b_u8(code, 192)
+            b_u8(code, 117)
+            b_u8(code, 251)
+            # jmp sargv_loop_start
+            b_u8(code, 235)
+            sargv_back_off := 256 - ((code.len() + 1) - sargv_loop_start)
+            b_u8(code, sargv_back_off)
+            sargv_done_target := code.len()
+            code.set(sargv_done_patch1, sargv_done_target - (sargv_done_patch1 + 1))
+            code.set(sargv_done_patch2, sargv_done_target - (sargv_done_patch2 + 1))
+            # xor edx, edx (envp = NULL); mov [rdi], rdx (argv[k] = NULL)
+            b_u8(code, 49)
+            b_u8(code, 210)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 23)
+            # mov rdi, rsp; lea rsi, [rsp+0x800]
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            b_u8(code, 72)
+            b_u8(code, 141)
+            b_u8(code, 180)
+            b_u8(code, 36)
+            b_u32(code, 2048)
+            # mov eax, 59 (SYS_execve); syscall
+            b_u8(code, 184)
+            b_u32(code, 59)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # exit_group(127)
+            b_u8(code, 191)
+            b_u32(code, 127)
+            b_u8(code, 184)
+            b_u32(code, 231)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # parent / copy-error landing pad
+            sargv_parent_target := code.len()
+            patch_u32_at(code, sargv_parent_patch, sargv_parent_target - (sargv_parent_patch + 4))
+            patch_u32_at(code, sargv_copy_patch, sargv_parent_target - (sargv_copy_patch + 4))
+            # add rsp, 0x900
+            b_u8(code, 72)
+            b_u8(code, 129)
+            b_u8(code, 196)
+            b_u32(code, 2304)
             emit_mov_slot_rax(code, digit_value)
             index = index + 1
             continue

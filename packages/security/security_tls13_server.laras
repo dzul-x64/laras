@@ -14,9 +14,14 @@ const TLS_HANDSHAKE_SERVER_HELLO: u64 = 2
 const TLS_LEGACY_VERSION: u64 = 771        # 0x0303
 const TLS_VERSION_13: u64 = 772            # 0x0304
 const TLS_CIPHER_CHACHA20_POLY1305: u64 = 4867 # 0x1303
+const TLS_EXT_SERVER_NAME: u64 = 0           # 0x0000 (RFC 6066 SNI)
+const TLS_EXT_ALPN: u64 = 16                 # 0x0010 (RFC 7301 ALPN)
 const TLS_EXT_SUPPORTED_VERSIONS: u64 = 43 # 0x002B
 const TLS_EXT_KEY_SHARE: u64 = 51          # 0x0033
 const TLS_GROUP_X25519: u64 = 29           # 0x001D
+const ALPN_NONE: u64 = 0
+const ALPN_HTTP11: u64 = 1
+const ALPN_H2: u64 = 2
 
 const TLS_SERVER_OK: u64 = 0
 const TLS_ERR_BAD_RECORD: u64 = 1
@@ -255,3 +260,118 @@ pub fn derive_traffic_secret(secret: slice<u8>, secret_offset: u64, label_text: 
         return TLS_ERR_TRUNCATED
     _ := copy_region(context, context_offset, work, 96 + label_header_len, context_length)
     return security_tls13.hkdf_expand_block(secret, secret_offset, work, 96, label_header_len + context_length, work, out_key, out_offset, out_length, scratch, scratch_offset)
+
+pub fn alpn_none() -> u64:
+    return ALPN_NONE
+
+pub fn alpn_http11() -> u64:
+    return ALPN_HTTP11
+
+pub fn alpn_h2() -> u64:
+    return ALPN_H2
+
+fn matches_proto_http11(buffer: slice<u8>, offset: u64, length: u64) -> u64:
+    if length != 8:
+        return 0
+    if (buffer[offset + 0] as u64) == 104 and (buffer[offset + 1] as u64) == 116 and (buffer[offset + 2] as u64) == 116 and (buffer[offset + 3] as u64) == 112 and (buffer[offset + 4] as u64) == 47 and (buffer[offset + 5] as u64) == 49 and (buffer[offset + 6] as u64) == 46 and (buffer[offset + 7] as u64) == 49:
+        return 1
+    return 0
+
+fn matches_proto_h2(buffer: slice<u8>, offset: u64, length: u64) -> u64:
+    if length == 2 and (buffer[offset + 0] as u64) == 104 and (buffer[offset + 1] as u64) == 50:
+        return 1
+    return 0
+
+## Parse optional RFC 6066 SNI (`server_name`, ext 0) and RFC 7301 ALPN (ext 16)
+## from a validated RFC 8446 `ClientHello` record.
+## On success (return 0): writes hostname into `out_sni_host[0..sni_len]` and pushes
+## `(sni_len, offered_http11, offered_h2)` into `out_meta`.
+pub fn parse_client_hello_sni_alpn(record: slice<u8>, record_length: u64, out_sni_host: slice<mut u8>, out_sni_capacity: u64, mut out_meta: List<u64>) -> u64:
+    if record_length < 48 or (record[0] as u64) != TLS_RECORD_HANDSHAKE or (record[5] as u64) != TLS_HANDSHAKE_CLIENT_HELLO:
+        return TLS_ERR_BAD_RECORD
+    mut cursor: u64 := 43
+    session_id_length := record[cursor] as u64
+    cursor = cursor + 1
+    if session_id_length > 32 or cursor + session_id_length + 2 > record_length:
+        return TLS_ERR_TRUNCATED
+    cursor = cursor + session_id_length
+    cipher_bytes := read_be_u16(record, cursor)
+    cursor = cursor + 2
+    if cursor + cipher_bytes + 1 > record_length:
+        return TLS_ERR_TRUNCATED
+    cursor = cursor + cipher_bytes
+    compression_length := record[cursor] as u64
+    cursor = cursor + 1
+    if cursor + compression_length + 2 > record_length:
+        return TLS_ERR_TRUNCATED
+    cursor = cursor + compression_length
+    extensions_length := read_be_u16(record, cursor)
+    cursor = cursor + 2
+    extensions_end := cursor + extensions_length
+    if extensions_end > record_length:
+        return TLS_ERR_TRUNCATED
+
+    mut sni_length: u64 := 0
+    mut offered_http11: u64 := 0
+    mut offered_h2: u64 := 0
+    while cursor + 4 <= extensions_end:
+        ext_type := read_be_u16(record, cursor)
+        ext_len := read_be_u16(record, cursor + 2)
+        cursor = cursor + 4
+        if cursor + ext_len > extensions_end:
+            return TLS_ERR_TRUNCATED
+        if ext_type == TLS_EXT_SERVER_NAME and ext_len >= 5:
+            list_len := read_be_u16(record, cursor)
+            if 2 + list_len > ext_len:
+                return TLS_ERR_TRUNCATED
+            name_type := record[cursor + 2] as u64
+            name_len := read_be_u16(record, cursor + 3)
+            if name_type == 0 and 5 + name_len <= ext_len and name_len <= out_sni_capacity:
+                _ := copy_region(record, cursor + 5, out_sni_host, 0, name_len)
+                sni_length = name_len
+        if ext_type == TLS_EXT_ALPN and ext_len >= 2:
+            alpn_list_len := read_be_u16(record, cursor)
+            mut alpn_cursor: u64 := cursor + 2
+            alpn_end := alpn_cursor + alpn_list_len
+            if alpn_end > cursor + ext_len:
+                return TLS_ERR_TRUNCATED
+            while alpn_cursor < alpn_end:
+                proto_len := record[alpn_cursor] as u64
+                alpn_cursor = alpn_cursor + 1
+                if alpn_cursor + proto_len > alpn_end:
+                    return TLS_ERR_TRUNCATED
+                if matches_proto_http11(record, alpn_cursor, proto_len) == 1:
+                    offered_http11 = 1
+                if matches_proto_h2(record, alpn_cursor, proto_len) == 1:
+                    offered_h2 = 1
+                alpn_cursor = alpn_cursor + proto_len
+        cursor = cursor + ext_len
+    out_meta.add(sni_length)
+    out_meta.add(offered_http11)
+    out_meta.add(offered_h2)
+    return TLS_SERVER_OK
+
+## Build RFC 8446 `EncryptedExtensions` handshake message.
+## When `select_http11 == 1`, includes RFC 7301 ALPN extension selecting `"http/1.1"` (21 bytes).
+## Otherwise emits empty `EncryptedExtensions` (6 bytes).
+pub fn build_encrypted_extensions_alpn(out_buffer: slice<mut u8>, select_http11: u64) -> u64:
+    out_buffer[0] = 8 as u8
+    if select_http11 != 1:
+        _ := write_be_u24(out_buffer, 1, 2)
+        _ := write_be_u16(out_buffer, 4, 0)
+        return 6
+    _ := write_be_u24(out_buffer, 1, 17)
+    _ := write_be_u16(out_buffer, 4, 15)
+    _ := write_be_u16(out_buffer, 6, TLS_EXT_ALPN)
+    _ := write_be_u16(out_buffer, 8, 11)
+    _ := write_be_u16(out_buffer, 10, 9)
+    out_buffer[12] = 8 as u8
+    out_buffer[13] = 104 as u8 # 'h'
+    out_buffer[14] = 116 as u8 # 't'
+    out_buffer[15] = 116 as u8 # 't'
+    out_buffer[16] = 112 as u8 # 'p'
+    out_buffer[17] = 47 as u8  # '/'
+    out_buffer[18] = 49 as u8  # '1'
+    out_buffer[19] = 46 as u8  # '.'
+    out_buffer[20] = 49 as u8  # '1'
+    return 21

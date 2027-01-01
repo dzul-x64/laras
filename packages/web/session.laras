@@ -1,0 +1,78 @@
+#! Pure-Laras stateless signed session tokens (`HMAC-SHA256` + OS CSPRNG nonce).
+#! Binary token layout (72 bytes):
+#!   [0..8]   user_id (big-endian u64)
+#!   [8..16]  role_id (big-endian u64)
+#!   [16..24] issued_at (big-endian u64 unix seconds)
+#!   [24..32] expires_at (big-endian u64 unix seconds)
+#!   [32..40] nonce (8 random bytes from `linux.getrandom`)
+#!   [40..72] HMAC-SHA256(secret[0..32], token[0..40])
+#! Zero raw `linux.alloc(`, constant-time MAC verification.
+
+use:
+    linux
+    security_hmac
+
+const SESSION_TOKEN_BYTES: u64 = 72
+const SESSION_PAYLOAD_BYTES: u64 = 40
+const SESSION_OK: u64 = 0
+const SESSION_ERR_BAD_LENGTH: u64 = 1
+const SESSION_ERR_BAD_SIGNATURE: u64 = 2
+const SESSION_ERR_EXPIRED: u64 = 3
+const SESSION_ERR_RNG: u64 = 4
+
+pub fn token_bytes() -> u64:
+    return SESSION_TOKEN_BYTES
+
+pub fn status_ok() -> u64:
+    return SESSION_OK
+
+pub fn err_bad_signature() -> u64:
+    return SESSION_ERR_BAD_SIGNATURE
+
+pub fn err_expired() -> u64:
+    return SESSION_ERR_EXPIRED
+
+fn write_be_u64(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut index: u64 := 0
+    while index < 8:
+        shift := (7 - index) * 8
+        buffer[offset + index] = ((value >> shift) & 255) as u8
+        index = index + 1
+    return offset + 8
+
+fn read_be_u64(buffer: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut index: u64 := 0
+    while index < 8:
+        value = (value << 8) | (buffer[offset + index] as u64)
+        index = index + 1
+    return value
+
+## Create a signed 72-byte session token using OS CSPRNG (`linux.getrandom`) for the nonce.
+## Requires `scratch` >= 448 bytes. Returns `0` on success.
+pub fn issue_token(secret: slice<u8>, user_id: u64, role_id: u64, issued_at: u64, ttl_seconds: u64, out_token: slice<mut u8>, scratch: slice<mut u8>) -> u64:
+    _ := write_be_u64(out_token, 0, user_id)
+    _ := write_be_u64(out_token, 8, role_id)
+    _ := write_be_u64(out_token, 16, issued_at)
+    _ := write_be_u64(out_token, 24, issued_at + ttl_seconds)
+    got_random := linux.getrandom(slice(out_token, 32, 8))
+    if got_random != 8:
+        return SESSION_ERR_RNG
+    _ := security_hmac.hmac_sha256_digest(secret, 0, 32, out_token, 0, SESSION_PAYLOAD_BYTES, scratch, 0, out_token, SESSION_PAYLOAD_BYTES)
+    return SESSION_OK
+
+## Verify MAC (constant-time) and expiration of a 72-byte session token.
+## On success (return 0): appends `(user_id, role_id)` to `out_claims`.
+## Requires `scratch` >= 480 bytes (448 HMAC + 32 expected tag).
+pub fn verify_token(secret: slice<u8>, token: slice<u8>, token_length: u64, now_unix: u64, mut out_claims: List<u64>, scratch: slice<mut u8>) -> u64:
+    if token_length != SESSION_TOKEN_BYTES:
+        return SESSION_ERR_BAD_LENGTH
+    _ := security_hmac.hmac_sha256_digest(secret, 0, 32, token, 0, SESSION_PAYLOAD_BYTES, scratch, 0, scratch, 448)
+    if security_hmac.digests_equal_constant_time(token, SESSION_PAYLOAD_BYTES, scratch, 448) != 1:
+        return SESSION_ERR_BAD_SIGNATURE
+    expires_at := read_be_u64(token, 24)
+    if now_unix >= expires_at:
+        return SESSION_ERR_EXPIRED
+    out_claims.add(read_be_u64(token, 0))
+    out_claims.add(read_be_u64(token, 8))
+    return SESSION_OK
