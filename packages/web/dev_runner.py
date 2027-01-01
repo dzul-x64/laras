@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import signal
@@ -172,7 +173,61 @@ def file_to_pattern(rel_path: Path) -> str:
     return "/" + "/".join(stem_parts)
 
 
-def scan_routes(routes_dir: Path, out_file: Path) -> int:
+def pattern_to_openapi_path(pattern: str) -> str:
+    """Convert `[id]` -> `{id}` and `[...rest]` -> `{rest}` for OpenAPI 3.1."""
+    out = re.sub(r"\[\.\.\.([^\]]+)\]", r"{\1}", pattern)
+    return re.sub(r"\[([^\]]+)\]", r"{\1}", out)
+
+
+def write_openapi_spec(routes: List[Tuple[str, Path, List[int]]], openapi_out: Path) -> None:
+    paths: Dict[str, dict] = {}
+    for handler_id, (pattern, rel_file, _kinds) in enumerate(routes, start=1):
+        oa_path = pattern_to_openapi_path(pattern)
+        params = re.findall(r"\[(?:\.\.\.)?([^\]]+)\]", pattern)
+        param_entries = [
+            {
+                "name": name,
+                "in": "path",
+                "required": True,
+                "schema": {"type": "string"},
+            }
+            for name in params
+        ]
+        operation_id = re.sub(r"[^a-zA-Z0-9_]", "_", rel_file.with_suffix("").as_posix())
+        op_obj: dict = {
+            "operationId": f"route_{handler_id}_{operation_id}",
+            "responses": {
+                "200": {"description": "OK"},
+                "400": {"description": "Bad Request (invalid path encoding or input)"},
+                "403": {"description": "Forbidden (CSRF or RBAC policy)"},
+            },
+        }
+        if param_entries:
+            op_obj["parameters"] = param_entries
+        paths[oa_path] = {"get": op_obj}
+
+    spec = {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Laras Web Meta-Framework API",
+            "version": "0.1.0",
+        },
+        "paths": paths,
+    }
+    openapi_out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".openapi_", suffix=".json", dir=str(openapi_out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, openapi_out)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def scan_routes(routes_dir: Path, out_file: Path, openapi_out: Optional[Path] = None) -> int:
     if not routes_dir.is_dir():
         print(f"DEV_RUNNER_ERROR: routes directory not found: {routes_dir}", file=sys.stderr)
         return 1
@@ -246,6 +301,9 @@ def scan_routes(routes_dir: Path, out_file: Path) -> int:
         raise
 
     print(f"SCAN_ROUTES_OK: count={len(routes)} layouts={len(layouts)} errors={len(errors)} out={out_file}")
+    if openapi_out is not None:
+        write_openapi_spec(routes, openapi_out)
+        print(f"OPENAPI_GEN_OK: paths={len(routes)} out={openapi_out}")
     return 0
 
 
@@ -364,18 +422,20 @@ def main() -> int:
     p_scan = sub.add_parser("scan-routes", help="Recursively scan routes/ and emit generated_routes.laras")
     p_scan.add_argument("routes_dir", type=Path)
     p_scan.add_argument("out_file", type=Path)
+    p_scan.add_argument("--openapi", type=Path, default=None, help="Optional OpenAPI 3.1.0 JSON output path")
 
     p_dev = sub.add_parser("dev", help="Watch files, auto-rebuild, and gracefully restart server")
     p_dev.add_argument("entry", type=Path)
     p_dev.add_argument("watch_dir", type=Path)
     p_dev.add_argument("--routes-dir", type=Path, default=None)
     p_dev.add_argument("--routes-out", type=Path, default=None)
+    p_dev.add_argument("--openapi", type=Path, default=None)
     p_dev.add_argument("--out", type=Path, default=Path("/tmp/laras_dev_server"))
     p_dev.add_argument("--poll", type=float, default=0.25)
 
     args = parser.parse_args()
     if args.command == "scan-routes":
-        return scan_routes(args.routes_dir, args.out_file)
+        return scan_routes(args.routes_dir, args.out_file, args.openapi)
     return run_dev(args.entry, args.watch_dir, args.routes_dir, args.routes_out, args.out, args.poll)
 
 

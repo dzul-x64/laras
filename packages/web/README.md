@@ -41,4 +41,9 @@ Endpoints (default `http://127.0.0.1:8090`):
   - **Real headless Chromium E2E (`agent-browser 0.45.1` + Chrome for Testing `159.0.8154.112`):**
     - `dom_wasm.wasm` (133 bytes) + `wasm_host.js`: **`BROWSER_E2E_PASS:5/5`** (`load`, `only`, `idle`, `visible`/`IntersectionObserver`, `media`/`matchMedia`).
     - Live `packages/web_inventory/server_main.laras` (427 KB native static binary): initial SSR (`Stok 5`, `Penjualan 0`, `Pendapatan 0`), real browser form fill/click PRG `303` (`Stok 1`, `Penjualan 1`, `Pendapatan 60000`), SSE `/events` (`{"s1":1}`), second buy conflict (`409`), raw `POST /buy` without CSRF (`403`), `/%252fadmin` (`400`), and public `/cms/preview` (`403`).
-- **Remaining limits:** no file-watcher `laras dev` yet, `gen-routes` does not yet crawl nested `routes/` directories automatically, and Windows x64 native (`B11`/`B12`) / Zed UI (`B11`) / physical Android (`PHYSICAL_APK`) remain unverified from Linux.
+  - **Production-hardening evidence (Linux x64):**
+    - `dev_runner.py scan-routes --openapi`: recursive `routes/` scan + Astro 5-rule precedence + dynamic `[id]` / `game-[title]` / `[...rest]` param extraction (`ROUTE_SCAN_AND_PARAMS_OK: 9/9`) + automatic OpenAPI 3.1.0 JSON (`OPENAPI_3_1_VERIFY: 5/5`).
+    - `dev_runner.py dev`: auto-rebuild + graceful restart (`os.killpg`) + build-failure isolation + `0` orphan processes.
+    - Concurrency & race load test on live `server_main.laras`: `LOAD_GET_100: ok=100/100 p50=15.03ms p95=32.51ms p99=46.96ms` (`408 KiB` RSS); `RACE_BUY_20` from stock `5`, `qty=4` → **`303=1, 409=19, other=0`**, final **`stock=1, sales=1`** (`412 KiB` RSS).
+    - Security suite: `WEB_SECURITY_PIPELINE_VERIFY: 5/5`, `TLS13_VERIFY: 7/7`.
+- **Remaining limits:** `dev_runner.py` still uses Python 3 stdlib until native compiler IR adds `getdents64`, `fork`/`exec`/`kill`, and `nanosleep` (`op_make_dir`/`op_stat_path` already exist). TLS 1.3 is verified in `packages/security/` but not yet wired as a termination listener inside `server_main.laras`. Windows x64 native (`B11`/`B12`), Zed UI (`B11`), and physical Android (`PHYSICAL_APK`) remain unverified from Linux.
