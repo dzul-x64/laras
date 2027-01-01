@@ -276,6 +276,17 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
             pos = next_p
             continue
 
+        # Phase 3: `[export] enum Name { ... }` (bind as enum object type, NOT number — matches tsc TS2322)
+        if match_at(arena, p, line_end, "enum ") == 1 or match_at(arena, p, line_end, "export enum ") == 1:
+            mut nstart: u64 := p + 5
+            if match_at(arena, p, line_end, "export enum ") == 1:
+                nstart = p + 12
+            ns := skip_ws(arena, nstart, line_end)
+            ne := read_ident_end(arena, ns, line_end)
+            nh := ts_types.hash_span(arena, ns, ne - ns)
+            enum_obj := ts_types.alloc_object(arena, pool_base, nh)
+            _ := ts_types.sym_bind(arena, pool_base, nh, enum_obj)
+
         # Phase 3: `[export] type Alias = <expr>`
         if match_at(arena, p, line_end, "type ") == 1 or match_at(arena, p, line_end, "export type ") == 1:
             mut nstart: u64 := p + 5
@@ -415,6 +426,51 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
             if q < line_end and (arena[q] as u64) == 61:
                 init_p := skip_ws(arena, q + 1, line_end)
                 mut actual: u64 := infer_expr_type(arena, pool_base, init_p, line_end, gen_fns)
+                # Check `expr satisfies Type` at end of initializer
+                mut sat_scan: u64 := init_p
+                while sat_scan + 11 <= line_end:
+                    if match_at(arena, sat_scan, line_end, " satisfies ") == 1:
+                        sat_ty := parse_type_expr(arena, pool_base, sat_scan + 11, line_end)
+                        sat_expr_ty := infer_expr_type(arena, pool_base, init_p, sat_scan, gen_fns)
+                        if sat_ty != ts_types.id_unknown():
+                            if ts_types.is_assignable(arena, pool_base, sat_expr_ty, sat_ty, 0) == 0:
+                                println("TS_TYPE_ERR line \(line): satisfies constraint mismatch (TS1360)")
+                                errors = errors + 1
+                            elif init_p < sat_scan and (arena[init_p] as u64) == 123 and ts_types.has_excess_prop(arena, pool_base, sat_expr_ty, sat_ty) == 1:
+                                println("TS_TYPE_ERR line \(line): excess property in satisfies literal (TS1360)")
+                                errors = errors + 1
+                        actual = sat_expr_ty
+                        break
+                    sat_scan = sat_scan + 1
+                # Check homogeneous array element literals: `const a: string[] = [1]` / `number[] = ["x"]`
+                if init_p < line_end and (arena[init_p] as u64) == 91: # '['
+                    mut ann_start: u64 := v_end
+                    while ann_start < q and (arena[ann_start] as u64) != 58:
+                        ann_start = ann_start + 1
+                    if ann_start < q:
+                        ann_p := skip_ws(arena, ann_start + 1, q)
+                        mut elem_expected: u64 := ts_types.id_unknown()
+                        if match_at(arena, ann_p, q, "string[]") == 1:
+                            elem_expected = ts_types.id_string()
+                        elif match_at(arena, ann_p, q, "number[]") == 1:
+                            elem_expected = ts_types.id_number()
+                        elif match_at(arena, ann_p, q, "boolean[]") == 1:
+                            elem_expected = ts_types.id_boolean()
+                        if elem_expected != ts_types.id_unknown():
+                            mut ap: u64 := skip_ws(arena, init_p + 1, line_end)
+                            while ap < line_end and (arena[ap] as u64) != 93: # ']'
+                                mut aend: u64 := ap
+                                while aend < line_end and (arena[aend] as u64) != 44 and (arena[aend] as u64) != 93:
+                                    aend = aend + 1
+                                el_ty := infer_expr_type(arena, pool_base, ap, aend, gen_fns)
+                                if ts_types.is_assignable(arena, pool_base, el_ty, elem_expected, 0) == 0:
+                                    println("TS_TYPE_ERR line \(line): array element type mismatch (TS2322)")
+                                    errors = errors + 1
+                                if aend < line_end and (arena[aend] as u64) == 44:
+                                    ap = skip_ws(arena, aend + 1, line_end)
+                                else:
+                                    ap = aend
+                            declared = ts_types.id_unknown() # already checked as array
                 # Also resolve non-generic typed function call initializers: `const r: T = fn(args)`
                 ie := read_ident_end(arena, init_p, line_end)
                 if ie > init_p:

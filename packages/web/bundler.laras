@@ -260,3 +260,37 @@ pub fn emit_sourcemap_v3(
         e_idx = e_idx + 1
     cur = put_str(arena, cur, "\"}")
     return cur - out_offset
+
+## Rewrite dynamic `import("...")` expressions into lazy chunk loader calls
+## `window.__laras_load_chunk("...")` and prepend a minimal idempotent runtime loader
+## when at least one dynamic chunk is detected. Sets `chunk_count[0]` to split chunk count.
+pub fn code_split_dynamic_imports(
+    arena: slice<mut u8>,
+    src_offset: u64,
+    src_length: u64,
+    out_offset: u64,
+    mut chunk_count: List<u64>
+) -> u64:
+    end_offset := src_offset + src_length
+    mut found: u64 := 0
+    mut scan: u64 := src_offset
+    while scan + 7 <= end_offset:
+        if match_literal(arena, scan, end_offset, "import(") == 1:
+            found = found + 1
+            scan = scan + 7
+        else:
+            scan = scan + 1
+    chunk_count.set(0, found)
+    mut cur: u64 := out_offset
+    if found > 0:
+        cur = put_str(arena, cur, "window.__laras_chunks=window.__laras_chunks||{};window.__laras_load_chunk=(p)=>window.__laras_chunks[p]||Promise.reject(new Error(\"missing chunk:\"+p));\n")
+    mut r: u64 := src_offset
+    while r < end_offset:
+        if match_literal(arena, r, end_offset, "import(") == 1:
+            cur = put_str(arena, cur, "window.__laras_load_chunk(")
+            r = r + 7
+        else:
+            arena[cur] = arena[r]
+            cur = cur + 1
+            r = r + 1
+    return cur - out_offset

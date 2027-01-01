@@ -1,0 +1,240 @@
+#! Unified Pure-Laras Full-Stack Meta-Framework Showcase (`packages/web/meta_app.laras`).
+#! Wires ALL subsystems into ONE standalone native Linux x64 HTTP server (default port 8095):
+#!   - i18n (`/en/...`, `/id/...`, `Accept-Language` negotiation)
+#!   - telemetry (W3C `traceparent` header using `linux.getrandom`, JSON access log)
+#!   - streaming_ssr (RFC 9112 chunked HTML shell + Suspense `<template>` swap)
+#!   - session (HMAC-SHA256 signed 72-byte session token via OS CSPRNG)
+#!   - rpc (`POST /__rpc/inc` typed JSON action endpoint with `X-Laras-RPC: 1`)
+#!   - hmr_events (`GET /__laras_hmr` SSE stream with `css-update` & `module-refresh`)
+#!   - assets (`<picture>` AVIF/WebP/JPEG fallback markup)
+#! Zero raw `linux.alloc(`; zero C linking; zero Node/Python dependency.
+
+use:
+    gpmdi
+    linux
+    net
+    schema
+    i18n
+    telemetry
+    streaming_ssr
+    session
+    hmr_events
+    assets
+
+fn find_header_val(req: slice<u8>, req_len: u64, key: string) -> u64:
+    klen := str.len(key)
+    mut i: u64 := 0
+    while i + klen < req_len:
+        mut ok: u64 := 1
+        mut j: u64 := 0
+        while j < klen:
+            rb := req[i + j] as u64
+            kb := str.at(key, j) as u64
+            mut match_b: u64 := 0
+            if rb == kb:
+                match_b = 1
+            elif rb >= 65 and rb <= 90 and (rb + 32) == kb:
+                match_b = 1
+            if match_b == 0:
+                ok = 0
+                break
+            j = j + 1
+        if ok == 1:
+            mut p: u64 := i + klen
+            while p < req_len and ((req[p] as u64) == 32 or (req[p] as u64) == 9):
+                p = p + 1
+            return p + 1 # 1-based offset
+        i = i + 1
+    return 0
+
+fn path_starts_with(req: slice<u8>, req_len: u64, pstart: u64, plen: u64, lit: string) -> u64:
+    llen := str.len(lit)
+    if plen < llen or pstart + llen > req_len:
+        return 0
+    mut i: u64 := 0
+    while i < llen:
+        if (req[pstart + i] as u64) != (str.at(lit, i) as u64):
+            return 0
+        i = i + 1
+    return 1
+
+fn append_u64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    if val == 0:
+        arena[off] = 48 as u8
+        return 1
+    mut digits: List<u64> := []
+    mut v: u64 := val
+    while v > 0:
+        digits.add(48 + (v % 10))
+        v = v / 10
+    mut cur: u64 := off
+    mut n: u64 := digits.len()
+    while n > 0:
+        n = n - 1
+        arena[cur] = digits.get(n).or(48) as u8
+        cur = cur + 1
+    digits.free()
+    return cur - off
+
+fn write_all(fd: u64, arena: slice<mut u8>, start: u64, total: u64) -> u64:
+    return net.send_bytes(fd, slice(arena, start, total))
+
+fn main() -> u64:
+    port: u64 := 8095
+    max_reqs: u64 := 1000000
+
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload)
+
+    # Generate ephemeral HMAC session secret (32 bytes at offset 60000)
+    got_sec := linux.getrandom(slice(arena, 60000, 32))
+    if got_sec != 32:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+
+    listener := net.listen_localhost(port)
+    if listener == 0:
+        println("META_APP_ERROR: bind failed")
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+
+    println("META_APP_READY: http://127.0.0.1:\(port)")
+    mut rpc_counter: u64 := 0
+    mut served: u64 := 0
+
+    while served < max_reqs:
+        client := net.accept_stream(listener)
+        if client == 0:
+            break
+        nread := net.receive_bytes(client, slice(arena, 0, 8192))
+        if nread > 0 and net.net_error(nread) == 0:
+            # Parse method & path
+            mut m_end: u64 := 0
+            while m_end < nread and (arena[m_end] as u64) != 32:
+                m_end = m_end + 1
+            mut p_start: u64 := m_end + 1
+            mut p_end: u64 := p_start
+            while p_end < nread and (arena[p_end] as u64) != 32 and (arena[p_end] as u64) != 63:
+                p_end = p_end + 1
+            p_len := p_end - p_start
+            is_post := path_starts_with(arena, nread, 0, m_end, "POST")
+
+            # Generate W3C traceparent (trace_id 16B at 58000, span_id 8B at 58016)
+            _ := linux.getrandom(slice(arena, 58000, 24))
+            tp_len := telemetry.format_traceparent(slice(arena, 58000, 16), slice(arena, 58016, 8), 1, arena, 58032)
+
+            # Resolve i18n locale (URL prefix -> Accept-Language -> default en)
+            url_loc := i18n.parse_url_prefix(arena, p_start, p_len)
+            mut accept_loc: u64 := 0
+            al_idx1 := find_header_val(arena, nread, "accept-language:")
+            if al_idx1 > 0:
+                mut al_end: u64 := al_idx1 - 1
+                while al_end < nread and (arena[al_end] as u64) != 13 and (arena[al_end] as u64) != 10:
+                    al_end = al_end + 1
+                accept_loc = i18n.negotiate_accept_language(arena, al_idx1 - 1, al_end - (al_idx1 - 1))
+            loc := i18n.resolve_locale(url_loc, 0, accept_loc)
+            loc_str := i18n.locale_code(loc)
+
+            mut out_len: u64 := 0
+            mut status_code: u64 := 200
+            if path_starts_with(arena, nread, p_start, p_len, "/health") == 1:
+                out_len = schema.put_string(arena, 16384, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 33\r\ntraceparent: ")
+                mut c: u64 := 16384 + out_len
+                mut ti: u64 := 0
+                while ti < tp_len:
+                    arena[c + ti] = arena[58032 + ti]
+                    ti = ti + 1
+                c = c + tp_len
+                c = c + schema.put_string(arena, c, "\r\n\r\n{\"status\":\"ok\",\"meta_app\":\"true\"}")
+                out_len = c - 16384
+                _ := write_all(client, arena, 16384, out_len)
+            elif path_starts_with(arena, nread, p_start, p_len, "/__laras_hmr") == 1:
+                mut c: u64 := 16384
+                c = c + hmr_events.emit_hmr_headers(arena, c)
+                c = c + hmr_events.emit_hmr_event(arena, c, "module-refresh", "/app.js", served + 1)
+                _ := write_all(client, arena, 16384, c - 16384)
+            elif path_starts_with(arena, nread, p_start, p_len, "/__rpc/inc") == 1 and is_post == 1:
+                rpc_counter = rpc_counter + 1
+                mut bcur: u64 := 24576
+                bcur = bcur + schema.put_string(arena, bcur, "{\"count\":")
+                bcur = bcur + append_u64(arena, bcur, rpc_counter)
+                bcur = bcur + schema.put_string(arena, bcur, ",\"locale\":\"")
+                bcur = bcur + schema.put_string(arena, bcur, loc_str)
+                bcur = bcur + schema.put_string(arena, bcur, "\"}")
+                blen := bcur - 24576
+                mut c: u64 := 16384
+                c = c + schema.put_string(arena, c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Laras-RPC: 1\r\nContent-Length: ")
+                c = c + append_u64(arena, c, blen)
+                c = c + schema.put_string(arena, c, "\r\n\r\n")
+                mut bi: u64 := 0
+                while bi < blen:
+                    arena[c + bi] = arena[24576 + bi]
+                    bi = bi + 1
+                c = c + blen
+                _ := write_all(client, arena, 16384, c - 16384)
+            elif path_starts_with(arena, nread, p_start, p_len, "/session") == 1:
+                # Issue & immediately verify HMAC-SHA256 session token (at 59000, scratch 59100)
+                st := session.issue_token(slice(arena, 60000, 32), 42, 1, 1000, 3600, slice(arena, 59000, 72), slice(arena, 59100, 512))
+                mut claims: List<u64> := []
+                mut ver: u64 := 99
+                if st == 0:
+                    ver = session.verify_token(slice(arena, 60000, 32), slice(arena, 59000, 72), 72, 1005, claims, slice(arena, 59100, 512))
+                claims.free()
+                if ver == 0:
+                    out_len = schema.put_string(arena, 16384, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"session\":\"valid\",\"uid\":42}")
+                else:
+                    status_code = 500
+                    out_len = schema.put_string(arena, 16384, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                _ := write_all(client, arena, 16384, out_len)
+            else:
+                # Streaming SSR chunked HTML shell + Suspense slot + <picture> + i18n
+                mut hcur: u64 := 16384
+                hcur = hcur + streaming_ssr.emit_stream_headers(arena, hcur)
+                _ := write_all(client, arena, 16384, hcur - 16384)
+
+                # Chunk 1: HTML shell with Suspense fallback & <picture>
+                mut p1: u64 := 24576
+                p1 = p1 + schema.put_string(arena, p1, "<!doctype html><html lang=\"")
+                p1 = p1 + schema.put_string(arena, p1, loc_str)
+                p1 = p1 + schema.put_string(arena, p1, "\"><head><meta charset=\"utf-8\"><title>Laras Meta App</title></head><body><h1>")
+                if loc == i18n.locale_id():
+                    p1 = p1 + schema.put_string(arena, p1, "Halo Laras")
+                else:
+                    p1 = p1 + schema.put_string(arena, p1, "Hello Laras")
+                p1 = p1 + schema.put_string(arena, p1, "</h1>")
+                p1 = p1 + assets.write_picture_html(arena, p1, "/hero.avif", "/hero.webp", "/hero.jpg", "Laras Hero")
+                p1 = p1 + streaming_ssr.emit_suspense_fallback(arena, p1, 1, "Loading live stats...")
+                c1_len := streaming_ssr.emit_chunk(arena, 16384, 24576, p1 - 24576)
+                _ := write_all(client, arena, 16384, c1_len)
+
+                # Chunk 2: Out-of-order Suspense resolution <template> swap
+                mut p2: u64 := 24576
+                p2 = p2 + streaming_ssr.emit_suspense_resolve(arena, p2, 1, "<p id=\"resolved\">Streamed OK</p>")
+                p2 = p2 + schema.put_string(arena, p2, "</body></html>")
+                c2_len := streaming_ssr.emit_chunk(arena, 16384, 24576, p2 - 24576)
+                _ := write_all(client, arena, 16384, c2_len)
+
+                # Final chunk
+                cf_len := streaming_ssr.emit_final_chunk(arena, 16384)
+                _ := write_all(client, arena, 16384, cf_len)
+
+            # Structured JSON access log with 32-char hex W3C trace_id from traceparent[3..35]
+            log_len := telemetry.write_access_log_json(arena, 40960, "REQ", "/", status_code, 100, slice(arena, 58035, 32))
+            _ := log_len
+            served = served + 1
+        net.close_stream(client)
+
+    net.close_stream(listener)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("META_APP_DONE: served=\(served)")
+    return 0
