@@ -28,20 +28,20 @@ use:
 fn sbias_v() -> u64:
     return 1073741824 # 2^30
 
-fn write_le32(arena: slice<mut u8>, off: u64, v: u64) -> u64:
-    arena[off + 0] = (v & 255) as u8
-    arena[off + 1] = ((v >> 8) & 255) as u8
-    arena[off + 2] = ((v >> 16) & 255) as u8
-    arena[off + 3] = ((v >> 24) & 255) as u8
-    return off + 4
+fn write_le32(arena: slice<mut u8>, output_offset: u64, v: u64) -> u64:
+    arena[output_offset + 0] = (v & 255) as u8
+    arena[output_offset + 1] = ((v >> 8) & 255) as u8
+    arena[output_offset + 2] = ((v >> 16) & 255) as u8
+    arena[output_offset + 3] = ((v >> 24) & 255) as u8
+    return output_offset + 4
 
-fn write_le16(arena: slice<mut u8>, off: u64, v: u64) -> u64:
-    arena[off + 0] = (v & 255) as u8
-    arena[off + 1] = ((v >> 8) & 255) as u8
-    return off + 2
+fn write_le16(arena: slice<mut u8>, output_offset: u64, v: u64) -> u64:
+    arena[output_offset + 0] = (v & 255) as u8
+    arena[output_offset + 1] = ((v >> 8) & 255) as u8
+    return output_offset + 2
 
-fn read_le16(arena: slice<u8>, off: u64) -> u64:
-    return (arena[off + 0] as u64) | ((arena[off + 1] as u64) << 8)
+fn read_le16(arena: slice<u8>, output_offset: u64) -> u64:
+    return (arena[output_offset + 0] as u64) | ((arena[output_offset + 1] as u64) << 8)
 
 fn s_from_u(v: u64) -> u64:
     return sbias_v() + v
@@ -104,7 +104,7 @@ fn vp8_clip_add(px: u64, delta: u64) -> u64:
         return 255
     return u
 
-fn vp8_idct_add(arena: slice<mut u8>, coef: List<u64>, off: u64, stride: u64) -> u64:
+fn vp8_idct_add(arena: slice<mut u8>, coef: List<u64>, output_offset: u64, stride: u64) -> u64:
     mut temporary_values: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
@@ -136,7 +136,7 @@ fn vp8_idct_add(arena: slice<mut u8>, coef: List<u64>, off: u64, stride: u64) ->
         b := s_sub(dc, t8)
         c := s_sub(vp8_mul2(t4), vp8_mul1(t12))
         d := s_add(vp8_mul1(t4), vp8_mul2(t12))
-        row := off + index * stride
+        row := output_offset + index * stride
         arena[row + 0] = vp8_clip_add(arena[row + 0] as u64, s_shr(s_add(a, d), 3)) as u8
         arena[row + 1] = vp8_clip_add(arena[row + 1] as u64, s_shr(s_add(b, c), 3)) as u8
         arena[row + 2] = vp8_clip_add(arena[row + 2] as u64, s_shr(s_sub(b, c), 3)) as u8
@@ -338,25 +338,25 @@ fn vp8_select_luma_macroblock_mode(arena: slice<u8>, red_green_blue_alpha_pixel_
 
 fn be_put(arena: slice<mut u8>, mut be: List<u64>, bit: u64, prob: u64) -> u64:
     mut pos: u64 := be.get(0).or(0)
-    mut val: u64 := be.get(1).or(0)
+    mut value: u64 := be.get(1).or(0)
     mut rng: u64 := be.get(2).or(255)
     mut nbb: u64 := be.get(3).or(56) # actual nb_bits = nbb - 64
     start := be.get(4).or(pos)
 
     split := 1 + (((rng - 1) * prob) >> 8)
     if bit != 0:
-        val = val + split
+        value = value + split
         rng = rng - split
     else:
         rng = split
 
     while rng < 128:
         rng = rng << 1
-        val = val << 1
+        value = value << 1
         nbb = nbb + 1
         if nbb >= 64:
-            out_b := (val >> 8) & 255
-            if (val & 65536) != 0:
+            out_b := (value >> 8) & 255
+            if (value & 65536) != 0:
                 mut third_index: u64 := pos
                 while third_index > start:
                     third_index = third_index - 1
@@ -368,20 +368,20 @@ fn be_put(arena: slice<mut u8>, mut be: List<u64>, bit: u64, prob: u64) -> u64:
                         third_index = start
             arena[pos] = out_b as u8
             pos = pos + 1
-            val = val & 255
+            value = value & 255
             nbb = nbb - 8
 
     be.set(0, pos)
-    be.set(1, val)
+    be.set(1, value)
     be.set(2, rng)
     be.set(3, nbb)
     return 0
 
-fn be_put_lit(arena: slice<mut u8>, mut be: List<u64>, val: u64, nbits: u64) -> u64:
+fn be_put_lit(arena: slice<mut u8>, mut be: List<u64>, value: u64, nbits: u64) -> u64:
     mut index: u64 := nbits
     while index > 0:
         index = index - 1
-        _ := be_put(arena, be, (val >> index) & 1, 128)
+        _ := be_put(arena, be, (value >> index) & 1, 128)
     return 0
 
 fn be_flush(arena: slice<mut u8>, mut be: List<u64>) -> u64:
@@ -652,12 +652,12 @@ fn coeff_band(idx: u64) -> u64:
 fn dflt_prob(arena: slice<u8>, dflt_off: u64, plane: u64, band: u64, ctx: u64, node: u64) -> u64:
     return arena[dflt_off + ((plane * 8 + band) * 3 + ctx) * 11 + node] as u64
 
-fn encode_cat_bits(arena: slice<mut u8>, mut be: List<u64>, val: u64, probs: List<u64>) -> u64:
+fn encode_cat_bits(arena: slice<mut u8>, mut be: List<u64>, value: u64, probs: List<u64>) -> u64:
     n := probs.len()
     mut third_index: u64 := 0
     while third_index < n:
         sh := (n - 1) - third_index
-        _ := be_put(arena, be, (val >> sh) & 1, probs.get(third_index).or(128))
+        _ := be_put(arena, be, (value >> sh) & 1, probs.get(third_index).or(128))
         third_index = third_index + 1
     return 0
 

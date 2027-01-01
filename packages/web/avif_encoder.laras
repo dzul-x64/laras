@@ -21,39 +21,39 @@ use:
     avif_tables
     avif_lossy_tables
 
-fn wr_be32(arena: slice<mut u8>, off: u64, v: u64) -> u64:
-    arena[off + 0] = ((v >> 24) & 255) as u8
-    arena[off + 1] = ((v >> 16) & 255) as u8
-    arena[off + 2] = ((v >> 8) & 255) as u8
-    arena[off + 3] = (v & 255) as u8
-    return off + 4
+fn wr_be32(arena: slice<mut u8>, output_offset: u64, v: u64) -> u64:
+    arena[output_offset + 0] = ((v >> 24) & 255) as u8
+    arena[output_offset + 1] = ((v >> 16) & 255) as u8
+    arena[output_offset + 2] = ((v >> 8) & 255) as u8
+    arena[output_offset + 3] = (v & 255) as u8
+    return output_offset + 4
 
-fn wr_be16(arena: slice<mut u8>, off: u64, v: u64) -> u64:
-    arena[off + 0] = ((v >> 8) & 255) as u8
-    arena[off + 1] = (v & 255) as u8
-    return off + 2
+fn wr_be16(arena: slice<mut u8>, output_offset: u64, v: u64) -> u64:
+    arena[output_offset + 0] = ((v >> 8) & 255) as u8
+    arena[output_offset + 1] = (v & 255) as u8
+    return output_offset + 2
 
-fn wr_fourcc(arena: slice<mut u8>, off: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> u64:
-    arena[off + 0] = c0 as u8
-    arena[off + 1] = c1 as u8
-    arena[off + 2] = c2 as u8
-    arena[off + 3] = c3 as u8
-    return off + 4
+fn wr_fourcc(arena: slice<mut u8>, output_offset: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> u64:
+    arena[output_offset + 0] = c0 as u8
+    arena[output_offset + 1] = c1 as u8
+    arena[output_offset + 2] = c2 as u8
+    arena[output_offset + 3] = c3 as u8
+    return output_offset + 4
 
-fn wr_ascii(arena: slice<mut u8>, off: u64, s: string) -> u64:
+fn wr_ascii(arena: slice<mut u8>, output_offset: u64, s: string) -> u64:
     n := str.len(s)
     mut index: u64 := 0
     while index < n:
-        arena[off + index] = str.at(s, index) as u8
+        arena[output_offset + index] = str.at(s, index) as u8
         index = index + 1
-    return off + n
+    return output_offset + n
 
-fn copy_bytes(arena: slice<mut u8>, src: u64, dst: u64, n: u64) -> u64:
+fn copy_bytes(arena: slice<mut u8>, src: u64, destination: u64, n: u64) -> u64:
     mut index: u64 := 0
     while index < n:
-        arena[dst + index] = arena[src + index]
+        arena[destination + index] = arena[src + index]
         index = index + 1
-    return dst + n
+    return destination + n
 
 fn patch_box_size(arena: slice<mut u8>, box_start: u64, box_end: u64) -> u64:
     _ := wr_be32(arena, box_start, box_end - box_start)
@@ -103,14 +103,14 @@ fn s_clamp_u8(v: u64) -> u64:
     return r
 
 # Bit writer state: `bw` = [cur_byte_off, cur_byte_val, cur_bit_count]
-fn bw_put(arena: slice<mut u8>, mut bw: List<u64>, nbits: u64, val: u64) -> u64:
+fn bw_put(arena: slice<mut u8>, mut bw: List<u64>, nbits: u64, value: u64) -> u64:
     mut pos: u64 := bw.get(0).or(0)
     mut acc: u64 := bw.get(1).or(0)
     mut cnt: u64 := bw.get(2).or(0)
     mut index: u64 := nbits
     while index > 0:
         index = index - 1
-        bit := (val >> index) & 1
+        bit := (value >> index) & 1
         acc = (acc << 1) | bit
         cnt = cnt + 1
         if cnt == 8:
@@ -133,9 +133,9 @@ fn bw_trailing_bits(arena: slice<mut u8>, mut bw: List<u64>) -> u64:
     _ := bw_put(arena, bw, 1, 1)
     return bw_byte_align(arena, bw)
 
-fn write_leb128(arena: slice<mut u8>, off: u64, v: u64) -> u64:
+fn write_leb128(arena: slice<mut u8>, output_offset: u64, v: u64) -> u64:
     mut rem: u64 := v
-    mut cur: u64 := off
+    mut cur: u64 := output_offset
     mut more: u64 := 1
     while more == 1:
         b := rem & 127
@@ -147,7 +147,7 @@ fn write_leb128(arena: slice<mut u8>, off: u64, v: u64) -> u64:
             arena[cur] = b as u8
             cur = cur + 1
             more = 0
-    return cur - off
+    return cur - output_offset
 
 fn write_obu(arena: slice<mut u8>, out_off: u64, obu_type: u64, pay_off: u64, pay_len: u64) -> u64:
     arena[out_off] = (((obu_type & 15) << 3) | 2) as u8 # obu_has_size_field = 1
@@ -206,18 +206,18 @@ fn ec_norm(arena: slice<mut u8>, mut ec: List<u64>) -> u64:
     ec.set(2, cnt)
     return 0
 
-fn ec_encode_icdf(arena: slice<mut u8>, mut ec: List<u64>, val: u64, cdf_off: u64, n_syms: u64) -> u64:
+fn ec_encode_icdf(arena: slice<mut u8>, mut ec: List<u64>, value: u64, cdf_off: u64, n_syms: u64) -> u64:
     mut low: u64 := ec.get(0).or(0)
     mut rng: u64 := ec.get(1).or(0)
     r := rng >> 8
     mut u: u64 := rng
-    if val > 0:
-        f_prev := avif_tables.rd_u16_le(arena, cdf_off + (val - 1) * 2)
-        u = ((r * (f_prev >> 6)) >> 1) + 4 * (n_syms - (val - 1))
+    if value > 0:
+        f_prev := avif_tables.rd_u16_le(arena, cdf_off + (value - 1) * 2)
+        u = ((r * (f_prev >> 6)) >> 1) + 4 * (n_syms - (value - 1))
     mut v: u64 := 0
-    if val < n_syms:
-        f_cur := avif_tables.rd_u16_le(arena, cdf_off + val * 2)
-        v = ((r * (f_cur >> 6)) >> 1) + 4 * (n_syms - val)
+    if value < n_syms:
+        f_cur := avif_tables.rd_u16_le(arena, cdf_off + value * 2)
+        v = ((r * (f_cur >> 6)) >> 1) + 4 * (n_syms - value)
     ec.set(0, low + v)
     ec.set(1, u - v)
     return ec_norm(arena, ec)
@@ -245,11 +245,11 @@ fn ec_encode_bool_equi(arena: slice<mut u8>, mut ec: List<u64>, bit: u64) -> u64
         ec.set(1, rng - v)
     return ec_norm(arena, ec)
 
-fn ec_encode_bools(arena: slice<mut u8>, mut ec: List<u64>, val: u64, nbits: u64) -> u64:
+fn ec_encode_bools(arena: slice<mut u8>, mut ec: List<u64>, value: u64, nbits: u64) -> u64:
     mut index: u64 := nbits
     while index > 0:
         index = index - 1
-        _ := ec_encode_bool_equi(arena, ec, (val >> index) & 1)
+        _ := ec_encode_bool_equi(arena, ec, (value >> index) & 1)
     return 0
 
 fn ec_encode_hi_tok(arena: slice<mut u8>, mut ec: List<u64>, tok: u64, cdf_off: u64) -> u64:
@@ -288,16 +288,16 @@ fn ec_done(arena: slice<mut u8>, mut ec: List<u64>) -> u64:
     rem_bits := 15 + cnt
     nbytes := (rem_bits + 7) / 8
     shift := nbytes * 8 - rem_bits
-    mut val: u64 := ((low << shift) + ((low + rng) << shift)) >> 1
+    mut value: u64 := ((low << shift) + ((low + rng) << shift)) >> 1
     mut index: u64 := nbytes
     while index > 0:
         index = index - 1
         sh := index * 8
-        b := val >> sh
+        b := value >> sh
         if sh > 0:
-            val = val & ((1 << sh) - 1)
+            value = value & ((1 << sh) - 1)
         else:
-            val = 0
+            value = 0
         _ := ec_emit_byte(arena, ec, b)
     buf_end := ec.get(4).or(0)
     if buf_end == buf_start:
@@ -313,7 +313,7 @@ fn ec_done(arena: slice<mut u8>, mut ec: List<u64>) -> u64:
 # Exact algebraic reversible 4x4 integer WHT (`dav1d_inv_wht4_1d_c` inv)
 # Stores biased signed coeffs col-major: `out[y + x*4]`
 # =====================================================================
-fn fwht4_1d(arena: slice<mut u8>, p0: u64, p1: u64, p2: u64, p3: u64, mut dst: List<u64>, off: u64) -> u64:
+fn fwht4_1d(arena: slice<mut u8>, p0: u64, p1: u64, p2: u64, p3: u64, mut destination: List<u64>, output_offset: u64) -> u64:
     t0 := s_add(p0, p1)
     t2 := s_sub(p3, p2)
     t4 := s_shr1(s_sub(t0, t2))
@@ -321,10 +321,10 @@ fn fwht4_1d(arena: slice<mut u8>, p0: u64, p1: u64, p2: u64, p3: u64, mut dst: L
     in1 := s_sub(t4, p2)
     in0 := s_sub(t0, in1)
     in2 := s_add(t2, in3)
-    dst.set(off + 0, in0)
-    dst.set(off + 1, in1)
-    dst.set(off + 2, in2)
-    dst.set(off + 3, in3)
+    destination.set(output_offset + 0, in0)
+    destination.set(output_offset + 1, in1)
+    destination.set(output_offset + 2, in2)
+    destination.set(output_offset + 3, in3)
     return 0
 
 fn fwht4x4(arena: slice<mut u8>, mut res: List<u64>, mut out: List<u64>) -> u64:
@@ -756,8 +756,8 @@ fn encode_partition(arena: slice<mut u8>, mut ec: List<u64>, tbl_off: u64, w: u6
         return 0
     return encode_partition(arena, ec, tbl_off, w, h, pw, y_off, u_off, v_off, ctx_off, bx, by, bl + 1)
 
-fn build_seq_hdr_payload(arena: slice<mut u8>, off: u64, w: u64, h: u64) -> u64:
-    mut bw: List<u64> := [off, 0, 0]
+fn build_seq_hdr_payload(arena: slice<mut u8>, output_offset: u64, w: u64, h: u64) -> u64:
+    mut bw: List<u64> := [output_offset, 0, 0]
     _ := bw_put(arena, bw, 3, 0) # seq_profile = 0 (Main 4:2:0)
     _ := bw_put(arena, bw, 1, 1) # still_picture = 1
     _ := bw_put(arena, bw, 1, 1) # reduced_still_picture_header = 1
@@ -783,10 +783,10 @@ fn build_seq_hdr_payload(arena: slice<mut u8>, off: u64, w: u64, h: u64) -> u64:
     _ := bw_put(arena, bw, 1, 0) # film_grain_params_present = 0
     end_off := bw_trailing_bits(arena, bw)
     bw.free()
-    return end_off - off
+    return end_off - output_offset
 
-fn build_frame_hdr_prefix(arena: slice<mut u8>, off: u64, w: u64, h: u64) -> u64:
-    mut bw: List<u64> := [off, 0, 0]
+fn build_frame_hdr_prefix(arena: slice<mut u8>, output_offset: u64, w: u64, h: u64) -> u64:
+    mut bw: List<u64> := [output_offset, 0, 0]
     _ := bw_put(arena, bw, 1, 1) # disable_cdf_update = 1
     _ := bw_put(arena, bw, 1, 0) # allow_screen_content_tools = 0
     _ := bw_put(arena, bw, 1, 0) # render_and_frame_size_different = 0
@@ -814,7 +814,7 @@ fn build_frame_hdr_prefix(arena: slice<mut u8>, off: u64, w: u64, h: u64) -> u64
     _ := bw_put(arena, bw, 1, 0) # reduced_tx_set = 0
     cur := bw_byte_align(arena, bw)
     bw.free()
-    return cur - off
+    return cur - output_offset
 
 fn rgb_to_ycbcr_420_limited(arena: slice<mut u8>, rgba_off: u64, w: u64, h: u64, pw: u64, ph: u64, y_off: u64, u_off: u64, v_off: u64) -> u64:
     # BT.601 limited range (16..235 Y, 16..240 Cb/Cr) to match seq_hdr color_range=0

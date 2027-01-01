@@ -24,30 +24,30 @@ const QPACK_ENTRY_STRIDE: u64 = 128
 #     [0..1]   name_len
 #     [2..3]   val_len
 #     [4..67]  name bytes (max 64)
-#     [68..127] val bytes (max 60)
+#     [68..127] value bytes (max 60)
 
-fn rd64(arena: slice<u8>, off: u64) -> u64:
+fn rd64(arena: slice<u8>, output_offset: u64) -> u64:
     mut v: u64 := 0
     mut index: u64 := 0
     while index < 8:
-        v = v | ((arena[off + index] as u64) << (index * 8))
+        v = v | ((arena[output_offset + index] as u64) << (index * 8))
         index = index + 1
     return v
 
-fn wr64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+fn wr64(arena: slice<mut u8>, output_offset: u64, value: u64) -> u64:
     mut index: u64 := 0
     while index < 8:
-        arena[off + index] = ((val >> (index * 8)) & 255) as u8
+        arena[output_offset + index] = ((value >> (index * 8)) & 255) as u8
         index = index + 1
     return 0
 
-fn wr16(arena: slice<mut u8>, off: u64, val: u64) -> u64:
-    arena[off + 0] = (val & 255) as u8
-    arena[off + 1] = ((val >> 8) & 255) as u8
+fn wr16(arena: slice<mut u8>, output_offset: u64, value: u64) -> u64:
+    arena[output_offset + 0] = (value & 255) as u8
+    arena[output_offset + 1] = ((value >> 8) & 255) as u8
     return 0
 
-fn rd16(arena: slice<u8>, off: u64) -> u64:
-    return (arena[off + 0] as u64) | ((arena[off + 1] as u64) << 8)
+fn rd16(arena: slice<u8>, output_offset: u64) -> u64:
+    return (arena[output_offset + 0] as u64) | ((arena[output_offset + 1] as u64) << 8)
 
 ## Initialize bounded 4096-byte QPACK dynamic table at `dyn_base` (8224 bytes total).
 pub fn qpack_dyn_init(arena: slice<mut u8>, dyn_base: u64) -> u64:
@@ -289,29 +289,29 @@ pub fn qpack_dyn_get_abs(arena: slice<u8>, dyn_base: u64, abs_idx: u64, mut out_
         return 1
     return qpack_dyn_get_rel(arena, dyn_base, rel_idx, out_meta)
 
-fn is_path_name(arena: slice<u8>, off: u64, len: u64) -> u64:
-    if len == 5 and (arena[off] as u64) == 58 and (arena[off + 1] as u64) == 112 and (arena[off + 2] as u64) == 97 and (arena[off + 3] as u64) == 116 and (arena[off + 4] as u64) == 104:
+fn is_path_name(arena: slice<u8>, output_offset: u64, len: u64) -> u64:
+    if len == 5 and (arena[output_offset] as u64) == 58 and (arena[output_offset + 1] as u64) == 112 and (arena[output_offset + 2] as u64) == 97 and (arena[output_offset + 3] as u64) == 116 and (arena[output_offset + 4] as u64) == 104:
         return 1
     return 0
 
-fn is_method_name(arena: slice<u8>, off: u64, len: u64) -> u64:
-    if len == 7 and (arena[off] as u64) == 58 and (arena[off + 1] as u64) == 109 and (arena[off + 2] as u64) == 101 and (arena[off + 3] as u64) == 116 and (arena[off + 4] as u64) == 104 and (arena[off + 5] as u64) == 111 and (arena[off + 6] as u64) == 100:
+fn is_method_name(arena: slice<u8>, output_offset: u64, len: u64) -> u64:
+    if len == 7 and (arena[output_offset] as u64) == 58 and (arena[output_offset + 1] as u64) == 109 and (arena[output_offset + 2] as u64) == 101 and (arena[output_offset + 3] as u64) == 116 and (arena[output_offset + 4] as u64) == 104 and (arena[output_offset + 5] as u64) == 111 and (arena[output_offset + 6] as u64) == 100:
         return 1
     return 0
 
-fn classify_method_bytes(arena: slice<u8>, off: u64, len: u64) -> u64:
-    if len == 3 and (arena[off] as u64) == 71 and (arena[off + 1] as u64) == 69 and (arena[off + 2] as u64) == 84:
+fn classify_method_bytes(arena: slice<u8>, output_offset: u64, len: u64) -> u64:
+    if len == 3 and (arena[output_offset] as u64) == 71 and (arena[output_offset + 1] as u64) == 69 and (arena[output_offset + 2] as u64) == 84:
         return 1
-    if len == 4 and (arena[off] as u64) == 80 and (arena[off + 1] as u64) == 79 and (arena[off + 2] as u64) == 83 and (arena[off + 3] as u64) == 84:
+    if len == 4 and (arena[output_offset] as u64) == 80 and (arena[output_offset + 1] as u64) == 79 and (arena[output_offset + 2] as u64) == 83 and (arena[output_offset + 3] as u64) == 84:
         return 2
     return 0
 
-fn decode_qpack_string(arena: slice<mut u8>, off: u64, end_off: u64, prefix_bits: u64, huff_bit_mask: u64, out_off: u64, out_cap: u64, mut out_meta: List<u64>) -> u64:
-    if off >= end_off:
+fn decode_qpack_string(arena: slice<mut u8>, output_offset: u64, end_off: u64, prefix_bits: u64, huff_bit_mask: u64, out_off: u64, out_cap: u64, mut out_meta: List<u64>) -> u64:
+    if output_offset >= end_off:
         return 1
-    is_huff := (arena[off] as u64) & huff_bit_mask
+    is_huff := (arena[output_offset] as u64) & huff_bit_mask
     mut im: List<u64> := []
-    rc := http2_hpack.decode_hpack_int(arena, off, end_off, prefix_bits, im)
+    rc := http2_hpack.decode_hpack_int(arena, output_offset, end_off, prefix_bits, im)
     slen := im.get(0).or(0)
     sstart := im.get(1).or(end_off)
     im.free()
