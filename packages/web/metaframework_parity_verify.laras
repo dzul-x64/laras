@@ -1,0 +1,173 @@
+#! Measurable meta-framework parity measurement versus Next.js / Nuxt / SvelteKit.
+#! Each check exercises a real Laras module implementing a capability these
+#! frameworks provide (SSR/streaming, routing, CSRF, i18n, assets/picture,
+#! sessions, telemetry, RPC/server-actions, bundler/sourcemap, cookies, HTTP).
+#! Result is a single N/N score; every check calls module functions directly.
+use:
+    gpmdi
+    schema
+    middleware
+    server
+    route_gen
+    streaming_ssr
+    rpc_codegen
+    bundler
+    i18n
+    assets
+    session
+    telemetry
+
+fn contains(arena: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    nlen := str.len(needle)
+    if nlen == 0 or nlen > length:
+        return 0
+    mut off: u64 := 0
+    while off + nlen <= length:
+        mut ok: u64 := 1
+        mut index: u64 := 0
+        while index < nlen:
+            if (arena[start + off + index] as u64) != (str.at(needle, index) as u64):
+                ok = 0
+                break
+            index = index + 1
+        if ok == 1:
+            return 1
+        off = off + 1
+    return 0
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+    mut total: u64 := 0
+
+    # 1. Streaming SSR (Next.js streaming / Suspense) — chunk framing headers.
+    total = total + 1
+    hdr_len := streaming_ssr.emit_stream_headers(arena, 0)
+    if contains(arena, 0, hdr_len, "Transfer-Encoding: chunked") == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: streaming_ssr")
+
+    # 2. Routing + dispatch codegen (file-based routes like all three frameworks).
+    total = total + 1
+    mut code_length: u64 := route_gen.emit_manifest_header(arena, 4096)
+    code_length = code_length + route_gen.emit_layout_binding(arena, 4096 + code_length, "/", "routes/+layout.laras", "routes/+error.laras")
+    code_length = code_length + route_gen.emit_dispatch_open(arena, 4096 + code_length)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 1, "/users/me", 10)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/users/[id]", 20)
+    code_length = code_length + route_gen.emit_dispatch_close(arena, 4096 + code_length)
+    if contains(arena, 4096, code_length, "pub fn dispatch_route_id(") == 1 and contains(arena, 4096, code_length, "/users/[id]") == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: routing")
+
+    # 3. Raw HTTP CSRF enforcement (SvelteKit/Next.js middleware-grade).
+    total = total + 1
+    req_len := schema.put_string(arena, 0, "POST /buy HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://127.0.0.1:8091\r\n\r\n")
+    if middleware.enforce_request_csrf(arena, 0, req_len, 2, "http://127.0.0.1:8091", "") == 0:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: csrf")
+
+    # 4. i18n locale negotiation (Next.js/i18n routing + Nuxt locale).
+    total = total + 1
+    len_id := schema.put_string(arena, 0, "/id/products")
+    len_en := schema.put_string(arena, 64, "/en/products")
+    len_al := schema.put_string(arena, 128, "fr-FR,id-ID;q=0.9,en;q=0.8")
+    if i18n.parse_url_prefix(arena, 0, len_id) == i18n.locale_id() and i18n.parse_url_prefix(arena, 64, len_en) == i18n.locale_en() and i18n.negotiate_accept_language(arena, 128, len_al) == i18n.locale_id():
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: i18n")
+
+    # 5. Assets + responsive <picture> (AVIF/WebP/PNG, like next/image).
+    total = total + 1
+    pic_len := assets.write_picture_html(arena, 512, "/a.avif", "/a.webp", "/a.png", "Hero")
+    if contains(arena, 512, pic_len, "type=\"image/avif\"") == 1 and contains(arena, 512, pic_len, "loading=\"lazy\"") == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: assets_picture")
+
+    # 6. Sessions (signed HMAC tokens, tamper + expiry reject).
+    total = total + 1
+    mut secret_index: u64 := 0
+    while secret_index < 32:
+        arena[2048 + secret_index] = (secret_index * 7 + 11) as u8
+        secret_index = secret_index + 1
+    issue_rc := session.issue_token(slice(arena, 2048, 32), 42, 7, 1700000000, 3600, slice(arena, 2112, 72), slice(arena, 4096, 512))
+    mut claims: List<u64> := []
+    verify_rc := session.verify_token(slice(arena, 2048, 32), slice(arena, 2112, 72), 72, 1700000100, claims, slice(arena, 4096, 512))
+    claims.free()
+    if issue_rc == 0 and verify_rc == 0:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: sessions rc=\(issue_rc) \(verify_rc)")
+
+    # 7. Telemetry (W3C traceparent + structured access log).
+    total = total + 1
+    mut tb_index: u64 := 0
+    while tb_index < 16:
+        arena[3072 + tb_index] = (tb_index + 16) as u8
+        tb_index = tb_index + 1
+    mut sb_index: u64 := 0
+    while sb_index < 8:
+        arena[3088 + sb_index] = (sb_index + 1) as u8
+        sb_index = sb_index + 1
+    tp_len := telemetry.format_traceparent(slice(arena, 3072, 16), slice(arena, 3088, 8), 1, arena, 3104)
+    tp_valid := telemetry.validate_traceparent(arena, 3104, tp_len)
+    log_len := telemetry.write_access_log_json(arena, 3200, "GET", "/health", 200, 1250, slice(arena, 3107, 32))
+    if tp_len == 55 and tp_valid == 1 and contains(arena, 3200, log_len, "\"status\":200") == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: telemetry tp_len=\(tp_len) valid=\(tp_valid)")
+
+    # 8. RPC / Server Actions codegen (route handlers -> Laras + JS stubs).
+    total = total + 1
+    src_len := schema.put_string(arena, 6144, "pub fn action_buy(q: u64) -> u64:\n    return q\n")
+    mut out_lens: List<u64> := [0, 0]
+    rpc_count := rpc_codegen.generate_rpc_from_source(arena, 6144, src_len, 7168, 8192, out_lens)
+    out_lens.free()
+    if rpc_count == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: rpc count=\(rpc_count)")
+
+    # 9. Bundler + tree-shake + Source Map v3 (dead code removal).
+    total = total + 1
+    dep_len := schema.put_string(arena, 9216, "export function dead() { return 1; }\nexport function live() { return 2; }")
+    entry_len := schema.put_string(arena, 10240, "import { live } from \"./dep.js\";\nconsole.log(live());")
+    mut meta: List<u64> := [0, 0]
+    bundled_len := bundler.bundle_two_modules(arena, 9216, dep_len, 10240, entry_len, 11264, 14336, meta)
+    meta.free()
+    map_len := bundler.emit_sourcemap_v3(arena, 15360, "app.js", "dep.js", "entry.js", 0, 0)
+    if contains(arena, 14336, bundled_len, "dead") == 0 and contains(arena, 14336, bundled_len, "live") == 1 and contains(arena, 15360, map_len, "\"version\":3") == 1:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: bundler bundled=\(bundled_len) map=\(map_len)")
+
+    # 10. Cookie integrity tag (constant-time verify).
+    total = total + 1
+    tag := server.compute_cookie_tag(918273645, 42)
+    if server.verify_cookie_tag(918273645, 42, tag) == 1 and server.verify_cookie_tag(918273645, 43, tag) == 0:
+        passed = passed + 1
+    else:
+        println("PARITY_FAIL: cookie_tag")
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    total_count := total
+    println("METAFRAMEWORK_PARITY: \(passed)/\(total_count)")
+    if passed == total_count:
+        return 0
+    return 1

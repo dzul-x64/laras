@@ -8,6 +8,17 @@
 #!   - Full `dc_qlookup` / `ac_qlookup` quantization (RFC 6386 §14.1)
 #!   - Full AC + DC texture residual coding (`DCT_0`, `DCT_1`, `DCT_2..4`, `CAT1..CAT6`)
 #!   - Real neighbor context tracking (`top` / `left` non-zero flags) across all macroblocks
+#!   - Per-macroblock luma prediction mode selection among DC_PRED, V_PRED, H_PRED, and
+#!     TM_PRED (RFC 6386 §11.2 `kf_ymode_tree`, §12.2/§12.3) driven by sequential
+#!     closed-loop reconstruction; the forward Y2 Walsh-Hadamard butterflies mirror the
+#!     RFC §14.3 inverse definitions so decoder reconstruction matches encoder search
+#!   - Segmentation (RFC 6386 §9.3/§10): four segments with delta-mode quantizer
+#!     features (-8 / baseline / +12 / -16 indices) and a +8 loop-filter delta for
+#!     segment 3; every macroblock carries its segment identifier ahead of its
+#!     luma mode, selected from the source detail score
+#!   - Normal loop filter (RFC 6386 §9.4/§15) signalled with a derived frame level
+#!     and sharpness 0; the decoder applies it after full-frame reconstruction,
+#!     which is exactly the unfiltered reconstruction this encoder predicts from
 
 use:
     vp8_tables
@@ -41,10 +52,10 @@ fn s_add(a: u64, b: u64) -> u64:
 fn s_sub(a: u64, b: u64) -> u64:
     return (a + sbias_v()) - b
 
-fn s_mul_pos(a: u64, k: u64) -> u64:
+fn s_mul_pos(a: u64, third_index: u64) -> u64:
     if a >= sbias_v():
-        return sbias_v() + (a - sbias_v()) * k
-    return sbias_v() - (sbias_v() - a) * k
+        return sbias_v() + (a - sbias_v()) * third_index
+    return sbias_v() - (sbias_v() - a) * third_index
 
 fn s_shr(a: u64, bits: u64) -> u64:
     if a >= sbias_v():
@@ -94,95 +105,95 @@ fn vp8_clip_add(px: u64, delta: u64) -> u64:
     return u
 
 fn vp8_idct_add(arena: slice<mut u8>, coef: List<u64>, off: u64, stride: u64) -> u64:
-    mut tmp: List<u64> := []
+    mut temporary_values: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        tmp.add(sbias_v())
+        temporary_values.add(sbias_v())
         zi = zi + 1
-    mut i: u64 := 0
-    while i < 4:
-        i0 := coef.get(i).or(sbias_v())
-        i4 := coef.get(4 + i).or(sbias_v())
-        i8 := coef.get(8 + i).or(sbias_v())
-        i12 := coef.get(12 + i).or(sbias_v())
+    mut index: u64 := 0
+    while index < 4:
+        i0 := coef.get(index).or(sbias_v())
+        i4 := coef.get(4 + index).or(sbias_v())
+        i8 := coef.get(8 + index).or(sbias_v())
+        i12 := coef.get(12 + index).or(sbias_v())
         a := s_add(i0, i8)
         b := s_sub(i0, i8)
         c := s_sub(vp8_mul2(i4), vp8_mul1(i12))
         d := s_add(vp8_mul1(i4), vp8_mul2(i12))
-        tmp.set(i * 4 + 0, s_add(a, d))
-        tmp.set(i * 4 + 1, s_add(b, c))
-        tmp.set(i * 4 + 2, s_sub(b, c))
-        tmp.set(i * 4 + 3, s_sub(a, d))
-        i = i + 1
-    i = 0
-    while i < 4:
-        t0 := tmp.get(i).or(sbias_v())
-        t4 := tmp.get(4 + i).or(sbias_v())
-        t8 := tmp.get(8 + i).or(sbias_v())
-        t12 := tmp.get(12 + i).or(sbias_v())
+        temporary_values.set(index * 4 + 0, s_add(a, d))
+        temporary_values.set(index * 4 + 1, s_add(b, c))
+        temporary_values.set(index * 4 + 2, s_sub(b, c))
+        temporary_values.set(index * 4 + 3, s_sub(a, d))
+        index = index + 1
+    index = 0
+    while index < 4:
+        t0 := temporary_values.get(index).or(sbias_v())
+        t4 := temporary_values.get(4 + index).or(sbias_v())
+        t8 := temporary_values.get(8 + index).or(sbias_v())
+        t12 := temporary_values.get(12 + index).or(sbias_v())
         dc := s_add(t0, s_from_u(4))
         a := s_add(dc, t8)
         b := s_sub(dc, t8)
         c := s_sub(vp8_mul2(t4), vp8_mul1(t12))
         d := s_add(vp8_mul1(t4), vp8_mul2(t12))
-        row := off + i * stride
+        row := off + index * stride
         arena[row + 0] = vp8_clip_add(arena[row + 0] as u64, s_shr(s_add(a, d), 3)) as u8
         arena[row + 1] = vp8_clip_add(arena[row + 1] as u64, s_shr(s_add(b, c), 3)) as u8
         arena[row + 2] = vp8_clip_add(arena[row + 2] as u64, s_shr(s_sub(b, c), 3)) as u8
         arena[row + 3] = vp8_clip_add(arena[row + 3] as u64, s_shr(s_sub(a, d), 3)) as u8
-        i = i + 1
-    tmp.free()
+        index = index + 1
+    temporary_values.free()
     return 0
 
 ## Inverse WHT of the dequantised Y2 block; writes 16 biased DCs (raster block order).
 fn vp8_iwht(q: List<u64>, q_dc: u64, q_ac: u64, mut dcs: List<u64>) -> u64:
     mut inp: List<u64> := []
-    mut tmp: List<u64> := []
+    mut temporary_values: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        mut k: u64 := q_ac
+        mut third_index: u64 := q_ac
         if zi == 0:
-            k = q_dc
-        inp.add(s_mul_pos(q.get(zi).or(sbias_v()), k))
-        tmp.add(sbias_v())
+            third_index = q_dc
+        inp.add(s_mul_pos(q.get(zi).or(sbias_v()), third_index))
+        temporary_values.add(sbias_v())
         zi = zi + 1
-    mut i: u64 := 0
-    while i < 4:
-        a0 := s_add(inp.get(i).or(sbias_v()), inp.get(12 + i).or(sbias_v()))
-        a1 := s_add(inp.get(4 + i).or(sbias_v()), inp.get(8 + i).or(sbias_v()))
-        a2 := s_sub(inp.get(4 + i).or(sbias_v()), inp.get(8 + i).or(sbias_v()))
-        a3 := s_sub(inp.get(i).or(sbias_v()), inp.get(12 + i).or(sbias_v()))
-        tmp.set(i, s_add(a0, a1))
-        tmp.set(8 + i, s_sub(a0, a1))
-        tmp.set(4 + i, s_add(a3, a2))
-        tmp.set(12 + i, s_sub(a3, a2))
-        i = i + 1
-    i = 0
-    while i < 4:
-        dc := s_add(tmp.get(i * 4).or(sbias_v()), s_from_u(3))
-        t3 := tmp.get(i * 4 + 3).or(sbias_v())
+    mut index: u64 := 0
+    while index < 4:
+        a0 := s_add(inp.get(index).or(sbias_v()), inp.get(12 + index).or(sbias_v()))
+        a1 := s_add(inp.get(4 + index).or(sbias_v()), inp.get(8 + index).or(sbias_v()))
+        a2 := s_sub(inp.get(4 + index).or(sbias_v()), inp.get(8 + index).or(sbias_v()))
+        a3 := s_sub(inp.get(index).or(sbias_v()), inp.get(12 + index).or(sbias_v()))
+        temporary_values.set(index, s_add(a0, a1))
+        temporary_values.set(8 + index, s_sub(a0, a1))
+        temporary_values.set(4 + index, s_add(a3, a2))
+        temporary_values.set(12 + index, s_sub(a3, a2))
+        index = index + 1
+    index = 0
+    while index < 4:
+        dc := s_add(temporary_values.get(index * 4).or(sbias_v()), s_from_u(3))
+        t3 := temporary_values.get(index * 4 + 3).or(sbias_v())
         a0 := s_add(dc, t3)
-        a1 := s_add(tmp.get(i * 4 + 1).or(sbias_v()), tmp.get(i * 4 + 2).or(sbias_v()))
-        a2 := s_sub(tmp.get(i * 4 + 1).or(sbias_v()), tmp.get(i * 4 + 2).or(sbias_v()))
+        a1 := s_add(temporary_values.get(index * 4 + 1).or(sbias_v()), temporary_values.get(index * 4 + 2).or(sbias_v()))
+        a2 := s_sub(temporary_values.get(index * 4 + 1).or(sbias_v()), temporary_values.get(index * 4 + 2).or(sbias_v()))
         a3 := s_sub(dc, t3)
-        dcs.set(i * 4 + 0, s_shr(s_add(a0, a1), 3))
-        dcs.set(i * 4 + 1, s_shr(s_add(a3, a2), 3))
-        dcs.set(i * 4 + 2, s_shr(s_sub(a0, a1), 3))
-        dcs.set(i * 4 + 3, s_shr(s_sub(a3, a2), 3))
-        i = i + 1
+        dcs.set(index * 4 + 0, s_shr(s_add(a0, a1), 3))
+        dcs.set(index * 4 + 1, s_shr(s_add(a3, a2), 3))
+        dcs.set(index * 4 + 2, s_shr(s_sub(a0, a1), 3))
+        dcs.set(index * 4 + 3, s_shr(s_sub(a3, a2), 3))
+        index = index + 1
     inp.free()
-    tmp.free()
+    temporary_values.free()
     return 0
 
 ## Dequantise `q` into `coef` (biased); `dc_override` replaces coef[0] when `use_dc` != 0.
 fn vp8_dequant(q: List<u64>, q_dc: u64, q_ac: u64, use_dc: u64, dc_override: u64, mut coef: List<u64>) -> u64:
-    mut i: u64 := 0
-    while i < 16:
-        mut k: u64 := q_ac
-        if i == 0:
-            k = q_dc
-        coef.set(i, s_mul_pos(q.get(i).or(sbias_v()), k))
-        i = i + 1
+    mut index: u64 := 0
+    while index < 16:
+        mut third_index: u64 := q_ac
+        if index == 0:
+            third_index = q_dc
+        coef.set(index, s_mul_pos(q.get(index).or(sbias_v()), third_index))
+        index = index + 1
     if use_dc != 0:
         coef.set(0, dc_override)
     return 0
@@ -190,16 +201,16 @@ fn vp8_dequant(q: List<u64>, q_dc: u64, q_ac: u64, use_dc: u64, dc_override: u64
 ## RFC 6386 §12.2 DC_PRED for an n x n (16 or 8) block from reconstructed neighbours.
 fn vp8_dc_pred(arena: slice<u8>, plane: u64, stride: u64, px: u64, py: u64, n: u64, have_t: u64, have_l: u64) -> u64:
     mut sum: u64 := 0
-    mut i: u64 := 0
+    mut index: u64 := 0
     if have_t != 0:
-        while i < n:
-            sum = sum + (arena[plane + (py - 1) * stride + px + i] as u64)
-            i = i + 1
-    i = 0
+        while index < n:
+            sum = sum + (arena[plane + (py - 1) * stride + px + index] as u64)
+            index = index + 1
+    index = 0
     if have_l != 0:
-        while i < n:
-            sum = sum + (arena[plane + (py + i) * stride + px - 1] as u64)
-            i = i + 1
+        while index < n:
+            sum = sum + (arena[plane + (py + index) * stride + px - 1] as u64)
+            index = index + 1
     mut lg: u64 := 4
     if n == 8:
         lg = 3
@@ -208,6 +219,117 @@ fn vp8_dc_pred(arena: slice<u8>, plane: u64, stride: u64, px: u64, py: u64, n: u
     if have_t != 0 or have_l != 0:
         return (sum + (n >> 1)) >> lg
     return 128
+
+## RFC 6386 §12.3 (luma identical to chroma §12.2): vertical prediction copies the
+## reconstructed row above the macroblock into every row of the prediction block.
+## The caller guarantees a top neighbor exists (mode selection enforces eligibility),
+## so the RFC out-of-bounds fill value 127 for the top frame row is never needed here.
+fn vp8_vertical_prediction(arena: slice<u8>, plane_pixel_offset: u64, plane_stride: u64, block_pixel_column: u64, block_pixel_row: u64, block_size: u64, mut prediction_pixels: List<u64>) -> u64:
+    mut column_index: u64 := 0
+    while column_index < block_size:
+        above_pixel_value := arena[plane_pixel_offset + (block_pixel_row - 1) * plane_stride + block_pixel_column + column_index] as u64
+        mut row_index: u64 := 0
+        while row_index < block_size:
+            prediction_pixels.set(row_index * block_size + column_index, above_pixel_value)
+            row_index = row_index + 1
+        column_index = column_index + 1
+    return 1
+
+## RFC 6386 §12.2: horizontal prediction copies the reconstructed column to the left
+## of the macroblock into every column of the prediction block. The caller guarantees
+## a left neighbor exists, so the RFC out-of-bounds fill value 129 for the leftmost
+## frame column is never needed here.
+fn vp8_horizontal_prediction(arena: slice<u8>, plane_pixel_offset: u64, plane_stride: u64, block_pixel_column: u64, block_pixel_row: u64, block_size: u64, mut prediction_pixels: List<u64>) -> u64:
+    mut row_index: u64 := 0
+    while row_index < block_size:
+        left_pixel_value := arena[plane_pixel_offset + (block_pixel_row + row_index) * plane_stride + block_pixel_column - 1] as u64
+        mut column_index: u64 := 0
+        while column_index < block_size:
+            prediction_pixels.set(row_index * block_size + column_index, left_pixel_value)
+            column_index = column_index + 1
+        row_index = row_index + 1
+    return 1
+
+## RFC 6386 §12.2 TrueMotion prediction: predicted pixel = clamp255(left + above - top_left).
+## The caller guarantees both neighbors exist. Clamping is done without signed types:
+## results below zero become 0 and results above 255 become 255.
+fn vp8_true_motion_prediction(arena: slice<u8>, plane_pixel_offset: u64, plane_stride: u64, block_pixel_column: u64, block_pixel_row: u64, block_size: u64, mut prediction_pixels: List<u64>) -> u64:
+    top_left_pixel_value := arena[plane_pixel_offset + (block_pixel_row - 1) * plane_stride + block_pixel_column - 1] as u64
+    mut row_index: u64 := 0
+    while row_index < block_size:
+        left_neighbor_pixel_value := arena[plane_pixel_offset + (block_pixel_row + row_index) * plane_stride + block_pixel_column - 1] as u64
+        mut column_index: u64 := 0
+        while column_index < block_size:
+            above_neighbor_pixel_value := arena[plane_pixel_offset + (block_pixel_row - 1) * plane_stride + block_pixel_column + column_index] as u64
+            neighbor_pixel_sum := left_neighbor_pixel_value + above_neighbor_pixel_value
+            mut predicted_pixel_value: u64 := 0
+            if top_left_pixel_value < neighbor_pixel_sum:
+                predicted_pixel_value = neighbor_pixel_sum - top_left_pixel_value
+                if predicted_pixel_value > 255:
+                    predicted_pixel_value = 255
+            prediction_pixels.set(row_index * block_size + column_index, predicted_pixel_value)
+            column_index = column_index + 1
+        row_index = row_index + 1
+    return 1
+
+## Select the keyframe luma mode (0=DC, 1=vertical, 2=horizontal, 3=TrueMotion) with the
+## smallest sum of absolute differences against the source luma block. Eligibility rules
+## keep every selected prediction exactly reproducible by the decoder from reconstructed
+## neighbors: vertical needs a top neighbor, horizontal needs a left neighbor, and
+## TrueMotion needs both. DC prediction is eligible everywhere (constant 128 at the
+## top-left macroblock, handled by `vp8_dc_pred`).
+fn vp8_select_luma_macroblock_mode(arena: slice<u8>, red_green_blue_alpha_pixel_offset: u64, image_width: u64, image_height: u64, reconstructed_luma_plane_offset: u64, luma_plane_stride: u64, macroblock_column: u64, macroblock_row: u64, has_top_neighbor: u64, has_left_neighbor: u64, mut prediction_pixels: List<u64>) -> u64:
+    mut best_luma_mode: u64 := 0
+    mut best_sum_absolute_difference: u64 := 18446744073709551615
+    mut candidate_luma_mode: u64 := 0
+    while candidate_luma_mode < 4:
+        mut candidate_is_eligible: u64 := 1
+        if candidate_luma_mode == 1 and has_top_neighbor == 0:
+            candidate_is_eligible = 0
+        elif candidate_luma_mode == 2 and has_left_neighbor == 0:
+            candidate_is_eligible = 0
+        elif candidate_luma_mode == 3 and (has_top_neighbor == 0 or has_left_neighbor == 0):
+            candidate_is_eligible = 0
+        if candidate_is_eligible != 0:
+            mut candidate_dc_prediction_value: u64 := 0
+            if candidate_luma_mode == 0:
+                candidate_dc_prediction_value = vp8_dc_pred(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, has_top_neighbor, has_left_neighbor)
+            elif candidate_luma_mode == 1:
+                _ := vp8_vertical_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            elif candidate_luma_mode == 2:
+                _ := vp8_horizontal_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            else:
+                _ := vp8_true_motion_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            mut sum_absolute_difference: u64 := 0
+            mut block_row_index: u64 := 0
+            while block_row_index < 16:
+                mut block_column_index: u64 := 0
+                while block_column_index < 16:
+                    mut source_pixel_row: u64 := macroblock_row * 16 + block_row_index
+                    if source_pixel_row >= image_height:
+                        source_pixel_row = image_height - 1
+                    mut source_pixel_column: u64 := macroblock_column * 16 + block_column_index
+                    if source_pixel_column >= image_width:
+                        source_pixel_column = image_width - 1
+                    source_pixel_byte_offset := red_green_blue_alpha_pixel_offset + (source_pixel_row * image_width + source_pixel_column) * 4
+                    red_value := arena[source_pixel_byte_offset + 0] as u64
+                    green_value := arena[source_pixel_byte_offset + 1] as u64
+                    blue_value := arena[source_pixel_byte_offset + 2] as u64
+                    source_luma_value := ((66 * red_value + 129 * green_value + 25 * blue_value + 128) >> 8) + 16
+                    mut predicted_pixel_value: u64 := candidate_dc_prediction_value
+                    if candidate_luma_mode != 0:
+                        predicted_pixel_value = prediction_pixels.get(block_row_index * 16 + block_column_index).or(0)
+                    if source_luma_value > predicted_pixel_value:
+                        sum_absolute_difference = sum_absolute_difference + (source_luma_value - predicted_pixel_value)
+                    else:
+                        sum_absolute_difference = sum_absolute_difference + (predicted_pixel_value - source_luma_value)
+                    block_column_index = block_column_index + 1
+                block_row_index = block_row_index + 1
+            if sum_absolute_difference < best_sum_absolute_difference:
+                best_sum_absolute_difference = sum_absolute_difference
+                best_luma_mode = candidate_luma_mode
+        candidate_luma_mode = candidate_luma_mode + 1
+    return best_luma_mode
 
 # ---------------------------------------------------------------------------
 # Bit-exact VP8 Boolean Arithmetic Encoder (RFC 6386 §7.3)
@@ -235,15 +357,15 @@ fn be_put(arena: slice<mut u8>, mut be: List<u64>, bit: u64, prob: u64) -> u64:
         if nbb >= 64:
             out_b := (val >> 8) & 255
             if (val & 65536) != 0:
-                mut k: u64 := pos
-                while k > start:
-                    k = k - 1
-                    cur_b := arena[k] as u64
+                mut third_index: u64 := pos
+                while third_index > start:
+                    third_index = third_index - 1
+                    cur_b := arena[third_index] as u64
                     if cur_b == 255:
-                        arena[k] = 0 as u8
+                        arena[third_index] = 0 as u8
                     else:
-                        arena[k] = (cur_b + 1) as u8
-                        k = start
+                        arena[third_index] = (cur_b + 1) as u8
+                        third_index = start
             arena[pos] = out_b as u8
             pos = pos + 1
             val = val & 255
@@ -256,90 +378,223 @@ fn be_put(arena: slice<mut u8>, mut be: List<u64>, bit: u64, prob: u64) -> u64:
     return 0
 
 fn be_put_lit(arena: slice<mut u8>, mut be: List<u64>, val: u64, nbits: u64) -> u64:
-    mut i: u64 := nbits
-    while i > 0:
-        i = i - 1
-        _ := be_put(arena, be, (val >> i) & 1, 128)
+    mut index: u64 := nbits
+    while index > 0:
+        index = index - 1
+        _ := be_put(arena, be, (val >> index) & 1, 128)
     return 0
 
 fn be_flush(arena: slice<mut u8>, mut be: List<u64>) -> u64:
-    mut i: u64 := 0
-    while i < 32:
+    mut index: u64 := 0
+    while index < 32:
         _ := be_put(arena, be, 0, 128)
-        i = i + 1
+        index = index + 1
     return be.get(0).or(0)
+
+## Encode a keyframe luma mode with the RFC 6386 §11.2 `kf_ymode_tree` paths
+## DC_PRED="100", V_PRED="101", H_PRED="110", TM_PRED="111" and
+## `kf_ymode_prob` = {145, 156, 163, 128}. Note that "0" at the root is B_PRED,
+## so every whole-macroblock mode begins with bit 1 at probability 145.
+fn vp8_encode_keyframe_luma_mode(arena: slice<mut u8>, mut boolean_encoder: List<u64>, luma_mode: u64) -> u64:
+    if luma_mode == 0:  # DC_PRED = "100"
+        _ := be_put(arena, boolean_encoder, 1, 145)
+        _ := be_put(arena, boolean_encoder, 0, 156)
+        _ := be_put(arena, boolean_encoder, 0, 163)
+    elif luma_mode == 1:  # V_PRED = "101"
+        _ := be_put(arena, boolean_encoder, 1, 145)
+        _ := be_put(arena, boolean_encoder, 0, 156)
+        _ := be_put(arena, boolean_encoder, 1, 163)
+    elif luma_mode == 2:  # H_PRED = "110"
+        _ := be_put(arena, boolean_encoder, 1, 145)
+        _ := be_put(arena, boolean_encoder, 1, 156)
+        _ := be_put(arena, boolean_encoder, 0, 128)
+    else:  # TM_PRED = "111"
+        _ := be_put(arena, boolean_encoder, 1, 145)
+        _ := be_put(arena, boolean_encoder, 1, 156)
+        _ := be_put(arena, boolean_encoder, 1, 128)
+    return 0
+
+## Sum of absolute horizontal and vertical luma differences between adjacent
+## source pixels inside one macroblock. Flat macroblocks score near zero;
+## detailed macroblocks score in the thousands. Coordinates are clamped to
+## the frame extent, matching the residual computation in the main encoder.
+fn vp8_macroblock_detail_score(arena: slice<u8>, red_green_blue_alpha_pixel_offset: u64, image_width: u64, image_height: u64, macroblock_column: u64, macroblock_row: u64) -> u64:
+    mut detail_score: u64 := 0
+    mut row_index: u64 := 0
+    while row_index < 16:
+        mut source_pixel_row: u64 := macroblock_row * 16 + row_index
+        if source_pixel_row >= image_height:
+            source_pixel_row = image_height - 1
+        mut column_index: u64 := 0
+        while column_index < 16:
+            mut source_pixel_column: u64 := macroblock_column * 16 + column_index
+            if source_pixel_column >= image_width:
+                source_pixel_column = image_width - 1
+            mut next_pixel_column: u64 := macroblock_column * 16 + column_index + 1
+            if next_pixel_column >= image_width:
+                next_pixel_column = image_width - 1
+            current_byte_offset := red_green_blue_alpha_pixel_offset + (source_pixel_row * image_width + source_pixel_column) * 4
+            next_byte_offset := red_green_blue_alpha_pixel_offset + (source_pixel_row * image_width + next_pixel_column) * 4
+            current_luma_value := ((66 * (arena[current_byte_offset + 0] as u64) + 129 * (arena[current_byte_offset + 1] as u64) + 25 * (arena[current_byte_offset + 2] as u64) + 128) >> 8) + 16
+            next_horizontal_luma_value := ((66 * (arena[next_byte_offset + 0] as u64) + 129 * (arena[next_byte_offset + 1] as u64) + 25 * (arena[next_byte_offset + 2] as u64) + 128) >> 8) + 16
+            if next_horizontal_luma_value > current_luma_value:
+                detail_score = detail_score + (next_horizontal_luma_value - current_luma_value)
+            else:
+                detail_score = detail_score + (current_luma_value - next_horizontal_luma_value)
+            column_index = column_index + 1
+        row_index = row_index + 1
+    mut column_index: u64 := 0
+    while column_index < 16:
+        mut source_pixel_column: u64 := macroblock_column * 16 + column_index
+        if source_pixel_column >= image_width:
+            source_pixel_column = image_width - 1
+        mut row_index: u64 := 0
+        while row_index < 16:
+            mut source_pixel_row: u64 := macroblock_row * 16 + row_index
+            if source_pixel_row >= image_height:
+                source_pixel_row = image_height - 1
+            mut next_pixel_row: u64 := macroblock_row * 16 + row_index + 1
+            if next_pixel_row >= image_height:
+                next_pixel_row = image_height - 1
+            current_byte_offset := red_green_blue_alpha_pixel_offset + (source_pixel_row * image_width + source_pixel_column) * 4
+            next_byte_offset := red_green_blue_alpha_pixel_offset + (next_pixel_row * image_width + source_pixel_column) * 4
+            current_luma_value := ((66 * (arena[current_byte_offset + 0] as u64) + 129 * (arena[current_byte_offset + 1] as u64) + 25 * (arena[current_byte_offset + 2] as u64) + 128) >> 8) + 16
+            next_vertical_luma_value := ((66 * (arena[next_byte_offset + 0] as u64) + 129 * (arena[next_byte_offset + 1] as u64) + 25 * (arena[next_byte_offset + 2] as u64) + 128) >> 8) + 16
+            if next_vertical_luma_value > current_luma_value:
+                detail_score = detail_score + (next_vertical_luma_value - current_luma_value)
+            else:
+                detail_score = detail_score + (current_luma_value - next_vertical_luma_value)
+            row_index = row_index + 1
+        column_index = column_index + 1
+    return detail_score
+
+## Assign one of the four frame segments (RFC 6386 §10) from the macroblock
+## detail score: segment 2 is coarse quantization for flat macroblocks,
+## segment 1 is finer quantization for detailed macroblocks, segment 3 is
+## the finest quantization (plus a loop-filter delta in the frame header),
+## and segment 0 is the baseline frame quantizer for everything else.
+fn vp8_select_macroblock_segment_identifier(arena: slice<u8>, red_green_blue_alpha_pixel_offset: u64, image_width: u64, image_height: u64, macroblock_column: u64, macroblock_row: u64) -> u64:
+    detail_score := vp8_macroblock_detail_score(arena, red_green_blue_alpha_pixel_offset, image_width, image_height, macroblock_column, macroblock_row)
+    if detail_score >= 3600:
+        return 3
+    if detail_score >= 720:
+        return 1
+    if detail_score <= 240:
+        return 2
+    return 0
+
+## Encode a macroblock segment identifier with the RFC 6386 §10
+## `mb_segment_tree` paths 0="00", 1="01", 2="10", 3="11" and tree
+## probabilities {192, 176, 160} signalled in the frame header. The
+## reference decoder reads the first bit with the root probability, then
+## the second bit with probability 176 for identifiers 0/1 and with
+## probability 160 for identifiers 2/3.
+fn vp8_encode_macroblock_segment_identifier(arena: slice<mut u8>, mut boolean_encoder: List<u64>, segment_identifier: u64) -> u64:
+    if segment_identifier == 0:
+        _ := be_put(arena, boolean_encoder, 0, 192)
+        _ := be_put(arena, boolean_encoder, 0, 176)
+    elif segment_identifier == 1:
+        _ := be_put(arena, boolean_encoder, 0, 192)
+        _ := be_put(arena, boolean_encoder, 1, 176)
+    elif segment_identifier == 2:
+        _ := be_put(arena, boolean_encoder, 1, 192)
+        _ := be_put(arena, boolean_encoder, 0, 160)
+    else:
+        _ := be_put(arena, boolean_encoder, 1, 192)
+        _ := be_put(arena, boolean_encoder, 1, 160)
+    return 0
+
+## Encode one optional signed segment feature value exactly as the RFC 6386
+## reference decoder `bool_maybe_get_int` reads it: a presence bit at
+## probability 128, then (only when present) the magnitude as `bit_count`
+## literal bits and a sign bit (0 = positive, 1 = negative) at probability
+## 128. A zero magnitude is encoded by the presence bit alone.
+fn vp8_encode_optional_signed_segment_feature(arena: slice<mut u8>, mut boolean_encoder: List<u64>, feature_delta_magnitude: u64, feature_delta_is_negative: u64, feature_delta_bit_count: u64) -> u64:
+    if feature_delta_magnitude == 0:
+        _ := be_put(arena, boolean_encoder, 0, 128)
+        return 0
+    _ := be_put(arena, boolean_encoder, 1, 128)
+    _ := be_put_lit(arena, boolean_encoder, feature_delta_magnitude, feature_delta_bit_count)
+    _ := be_put(arena, boolean_encoder, feature_delta_is_negative, 128)
+    return 0
 
 # ---------------------------------------------------------------------------
 # Transforms: 4x4 Forward DCT & 4x4 Forward Walsh-Hadamard (RFC 6386 §14.3)
 # ---------------------------------------------------------------------------
 
 fn fdct4x4(inp: List<u64>, mut out: List<u64>) -> u64:
-    mut tmp: List<u64> := []
+    mut temporary_values: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        tmp.add(sbias_v())
+        temporary_values.add(sbias_v())
         zi = zi + 1
-    mut i: u64 := 0
-    while i < 4:
-        r := i * 4
+    mut index: u64 := 0
+    while index < 4:
+        r := index * 4
         a := s_mul_pos(s_add(inp.get(r + 0).or(sbias_v()), inp.get(r + 3).or(sbias_v())), 8)
         b := s_mul_pos(s_add(inp.get(r + 1).or(sbias_v()), inp.get(r + 2).or(sbias_v())), 8)
         c := s_mul_pos(s_sub(inp.get(r + 1).or(sbias_v()), inp.get(r + 2).or(sbias_v())), 8)
         d := s_mul_pos(s_sub(inp.get(r + 0).or(sbias_v()), inp.get(r + 3).or(sbias_v())), 8)
-        tmp.set(r + 0, s_add(a, b))
-        tmp.set(r + 2, s_sub(a, b))
+        temporary_values.set(r + 0, s_add(a, b))
+        temporary_values.set(r + 2, s_sub(a, b))
         t1 := s_add(s_add(s_mul_pos(c, 2217), s_mul_pos(d, 5352)), s_from_u(14500))
         t3 := s_add(s_sub(s_mul_pos(d, 2217), s_mul_pos(c, 5352)), s_from_u(7500))
-        tmp.set(r + 1, s_shr(t1, 12))
-        tmp.set(r + 3, s_shr(t3, 12))
-        i = i + 1
-    i = 0
-    while i < 4:
-        a := s_add(tmp.get(0 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
-        b := s_add(tmp.get(4 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
-        c := s_sub(tmp.get(4 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
-        d := s_sub(tmp.get(0 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
-        out.set(0 + i, s_shr(s_add(s_add(a, b), s_from_u(7)), 4))
-        out.set(8 + i, s_shr(s_sub(s_add(a, s_from_u(7)), b), 4))
+        temporary_values.set(r + 1, s_shr(t1, 12))
+        temporary_values.set(r + 3, s_shr(t3, 12))
+        index = index + 1
+    index = 0
+    while index < 4:
+        a := s_add(temporary_values.get(0 + index).or(sbias_v()), temporary_values.get(12 + index).or(sbias_v()))
+        b := s_add(temporary_values.get(4 + index).or(sbias_v()), temporary_values.get(8 + index).or(sbias_v()))
+        c := s_sub(temporary_values.get(4 + index).or(sbias_v()), temporary_values.get(8 + index).or(sbias_v()))
+        d := s_sub(temporary_values.get(0 + index).or(sbias_v()), temporary_values.get(12 + index).or(sbias_v()))
+        out.set(0 + index, s_shr(s_add(s_add(a, b), s_from_u(7)), 4))
+        out.set(8 + index, s_shr(s_sub(s_add(a, s_from_u(7)), b), 4))
         mut v1 := s_shr(s_add(s_add(s_mul_pos(c, 2217), s_mul_pos(d, 5352)), s_from_u(12000)), 16)
         if d != sbias_v():
             v1 = s_add(v1, s_from_u(1))
-        out.set(4 + i, v1)
-        out.set(12 + i, s_shr(s_add(s_sub(s_mul_pos(d, 2217), s_mul_pos(c, 5352)), s_from_u(51000)), 16))
-        i = i + 1
-    tmp.free()
+        out.set(4 + index, v1)
+        out.set(12 + index, s_shr(s_add(s_sub(s_mul_pos(d, 2217), s_mul_pos(c, 5352)), s_from_u(51000)), 16))
+        index = index + 1
+    temporary_values.free()
     return 0
 
-fn fwht4x4(inp: List<u64>, mut out: List<u64>) -> u64:
-    mut tmp: List<u64> := []
-    mut zi: u64 := 0
-    while zi < 16:
-        tmp.add(sbias_v())
-        zi = zi + 1
-    mut i: u64 := 0
-    while i < 4:
-        r := i * 4
-        a := s_add(inp.get(r + 0).or(sbias_v()), inp.get(r + 2).or(sbias_v()))
-        d := s_add(inp.get(r + 1).or(sbias_v()), inp.get(r + 3).or(sbias_v()))
-        b := s_sub(inp.get(r + 1).or(sbias_v()), inp.get(r + 3).or(sbias_v()))
-        c := s_sub(inp.get(r + 0).or(sbias_v()), inp.get(r + 2).or(sbias_v()))
-        tmp.set(r + 0, s_add(a, d))
-        tmp.set(r + 1, s_add(b, c))
-        tmp.set(r + 2, s_sub(a, d))
-        tmp.set(r + 3, s_sub(c, b))
-        i = i + 1
-    i = 0
-    while i < 4:
-        a := s_add(tmp.get(0 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
-        d := s_add(tmp.get(4 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
-        b := s_sub(tmp.get(4 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
-        c := s_sub(tmp.get(0 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
-        out.set(0 + i, s_shr(s_add(s_add(a, d), s_from_u(1)), 1))
-        out.set(4 + i, s_shr(s_add(s_add(b, c), s_from_u(1)), 1))
-        out.set(8 + i, s_shr(s_add(s_sub(a, d), s_from_u(1)), 1))
-        out.set(12 + i, s_shr(s_add(s_sub(c, b), s_from_u(1)), 1))
-        i = i + 1
-    tmp.free()
+## Forward Walsh-Hadamard transform. The butterfly definitions mirror RFC 6386
+## \u00a714.3 `vp8_short_inv_walsh4x4_c` exactly (outer pair = elements 0/3, inner pair =
+## elements 1/2, outputs [outer+inner, inner_diff+outer_diff, outer-inner,
+## outer_diff-inner_diff]) so that the RFC inverse transform reconstructs the input
+## DC values without permuting subblock rows/columns 2 and 3. The previous textbook
+## butterfly order (pairs 0/2 and 1/3) swapped those subblocks in decoder output.
+fn fwht4x4(input_values: List<u64>, mut output_coefficients: List<u64>) -> u64:
+    mut temporary_values: List<u64> := []
+    mut buffer_initialization_index: u64 := 0
+    while buffer_initialization_index < 16:
+        temporary_values.add(sbias_v())
+        buffer_initialization_index = buffer_initialization_index + 1
+    mut row_index: u64 := 0
+    while row_index < 4:
+        row_base_offset := row_index * 4
+        horizontal_outer_pair_sum := s_add(input_values.get(row_base_offset + 0).or(sbias_v()), input_values.get(row_base_offset + 3).or(sbias_v()))
+        horizontal_inner_pair_sum := s_add(input_values.get(row_base_offset + 1).or(sbias_v()), input_values.get(row_base_offset + 2).or(sbias_v()))
+        horizontal_inner_pair_difference := s_sub(input_values.get(row_base_offset + 1).or(sbias_v()), input_values.get(row_base_offset + 2).or(sbias_v()))
+        horizontal_outer_pair_difference := s_sub(input_values.get(row_base_offset + 0).or(sbias_v()), input_values.get(row_base_offset + 3).or(sbias_v()))
+        temporary_values.set(row_base_offset + 0, s_add(horizontal_outer_pair_sum, horizontal_inner_pair_sum))
+        temporary_values.set(row_base_offset + 1, s_add(horizontal_inner_pair_difference, horizontal_outer_pair_difference))
+        temporary_values.set(row_base_offset + 2, s_sub(horizontal_outer_pair_sum, horizontal_inner_pair_sum))
+        temporary_values.set(row_base_offset + 3, s_sub(horizontal_outer_pair_difference, horizontal_inner_pair_difference))
+        row_index = row_index + 1
+    mut column_index: u64 := 0
+    while column_index < 4:
+        vertical_outer_pair_sum := s_add(temporary_values.get(0 + column_index).or(sbias_v()), temporary_values.get(12 + column_index).or(sbias_v()))
+        vertical_inner_pair_sum := s_add(temporary_values.get(4 + column_index).or(sbias_v()), temporary_values.get(8 + column_index).or(sbias_v()))
+        vertical_inner_pair_difference := s_sub(temporary_values.get(4 + column_index).or(sbias_v()), temporary_values.get(8 + column_index).or(sbias_v()))
+        vertical_outer_pair_difference := s_sub(temporary_values.get(0 + column_index).or(sbias_v()), temporary_values.get(12 + column_index).or(sbias_v()))
+        output_coefficients.set(0 + column_index, s_shr(s_add(s_add(vertical_outer_pair_sum, vertical_inner_pair_sum), s_from_u(1)), 1))
+        output_coefficients.set(4 + column_index, s_shr(s_add(s_add(vertical_inner_pair_difference, vertical_outer_pair_difference), s_from_u(1)), 1))
+        output_coefficients.set(8 + column_index, s_shr(s_add(s_sub(vertical_outer_pair_sum, vertical_inner_pair_sum), s_from_u(1)), 1))
+        output_coefficients.set(12 + column_index, s_shr(s_add(s_sub(vertical_outer_pair_difference, vertical_inner_pair_difference), s_from_u(1)), 1))
+        column_index = column_index + 1
+    temporary_values.free()
     return 0
 
 fn zigzag(idx: u64) -> u64:
@@ -399,11 +654,11 @@ fn dflt_prob(arena: slice<u8>, dflt_off: u64, plane: u64, band: u64, ctx: u64, n
 
 fn encode_cat_bits(arena: slice<mut u8>, mut be: List<u64>, val: u64, probs: List<u64>) -> u64:
     n := probs.len()
-    mut k: u64 := 0
-    while k < n:
-        sh := (n - 1) - k
-        _ := be_put(arena, be, (val >> sh) & 1, probs.get(k).or(128))
-        k = k + 1
+    mut third_index: u64 := 0
+    while third_index < n:
+        sh := (n - 1) - third_index
+        _ := be_put(arena, be, (val >> sh) & 1, probs.get(third_index).or(128))
+        third_index = third_index + 1
     return 0
 
 fn encode_block(arena: slice<mut u8>, dflt_off: u64, mut be: List<u64>, qc: List<u64>, plane: u64, first_coeff: u64, init_ctx: u64) -> u64:
@@ -419,22 +674,22 @@ fn encode_block(arena: slice<mut u8>, dflt_off: u64, mut be: List<u64>, qc: List
 
     mut ctx: u64 := init_ctx
     mut prev_zero: u64 := 0
-    mut i: u64 := first_coeff
-    while i < 16:
-        bd := coeff_band(i)
-        if last_nz_ok == 0 or i > last_nz:
+    mut index: u64 := first_coeff
+    while index < 16:
+        bd := coeff_band(index)
+        if last_nz_ok == 0 or index > last_nz:
             _ := be_put(arena, be, 0, dflt_prob(arena, dflt_off, plane, bd, ctx, 0))
-            if i == first_coeff:
+            if index == first_coeff:
                 return 0
             return 1
         if prev_zero == 0:
             _ := be_put(arena, be, 1, dflt_prob(arena, dflt_off, plane, bd, ctx, 0))
-        v := qc.get(zigzag(i)).or(sbias_v())
+        v := qc.get(zigzag(index)).or(sbias_v())
         if v == sbias_v():
             _ := be_put(arena, be, 0, dflt_prob(arena, dflt_off, plane, bd, ctx, 1))
             ctx = 0
             prev_zero = 1
-            i = i + 1
+            index = index + 1
             continue
         prev_zero = 0
         _ := be_put(arena, be, 1, dflt_prob(arena, dflt_off, plane, bd, ctx, 1))
@@ -498,348 +753,508 @@ fn encode_block(arena: slice<mut u8>, dflt_off: u64, mut be: List<u64>, qc: List
                     p6.free()
             _ := be_put(arena, be, sign, 128)
             ctx = 2
-        i = i + 1
+        index = index + 1
     return 1
 
 ## Full RFC 6386 VP8 Lossy WebP Keyframe Encoder (RGBA8 -> RIFF WEBP `VP8 `).
 ## Uses exact RFC 6386 tables, full 4x4 FDCT + Y2 FWHT, AC + DC texture residuals,
-## and works across all valid resolutions (16x16, 32x32, 64x64, 128x96, 320x240, ...).
-## `scratch_off` needs at least `8192 + mb_w * 32` bytes inside `arena`.
+## per-macroblock DC/V/H/TM luma prediction, four-segment quantizer adaptation,
+## and the normal loop filter, and works across all valid resolutions
+## (16x16, 32x32, 64x64, 128x96, 320x240, ...).
+## `scratch_off` must have room for the 4096-byte table area, the three reconstructed
+## planes, a `1024 + total_macroblocks` Partition 0 reserve, and the token partition,
+## all inside `arena` and disjoint from the output region at `out_off`.
 ## Returns total encoded RIFF WEBP byte length at `arena[out_off..]`.
 pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, quality: u64, scratch_off: u64, out_off: u64) -> u64:
     if width == 0 or height == 0 or width > 16383 or height > 16383:
         return 0
-    mut q: u64 := quality
-    if q == 0:
-        q = 1
-    if q > 100:
-        q = 100
-    qindex := ((100 - q) * 127) / 99
+    mut clamped_quality: u64 := quality
+    if clamped_quality == 0:
+        clamped_quality = 1
+    if clamped_quality > 100:
+        clamped_quality = 100
+    quantization_index := ((100 - clamped_quality) * 127) / 99
 
     # Layout tables inside scratch_off:
-    upd_off := scratch_off             # 1056
-    dflt_off := scratch_off + 1088     # 1056
-    dcq_off := scratch_off + 2176      # 128
-    acq_off := scratch_off + 2304      # 256 (u16 LE)
-    mb_w := (width + 15) / 16
-    mb_h := (height + 15) / 16
-    ystride := mb_w * 16
-    cstride := mb_w * 8
-    recon_y := scratch_off + 4096
-    recon_u := recon_y + ystride * mb_h * 16
-    recon_v := recon_u + cstride * mb_h * 8
-    p0_off := recon_v + cstride * mb_h * 8 + 64   # Partition 0 staging
-    _ := vp8_tables.fill_coeff_update_probs(arena, upd_off)
-    _ := vp8_tables.fill_default_coeff_probs(arena, dflt_off)
-    _ := vp8_tables.fill_dc_qlookup(arena, dcq_off)
-    _ := vp8_tables.fill_ac_qlookup_u16(arena, acq_off)
+    coefficient_update_probabilities_offset := scratch_off             # 1056
+    default_coefficient_probabilities_offset := scratch_off + 1088     # 1056
+    dc_quantizer_lookup_table_offset := scratch_off + 2176      # 128
+    ac_quantizer_lookup_table_offset := scratch_off + 2304      # 256 (u16 LE)
+    macroblock_column_count := (width + 15) / 16
+    macroblock_row_count := (height + 15) / 16
+    luma_plane_stride := macroblock_column_count * 16
+    chroma_plane_stride := macroblock_column_count * 8
+    reconstructed_luma_plane_offset := scratch_off + 4096
+    reconstructed_chroma_u_plane_offset := reconstructed_luma_plane_offset + luma_plane_stride * macroblock_row_count * 16
+    reconstructed_chroma_v_plane_offset := reconstructed_chroma_u_plane_offset + chroma_plane_stride * macroblock_row_count * 8
+    partition_zero_offset := reconstructed_chroma_v_plane_offset + chroma_plane_stride * macroblock_row_count * 8 + 64   # Partition 0 staging
+    _ := vp8_tables.fill_coeff_update_probs(arena, coefficient_update_probabilities_offset)
+    _ := vp8_tables.fill_default_coeff_probs(arena, default_coefficient_probabilities_offset)
+    _ := vp8_tables.fill_dc_qlookup(arena, dc_quantizer_lookup_table_offset)
+    _ := vp8_tables.fill_ac_qlookup_u16(arena, ac_quantizer_lookup_table_offset)
 
-    q_y_dc := arena[dcq_off + qindex] as u64
-    q_y_ac := read_le16(arena, acq_off + qindex * 2)
-    mut q_y2_dc: u64 := q_y_dc * 2
-    if q_y2_dc < 8:
-        q_y2_dc = 8
-    mut q_y2_ac: u64 := (q_y_ac * 155) / 100
-    if q_y2_ac < 8:
-        q_y2_ac = 8
-    mut q_uv_dc: u64 := q_y_dc
-    if q_uv_dc > 132:
-        q_uv_dc = 132
-    q_uv_ac := q_y_ac
+    mut luma_dc_quantizer_step: u64 := arena[dc_quantizer_lookup_table_offset + quantization_index] as u64
+    mut luma_ac_quantizer_step: u64 := read_le16(arena, ac_quantizer_lookup_table_offset + quantization_index * 2)
+    mut luma_second_order_dc_quantizer_step: u64 := luma_dc_quantizer_step * 2
+    if luma_second_order_dc_quantizer_step < 8:
+        luma_second_order_dc_quantizer_step = 8
+    mut luma_second_order_ac_quantizer_step: u64 := (luma_ac_quantizer_step * 155) / 100
+    if luma_second_order_ac_quantizer_step < 8:
+        luma_second_order_ac_quantizer_step = 8
+    mut chroma_dc_quantizer_step: u64 := luma_dc_quantizer_step
+    if chroma_dc_quantizer_step > 132:
+        chroma_dc_quantizer_step = 132
+    mut chroma_ac_quantizer_step: u64 := luma_ac_quantizer_step
 
-    total_mbs := mb_w * mb_h
+    # Segment feature deltas (RFC 6386 §9.3, delta mode): segment 0 keeps the
+    # frame quantizer, segment 1 refines detailed macroblocks by up to 8
+    # quantizer indices, segment 2 coarsens flat macroblocks by 12 indices,
+    # and segment 3 refines the most detailed macroblocks by up to 16 indices
+    # while adding 8 to their loop filter level. The decoder clamps every
+    # segment quantizer index into 0..127 (RFC 6386 §20.4 `clamp_q`).
+    mut segment_quantizer_delta_magnitudes: List<u64> := []
+    mut segment_quantizer_delta_is_negative_flags: List<u64> := []
+    mut segment_loop_filter_delta_magnitudes: List<u64> := [0, 0, 0, 8]
+    mut segment_fine_delta_magnitude: u64 := 8
+    if segment_fine_delta_magnitude > quantization_index:
+        segment_fine_delta_magnitude = quantization_index
+    mut segment_finest_delta_magnitude: u64 := 16
+    if segment_finest_delta_magnitude > quantization_index:
+        segment_finest_delta_magnitude = quantization_index
+    segment_quantizer_delta_magnitudes.add(0)
+    segment_quantizer_delta_is_negative_flags.add(0)
+    segment_quantizer_delta_magnitudes.add(segment_fine_delta_magnitude)
+    segment_quantizer_delta_is_negative_flags.add(1)
+    segment_quantizer_delta_magnitudes.add(12)
+    segment_quantizer_delta_is_negative_flags.add(0)
+    segment_quantizer_delta_magnitudes.add(segment_finest_delta_magnitude)
+    segment_quantizer_delta_is_negative_flags.add(1)
 
-    # 1. Encode Partition 0 with EXACT RFC 6386 §13.4 coeff_update_probs
-    mut p0: List<u64> := [p0_off, 0, 255, 56, p0_off]
-    _ := be_put(arena, p0, 0, 128)          # color_space
-    _ := be_put(arena, p0, 0, 128)          # clamping_type
-    _ := be_put(arena, p0, 0, 128)          # segmentation_enabled
-    _ := be_put(arena, p0, 0, 128)          # filter_type
-    _ := be_put_lit(arena, p0, 0, 6)        # loop_filter_level
-    _ := be_put_lit(arena, p0, 0, 3)        # sharpness_level
-    _ := be_put(arena, p0, 0, 128)          # loop_filter_adj_enable
-    _ := be_put_lit(arena, p0, 0, 2)        # nbr_of_dct_partitions = 0 (1 partition)
-    _ := be_put_lit(arena, p0, qindex, 7)   # y_ac_qi
-    mut qi: u64 := 0
-    while qi < 5:
-        _ := be_put(arena, p0, 0, 128)
-        qi = qi + 1
-    _ := be_put(arena, p0, 0, 128)          # refresh_entropy_probs
-    mut ui: u64 := 0
-    while ui < 1056:
-        _ := be_put(arena, p0, 0, arena[upd_off + ui] as u64)
-        ui = ui + 1
-    _ := be_put(arena, p0, 0, 128)          # mb_no_skip_coeff = 0 (full residual coding)
-    mut mi: u64 := 0
-    while mi < total_mbs:
-        _ := be_put(arena, p0, 1, 145)      # kf_ymode = DC_PRED (1,0,0)
-        _ := be_put(arena, p0, 0, 156)
-        _ := be_put(arena, p0, 0, 163)
-        _ := be_put(arena, p0, 0, 142)      # uv_mode = DC_PRED (0)
-        mi = mi + 1
-    p0_end := be_flush(arena, p0)
-    p0.free()
-    p0_len := p0_end - p0_off
+    # Per-segment quantizer steps, derived exactly as the decoder derives
+    # them (RFC 6386 §20.4 `dequant_init`): second-order DC is doubled and
+    # second-order AC is scaled by 155/100 (both with minimum 8), and the
+    # chroma DC step is clamped to 132.
+    mut segment_luma_dc_quantizer_steps: List<u64> := []
+    mut segment_luma_ac_quantizer_steps: List<u64> := []
+    mut segment_luma_second_order_dc_quantizer_steps: List<u64> := []
+    mut segment_luma_second_order_ac_quantizer_steps: List<u64> := []
+    mut segment_chroma_dc_quantizer_steps: List<u64> := []
+    mut segment_chroma_ac_quantizer_steps: List<u64> := []
+    mut segment_precomputation_index: u64 := 0
+    while segment_precomputation_index < 4:
+        segment_delta_magnitude := segment_quantizer_delta_magnitudes.get(segment_precomputation_index).or(0)
+        mut segment_quantizer_index: u64 := quantization_index
+        if segment_quantizer_delta_is_negative_flags.get(segment_precomputation_index).or(0) == 1:
+            if segment_quantizer_index >= segment_delta_magnitude:
+                segment_quantizer_index = segment_quantizer_index - segment_delta_magnitude
+            else:
+                segment_quantizer_index = 0
+        else:
+            segment_quantizer_index = segment_quantizer_index + segment_delta_magnitude
+            if segment_quantizer_index > 127:
+                segment_quantizer_index = 127
+        segment_luma_dc_step := arena[dc_quantizer_lookup_table_offset + segment_quantizer_index] as u64
+        segment_luma_ac_step := read_le16(arena, ac_quantizer_lookup_table_offset + segment_quantizer_index * 2)
+        mut segment_second_order_dc_step: u64 := segment_luma_dc_step * 2
+        if segment_second_order_dc_step < 8:
+            segment_second_order_dc_step = 8
+        mut segment_second_order_ac_step: u64 := (segment_luma_ac_step * 155) / 100
+        if segment_second_order_ac_step < 8:
+            segment_second_order_ac_step = 8
+        mut segment_chroma_dc_step: u64 := segment_luma_dc_step
+        if segment_chroma_dc_step > 132:
+            segment_chroma_dc_step = 132
+        segment_luma_dc_quantizer_steps.add(segment_luma_dc_step)
+        segment_luma_ac_quantizer_steps.add(segment_luma_ac_step)
+        segment_luma_second_order_dc_quantizer_steps.add(segment_second_order_dc_step)
+        segment_luma_second_order_ac_quantizer_steps.add(segment_second_order_ac_step)
+        segment_chroma_dc_quantizer_steps.add(segment_chroma_dc_step)
+        segment_chroma_ac_quantizer_steps.add(segment_luma_ac_step)
+        segment_precomputation_index = segment_precomputation_index + 1
+
+    # Frame loop filter level grows mildly with the quantizer index and is
+    # signalled in Partition 0 (RFC 6386 §9.4). Per-segment loop filter
+    # deltas above adjust it per macroblock in the decoder.
+    mut loop_filter_level_value: u64 := 4 + quantization_index / 2
+    if loop_filter_level_value > 63:
+        loop_filter_level_value = 63
+
+    total_macroblocks := macroblock_column_count * macroblock_row_count
 
     # 2. Encode Token Partition 0 (full Y2 + 16 Y AC + 4 U + 4 V per macroblock)
-    t0_off := p0_off + p0_len + 16
-    mut t0: List<u64> := [t0_off, 0, 255, 56, t0_off]
-    mut top_y: List<u64> := []
-    mut top_y2: List<u64> := []
-    mut top_u: List<u64> := []
-    mut top_v: List<u64> := []
-    mut ti: u64 := 0
-    while ti < mb_w:
-        top_y2.add(0)
-        mut k4: u64 := 0
-        while k4 < 4:
-            top_y.add(0)
-            k4 = k4 + 1
-        top_u.add(0)
-        top_u.add(0)
-        top_v.add(0)
-        top_v.add(0)
-        ti = ti + 1
+    # Token partition is staged after a generous Partition 0 reserve because modes are
+    # selected sequentially during token encoding; Partition 0 is encoded afterwards
+    # from the stored per-macroblock modes and copied ahead of the tokens at assembly.
+    token_partition_offset := partition_zero_offset + 1024 + total_macroblocks
+    mut token_partition_boolean_encoder: List<u64> := [token_partition_offset, 0, 255, 56, token_partition_offset]
+    mut top_luma_nonzero_flags: List<u64> := []
+    mut top_luma_dc_nonzero_flags: List<u64> := []
+    mut top_chroma_u_nonzero_flags: List<u64> := []
+    mut top_chroma_v_nonzero_flags: List<u64> := []
+    mut top_context_initialization_index: u64 := 0
+    while top_context_initialization_index < macroblock_column_count:
+        top_luma_dc_nonzero_flags.add(0)
+        mut subblock_column_initialization_index: u64 := 0
+        while subblock_column_initialization_index < 4:
+            top_luma_nonzero_flags.add(0)
+            subblock_column_initialization_index = subblock_column_initialization_index + 1
+        top_chroma_u_nonzero_flags.add(0)
+        top_chroma_u_nonzero_flags.add(0)
+        top_chroma_v_nonzero_flags.add(0)
+        top_chroma_v_nonzero_flags.add(0)
+        top_context_initialization_index = top_context_initialization_index + 1
 
-    mut blk_in: List<u64> := []
-    mut blk_dct: List<u64> := []
-    mut blk_q: List<u64> := []
-    mut y_dcs: List<u64> := []
-    mut y_all_q: List<u64> := []
-    mut y_rdc: List<u64> := []
-    mut rcoef: List<u64> := []
-    mut zi: u64 := 0
-    while zi < 16:
-        blk_in.add(sbias_v())
-        blk_dct.add(sbias_v())
-        blk_q.add(sbias_v())
-        y_dcs.add(sbias_v())
-        zi = zi + 1
-    zi = 0
-    while zi < 16:
-        y_rdc.add(sbias_v())
-        rcoef.add(sbias_v())
-        zi = zi + 1
-    zi = 0
-    while zi < 256:
-        y_all_q.add(sbias_v())
-        zi = zi + 1
+    mut block_input_pixels: List<u64> := []
+    mut block_transform_coefficients: List<u64> := []
+    mut block_quantized_coefficients: List<u64> := []
+    mut luma_subblock_dc_values: List<u64> := []
+    mut luma_subblock_quantized_coefficients: List<u64> := []
+    mut reconstructed_luma_dc_values: List<u64> := []
+    mut reconstructed_coefficients: List<u64> := []
+    mut buffer_initialization_index: u64 := 0
+    while buffer_initialization_index < 16:
+        block_input_pixels.add(sbias_v())
+        block_transform_coefficients.add(sbias_v())
+        block_quantized_coefficients.add(sbias_v())
+        luma_subblock_dc_values.add(sbias_v())
+        buffer_initialization_index = buffer_initialization_index + 1
+    buffer_initialization_index = 0
+    while buffer_initialization_index < 16:
+        reconstructed_luma_dc_values.add(sbias_v())
+        reconstructed_coefficients.add(sbias_v())
+        buffer_initialization_index = buffer_initialization_index + 1
+    buffer_initialization_index = 0
+    while buffer_initialization_index < 256:
+        luma_subblock_quantized_coefficients.add(sbias_v())
+        buffer_initialization_index = buffer_initialization_index + 1
 
-    mut mby: u64 := 0
-    while mby < mb_h:
-        mut left_y: List<u64> := [0, 0, 0, 0]
-        mut left_y2: u64 := 0
-        mut left_u: List<u64> := [0, 0]
-        mut left_v: List<u64> := [0, 0]
-        mut mbx: u64 := 0
-        while mbx < mb_w:
-            mut have_t: u64 := 0
-            mut have_l: u64 := 0
-            if mby > 0:
-                have_t = 1
-            if mbx > 0:
-                have_l = 1
-            pred_y := vp8_dc_pred(arena, recon_y, ystride, mbx * 16, mby * 16, 16, have_t, have_l)
-            pred_u := vp8_dc_pred(arena, recon_u, cstride, mbx * 8, mby * 8, 8, have_t, have_l)
-            pred_v := vp8_dc_pred(arena, recon_v, cstride, mbx * 8, mby * 8, 8, have_t, have_l)
+    mut macroblock_luma_modes: List<u64> := []
+    mut macroblock_segment_identifiers: List<u64> := []
+    mut macroblock_linear_index: u64 := 0
+    while macroblock_linear_index < total_macroblocks:
+        macroblock_luma_modes.add(0)
+        macroblock_segment_identifiers.add(0)
+        macroblock_linear_index = macroblock_linear_index + 1
+    mut prediction_pixels: List<u64> := []
+    mut buffer_initialization_index: u64 := 0
+    while buffer_initialization_index < 256:
+        prediction_pixels.add(0)
+        buffer_initialization_index = buffer_initialization_index + 1
+
+    mut macroblock_row: u64 := 0
+    while macroblock_row < macroblock_row_count:
+        mut left_luma_nonzero_flags: List<u64> := [0, 0, 0, 0]
+        mut left_luma_dc_nonzero_flag: u64 := 0
+        mut left_chroma_u_nonzero_flags: List<u64> := [0, 0]
+        mut left_chroma_v_nonzero_flags: List<u64> := [0, 0]
+        mut macroblock_column: u64 := 0
+        while macroblock_column < macroblock_column_count:
+            mut has_top_neighbor: u64 := 0
+            mut has_left_neighbor: u64 := 0
+            if macroblock_row > 0:
+                has_top_neighbor = 1
+            if macroblock_column > 0:
+                has_left_neighbor = 1
+            macroblock_linear_index := macroblock_row * macroblock_column_count + macroblock_column
+            selected_segment_identifier := vp8_select_macroblock_segment_identifier(arena, rgba_off, width, height, macroblock_column, macroblock_row)
+            macroblock_segment_identifiers.set(macroblock_linear_index, selected_segment_identifier)
+            luma_dc_quantizer_step = segment_luma_dc_quantizer_steps.get(selected_segment_identifier).or(luma_dc_quantizer_step)
+            luma_ac_quantizer_step = segment_luma_ac_quantizer_steps.get(selected_segment_identifier).or(luma_ac_quantizer_step)
+            luma_second_order_dc_quantizer_step = segment_luma_second_order_dc_quantizer_steps.get(selected_segment_identifier).or(luma_second_order_dc_quantizer_step)
+            luma_second_order_ac_quantizer_step = segment_luma_second_order_ac_quantizer_steps.get(selected_segment_identifier).or(luma_second_order_ac_quantizer_step)
+            chroma_dc_quantizer_step = segment_chroma_dc_quantizer_steps.get(selected_segment_identifier).or(chroma_dc_quantizer_step)
+            chroma_ac_quantizer_step = segment_chroma_ac_quantizer_steps.get(selected_segment_identifier).or(chroma_ac_quantizer_step)
+            selected_luma_mode := vp8_select_luma_macroblock_mode(arena, rgba_off, width, height, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column, macroblock_row, has_top_neighbor, has_left_neighbor, prediction_pixels)
+            macroblock_luma_modes.set(macroblock_linear_index, selected_luma_mode)
+            mut luma_prediction_value: u64 := 0
+            if selected_luma_mode == 0:
+                luma_prediction_value = vp8_dc_pred(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, has_top_neighbor, has_left_neighbor)
+            elif selected_luma_mode == 1:
+                _ := vp8_vertical_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            elif selected_luma_mode == 2:
+                _ := vp8_horizontal_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            else:
+                _ := vp8_true_motion_prediction(arena, reconstructed_luma_plane_offset, luma_plane_stride, macroblock_column * 16, macroblock_row * 16, 16, prediction_pixels)
+            chroma_u_prediction_value := vp8_dc_pred(arena, reconstructed_chroma_u_plane_offset, chroma_plane_stride, macroblock_column * 8, macroblock_row * 8, 8, has_top_neighbor, has_left_neighbor)
+            chroma_v_prediction_value := vp8_dc_pred(arena, reconstructed_chroma_v_plane_offset, chroma_plane_stride, macroblock_column * 8, macroblock_row * 8, 8, has_top_neighbor, has_left_neighbor)
             # 16 Y 4x4 subblocks
-            mut by: u64 := 0
-            while by < 4:
-                mut bx: u64 := 0
-                while bx < 4:
-                    mut ry: u64 := 0
-                    while ry < 4:
-                        mut sy: u64 := mby * 16 + by * 4 + ry
-                        if sy >= height:
-                            sy = height - 1
-                        mut rx: u64 := 0
-                        while rx < 4:
-                            mut sx: u64 := mbx * 16 + bx * 4 + rx
-                            if sx >= width:
-                                sx = width - 1
-                            poff := rgba_off + (sy * width + sx) * 4
-                            r := arena[poff + 0] as u64
-                            g := arena[poff + 1] as u64
-                            b := arena[poff + 2] as u64
-                            luma := ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16
-                            blk_in.set(ry * 4 + rx, s_sub(s_from_u(luma), s_from_u(pred_y)))
-                            rx = rx + 1
-                        ry = ry + 1
-                    _ := fdct4x4(blk_in, blk_dct)
-                    bidx := by * 4 + bx
-                    y_dcs.set(bidx, blk_dct.get(0).or(sbias_v()))
-                    y_all_q.set(bidx * 16 + 0, sbias_v())
-                    mut ki: u64 := 1
-                    while ki < 16:
-                        y_all_q.set(bidx * 16 + ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_y_ac))
-                        ki = ki + 1
-                    bx = bx + 1
-                by = by + 1
+            mut subblock_row: u64 := 0
+            while subblock_row < 4:
+                mut subblock_column: u64 := 0
+                while subblock_column < 4:
+                    mut row_within_subblock: u64 := 0
+                    while row_within_subblock < 4:
+                        mut source_pixel_row: u64 := macroblock_row * 16 + subblock_row * 4 + row_within_subblock
+                        if source_pixel_row >= height:
+                            source_pixel_row = height - 1
+                        mut column_within_subblock: u64 := 0
+                        while column_within_subblock < 4:
+                            mut source_pixel_column: u64 := macroblock_column * 16 + subblock_column * 4 + column_within_subblock
+                            if source_pixel_column >= width:
+                                source_pixel_column = width - 1
+                            source_pixel_byte_offset := rgba_off + (source_pixel_row * width + source_pixel_column) * 4
+                            red_value := arena[source_pixel_byte_offset + 0] as u64
+                            green_value := arena[source_pixel_byte_offset + 1] as u64
+                            blue_value := arena[source_pixel_byte_offset + 2] as u64
+                            luma_value := ((66 * red_value + 129 * green_value + 25 * blue_value + 128) >> 8) + 16
+                            mut predicted_pixel_value: u64 := luma_prediction_value
+                            if selected_luma_mode != 0:
+                                predicted_pixel_value = prediction_pixels.get((subblock_row * 4 + row_within_subblock) * 16 + (subblock_column * 4 + column_within_subblock)).or(0)
+                            block_input_pixels.set(row_within_subblock * 4 + column_within_subblock, s_sub(s_from_u(luma_value), s_from_u(predicted_pixel_value)))
+                            column_within_subblock = column_within_subblock + 1
+                        row_within_subblock = row_within_subblock + 1
+                    _ := fdct4x4(block_input_pixels, block_transform_coefficients)
+                    subblock_linear_index := subblock_row * 4 + subblock_column
+                    luma_subblock_dc_values.set(subblock_linear_index, block_transform_coefficients.get(0).or(sbias_v()))
+                    luma_subblock_quantized_coefficients.set(subblock_linear_index * 16 + 0, sbias_v())
+                    mut coefficient_index: u64 := 1
+                    while coefficient_index < 16:
+                        luma_subblock_quantized_coefficients.set(subblock_linear_index * 16 + coefficient_index, s_qdiv(block_transform_coefficients.get(coefficient_index).or(sbias_v()), luma_ac_quantizer_step))
+                        coefficient_index = coefficient_index + 1
+                    subblock_column = subblock_column + 1
+                subblock_row = subblock_row + 1
 
             # Y2 Walsh-Hadamard block
-            _ := fwht4x4(y_dcs, blk_dct)
-            blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_y2_dc))
-            mut wi: u64 := 1
-            while wi < 16:
-                blk_q.set(wi, s_qdiv(blk_dct.get(wi).or(sbias_v()), q_y2_ac))
-                wi = wi + 1
-            _ := vp8_iwht(blk_q, q_y2_dc, q_y2_ac, y_rdc)
-            nz2 := encode_block(arena, dflt_off, t0, blk_q, 1, 0, top_y2.get(mbx).or(0) + left_y2)
-            top_y2.set(mbx, nz2)
-            left_y2 = nz2
+            _ := fwht4x4(luma_subblock_dc_values, block_transform_coefficients)
+            block_quantized_coefficients.set(0, s_qdiv(block_transform_coefficients.get(0).or(sbias_v()), luma_second_order_dc_quantizer_step))
+            mut walsh_hadamard_coefficient_index: u64 := 1
+            while walsh_hadamard_coefficient_index < 16:
+                block_quantized_coefficients.set(walsh_hadamard_coefficient_index, s_qdiv(block_transform_coefficients.get(walsh_hadamard_coefficient_index).or(sbias_v()), luma_second_order_ac_quantizer_step))
+                walsh_hadamard_coefficient_index = walsh_hadamard_coefficient_index + 1
+            _ := vp8_iwht(block_quantized_coefficients, luma_second_order_dc_quantizer_step, luma_second_order_ac_quantizer_step, reconstructed_luma_dc_values)
+            luma_dc_block_has_nonzero_coefficient := encode_block(arena, default_coefficient_probabilities_offset, token_partition_boolean_encoder, block_quantized_coefficients, 1, 0, top_luma_dc_nonzero_flags.get(macroblock_column).or(0) + left_luma_dc_nonzero_flag)
+            top_luma_dc_nonzero_flags.set(macroblock_column, luma_dc_block_has_nonzero_coefficient)
+            left_luma_dc_nonzero_flag = luma_dc_block_has_nonzero_coefficient
 
             # Emit 16 Y AC blocks (first_coeff = 1)
-            by = 0
-            while by < 4:
-                mut bx: u64 := 0
-                while bx < 4:
-                    bidx := by * 4 + bx
-                    mut ki: u64 := 0
-                    while ki < 16:
-                        blk_q.set(ki, y_all_q.get(bidx * 16 + ki).or(sbias_v()))
-                        ki = ki + 1
-                    _ := vp8_dequant(blk_q, q_y_dc, q_y_ac, 1, y_rdc.get(bidx).or(sbias_v()), rcoef)
-                    yoff := recon_y + (mby * 16 + by * 4) * ystride + mbx * 16 + bx * 4
-                    mut fy: u64 := 0
-                    while fy < 4:
-                        mut fx: u64 := 0
-                        while fx < 4:
-                            arena[yoff + fy * ystride + fx] = pred_y as u8
-                            fx = fx + 1
-                        fy = fy + 1
-                    _ := vp8_idct_add(arena, rcoef, yoff, ystride)
-                    ctx := top_y.get(mbx * 4 + bx).or(0) + left_y.get(by).or(0)
-                    nzy := encode_block(arena, dflt_off, t0, blk_q, 0, 1, ctx)
-                    top_y.set(mbx * 4 + bx, nzy)
-                    left_y.set(by, nzy)
-                    bx = bx + 1
-                by = by + 1
+            subblock_row = 0
+            while subblock_row < 4:
+                mut subblock_column: u64 := 0
+                while subblock_column < 4:
+                    subblock_linear_index := subblock_row * 4 + subblock_column
+                    mut coefficient_index: u64 := 0
+                    while coefficient_index < 16:
+                        block_quantized_coefficients.set(coefficient_index, luma_subblock_quantized_coefficients.get(subblock_linear_index * 16 + coefficient_index).or(sbias_v()))
+                        coefficient_index = coefficient_index + 1
+                    _ := vp8_dequant(block_quantized_coefficients, luma_dc_quantizer_step, luma_ac_quantizer_step, 1, reconstructed_luma_dc_values.get(subblock_linear_index).or(sbias_v()), reconstructed_coefficients)
+                    luma_reconstruction_byte_offset := reconstructed_luma_plane_offset + (macroblock_row * 16 + subblock_row * 4) * luma_plane_stride + macroblock_column * 16 + subblock_column * 4
+                    mut row_within_reconstructed_subblock: u64 := 0
+                    while row_within_reconstructed_subblock < 4:
+                        mut column_within_reconstructed_subblock: u64 := 0
+                        while column_within_reconstructed_subblock < 4:
+                            mut predicted_pixel_value: u64 := luma_prediction_value
+                            if selected_luma_mode != 0:
+                                predicted_pixel_value = prediction_pixels.get((subblock_row * 4 + row_within_reconstructed_subblock) * 16 + (subblock_column * 4 + column_within_reconstructed_subblock)).or(0)
+                            arena[luma_reconstruction_byte_offset + row_within_reconstructed_subblock * luma_plane_stride + column_within_reconstructed_subblock] = predicted_pixel_value as u8
+                            column_within_reconstructed_subblock = column_within_reconstructed_subblock + 1
+                        row_within_reconstructed_subblock = row_within_reconstructed_subblock + 1
+                    _ := vp8_idct_add(arena, reconstructed_coefficients, luma_reconstruction_byte_offset, luma_plane_stride)
+                    neighbor_nonzero_context := top_luma_nonzero_flags.get(macroblock_column * 4 + subblock_column).or(0) + left_luma_nonzero_flags.get(subblock_row).or(0)
+                    luma_block_has_nonzero_coefficient := encode_block(arena, default_coefficient_probabilities_offset, token_partition_boolean_encoder, block_quantized_coefficients, 0, 1, neighbor_nonzero_context)
+                    top_luma_nonzero_flags.set(macroblock_column * 4 + subblock_column, luma_block_has_nonzero_coefficient)
+                    left_luma_nonzero_flags.set(subblock_row, luma_block_has_nonzero_coefficient)
+                    subblock_column = subblock_column + 1
+                subblock_row = subblock_row + 1
+
 
             # Emit 4 U blocks (plane 2)
-            by = 0
-            while by < 2:
-                mut bx: u64 := 0
-                while bx < 2:
-                    mut ry: u64 := 0
-                    while ry < 4:
-                        mut sy: u64 := mby * 16 + (by * 4 + ry) * 2
-                        if sy >= height:
-                            sy = height - 1
-                        mut rx: u64 := 0
-                        while rx < 4:
-                            mut sx: u64 := mbx * 16 + (bx * 4 + rx) * 2
-                            if sx >= width:
-                                sx = width - 1
-                            poff := rgba_off + (sy * width + sx) * 4
-                            r := arena[poff + 0] as u64
-                            g := arena[poff + 1] as u64
-                            b := arena[poff + 2] as u64
-                            cb_s := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(b), 112), s_mul_pos(s_from_u(r), 38)), s_mul_pos(s_from_u(g), 74)), s_from_u(128)), 8)
-                            blk_in.set(ry * 4 + rx, s_sub(s_add(cb_s, s_from_u(128)), s_from_u(pred_u)))
-                            rx = rx + 1
-                        ry = ry + 1
-                    _ := fdct4x4(blk_in, blk_dct)
-                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_uv_dc))
-                    mut ki: u64 := 1
-                    while ki < 16:
-                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_uv_ac))
-                        ki = ki + 1
-                    _ := vp8_dequant(blk_q, q_uv_dc, q_uv_ac, 0, 0, rcoef)
-                    uoff := recon_u + (mby * 8 + by * 4) * cstride + mbx * 8 + bx * 4
-                    mut fy: u64 := 0
-                    while fy < 4:
-                        mut fx: u64 := 0
-                        while fx < 4:
-                            arena[uoff + fy * cstride + fx] = pred_u as u8
-                            fx = fx + 1
-                        fy = fy + 1
-                    _ := vp8_idct_add(arena, rcoef, uoff, cstride)
-                    ctx := top_u.get(mbx * 2 + bx).or(0) + left_u.get(by).or(0)
-                    nzu := encode_block(arena, dflt_off, t0, blk_q, 2, 0, ctx)
-                    top_u.set(mbx * 2 + bx, nzu)
-                    left_u.set(by, nzu)
-                    bx = bx + 1
-                by = by + 1
+            subblock_row = 0
+            while subblock_row < 2:
+                mut subblock_column: u64 := 0
+                while subblock_column < 2:
+                    mut row_within_subblock: u64 := 0
+                    while row_within_subblock < 4:
+                        mut source_pixel_row: u64 := macroblock_row * 16 + (subblock_row * 4 + row_within_subblock) * 2
+                        if source_pixel_row >= height:
+                            source_pixel_row = height - 1
+                        mut column_within_subblock: u64 := 0
+                        while column_within_subblock < 4:
+                            mut source_pixel_column: u64 := macroblock_column * 16 + (subblock_column * 4 + column_within_subblock) * 2
+                            if source_pixel_column >= width:
+                                source_pixel_column = width - 1
+                            source_pixel_byte_offset := rgba_off + (source_pixel_row * width + source_pixel_column) * 4
+                            red_value := arena[source_pixel_byte_offset + 0] as u64
+                            green_value := arena[source_pixel_byte_offset + 1] as u64
+                            blue_value := arena[source_pixel_byte_offset + 2] as u64
+                            chroma_blue_difference_value := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(blue_value), 112), s_mul_pos(s_from_u(red_value), 38)), s_mul_pos(s_from_u(green_value), 74)), s_from_u(128)), 8)
+                            block_input_pixels.set(row_within_subblock * 4 + column_within_subblock, s_sub(s_add(chroma_blue_difference_value, s_from_u(128)), s_from_u(chroma_u_prediction_value)))
+                            column_within_subblock = column_within_subblock + 1
+                        row_within_subblock = row_within_subblock + 1
+                    _ := fdct4x4(block_input_pixels, block_transform_coefficients)
+                    block_quantized_coefficients.set(0, s_qdiv(block_transform_coefficients.get(0).or(sbias_v()), chroma_dc_quantizer_step))
+                    mut coefficient_index: u64 := 1
+                    while coefficient_index < 16:
+                        block_quantized_coefficients.set(coefficient_index, s_qdiv(block_transform_coefficients.get(coefficient_index).or(sbias_v()), chroma_ac_quantizer_step))
+                        coefficient_index = coefficient_index + 1
+                    _ := vp8_dequant(block_quantized_coefficients, chroma_dc_quantizer_step, chroma_ac_quantizer_step, 0, 0, reconstructed_coefficients)
+                    chroma_u_reconstruction_byte_offset := reconstructed_chroma_u_plane_offset + (macroblock_row * 8 + subblock_row * 4) * chroma_plane_stride + macroblock_column * 8 + subblock_column * 4
+                    mut row_within_reconstructed_subblock: u64 := 0
+                    while row_within_reconstructed_subblock < 4:
+                        mut column_within_reconstructed_subblock: u64 := 0
+                        while column_within_reconstructed_subblock < 4:
+                            arena[chroma_u_reconstruction_byte_offset + row_within_reconstructed_subblock * chroma_plane_stride + column_within_reconstructed_subblock] = chroma_u_prediction_value as u8
+                            column_within_reconstructed_subblock = column_within_reconstructed_subblock + 1
+                        row_within_reconstructed_subblock = row_within_reconstructed_subblock + 1
+                    _ := vp8_idct_add(arena, reconstructed_coefficients, chroma_u_reconstruction_byte_offset, chroma_plane_stride)
+                    neighbor_nonzero_context := top_chroma_u_nonzero_flags.get(macroblock_column * 2 + subblock_column).or(0) + left_chroma_u_nonzero_flags.get(subblock_row).or(0)
+                    chroma_u_block_has_nonzero_coefficient := encode_block(arena, default_coefficient_probabilities_offset, token_partition_boolean_encoder, block_quantized_coefficients, 2, 0, neighbor_nonzero_context)
+                    top_chroma_u_nonzero_flags.set(macroblock_column * 2 + subblock_column, chroma_u_block_has_nonzero_coefficient)
+                    left_chroma_u_nonzero_flags.set(subblock_row, chroma_u_block_has_nonzero_coefficient)
+                    subblock_column = subblock_column + 1
+                subblock_row = subblock_row + 1
 
             # Emit 4 V blocks (plane 2)
-            by = 0
-            while by < 2:
-                mut bx: u64 := 0
-                while bx < 2:
-                    mut ry: u64 := 0
-                    while ry < 4:
-                        mut sy: u64 := mby * 16 + (by * 4 + ry) * 2
-                        if sy >= height:
-                            sy = height - 1
-                        mut rx: u64 := 0
-                        while rx < 4:
-                            mut sx: u64 := mbx * 16 + (bx * 4 + rx) * 2
-                            if sx >= width:
-                                sx = width - 1
-                            poff := rgba_off + (sy * width + sx) * 4
-                            r := arena[poff + 0] as u64
-                            g := arena[poff + 1] as u64
-                            b := arena[poff + 2] as u64
-                            cr_s := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(r), 112), s_mul_pos(s_from_u(g), 94)), s_mul_pos(s_from_u(b), 18)), s_from_u(128)), 8)
-                            blk_in.set(ry * 4 + rx, s_sub(s_add(cr_s, s_from_u(128)), s_from_u(pred_v)))
-                            rx = rx + 1
-                        ry = ry + 1
-                    _ := fdct4x4(blk_in, blk_dct)
-                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_uv_dc))
-                    mut ki: u64 := 1
-                    while ki < 16:
-                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_uv_ac))
-                        ki = ki + 1
-                    _ := vp8_dequant(blk_q, q_uv_dc, q_uv_ac, 0, 0, rcoef)
-                    voff := recon_v + (mby * 8 + by * 4) * cstride + mbx * 8 + bx * 4
-                    mut fy: u64 := 0
-                    while fy < 4:
-                        mut fx: u64 := 0
-                        while fx < 4:
-                            arena[voff + fy * cstride + fx] = pred_v as u8
-                            fx = fx + 1
-                        fy = fy + 1
-                    _ := vp8_idct_add(arena, rcoef, voff, cstride)
-                    ctx := top_v.get(mbx * 2 + bx).or(0) + left_v.get(by).or(0)
-                    nzv := encode_block(arena, dflt_off, t0, blk_q, 2, 0, ctx)
-                    top_v.set(mbx * 2 + bx, nzv)
-                    left_v.set(by, nzv)
-                    bx = bx + 1
-                by = by + 1
+            subblock_row = 0
+            while subblock_row < 2:
+                mut subblock_column: u64 := 0
+                while subblock_column < 2:
+                    mut row_within_subblock: u64 := 0
+                    while row_within_subblock < 4:
+                        mut source_pixel_row: u64 := macroblock_row * 16 + (subblock_row * 4 + row_within_subblock) * 2
+                        if source_pixel_row >= height:
+                            source_pixel_row = height - 1
+                        mut column_within_subblock: u64 := 0
+                        while column_within_subblock < 4:
+                            mut source_pixel_column: u64 := macroblock_column * 16 + (subblock_column * 4 + column_within_subblock) * 2
+                            if source_pixel_column >= width:
+                                source_pixel_column = width - 1
+                            source_pixel_byte_offset := rgba_off + (source_pixel_row * width + source_pixel_column) * 4
+                            red_value := arena[source_pixel_byte_offset + 0] as u64
+                            green_value := arena[source_pixel_byte_offset + 1] as u64
+                            blue_value := arena[source_pixel_byte_offset + 2] as u64
+                            chroma_red_difference_value := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(red_value), 112), s_mul_pos(s_from_u(green_value), 94)), s_mul_pos(s_from_u(blue_value), 18)), s_from_u(128)), 8)
+                            block_input_pixels.set(row_within_subblock * 4 + column_within_subblock, s_sub(s_add(chroma_red_difference_value, s_from_u(128)), s_from_u(chroma_v_prediction_value)))
+                            column_within_subblock = column_within_subblock + 1
+                        row_within_subblock = row_within_subblock + 1
+                    _ := fdct4x4(block_input_pixels, block_transform_coefficients)
+                    block_quantized_coefficients.set(0, s_qdiv(block_transform_coefficients.get(0).or(sbias_v()), chroma_dc_quantizer_step))
+                    mut coefficient_index: u64 := 1
+                    while coefficient_index < 16:
+                        block_quantized_coefficients.set(coefficient_index, s_qdiv(block_transform_coefficients.get(coefficient_index).or(sbias_v()), chroma_ac_quantizer_step))
+                        coefficient_index = coefficient_index + 1
+                    _ := vp8_dequant(block_quantized_coefficients, chroma_dc_quantizer_step, chroma_ac_quantizer_step, 0, 0, reconstructed_coefficients)
+                    chroma_v_reconstruction_byte_offset := reconstructed_chroma_v_plane_offset + (macroblock_row * 8 + subblock_row * 4) * chroma_plane_stride + macroblock_column * 8 + subblock_column * 4
+                    mut row_within_reconstructed_subblock: u64 := 0
+                    while row_within_reconstructed_subblock < 4:
+                        mut column_within_reconstructed_subblock: u64 := 0
+                        while column_within_reconstructed_subblock < 4:
+                            arena[chroma_v_reconstruction_byte_offset + row_within_reconstructed_subblock * chroma_plane_stride + column_within_reconstructed_subblock] = chroma_v_prediction_value as u8
+                            column_within_reconstructed_subblock = column_within_reconstructed_subblock + 1
+                        row_within_reconstructed_subblock = row_within_reconstructed_subblock + 1
+                    _ := vp8_idct_add(arena, reconstructed_coefficients, chroma_v_reconstruction_byte_offset, chroma_plane_stride)
+                    neighbor_nonzero_context := top_chroma_v_nonzero_flags.get(macroblock_column * 2 + subblock_column).or(0) + left_chroma_v_nonzero_flags.get(subblock_row).or(0)
+                    chroma_v_block_has_nonzero_coefficient := encode_block(arena, default_coefficient_probabilities_offset, token_partition_boolean_encoder, block_quantized_coefficients, 2, 0, neighbor_nonzero_context)
+                    top_chroma_v_nonzero_flags.set(macroblock_column * 2 + subblock_column, chroma_v_block_has_nonzero_coefficient)
+                    left_chroma_v_nonzero_flags.set(subblock_row, chroma_v_block_has_nonzero_coefficient)
+                    subblock_column = subblock_column + 1
+                subblock_row = subblock_row + 1
 
-            mbx = mbx + 1
-        left_y.free()
-        left_u.free()
-        left_v.free()
-        mby = mby + 1
+            macroblock_column = macroblock_column + 1
+        left_luma_nonzero_flags.free()
+        left_chroma_u_nonzero_flags.free()
+        left_chroma_v_nonzero_flags.free()
+        macroblock_row = macroblock_row + 1
 
-    blk_in.free()
-    blk_dct.free()
-    blk_q.free()
-    y_dcs.free()
-    y_all_q.free()
-    y_rdc.free()
-    rcoef.free()
-    top_y.free()
-    top_y2.free()
-    top_u.free()
-    top_v.free()
-    t0_end := be_flush(arena, t0)
-    t0.free()
-    t0_len := t0_end - t0_off
+    block_input_pixels.free()
+    block_transform_coefficients.free()
+    block_quantized_coefficients.free()
+    luma_subblock_dc_values.free()
+    luma_subblock_quantized_coefficients.free()
+    reconstructed_luma_dc_values.free()
+    reconstructed_coefficients.free()
+    top_luma_nonzero_flags.free()
+    top_luma_dc_nonzero_flags.free()
+    top_chroma_u_nonzero_flags.free()
+    top_chroma_v_nonzero_flags.free()
+    token_partition_end_offset := be_flush(arena, token_partition_boolean_encoder)
+    token_partition_boolean_encoder.free()
+    token_partition_length := token_partition_end_offset - token_partition_offset
+    prediction_pixels.free()
+
+    # 1. Encode Partition 0 with EXACT RFC 6386 §13.4 coeff_update_probs
+    mut partition_zero_boolean_encoder: List<u64> := [partition_zero_offset, 0, 255, 56, partition_zero_offset]
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # color_space
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # clamping_type
+    # Segmentation (RFC 6386 §9.3/§19.2 `update_segmentation`): the segment
+    # map and the per-segment feature data are both updated. Feature mode 0
+    # is delta mode in the reference decoder (`hdr->abs == 0` adds the
+    # feature value to the frame quantizer / loop filter level).
+    _ := be_put(arena, partition_zero_boolean_encoder, 1, 128)          # segmentation_enabled
+    _ := be_put(arena, partition_zero_boolean_encoder, 1, 128)          # update_mb_segmentation_map
+    _ := be_put(arena, partition_zero_boolean_encoder, 1, 128)          # update_segment_feature_data
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # segment_feature_mode (delta)
+    mut segment_header_index: u64 := 0
+    while segment_header_index < 4:
+        _ := vp8_encode_optional_signed_segment_feature(arena, partition_zero_boolean_encoder, segment_quantizer_delta_magnitudes.get(segment_header_index).or(0), segment_quantizer_delta_is_negative_flags.get(segment_header_index).or(0), 7)
+        segment_header_index = segment_header_index + 1
+    segment_header_index = 0
+    while segment_header_index < 4:
+        _ := vp8_encode_optional_signed_segment_feature(arena, partition_zero_boolean_encoder, segment_loop_filter_delta_magnitudes.get(segment_header_index).or(0), 0, 6)
+        segment_header_index = segment_header_index + 1
+    mut segment_tree_probabilities: List<u64> := [192, 176, 160]
+    segment_header_index = 0
+    while segment_header_index < 3:
+        _ := be_put(arena, partition_zero_boolean_encoder, 1, 128)          # segment_prob_update
+        _ := be_put_lit(arena, partition_zero_boolean_encoder, segment_tree_probabilities.get(segment_header_index).or(128), 8)
+        segment_header_index = segment_header_index + 1
+    segment_tree_probabilities.free()
+    segment_quantizer_delta_magnitudes.free()
+    segment_quantizer_delta_is_negative_flags.free()
+    segment_loop_filter_delta_magnitudes.free()
+    segment_luma_dc_quantizer_steps.free()
+    segment_luma_ac_quantizer_steps.free()
+    segment_luma_second_order_dc_quantizer_steps.free()
+    segment_luma_second_order_ac_quantizer_steps.free()
+    segment_chroma_dc_quantizer_steps.free()
+    segment_chroma_ac_quantizer_steps.free()
+    # Loop filter (RFC 6386 §9.4/§15): normal filter type, the derived
+    # frame level, sharpness 0, and per-mode/reference adjustment enabled
+    # with no delta updates (all adjustment deltas stay at their keyframe
+    # default of zero). The decoder applies the filter after the whole
+    # frame is reconstructed; intra prediction inside the frame uses the
+    # unfiltered reconstruction (RFC 6386 §15.1), matching this encoder.
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # filter_type (normal)
+    _ := be_put_lit(arena, partition_zero_boolean_encoder, loop_filter_level_value, 6)        # loop_filter_level
+    _ := be_put_lit(arena, partition_zero_boolean_encoder, 0, 3)        # sharpness_level
+    _ := be_put(arena, partition_zero_boolean_encoder, 1, 128)          # loop_filter_adj_enable
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # mode_ref_lf_delta_update
+    _ := be_put_lit(arena, partition_zero_boolean_encoder, 0, 2)        # nbr_of_dct_partitions = 0 (1 partition)
+    _ := be_put_lit(arena, partition_zero_boolean_encoder, quantization_index, 7)   # y_ac_qi
+    mut quantizer_delta_index: u64 := 0
+    while quantizer_delta_index < 5:
+        _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)
+        quantizer_delta_index = quantizer_delta_index + 1
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # refresh_entropy_probs
+    mut coefficient_update_probability_index: u64 := 0
+    while coefficient_update_probability_index < 1056:
+        _ := be_put(arena, partition_zero_boolean_encoder, 0, arena[coefficient_update_probabilities_offset + coefficient_update_probability_index] as u64)
+        coefficient_update_probability_index = coefficient_update_probability_index + 1
+    _ := be_put(arena, partition_zero_boolean_encoder, 0, 128)          # mb_no_skip_coeff = 0 (full residual coding)
+    mut macroblock_linear_index: u64 := 0
+    while macroblock_linear_index < total_macroblocks:
+        _ := vp8_encode_macroblock_segment_identifier(arena, partition_zero_boolean_encoder, macroblock_segment_identifiers.get(macroblock_linear_index).or(0))
+        _ := vp8_encode_keyframe_luma_mode(arena, partition_zero_boolean_encoder, macroblock_luma_modes.get(macroblock_linear_index).or(0))
+        _ := be_put(arena, partition_zero_boolean_encoder, 0, 142)      # uv_mode = DC_PRED (0)
+        macroblock_linear_index = macroblock_linear_index + 1
+    partition_zero_end_offset := be_flush(arena, partition_zero_boolean_encoder)
+    partition_zero_boolean_encoder.free()
+    macroblock_luma_modes.free()
+    macroblock_segment_identifiers.free()
+    partition_zero_length := partition_zero_end_offset - partition_zero_offset
+
 
     # 3. Assemble RIFF WEBP container + VP8 chunk
-    vp8_payload_len := 10 + p0_len + t0_len
-    mut pad: u64 := 0
-    if (vp8_payload_len & 1) == 1:
-        pad = 1
-    riff_size := 4 + 8 + vp8_payload_len + pad
+    vp8_payload_length := 10 + partition_zero_length + token_partition_length
+    mut padding_byte_count: u64 := 0
+    if (vp8_payload_length & 1) == 1:
+        padding_byte_count = 1
+    riff_size_value := 4 + 8 + vp8_payload_length + padding_byte_count
 
     arena[out_off + 0] = 82 as u8  # 'R'
     arena[out_off + 1] = 73 as u8  # 'I'
     arena[out_off + 2] = 70 as u8  # 'F'
     arena[out_off + 3] = 70 as u8  # 'F'
-    _ := write_le32(arena, out_off + 4, riff_size)
+    _ := write_le32(arena, out_off + 4, riff_size_value)
     arena[out_off + 8] = 87 as u8  # 'W'
     arena[out_off + 9] = 69 as u8  # 'E'
     arena[out_off + 10] = 66 as u8 # 'B'
@@ -848,30 +1263,30 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
     arena[out_off + 13] = 80 as u8 # 'P'
     arena[out_off + 14] = 56 as u8 # '8'
     arena[out_off + 15] = 32 as u8 # ' '
-    _ := write_le32(arena, out_off + 16, vp8_payload_len)
+    _ := write_le32(arena, out_off + 16, vp8_payload_length)
 
-    ft := (1 << 4) | (p0_len << 5)
-    arena[out_off + 20] = (ft & 255) as u8
-    arena[out_off + 21] = ((ft >> 8) & 255) as u8
-    arena[out_off + 22] = ((ft >> 16) & 255) as u8
+    frame_tag_value := (1 << 4) | (partition_zero_length << 5)
+    arena[out_off + 20] = (frame_tag_value & 255) as u8
+    arena[out_off + 21] = ((frame_tag_value >> 8) & 255) as u8
+    arena[out_off + 22] = ((frame_tag_value >> 16) & 255) as u8
     arena[out_off + 23] = 157 as u8 # 0x9D
     arena[out_off + 24] = 1 as u8   # 0x01
     arena[out_off + 25] = 42 as u8  # 0x2A
     _ := write_le16(arena, out_off + 26, width & 16383)
     _ := write_le16(arena, out_off + 28, height & 16383)
 
-    mut cur: u64 := out_off + 30
-    mut ci: u64 := 0
-    while ci < p0_len:
-        arena[cur + ci] = arena[p0_off + ci]
-        ci = ci + 1
-    cur = cur + p0_len
-    mut bi: u64 := 0
-    while bi < t0_len:
-        arena[cur + bi] = arena[t0_off + bi]
-        bi = bi + 1
-    cur = cur + t0_len
-    if pad == 1:
-        arena[cur] = 0 as u8
-        cur = cur + 1
-    return cur - out_off
+    mut output_cursor: u64 := out_off + 30
+    mut partition_zero_copy_index: u64 := 0
+    while partition_zero_copy_index < partition_zero_length:
+        arena[output_cursor + partition_zero_copy_index] = arena[partition_zero_offset + partition_zero_copy_index]
+        partition_zero_copy_index = partition_zero_copy_index + 1
+    output_cursor = output_cursor + partition_zero_length
+    mut token_copy_index: u64 := 0
+    while token_copy_index < token_partition_length:
+        arena[output_cursor + token_copy_index] = arena[token_partition_offset + token_copy_index]
+        token_copy_index = token_copy_index + 1
+    output_cursor = output_cursor + token_partition_length
+    if padding_byte_count == 1:
+        arena[output_cursor] = 0 as u8
+        output_cursor = output_cursor + 1
+    return output_cursor - out_off
