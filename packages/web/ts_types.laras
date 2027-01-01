@@ -33,6 +33,8 @@ pub fn ty_lit_true() -> u64:
     return 14
 pub fn ty_lit_false() -> u64:
     return 15
+pub fn ty_intersection() -> u64:
+    return 16
 
 # Utility kinds
 pub fn util_partial() -> u64:
@@ -43,6 +45,8 @@ pub fn util_readonly() -> u64:
     return 3
 pub fn util_pick() -> u64:
     return 4
+pub fn util_omit() -> u64:
+    return 5
 
 # Fixed arena layout (base = 0 relative to passed pool_base):
 #   Header (64 B):
@@ -218,6 +222,55 @@ pub fn alloc_union2(arena: slice<mut u8>, base: u64, a_ty: u64, b_ty: u64) -> u6
     _ := wr64(arena, base + 24, ucnt + 2)
     return alloc_type(arena, base, ty_union(), ucnt, 2)
 
+## Intersection type `A & B`. When both are objects, flattens their properties into a
+## merged structural object type so subtyping, Pick, Omit, and excess checks work uniformly.
+pub fn alloc_intersection2(arena: slice<mut u8>, base: u64, a_ty: u64, b_ty: u64) -> u64:
+    if a_ty == b_ty:
+        return a_ty
+    ak := type_kind(arena, base, a_ty)
+    bk := type_kind(arena, base, b_ty)
+    if ak == ty_object() and bk == ty_object():
+        out_obj := alloc_object(arena, base, 0)
+        pcnt := rd64(arena, base + 8)
+        mut pi: u64 := 0
+        while pi < pcnt:
+            off := base + OFF_PROPS + pi * 32
+            if rd64(arena, off) == a_ty:
+                _ := add_prop(arena, base, out_obj, rd64(arena, off + 8), rd64(arena, off + 16), rd64(arena, off + 24))
+            pi = pi + 1
+        mut qi: u64 := 0
+        while qi < pcnt:
+            off := base + OFF_PROPS + qi * 32
+            if rd64(arena, off) == b_ty:
+                pname := rd64(arena, off + 8)
+                if find_prop(arena, base, out_obj, pname) == 0:
+                    _ := add_prop(arena, base, out_obj, pname, rd64(arena, off + 16), rd64(arena, off + 24))
+            qi = qi + 1
+        return out_obj
+    ucnt := rd64(arena, base + 24)
+    if ucnt + 2 > MAX_UNIONS:
+        return id_never()
+    _ := wr64(arena, base + OFF_UNIONS + ucnt * 8, a_ty)
+    _ := wr64(arena, base + OFF_UNIONS + (ucnt + 1) * 8, b_ty)
+    _ := wr64(arena, base + 24, ucnt + 2)
+    return alloc_type(arena, base, ty_intersection(), ucnt, 2)
+
+## Excess property check (for fresh object literals only, matching `tsc TS2353`).
+## Returns 1 if `src_obj` defines any property absent from `dst_obj`, else 0.
+pub fn has_excess_prop(arena: slice<u8>, base: u64, src_obj: u64, dst_obj: u64) -> u64:
+    if type_kind(arena, base, src_obj) != ty_object() or type_kind(arena, base, dst_obj) != ty_object():
+        return 0
+    pcnt := rd64(arena, base + 8)
+    mut pi: u64 := 0
+    while pi < pcnt:
+        off := base + OFF_PROPS + pi * 32
+        if rd64(arena, off) == src_obj:
+            pname := rd64(arena, off + 8)
+            if find_prop(arena, base, dst_obj, pname) == 0:
+                return 1
+        pi = pi + 1
+    return 0
+
 pub fn sym_bind(arena: slice<mut u8>, base: u64, name_hash: u64, ty_id: u64) -> u64:
     cnt := rd64(arena, base + 16)
     mut i: u64 := 0
@@ -282,6 +335,28 @@ pub fn is_assignable(arena: slice<u8>, base: u64, src_ty: u64, dst_ty: u64, dept
                 return 1
             mi = mi + 1
         return 0
+    # Intersection source: AT LEAST ONE member must be assignable to dst
+    if sk == ty_intersection():
+        mstart := type_pa(arena, base, src_ty)
+        mcnt := type_pb(arena, base, src_ty)
+        mut mi: u64 := 0
+        while mi < mcnt:
+            mty := rd64(arena, base + OFF_UNIONS + (mstart + mi) * 8)
+            if is_assignable(arena, base, mty, dst_ty, depth + 1) == 1:
+                return 1
+            mi = mi + 1
+        return 0
+    # Intersection destination: src must be assignable to EVERY member
+    if dk == ty_intersection():
+        mstart := type_pa(arena, base, dst_ty)
+        mcnt := type_pb(arena, base, dst_ty)
+        mut mi: u64 := 0
+        while mi < mcnt:
+            mty := rd64(arena, base + OFF_UNIONS + (mstart + mi) * 8)
+            if is_assignable(arena, base, src_ty, mty, depth + 1) == 0:
+                return 0
+            mi = mi + 1
+        return 1
     # Structural object subtyping: every property in dst must exist (unless optional) and match
     if sk == ty_object() and dk == ty_object():
         pcnt := rd64(arena, base + 8)
@@ -343,6 +418,9 @@ pub fn apply_utility(arena: slice<mut u8>, base: u64, util_kind: u64, target_ty:
                 pflags = pflags | 2
             elif util_kind == util_pick():
                 if pname != pick_name_hash:
+                    keep = 0
+            elif util_kind == util_omit():
+                if pname == pick_name_hash:
                     keep = 0
             if keep == 1:
                 _ := add_prop(arena, base, out_obj, pname, pfty, pflags)

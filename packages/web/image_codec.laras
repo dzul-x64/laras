@@ -259,3 +259,306 @@ pub fn encode_webp_vp8l_rgba(arena: slice<mut u8>, rgba_off: u64, width: u64, he
     arena[out_off + 15] = 76 as u8 # 'L'
     _ := write_le32(arena, out_off + 16, payload_len)
     return end_pos - out_off
+
+# --- Pure-Laras Lossy Baseline JPEG (ITU-T T.81 JFIF, 1-component luma, DC quantized) ---
+
+fn jb_put_byte(arena: slice<mut u8>, mut jb: List<u64>, byte_val: u64) -> u64:
+    mut pos: u64 := jb.get(0).or(0)
+    b := byte_val & 255
+    arena[pos] = b as u8
+    pos = pos + 1
+    if b == 255: # JPEG byte-stuffing (0xFF -> 0xFF 0x00)
+        arena[pos] = 0 as u8
+        pos = pos + 1
+    jb.set(0, pos)
+    return 0
+
+fn jb_write_bits(arena: slice<mut u8>, mut jb: List<u64>, code: u64, nbits: u64) -> u64:
+    mut cur: u64 := jb.get(1).or(0)
+    mut acc: u64 := jb.get(2).or(0)
+    mut i: u64 := nbits
+    while i > 0:
+        i = i - 1
+        bit := (code >> i) & 1
+        cur = (cur << 1) | bit
+        acc = acc + 1
+        if acc == 8:
+            _ := jb_put_byte(arena, jb, cur)
+            cur = 0
+            acc = 0
+    jb.set(1, cur)
+    jb.set(2, acc)
+    return 0
+
+fn jb_flush(arena: slice<mut u8>, mut jb: List<u64>) -> u64:
+    cur := jb.get(1).or(0)
+    acc := jb.get(2).or(0)
+    if acc > 0:
+        pad := 8 - acc
+        padded := ((cur << pad) | ((1 << pad) - 1)) & 255
+        _ := jb_put_byte(arena, jb, padded)
+        jb.set(1, 0)
+        jb.set(2, 0)
+    return 0
+
+fn dc_cat_code(cat: u64) -> u64:
+    # Standard ITU-T T.81 Annex K.3.3.1 DC luminance Huffman codes
+    if cat == 0:
+        return 0
+    if cat == 1:
+        return 2
+    if cat == 2:
+        return 3
+    if cat == 3:
+        return 4
+    if cat == 4:
+        return 5
+    if cat == 5:
+        return 6
+    if cat == 6:
+        return 14
+    if cat == 7:
+        return 30
+    if cat == 8:
+        return 62
+    return 126
+
+fn dc_cat_len(cat: u64) -> u64:
+    if cat == 0:
+        return 2
+    if cat <= 5:
+        return 3
+    if cat == 6:
+        return 4
+    if cat == 7:
+        return 5
+    if cat == 8:
+        return 6
+    return 7
+
+fn encode_dc_diff(arena: slice<mut u8>, mut jb: List<u64>, mag: u64, is_neg: u64) -> u64:
+    if mag == 0:
+        return jb_write_bits(arena, jb, dc_cat_code(0), dc_cat_len(0))
+    mut cat: u64 := 0
+    mut tmp: u64 := mag
+    while tmp > 0:
+        cat = cat + 1
+        tmp = tmp >> 1
+    if cat > 9:
+        cat = 9
+    _ := jb_write_bits(arena, jb, dc_cat_code(cat), dc_cat_len(cat))
+    if is_neg == 1:
+        bits := ((1 << cat) - 1) - mag
+        return jb_write_bits(arena, jb, bits, cat)
+    return jb_write_bits(arena, jb, mag, cat)
+
+## Pure-Laras lossy JPEG Baseline (JFIF, ITU-T T.81) encoder (RGBA8 -> quantized 8x8 luma JPEG).
+## `quality` in [1..100] scales the DQT quantization step (higher = finer detail, larger file).
+## Returns total JPEG byte length written at `arena[out_off..]`.
+pub fn encode_jpeg_lossy_gray(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, quality: u64, out_off: u64) -> u64:
+    if width == 0 or height == 0:
+        return 0
+    mut q: u64 := quality
+    if q < 1:
+        q = 1
+    if q > 100:
+        q = 100
+    mut qstep: u64 := (101 - q) / 2
+    if qstep < 1:
+        qstep = 1
+    if qstep > 255:
+        qstep = 255
+
+    mut cur: u64 := out_off
+    # SOI (FFD8)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 216 as u8
+    cur = cur + 2
+
+    # APP0 JFIF (FFE0, len 16)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 224 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 16 as u8
+    arena[cur + 4] = 74 as u8  # 'J'
+    arena[cur + 5] = 70 as u8  # 'F'
+    arena[cur + 6] = 73 as u8  # 'I'
+    arena[cur + 7] = 70 as u8  # 'F'
+    arena[cur + 8] = 0 as u8
+    arena[cur + 9] = 1 as u8   # version 1.1
+    arena[cur + 10] = 1 as u8
+    arena[cur + 11] = 0 as u8  # density units
+    arena[cur + 12] = 0 as u8
+    arena[cur + 13] = 1 as u8  # Xdensity = 1
+    arena[cur + 14] = 0 as u8
+    arena[cur + 15] = 1 as u8  # Ydensity = 1
+    arena[cur + 16] = 0 as u8  # thumb W
+    arena[cur + 17] = 0 as u8  # thumb H
+    cur = cur + 18
+
+    # DQT (FFDB, len 67, table 0, 8-bit)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 219 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 67 as u8
+    arena[cur + 4] = 0 as u8
+    mut qi: u64 := 0
+    while qi < 64:
+        arena[cur + 5 + qi] = qstep as u8
+        qi = qi + 1
+    cur = cur + 69
+
+    # SOF0 Baseline DCT (FFC0, len 11, 1 component grayscale)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 192 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 11 as u8
+    arena[cur + 4] = 8 as u8 # sample precision 8
+    arena[cur + 5] = ((height >> 8) & 255) as u8
+    arena[cur + 6] = (height & 255) as u8
+    arena[cur + 7] = ((width >> 8) & 255) as u8
+    arena[cur + 8] = (width & 255) as u8
+    arena[cur + 9] = 1 as u8 # 1 component
+    arena[cur + 10] = 1 as u8 # component id 1
+    arena[cur + 11] = 17 as u8 # 1x1 sampling
+    arena[cur + 12] = 0 as u8 # quant table 0
+    cur = cur + 13
+
+    # DHT DC table 0 (FFC4, Annex K.3.3.1, len 31)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 196 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 31 as u8
+    arena[cur + 4] = 0 as u8 # class=0 (DC), id=0
+    mut dc_bits: List<u64> := [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+    mut bi: u64 := 0
+    while bi < 16:
+        arena[cur + 5 + bi] = dc_bits.get(bi).or(0) as u8
+        bi = bi + 1
+    dc_bits.free()
+    mut vi: u64 := 0
+    while vi < 12:
+        arena[cur + 21 + vi] = vi as u8
+        vi = vi + 1
+    cur = cur + 33
+
+    # DHT AC table 0 (FFC4, minimal EOB-only code: len 4 = 1010b -> sym 0x00)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 196 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 20 as u8
+    arena[cur + 4] = 16 as u8 # class=1 (AC), id=0
+    mut ai: u64 := 0
+    while ai < 16:
+        if ai == 0:
+            arena[cur + 5 + ai] = 1 as u8 # 1 symbol of length 1 (code 0 -> EOB 0x00)
+        else:
+            arena[cur + 5 + ai] = 0 as u8
+        ai = ai + 1
+    arena[cur + 21] = 0 as u8 # sym 0x00 (EOB)
+    cur = cur + 22
+
+    # SOS (FFDA, len 8)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 218 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 8 as u8
+    arena[cur + 4] = 1 as u8 # 1 component
+    arena[cur + 5] = 1 as u8 # component id 1
+    arena[cur + 6] = 0 as u8 # DC0/AC0
+    arena[cur + 7] = 0 as u8 # Ss=0
+    arena[cur + 8] = 63 as u8 # Se=63
+    arena[cur + 9] = 0 as u8 # Ah/Al=0
+    cur = cur + 10
+
+    # Entropy-coded 8x8 MCUs (quantized DC average + AC EOB)
+    blocks_x := (width + 7) / 8
+    blocks_y := (height + 7) / 8
+    mut jb: List<u64> := [cur, 0, 0]
+    mut prev_dc_mag: u64 := 0
+    mut prev_dc_neg: u64 := 0
+    mut by: u64 := 0
+    while by < blocks_y:
+        mut bx: u64 := 0
+        while bx < blocks_x:
+            mut sum_y: u64 := 0
+            mut cnt: u64 := 0
+            mut py: u64 := 0
+            while py < 8:
+                sy := by * 8 + py
+                if sy < height:
+                    mut px: u64 := 0
+                    while px < 8:
+                        sx := bx * 8 + px
+                        if sx < width:
+                            off := rgba_off + (sy * width + sx) * 4
+                            r := arena[off + 0] as u64
+                            g := arena[off + 1] as u64
+                            b := arena[off + 2] as u64
+                            luma := (299 * r + 587 * g + 114 * b) / 1000
+                            sum_y = sum_y + luma
+                            cnt = cnt + 1
+                        px = px + 1
+                py = py + 1
+            mut avg: u64 := 0
+            if cnt > 0:
+                avg = sum_y / cnt
+            # Centered DC scaled by 8 (JPEG FDCT[0][0] = 8 * mean(x - 128))
+            mut dc_neg: u64 := 0
+            mut dc_mag: u64 := 0
+            if avg >= 128:
+                dc_mag = ((avg - 128) * 8) / qstep
+                dc_neg = 0
+            else:
+                dc_mag = ((128 - avg) * 8) / qstep
+                dc_neg = 1
+            # diff = cur_dc - prev_dc (signed magnitude arithmetic)
+            mut diff_mag: u64 := 0
+            mut diff_neg: u64 := 0
+            if dc_neg == prev_dc_neg:
+                if dc_mag >= prev_dc_mag:
+                    diff_mag = dc_mag - prev_dc_mag
+                    diff_neg = dc_neg
+                else:
+                    diff_mag = prev_dc_mag - dc_mag
+                    diff_neg = 1 - dc_neg
+            else:
+                diff_mag = dc_mag + prev_dc_mag
+                diff_neg = dc_neg
+            prev_dc_mag = dc_mag
+            prev_dc_neg = dc_neg
+            _ := encode_dc_diff(arena, jb, diff_mag, diff_neg)
+            # AC EOB (length 1, code 0)
+            _ := jb_write_bits(arena, jb, 0, 1)
+            bx = bx + 1
+        by = by + 1
+
+    _ := jb_flush(arena, jb)
+    cur = jb.get(0).or(cur)
+    jb.free()
+
+    # EOI (FFD9)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 217 as u8
+    cur = cur + 2
+    return cur - out_off
+
+## Nearest-neighbor RGBA8 downscale/resize inside caller-owned GPMDI arena.
+pub fn resize_rgba_nn(arena: slice<mut u8>, src_off: u64, sw: u64, sh: u64, dst_off: u64, dw: u64, dh: u64) -> u64:
+    if sw == 0 or sh == 0 or dw == 0 or dh == 0:
+        return 0
+    mut y: u64 := 0
+    while y < dh:
+        sy := (y * sh) / dh
+        mut x: u64 := 0
+        while x < dw:
+            sx := (x * sw) / dw
+            so := src_off + (sy * sw + sx) * 4
+            doff := dst_off + (y * dw + x) * 4
+            arena[doff + 0] = arena[so + 0]
+            arena[doff + 1] = arena[so + 1]
+            arena[doff + 2] = arena[so + 2]
+            arena[doff + 3] = arena[so + 3]
+            x = x + 1
+        y = y + 1
+    return dw * dh * 4

@@ -62,7 +62,7 @@ fn parse_single_type(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64) 
         return ts_types.id_any()
     if match_at(arena, p, end_pos, "never") == 1:
         return ts_types.id_never()
-    # Utility types: Partial<T>, Required<T>, Readonly<T>, Pick<T, "k">
+    # Utility types: Partial<T>, Required<T>, Readonly<T>, Pick<T, "k">, Omit<T, "k">
     mut util_kind: u64 := 0
     mut u_arg_start: u64 := p
     if match_at(arena, p, end_pos, "Partial<") == 1:
@@ -77,10 +77,13 @@ fn parse_single_type(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64) 
     elif match_at(arena, p, end_pos, "Pick<") == 1:
         util_kind = ts_types.util_pick()
         u_arg_start = p + 5
+    elif match_at(arena, p, end_pos, "Omit<") == 1:
+        util_kind = ts_types.util_omit()
+        u_arg_start = p + 5
     if util_kind > 0:
         inner_ty := parse_single_type(arena, pool, u_arg_start, end_pos)
         mut pick_hash: u64 := 0
-        if util_kind == ts_types.util_pick():
+        if util_kind == ts_types.util_pick() or util_kind == ts_types.util_omit():
             mut q: u64 := u_arg_start
             while q < end_pos and (arena[q] as u64) != 34 and (arena[q] as u64) != 62:
                 q = q + 1
@@ -101,12 +104,15 @@ fn parse_single_type(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64) 
 fn parse_type_expr(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64) -> u64:
     mut p: u64 := skip_ws(arena, start, end_pos)
     first_ty := parse_single_type(arena, pool, p, end_pos)
-    # Advance past token to check union `|`
-    while p < end_pos and (arena[p] as u64) != 124 and (arena[p] as u64) != 61 and (arena[p] as u64) != 59 and (arena[p] as u64) != 123 and (arena[p] as u64) != 125 and (arena[p] as u64) != 10:
+    # Advance past first type token to check union `|` (124) or intersection `&` (38)
+    while p < end_pos and (arena[p] as u64) != 124 and (arena[p] as u64) != 38 and (arena[p] as u64) != 61 and (arena[p] as u64) != 59 and (arena[p] as u64) != 123 and (arena[p] as u64) != 125 and (arena[p] as u64) != 10:
         p = p + 1
     if p < end_pos and (arena[p] as u64) == 124:
         second_ty := parse_single_type(arena, pool, p + 1, end_pos)
         return ts_types.alloc_union2(arena, pool, first_ty, second_ty)
+    if p < end_pos and (arena[p] as u64) == 38:
+        second_ty := parse_single_type(arena, pool, p + 1, end_pos)
+        return ts_types.alloc_intersection2(arena, pool, first_ty, second_ty)
     return first_ty
 
 fn infer_expr_type(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64, gen_fns: List<u64>) -> u64:
@@ -228,6 +234,11 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
     mut errors: u64 := 0
     mut current_fn_ret: u64 := ts_types.id_unknown()
     mut gen_fns: List<u64> := []
+    # Non-generic typed function signatures (parallel lists, up to 2 params)
+    mut fn_sig_hash: List<u64> := []
+    mut fn_sig_arity: List<u64> := []
+    mut fn_sig_p0: List<u64> := []
+    mut fn_sig_p1: List<u64> := []
     # Control-flow narrowing save slot
     mut narrow_hash: u64 := 0
     mut narrow_orig_ty: u64 := ts_types.id_unknown()
@@ -285,11 +296,49 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
             fe := read_ident_end(arena, fs, line_end)
             fn_hash := ts_types.hash_span(arena, fs, fe - fs)
             after_fn := skip_ws(arena, fe, line_end)
+            mut is_generic: u64 := 0
             if after_fn < line_end and (arena[after_fn] as u64) == 60: # '<T>' generic!
                 gen_fns.add(fn_hash)
-            mut rp: u64 := fe
+                is_generic = 1
+            # Locate '(' .. ')' parameter list
+            mut lp: u64 := fe
+            while lp < line_end and (arena[lp] as u64) != 40:
+                lp = lp + 1
+            mut rp: u64 := lp
             while rp < line_end and (arena[rp] as u64) != 41:
                 rp = rp + 1
+            if is_generic == 0 and lp < rp:
+                mut pcur: u64 := skip_ws(arena, lp + 1, rp)
+                mut arity: u64 := 0
+                mut p0_ty: u64 := ts_types.id_unknown()
+                mut p1_ty: u64 := ts_types.id_unknown()
+                while pcur < rp and arity < 2:
+                    pcur = skip_ws(arena, pcur, rp)
+                    if pcur >= rp:
+                        break
+                    # Find ',' or ')'
+                    mut pend: u64 := pcur
+                    while pend < rp and (arena[pend] as u64) != 44:
+                        pend = pend + 1
+                    # Find ':' inside parameter
+                    mut colon: u64 := pcur
+                    while colon < pend and (arena[colon] as u64) != 58:
+                        colon = colon + 1
+                    if colon < pend:
+                        pty := parse_type_expr(arena, pool_base, colon + 1, pend)
+                        if arity == 0:
+                            p0_ty = pty
+                        else:
+                            p1_ty = pty
+                    arity = arity + 1
+                    if pend < rp and (arena[pend] as u64) == 44:
+                        pcur = pend + 1
+                    else:
+                        pcur = rp
+                fn_sig_hash.add(fn_hash)
+                fn_sig_arity.add(arity)
+                fn_sig_p0.add(p0_ty)
+                fn_sig_p1.add(p1_ty)
             if rp < line_end:
                 rp = skip_ws(arena, rp + 1, line_end)
                 if rp < line_end and (arena[rp] as u64) == 58:
@@ -348,14 +397,77 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
                 while q < line_end and (arena[q] as u64) != 61:
                     q = q + 1
             if q < line_end and (arena[q] as u64) == 61:
-                actual := infer_expr_type(arena, pool_base, q + 1, line_end, gen_fns)
+                init_p := skip_ws(arena, q + 1, line_end)
+                actual := infer_expr_type(arena, pool_base, init_p, line_end, gen_fns)
                 if declared != ts_types.id_unknown():
                     if ts_types.is_assignable(arena, pool_base, actual, declared, 0) == 0:
                         println("TS_TYPE_ERR line \(line): variable initializer type mismatch")
                         errors = errors + 1
+                    elif init_p < line_end and (arena[init_p] as u64) == 123:
+                        if ts_types.has_excess_prop(arena, pool_base, actual, declared) == 1:
+                            println("TS_TYPE_ERR line \(line): excess property in object literal (TS2353)")
+                            errors = errors + 1
                     _ := ts_types.sym_bind(arena, pool_base, v_hash, declared)
                 else:
                     _ := ts_types.sym_bind(arena, pool_base, v_hash, actual)
+
+        # Standalone non-generic function call check: `fnName(arg0, ...)`
+        if match_at(arena, p, line_end, "function ") == 0 and match_at(arena, p, line_end, "export function ") == 0 and match_at(arena, p, line_end, "if ") == 0 and match_at(arena, p, line_end, "if(") == 0:
+            ce := read_ident_end(arena, p, line_end)
+            if ce > p:
+                after_c := skip_ws(arena, ce, line_end)
+                if after_c < line_end and (arena[after_c] as u64) == 40:
+                    chash := ts_types.hash_span(arena, p, ce - p)
+                    mut fi: u64 := 0
+                    while fi < fn_sig_hash.len():
+                        if fn_sig_hash.get(fi).or(0) == chash:
+                            mut crp: u64 := after_c + 1
+                            while crp < line_end and (arena[crp] as u64) != 41:
+                                crp = crp + 1
+                            expected_arity := fn_sig_arity.get(fi).or(0)
+                            # Parse call args (up to 2)
+                            mut acur: u64 := skip_ws(arena, after_c + 1, crp)
+                            mut actual_arity: u64 := 0
+                            mut a0_ty: u64 := ts_types.id_unknown()
+                            mut a1_ty: u64 := ts_types.id_unknown()
+                            while acur < crp:
+                                mut aend: u64 := acur
+                                mut adepth: u64 := 0
+                                while aend < crp:
+                                    ac := arena[aend] as u64
+                                    if ac == 123 or ac == 40:
+                                        adepth = adepth + 1
+                                    elif ac == 125 or ac == 41:
+                                        if adepth > 0:
+                                            adepth = adepth - 1
+                                    elif ac == 44 and adepth == 0:
+                                        break
+                                    aend = aend + 1
+                                if actual_arity == 0:
+                                    a0_ty = infer_expr_type(arena, pool_base, acur, aend, gen_fns)
+                                elif actual_arity == 1:
+                                    a1_ty = infer_expr_type(arena, pool_base, acur, aend, gen_fns)
+                                actual_arity = actual_arity + 1
+                                if aend < crp and (arena[aend] as u64) == 44:
+                                    acur = skip_ws(arena, aend + 1, crp)
+                                else:
+                                    acur = crp
+                            if actual_arity != expected_arity:
+                                println("TS_TYPE_ERR line \(line): argument count mismatch (TS2554)")
+                                errors = errors + 1
+                            else:
+                                if expected_arity >= 1:
+                                    ep0 := fn_sig_p0.get(fi).or(0)
+                                    if ep0 != ts_types.id_unknown() and ts_types.is_assignable(arena, pool_base, a0_ty, ep0, 0) == 0:
+                                        println("TS_TYPE_ERR line \(line): argument 0 type mismatch (TS2345)")
+                                        errors = errors + 1
+                                if expected_arity >= 2:
+                                    ep1 := fn_sig_p1.get(fi).or(0)
+                                    if ep1 != ts_types.id_unknown() and ts_types.is_assignable(arena, pool_base, a1_ty, ep1, 0) == 0:
+                                        println("TS_TYPE_ERR line \(line): argument 1 type mismatch (TS2345)")
+                                        errors = errors + 1
+                            break
+                        fi = fi + 1
 
         # Return statement check
         mut rscan: u64 := p
@@ -375,6 +487,10 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
         line = line + 1
 
     gen_fns.free()
+    fn_sig_hash.free()
+    fn_sig_arity.free()
+    fn_sig_p0.free()
+    fn_sig_p1.free()
     return errors
 
 ## Backwards-compatible wrapper using arena scratch at offset 32768 (16 KB).

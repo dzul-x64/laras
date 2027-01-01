@@ -81,9 +81,42 @@ fn main() -> u64:
     else:
         println("FAIL: control_flow_narrowing")
 
+    # 6. Intersection type: `A & B` requires both `a: string` and `b: number`
+    inter_ok_len := schema.put_string(arena, 20480, "interface A { a: string; }\ninterface B { b: number; }\ntype AB = A & B;\nconst v: AB = { a: \"ok\", b: 1 };\n")
+    inter_bad_len := schema.put_string(arena, 24576, "interface A { a: string; }\ninterface B { b: number; }\ntype AB = A & B;\nconst v: AB = { a: \"only\" };\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, inter_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, inter_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: intersection_type")
+
+    # 7. Omit<User, "age"> keeps `name`, drops `age`
+    omit_ok_len := schema.put_string(arena, 20480, "interface User { name: string; age: number; }\ntype NameOnly = Omit<User, \"age\">;\nconst n: NameOnly = { name: \"ok\" };\n")
+    omit_bad_len := schema.put_string(arena, 24576, "interface User { name: string; age: number; }\ntype NameOnly = Omit<User, \"age\">;\nconst n: NameOnly = { name: \"ok\", age: 20 };\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, omit_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, omit_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: omit_utility")
+
+    # 8. Fresh object literal excess property check (TS2353) vs variable width subtyping (OK)
+    exc_ok_len := schema.put_string(arena, 20480, "interface User { name: string; }\nconst wide = { name: \"ok\", extra: true };\nconst u: User = wide;\n")
+    exc_bad_len := schema.put_string(arena, 24576, "interface User { name: string; }\nconst u: User = { name: \"ok\", extra: true };\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, exc_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, exc_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: excess_property_check")
+
+    # 9. Non-generic typed function call arity (TS2554) and argument type (TS2345)
+    fn_ok_len := schema.put_string(arena, 20480, "function greet(name: string): void {}\ngreet(\"world\");\n")
+    fn_arity_len := schema.put_string(arena, 24576, "function greet(name: string): void {}\ngreet();\n")
+    fn_arg_len := schema.put_string(arena, 28672, "function greet(name: string): void {}\ngreet(123);\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, fn_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, fn_arity_len, 40960) == 1 and ts_typecheck.typecheck_ts_structural(arena, 28672, fn_arg_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: fn_call_checking")
+
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
-    println("TS_STRUCTURAL_VERIFY: \(passed)/5")
-    if passed == 5:
+    println("TS_STRUCTURAL_VERIFY: \(passed)/9")
+    if passed == 9:
         return 0
     return 1
