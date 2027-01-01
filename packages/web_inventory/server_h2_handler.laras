@@ -25,6 +25,13 @@ use:
     http2_frame
     http2_hpack
     http2_stream
+    shared_store
+
+fn shared_lock_path() -> string:
+    return "/tmp/laras_inventory_shared.lock"
+
+fn shared_data_path() -> string:
+    return "/tmp/laras_inventory_shared.bin"
 
 const CSRF_TOKEN_VALUE: u64 = 98765
 const RECORD_ALERT: u64 = 21
@@ -236,10 +243,12 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
         return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
 
     if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/") == 1:
+        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         bl := emit_inventory_page_h2(arena)
         return send_h2_response(socket_fd, arena, stream_id, 200, "text/html; charset=utf-8", 1, "", BODY_BUF, bl, seq_state)
 
     if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/stock") == 1:
+        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
         bl := schema.put_string(arena, BODY_BUF, json_text)
         return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
@@ -262,7 +271,15 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
             bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"quantity_required\"}")
             return send_h2_response(socket_fd, arena, stream_id, 422, "application/json", 0, "", BODY_BUF, bl, seq_state)
         quantity := schema.get_u64_le(arena, PARSE_SCRATCH + 16)
-        http_status := controller_ssr.handle_buy_request(arena, STORE_OFFSET, 1, CSRF_TOKEN_VALUE, supplied_csrf, request_key, quantity)
+        mut http_status: u64 := controller_ssr.http_forbidden()
+        if supplied_csrf == CSRF_TOKEN_VALUE:
+            buy_status := shared_store.shared_buy(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), request_key, quantity)
+            if buy_status == domain_inventory.status_ok():
+                http_status = controller_ssr.http_ok()
+            elif buy_status == domain_inventory.status_conflict_key() or buy_status == domain_inventory.status_insufficient_stock():
+                http_status = controller_ssr.http_conflict()
+            else:
+                http_status = controller_ssr.http_unprocessable_entity()
         if http_status == controller_ssr.http_ok():
             charge := domain_inventory.compute_purchase_charge(quantity, 15000)
             _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)

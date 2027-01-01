@@ -31,6 +31,13 @@ use:
     security_x25519
     security_ed25519
     server_h2_handler
+    shared_store
+
+fn shared_lock_path() -> string:
+    return "/tmp/laras_inventory_shared.lock"
+
+fn shared_data_path() -> string:
+    return "/tmp/laras_inventory_shared.bin"
 
 const TLS_PORT: u64 = 8443
 const CSRF_TOKEN_VALUE: u64 = 98765
@@ -264,10 +271,12 @@ fn dispatch_https_request(arena: slice<mut u8>, request_length: u64) -> u64:
         return build_http_response(arena, "200 OK", "application/json", 0, "", BODY_BUF, body_length)
 
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/") == 1:
+        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         body_length := emit_inventory_page(arena)
         return build_http_response(arena, "200 OK", "text/html; charset=utf-8", 1, "", BODY_BUF, body_length)
 
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/stock") == 1:
+        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
         body_length := schema.put_string(arena, BODY_BUF, json_text)
         return build_http_response(arena, "200 OK", "application/json", 0, "", BODY_BUF, body_length)
@@ -298,7 +307,15 @@ fn dispatch_https_request(arena: slice<mut u8>, request_length: u64) -> u64:
             body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"quantity_required\"}")
             return build_http_response(arena, "422 Unprocessable Entity", "application/json", 0, "", BODY_BUF, body_length)
         quantity := schema.get_u64_le(arena, PARSE_SCRATCH + 16)
-        http_status := controller_ssr.handle_buy_request(arena, STORE_OFFSET, 1, CSRF_TOKEN_VALUE, supplied_csrf, request_key, quantity)
+        mut http_status: u64 := controller_ssr.http_forbidden()
+        if supplied_csrf == CSRF_TOKEN_VALUE:
+            buy_status := shared_store.shared_buy(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), request_key, quantity)
+            if buy_status == domain_inventory.status_ok():
+                http_status = controller_ssr.http_ok()
+            elif buy_status == domain_inventory.status_conflict_key() or buy_status == domain_inventory.status_insufficient_stock():
+                http_status = controller_ssr.http_conflict()
+            else:
+                http_status = controller_ssr.http_unprocessable_entity()
         if http_status == controller_ssr.http_ok():
             charge := domain_inventory.compute_purchase_charge(quantity, 15000)
             _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
@@ -532,6 +549,7 @@ pub fn main() -> u64:
     mut arena := gpmdi.bytes(payload_handle)
 
     if worker_count >= 2 and is_worker == 0:
+        _ := shared_store.shared_init(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), 5, 15000)
         # Build argv buffer: "<self> --worker\0\0" (NUL-separated, double-NUL terminated)
         # Note: linux.spawn_argv takes argv bytes where each arg is NUL-terminated.
         self_path := linux.arg(0)
@@ -568,6 +586,10 @@ pub fn main() -> u64:
         return 4
 
     _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
+    if is_worker == 0:
+        _ := shared_store.shared_init(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), 5, 15000)
+    else:
+        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
     _ := ledger_adapter.ledger_init(arena, LEDGER_OFFSET)
     _ := outbox_adapter.outbox_init(arena, OUTBOX_OFFSET, 8, 2, 100)
     _ := cms_model.cms_init(arena, CMS_OFFSET)

@@ -1,0 +1,38 @@
+#! Pure-Laras HMR (Hot Module Replacement) SSE event emitter.
+#! Reuses `packages/web/sse.laras` format: `event: <type>\ndata: <path>\n\n`.
+#! Zero raw `linux.alloc(`.
+
+use:
+    schema
+
+pub fn emit_hmr_headers(arena: slice<mut u8>, out_offset: u64) -> u64:
+    return schema.put_string(arena, out_offset, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")
+
+fn append_u64_dec(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        arena[offset] = 48 as u8
+        return 1
+    mut digits: List<u64> := []
+    mut rem: u64 := value
+    while rem > 0:
+        digits.add(48 + (rem % 10))
+        rem = rem / 10
+    mut cur: u64 := offset
+    mut cnt: u64 := digits.len()
+    while cnt > 0:
+        cnt = cnt - 1
+        arena[cur] = digits.get(cnt).or(48) as u8
+        cur = cur + 1
+    digits.free()
+    return cur - offset
+
+pub fn emit_hmr_event(arena: slice<mut u8>, out_offset: u64, event_kind: string, asset_path: string, version: u64) -> u64:
+    mut cur: u64 := out_offset
+    cur = cur + schema.put_string(arena, cur, "event: ")
+    cur = cur + schema.put_string(arena, cur, event_kind)
+    cur = cur + schema.put_string(arena, cur, "\ndata: {\"path\":\"")
+    cur = cur + schema.put_string(arena, cur, asset_path)
+    cur = cur + schema.put_string(arena, cur, "\",\"v\":")
+    cur = cur + append_u64_dec(arena, cur, version)
+    cur = cur + schema.put_string(arena, cur, "}\n\n")
+    return cur - out_offset

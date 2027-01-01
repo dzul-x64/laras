@@ -1,0 +1,138 @@
+#! Cross-worker shared state store for `packages/web_inventory/` using Linux `SYS_flock(73)`.
+#! Uses a dedicated lockfile (`/tmp/laras_inventory_shared.lock`) so advisory locking
+#! stays pinned to a single inode while state snapshots are written cleanly to
+#! `/tmp/laras_inventory_shared.bin`. Zero raw `linux.alloc(`; caller owns GPMDI arena.
+
+use:
+    linux
+    storage_adapter
+    domain_inventory
+
+const LOCK_EX: u64 = 2
+const LOCK_UN: u64 = 8
+const SNAPSHOT_BYTES: u64 = 1024
+
+fn put_path(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn ensure_lockfile_open(lock_path: string) -> u64:
+    mut opened: u64 := 0
+    mut lock_fd: u64 := 0
+    match linux.open_path(lock_path):
+        ok(fd):
+            lock_fd = fd
+            opened = 1
+        err(open_err):
+            opened = 0
+    if opened == 0:
+        match linux.create_file(lock_path):
+            ok(fd):
+                lock_fd = fd
+                opened = 1
+            err(create_err):
+                opened = 0
+    if opened == 0:
+        return 18446744073709551615
+    return lock_fd
+
+fn close_fd_quiet(fd: u64) -> u64:
+    match linux.close(fd):
+        ok(done):
+            return 0
+        err(close_err):
+            return 1
+    return 0
+
+fn load_snapshot(arena: slice<mut u8>, store_offset: u64, data_path: string) -> u64:
+    mut fd: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(data_path):
+        ok(f):
+            fd = f
+            opened = 1
+        err(e):
+            opened = 0
+    if opened == 0:
+        return 0
+    mut total: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total < SNAPSHOT_BYTES:
+        match linux.read(fd, slice(arena, store_offset + total, SNAPSHOT_BYTES - total)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    total = total + chunk
+            err(read_err):
+                reading = 0
+    _ := close_fd_quiet(fd)
+    return total
+
+fn save_snapshot(arena: slice<u8>, store_offset: u64, data_path: string) -> u64:
+    match linux.unlink_at(data_path):
+        ok(removed):
+            _ := removed
+        err(unlink_err):
+            _ := unlink_err
+    mut ok_flag: u64 := 0
+    match linux.create_file(data_path):
+        ok(fd):
+            match linux.write_all(fd, slice(arena, store_offset, SNAPSHOT_BYTES)):
+                ok(written):
+                    if written == SNAPSHOT_BYTES:
+                        ok_flag = 1
+                err(write_err):
+                    ok_flag = 0
+            _ := close_fd_quiet(fd)
+        err(create_err):
+            ok_flag = 0
+    return ok_flag
+
+## Initialize shared state file (called once by supervisor before spawning workers).
+pub fn shared_init(arena: slice<mut u8>, store_offset: u64, lock_path: string, data_path: string, initial_stock: u64, unit_price_idr: u64) -> u64:
+    lock_fd := ensure_lockfile_open(lock_path)
+    if lock_fd == 18446744073709551615:
+        return 1
+    _ := linux.flock(lock_fd, LOCK_EX)
+    _ := storage_adapter.store_init(arena, store_offset, storage_adapter.adapter_wal_btree(), initial_stock, unit_price_idr)
+    saved := save_snapshot(arena, store_offset, data_path)
+    _ := linux.flock(lock_fd, LOCK_UN)
+    _ := close_fd_quiet(lock_fd)
+    if saved == 1:
+        return 0
+    return 2
+
+## Refresh `arena[store_offset..store_offset+1024]` from the shared snapshot under `LOCK_EX`.
+pub fn shared_refresh(arena: slice<mut u8>, store_offset: u64, lock_path: string, data_path: string) -> u64:
+    lock_fd := ensure_lockfile_open(lock_path)
+    if lock_fd == 18446744073709551615:
+        return 1
+    _ := linux.flock(lock_fd, LOCK_EX)
+    loaded := load_snapshot(arena, store_offset, data_path)
+    _ := linux.flock(lock_fd, LOCK_UN)
+    _ := close_fd_quiet(lock_fd)
+    if loaded == SNAPSHOT_BYTES:
+        return 0
+    return 2
+
+## Atomically read-modify-write a purchase under `LOCK_EX`.
+pub fn shared_buy(arena: slice<mut u8>, store_offset: u64, lock_path: string, data_path: string, request_key: u64, quantity: u64) -> u64:
+    lock_fd := ensure_lockfile_open(lock_path)
+    if lock_fd == 18446744073709551615:
+        return domain_inventory.status_overflow()
+    _ := linux.flock(lock_fd, LOCK_EX)
+    loaded := load_snapshot(arena, store_offset, data_path)
+    mut status: u64 := domain_inventory.status_overflow()
+    if loaded == SNAPSHOT_BYTES:
+        status = storage_adapter.store_buy(arena, store_offset, request_key, quantity)
+        if status == domain_inventory.status_ok():
+            if save_snapshot(arena, store_offset, data_path) != 1:
+                status = domain_inventory.status_overflow()
+    _ := linux.flock(lock_fd, LOCK_UN)
+    _ := close_fd_quiet(lock_fd)
+    return status

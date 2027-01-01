@@ -1,0 +1,74 @@
+#! Verification suite for DX pipeline:
+#!   1. TS type-stripping + JSX -> h() transform (`transpiler.laras`)
+#!   2. HMR SSE event formatting (`hmr_events.laras`)
+#!   3. Responsive `<picture>` output (`image_opt.laras`)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    schema
+    transpiler
+    hmr_events
+    image_opt
+
+fn has_sub(arena: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    nlen := str.len(needle)
+    if nlen == 0 or nlen > length:
+        return 0
+    mut off: u64 := 0
+    while off + nlen <= length:
+        mut ok: u64 := 1
+        mut i: u64 := 0
+        while i < nlen:
+            if (arena[start + off + i] as u64) != (str.at(needle, i) as u64):
+                ok = 0
+                break
+            i = i + 1
+        if ok == 1:
+            return 1
+        off = off + 1
+    return 0
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 32768, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. TS type-stripping + JSX transform
+    src := "interface User { name: string }\ntype Id = number;\nfunction greet(name: string): string { return <h1>Hello</h1>; }"
+    src_len := schema.put_string(arena, 0, src)
+    stripped_len := transpiler.strip_ts_types(arena, 0, src_len, 1024)
+    jsx_len := transpiler.transform_jsx(arena, 1024, stripped_len, 2048)
+    if has_sub(arena, 2048, jsx_len, "interface ") == 0 and has_sub(arena, 2048, jsx_len, "type Id") == 0 and has_sub(arena, 2048, jsx_len, ": string") == 0 and has_sub(arena, 2048, jsx_len, "h(\"h1\", null, \"Hello\")") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: transpiler len=\(jsx_len)")
+
+    # 2. HMR SSE event formatting
+    hmr_hdr := hmr_events.emit_hmr_headers(arena, 4096)
+    hmr_evt := hmr_events.emit_hmr_event(arena, 5120, "css-update", "/styles.css", 7)
+    if has_sub(arena, 4096, hmr_hdr, "text/event-stream") == 1 and has_sub(arena, 5120, hmr_evt, "event: css-update") == 1 and has_sub(arena, 5120, hmr_evt, "\"v\":7") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: hmr_events")
+
+    # 3. Optimized `<picture>` output
+    pic_len := image_opt.emit_optimized_picture(arena, 6144, "/hero.avif", "/hero.webp", "/hero.png", "Hero")
+    if has_sub(arena, 6144, pic_len, "image/avif") == 1 and has_sub(arena, 6144, pic_len, "image/webp") == 1 and has_sub(arena, 6144, pic_len, "/hero.png") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: image_opt")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("DX_PIPELINE_VERIFY: \(passed)/3")
+    if passed == 3:
+        return 0
+    return 1

@@ -7,6 +7,8 @@
 #!   bundle-js <in_js> <out_js>                   tree-shake unreachable export functions
 #!   hash-asset <in_file> <out_dir> <stem> <ext>  fingerprint static asset via FNV-style 64-bit hash
 #!   watch <dir> <binary> [max_polls]             pure-Laras watcher with graceful restart (SIGTERM+wait4)
+#!   transpile <in.tsx> <out.js>                  strip TS types + transform basic JSX to h()
+#!   optimize-img <in> <out.avif|webp>            build-time AVIF/WebP encode via host CLI (spawn_argv)
 #!   --help                                       show usage
 #! Zero raw `linux.alloc(`; uses bounded GPMDI region.
 
@@ -21,6 +23,8 @@ use:
     bundler
     pure_laras_route_scanner
     pure_laras_dev_watcher
+    transpiler
+    image_opt
 
 fn string_matches(left: string, right: string) -> bool:
     left_length := str.len(left)
@@ -70,6 +74,8 @@ fn command_help() -> u64:
     println("  bundle-js <in_js> <out_js>                   tree-shake unreachable export functions")
     println("  hash-asset <in> <out_dir> <stem> <ext>       write content-hashed static asset")
     println("  watch <dir> <binary> [max_polls]             watch directory & restart child gracefully")
+    println("  transpile <in.tsx> <out.js>                  strip TS types + transform basic JSX to h()")
+    println("  optimize-img <in> <out.avif|webp>            build-time AVIF/WebP encode via spawn_argv")
     println("  --help                                       show this help")
     return 0
 
@@ -277,6 +283,69 @@ fn command_watch(arena: slice<mut u8>, watch_dir: string, binary_path: string, m
     println("WEB_CLI_WATCH_OK: polls=\(polls) files=\(last_files)")
     return 0
 
+fn command_transpile(arena: slice<mut u8>, input_path: string, output_path: string) -> u64:
+    in_len := schema.put_string(arena, 0, input_path)
+    mut opened: u64 := 0
+    mut file_fd: u64 := 0
+    match linux.open_path(slice(arena, 0, in_len)):
+        ok(fd):
+            file_fd = fd
+            opened = 1
+        err(open_err):
+            opened = 0
+    if opened == 0:
+        println("WEB_CLI_ERROR: cannot open TS/JSX input")
+        return 1
+    mut total: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total < 16384:
+        match linux.read(file_fd, slice(arena, 4096 + total, 16384 - total)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    total = total + chunk
+            err(read_err):
+                reading = 0
+    match linux.close(file_fd):
+        ok(done):
+            opened = 0
+        err(close_err):
+            opened = 0
+    stripped_len := transpiler.strip_ts_types(arena, 4096, total, 20480)
+    jsx_len := transpiler.transform_jsx(arena, 20480, stripped_len, 36864)
+    out_len := schema.put_string(arena, 0, output_path)
+    if write_slice_to_file(slice(arena, 0, out_len), slice(arena, 36864, jsx_len), jsx_len) != 0:
+        println("WEB_CLI_ERROR: failed to write transpiled JS")
+        return 1
+    println("WEB_CLI_TRANSPILE_OK: in=\(total) out=\(jsx_len)")
+    return 0
+
+fn ends_with_text(value: string, suffix: string) -> u64:
+    vlen := str.len(value)
+    slen := str.len(suffix)
+    if slen > vlen:
+        return 0
+    mut i: u64 := 0
+    while i < slen:
+        if str.at(value, vlen - slen + i) != str.at(suffix, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn command_optimize_img(arena: slice<mut u8>, input_path: string, output_path: string) -> u64:
+    mut pid: u64 := 0
+    if ends_with_text(output_path, ".avif") == 1:
+        pid = image_opt.spawn_avif_encode(arena, 4096, input_path, output_path)
+    else:
+        pid = image_opt.spawn_webp_encode(arena, 4096, input_path, output_path)
+    if pid == 0 or pid > 18446744073709547521:
+        println("WEB_CLI_ERROR: image encoder spawn failed")
+        return 1
+    _ := linux.wait_pid(pid)
+    println("WEB_CLI_OPTIMIZE_IMG_OK: out=\(output_path)")
+    return 0
+
 fn main() -> u64:
     if linux.argc() < 2:
         return command_help()
@@ -315,6 +384,10 @@ fn main() -> u64:
         result_code = command_watch(arena, linux.arg(2), linux.arg(3), 0)
     elif string_matches(subcommand, "watch") and linux.argc() == 5:
         result_code = command_watch(arena, linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
+    elif string_matches(subcommand, "transpile") and linux.argc() == 4:
+        result_code = command_transpile(arena, linux.arg(2), linux.arg(3))
+    elif string_matches(subcommand, "optimize-img") and linux.argc() == 4:
+        result_code = command_optimize_img(arena, linux.arg(2), linux.arg(3))
     else:
         _ := command_help()
         result_code = 1

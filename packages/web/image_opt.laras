@@ -1,0 +1,35 @@
+#! Build-time image optimization helper (`avifenc` / `magick` via `linux.spawn_argv`).
+#! TEMPORARY external CLI bridge approved by owner until pure-Laras AVIF/WebP codec lands.
+#! Zero C linking; zero raw `linux.alloc(`.
+
+use:
+    linux
+    assets
+
+fn put_cstr(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut i: u64 := 0
+    while i < length:
+        arena[offset + i] = str.at(text, i) as u8
+        i = i + 1
+    arena[offset + length] = 0 as u8
+    return offset + length + 1
+
+## Convert PNG/JPEG `input_path` to AVIF `output_path` using `/usr/bin/avifenc`.
+## Returns child PID (0 on spawn error). Caller should wait via `linux.wait_pid(pid)`.
+pub fn spawn_avif_encode(arena: slice<mut u8>, argv_off: u64, input_path: string, output_path: string) -> u64:
+    mut cur: u64 := argv_off
+    cur = put_cstr(arena, cur, input_path)
+    cur = put_cstr(arena, cur, output_path)
+    return linux.spawn_argv("/usr/bin/avifenc", slice(arena, argv_off, cur - argv_off))
+
+## Convert PNG/JPEG `input_path` to WebP `output_path` using `/usr/bin/magick`.
+pub fn spawn_webp_encode(arena: slice<mut u8>, argv_off: u64, input_path: string, output_path: string) -> u64:
+    mut cur: u64 := argv_off
+    cur = put_cstr(arena, cur, input_path)
+    cur = put_cstr(arena, cur, output_path)
+    return linux.spawn_argv("/usr/bin/magick", slice(arena, argv_off, cur - argv_off))
+
+## Emit responsive `<picture>` element for optimized AVIF + WebP + fallback via `assets.laras`.
+pub fn emit_optimized_picture(arena: slice<mut u8>, out_off: u64, avif_src: string, webp_src: string, fallback_src: string, alt_text: string) -> u64:
+    return assets.write_picture_html(arena, out_off, avif_src, webp_src, fallback_src, alt_text)
