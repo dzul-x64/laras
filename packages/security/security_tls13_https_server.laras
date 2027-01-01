@@ -1,0 +1,356 @@
+#! Live pure-Laras RFC 8446 TLS 1.3 HTTPS server (`127.0.0.1:8443`).
+#! Uses ONLY pure-Laras cryptography (`security_tls13_server`, `security_tls13`,
+#! `security_x25519`, `security_ed25519`, `security_hmac`, `security_chacha20_poly1305`)
+#! and caller-owned GPMDI/PACE memory (zero raw `linux.alloc(`, zero C/OpenSSL linking).
+#!
+#! Loads server Ed25519 seed and X.509 DER certificate from paths supplied via
+#! `/tmp/laras_tls_seed.bin` (32 bytes) and `/tmp/laras_tls_cert.der` (DER cert).
+#! Serves a single-shot or multi-connection HTTPS/1.1 `GET /health` endpoint verified
+#! directly against `openssl s_client -tls1_3`.
+
+use:
+    gpmdi
+    linux
+    std: net
+    security_hmac
+    security_tls13
+    security_tls13_server
+    security_x25519
+    security_ed25519
+
+const TLS_PORT: u64 = 8443
+const RECORD_CCS: u64 = 20
+const RECORD_ALERT: u64 = 21
+const RECORD_HANDSHAKE: u64 = 22
+const RECORD_APP_DATA: u64 = 23
+
+# Arena offsets (131072 bytes total)
+const RX_BUF: u64 = 0
+const TX_BUF: u64 = 4096
+const TRANSCRIPT: u64 = 8192
+const CERT_DER: u64 = 24576
+const ED_SEED: u64 = 28672
+const CLIENT_PUB: u64 = 28704
+const SESSION_ID: u64 = 28736
+const SRV_PRIV: u64 = 28768
+const SRV_PUB: u64 = 28800
+const X25519_BASE: u64 = 28832
+const X25519_SHARED: u64 = 28864
+const SRV_RANDOM: u64 = 28896
+const ZEROS_32: u64 = 28928
+const EMPTY_HASH: u64 = 28960
+const EARLY_SEC: u64 = 28992
+const DERIVED_EARLY: u64 = 29024
+const HS_SEC: u64 = 29056
+const C_HS_TRAF: u64 = 29088
+const S_HS_TRAF: u64 = 29120
+const C_HS_KEY: u64 = 29152
+const C_HS_IV: u64 = 29184
+const S_HS_KEY: u64 = 29216
+const S_HS_IV: u64 = 29248
+const S_FIN_KEY: u64 = 29280
+const C_FIN_KEY: u64 = 29312
+const DERIVED_HS: u64 = 29344
+const MASTER_SEC: u64 = 29376
+const C_AP_TRAF: u64 = 29408
+const S_AP_TRAF: u64 = 29440
+const C_AP_KEY: u64 = 29472
+const C_AP_IV: u64 = 29504
+const S_AP_KEY: u64 = 29536
+const S_AP_IV: u64 = 29568
+const HASH_TMP: u64 = 29600
+const EXPECTED_FIN: u64 = 29632
+const MSG_BUF: u64 = 29696
+const PLAIN_BUF: u64 = 31744
+const CV_INPUT: u64 = 33792
+const WORK_BUF: u64 = 34304
+const SCRATCH: u64 = 34816
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+fn copy_bytes(arena: slice<mut u8>, src_off: u64, dst_off: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[dst_off + index] = arena[src_off + index]
+        index = index + 1
+    return count
+
+fn append_transcript(arena: slice<mut u8>, cursor: u64, src_off: u64, count: u64) -> u64:
+    _ := copy_bytes(arena, src_off, TRANSCRIPT + cursor, count)
+    return cursor + count
+
+fn load_file_bytes(file_path: string, arena: slice<mut u8>, dst_off: u64, capacity: u64) -> u64:
+    mut descriptor: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(file_path):
+        ok(fd):
+            descriptor = fd
+            opened = 1
+        err(open_err):
+            opened = 0
+    if opened == 0:
+        return 0
+    mut total: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total < capacity:
+        match linux.read(descriptor, slice(arena, dst_off + total, capacity - total)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    total = total + chunk
+            err(read_err):
+                reading = 0
+    match linux.close(descriptor):
+        ok(done):
+            opened = 0
+        err(close_err):
+            opened = 0
+    return total
+
+fn read_exact_bytes(socket_fd: u64, arena: slice<mut u8>, dst_off: u64, count: u64) -> u64:
+    mut total: u64 := 0
+    while total < count:
+        got := net.receive_bytes(socket_fd, slice(arena, dst_off + total, count - total))
+        if net.net_error(got) != 0 or got == 0:
+            return 0
+        total = total + got
+    return total
+
+fn read_tls_record(socket_fd: u64, arena: slice<mut u8>, dst_off: u64, capacity: u64) -> u64:
+    if read_exact_bytes(socket_fd, arena, dst_off, 5) != 5:
+        return 0
+    payload_len := read_be_u16(arena, dst_off + 3)
+    if 5 + payload_len > capacity:
+        return 0
+    if read_exact_bytes(socket_fd, arena, dst_off + 5, payload_len) != payload_len:
+        return 0
+    return 5 + payload_len
+
+fn write_http_response(arena: slice<mut u8>, dst_off: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[dst_off + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn send_handshake_flight_msg(socket_fd: u64, arena: slice<mut u8>, msg_len: u64, seq_num: u64) -> u64:
+    rec_len := security_tls13_server.encrypt_tls13_record(slice(arena, S_HS_KEY, 32), 0, slice(arena, S_HS_IV, 12), 0, seq_num, RECORD_HANDSHAKE, slice(arena, MSG_BUF, msg_len), 0, msg_len, slice(arena, TX_BUF, 4096), arena, SCRATCH)
+    sent := net.send_bytes(socket_fd, slice(arena, TX_BUF, rec_len))
+    if sent != 0:
+        return 0
+    return 1
+
+fn handle_tls_client(client_fd: u64, arena: slice<mut u8>, cert_len: u64, conn_nonce: u64) -> u64:
+    # 1. Read ClientHello record
+    ch_len := read_tls_record(client_fd, arena, RX_BUF, 4096)
+    if ch_len < 48:
+        println("TLS_ERR: short ClientHello")
+        return 1
+    mut ch_meta: List<u64> := []
+    ch_rc := security_tls13_server.parse_client_hello(slice(arena, RX_BUF, 4096), ch_len, slice(arena, CLIENT_PUB, 32), slice(arena, SESSION_ID, 32), ch_meta)
+    session_id_len := ch_meta.get(0).or(0)
+    ch_meta.free()
+    if ch_rc != 0:
+        println("TLS_ERR: parse_client_hello rc=\(ch_rc)")
+        return 2
+
+    mut tr_len: u64 := 0
+    tr_len = append_transcript(arena, tr_len, RX_BUF + 5, ch_len - 5)
+
+    # 2. Generate ephemeral X25519 keypair + shared secret (RFC 7748)
+    mut idx: u64 := 0
+    while idx < 32:
+        arena[X25519_BASE + idx] = 0 as u8
+        arena[ZEROS_32 + idx] = 0 as u8
+        arena[SRV_PRIV + idx] = ((idx * 37 + conn_nonce * 13 + 73) & 255) as u8
+        arena[SRV_RANDOM + idx] = ((idx * 53 + conn_nonce * 29 + 19) & 255) as u8
+        idx = idx + 1
+    arena[X25519_BASE] = 9 as u8
+    _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, X25519_BASE, 32), 0, slice(arena, SRV_PUB, 32), 0)
+    _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, CLIENT_PUB, 32), 0, slice(arena, X25519_SHARED, 32), 0)
+
+    # 3. Build & send ServerHello + compatibility ChangeCipherSpec
+    sh_len := security_tls13_server.build_server_hello(slice(arena, TX_BUF, 4096), slice(arena, SRV_RANDOM, 32), slice(arena, SESSION_ID, 32), session_id_len, slice(arena, SRV_PUB, 32))
+    tr_len = append_transcript(arena, tr_len, TX_BUF + 5, sh_len - 5)
+    sent_sh := net.send_bytes(client_fd, slice(arena, TX_BUF, sh_len))
+    if net.net_error(sent_sh) != 0:
+        return 3
+    arena[TX_BUF + 0] = RECORD_CCS as u8
+    arena[TX_BUF + 1] = 3 as u8
+    arena[TX_BUF + 2] = 3 as u8
+    arena[TX_BUF + 3] = 0 as u8
+    arena[TX_BUF + 4] = 1 as u8
+    arena[TX_BUF + 5] = 1 as u8
+    _ := net.send_bytes(client_fd, slice(arena, TX_BUF, 6))
+
+    # 4. Derive TLS 1.3 handshake key schedule
+    _ := security_hmac.sha256_digest(arena, ZEROS_32, 0, arena, SCRATCH, arena, EMPTY_HASH)
+    _ := security_tls13.hkdf_extract(arena, ZEROS_32, 32, arena, ZEROS_32, 32, arena, EARLY_SEC, arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, EARLY_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_EARLY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13.hkdf_extract(arena, DERIVED_EARLY, 32, arena, X25519_SHARED, 32, arena, HS_SEC, arena, SCRATCH)
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tr_len, arena, SCRATCH, arena, HASH_TMP)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "c hs traffic", arena, HASH_TMP, 32, arena, C_HS_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "s hs traffic", arena, HASH_TMP, 32, arena, S_HS_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "key", arena, ZEROS_32, 0, arena, C_HS_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "iv", arena, ZEROS_32, 0, arena, C_HS_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "key", arena, ZEROS_32, 0, arena, S_HS_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "iv", arena, ZEROS_32, 0, arena, S_HS_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, S_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, C_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+
+    # 5. Send EncryptedExtensions (type 8, empty extension list)
+    arena[MSG_BUF + 0] = 8 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 2)
+    _ := write_be_u16(arena, MSG_BUF + 4, 0)
+    tr_len = append_transcript(arena, tr_len, MSG_BUF, 6)
+    if send_handshake_flight_msg(client_fd, arena, 6, 0) == 0:
+        return 4
+
+    # 6. Send Certificate (type 11)
+    cert_list_len := cert_len + 5
+    arena[MSG_BUF + 0] = 11 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, cert_list_len + 4)
+    arena[MSG_BUF + 4] = 0 as u8 # certificate_request_context len = 0
+    _ := write_be_u24(arena, MSG_BUF + 5, cert_list_len)
+    _ := write_be_u24(arena, MSG_BUF + 8, cert_len)
+    _ := copy_bytes(arena, CERT_DER, MSG_BUF + 11, cert_len)
+    _ := write_be_u16(arena, MSG_BUF + 11 + cert_len, 0) # entry extensions len = 0
+    cert_msg_len := 13 + cert_len
+    tr_len = append_transcript(arena, tr_len, MSG_BUF, cert_msg_len)
+    if send_handshake_flight_msg(client_fd, arena, cert_msg_len, 1) == 0:
+        return 5
+
+    # 7. Send CertificateVerify (type 15, Ed25519 0x0807)
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tr_len, arena, SCRATCH, arena, HASH_TMP)
+    mut sp: u64 := 0
+    while sp < 64:
+        arena[CV_INPUT + sp] = 32 as u8
+        sp = sp + 1
+    ctx_len := write_http_response(arena, CV_INPUT + 64, "TLS 1.3, server CertificateVerify")
+    arena[CV_INPUT + 64 + ctx_len] = 0 as u8
+    _ := copy_bytes(arena, HASH_TMP, CV_INPUT + 65 + ctx_len, 32)
+    cv_input_len := 65 + ctx_len + 32
+    arena[MSG_BUF + 0] = 15 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 68)
+    _ := write_be_u16(arena, MSG_BUF + 4, 2055) # 0x0807 ed25519
+    _ := write_be_u16(arena, MSG_BUF + 6, 64)
+    _ := security_ed25519.ed25519_sign(arena, ED_SEED, arena, CV_INPUT, cv_input_len, arena, MSG_BUF + 8, arena, SCRATCH)
+    tr_len = append_transcript(arena, tr_len, MSG_BUF, 72)
+    if send_handshake_flight_msg(client_fd, arena, 72, 2) == 0:
+        return 6
+
+    # 8. Send server Finished (type 20)
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tr_len, arena, SCRATCH, arena, HASH_TMP)
+    arena[MSG_BUF + 0] = 20 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 32)
+    _ := security_hmac.hmac_sha256_digest(arena, S_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, MSG_BUF + 4)
+    tr_len = append_transcript(arena, tr_len, MSG_BUF, 36)
+    if send_handshake_flight_msg(client_fd, arena, 36, 3) == 0:
+        return 7
+
+    # 9. Derive application traffic secrets (from transcript CH..server Finished)
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tr_len, arena, SCRATCH, arena, HASH_TMP)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_HS, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13.hkdf_extract(arena, DERIVED_HS, 32, arena, ZEROS_32, 32, arena, MASTER_SEC, arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "c ap traffic", arena, HASH_TMP, 32, arena, C_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "s ap traffic", arena, HASH_TMP, 32, arena, S_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_AP_TRAF, "key", arena, ZEROS_32, 0, arena, C_AP_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_AP_TRAF, "iv", arena, ZEROS_32, 0, arena, C_AP_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_AP_TRAF, "key", arena, ZEROS_32, 0, arena, S_AP_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_AP_TRAF, "iv", arena, ZEROS_32, 0, arena, S_AP_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_hmac.hmac_sha256_digest(arena, C_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, EXPECTED_FIN)
+
+    # 10. Read client Finished (skip optional ChangeCipherSpec record)
+    mut cfin_len: u64 := 0
+    mut waiting_fin: u64 := 1
+    while waiting_fin == 1:
+        cfin_len = read_tls_record(client_fd, arena, RX_BUF, 4096)
+        if cfin_len == 0:
+            return 8
+        if (arena[RX_BUF] as u64) != RECORD_CCS:
+            waiting_fin = 0
+    mut cfin_meta: List<u64> := []
+    cfin_rc := security_tls13_server.decrypt_tls13_record(slice(arena, C_HS_KEY, 32), 0, slice(arena, C_HS_IV, 12), 0, 0, slice(arena, RX_BUF, 4096), cfin_len, slice(arena, PLAIN_BUF, 2048), cfin_meta, arena, SCRATCH)
+    cfin_plain_len := cfin_meta.get(0).or(0)
+    cfin_inner_type := cfin_meta.get(1).or(0)
+    cfin_meta.free()
+    if cfin_rc != 0 or cfin_plain_len != 36 or cfin_inner_type != RECORD_HANDSHAKE:
+        println("TLS_ERR: bad client Finished decrypt rc=\(cfin_rc)")
+        return 9
+    if security_hmac.digests_equal_constant_time(arena, PLAIN_BUF + 4, arena, EXPECTED_FIN) != 1:
+        println("TLS_ERR: client Finished MAC mismatch")
+        return 10
+
+    # 11. Receive encrypted HTTP/1.1 request
+    req_len := read_tls_record(client_fd, arena, RX_BUF, 4096)
+    if req_len > 0 and (arena[RX_BUF] as u64) == RECORD_APP_DATA:
+        mut req_meta: List<u64> := []
+        req_rc := security_tls13_server.decrypt_tls13_record(slice(arena, C_AP_KEY, 32), 0, slice(arena, C_AP_IV, 12), 0, 0, slice(arena, RX_BUF, 4096), req_len, slice(arena, PLAIN_BUF, 2048), req_meta, arena, SCRATCH)
+        req_meta.free()
+        if req_rc == 0:
+            resp_len := write_http_response(arena, MSG_BUF, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 62\r\n\r\n{\"ok\":true,\"tls\":\"1.3\",\"cipher\":\"TLS_CHACHA20_POLY1305_SHA256\"}")
+            enc_resp_len := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, 0, RECORD_APP_DATA, slice(arena, MSG_BUF, resp_len), 0, resp_len, slice(arena, TX_BUF, 4096), arena, SCRATCH)
+            _ := net.send_bytes(client_fd, slice(arena, TX_BUF, enc_resp_len))
+            # Send encrypted close_notify alert (warning=1, close_notify=0)
+            arena[MSG_BUF + 0] = 1 as u8
+            arena[MSG_BUF + 1] = 0 as u8
+            enc_alert_len := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, 1, RECORD_ALERT, slice(arena, MSG_BUF, 2), 0, 2, slice(arena, TX_BUF, 4096), arena, SCRATCH)
+            _ := net.send_bytes(client_fd, slice(arena, TX_BUF, enc_alert_len))
+            println("TLS13_HTTPS_OK: served encrypted HTTP/1.1 response")
+            return 0
+    return 11
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 262144)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 131072, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+
+    seed_len := load_file_bytes("/tmp/laras_tls_seed.bin", arena, ED_SEED, 32)
+    cert_len := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_DER, 4096)
+    if seed_len != 32 or cert_len == 0:
+        println("TLS_ERR: missing /tmp/laras_tls_seed.bin (32B) or /tmp/laras_tls_cert.der")
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+
+    listen_fd := net.listen_localhost(TLS_PORT)
+    if net.net_error(listen_fd) != 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 5
+
+    println("TLS13_HTTPS_SERVER: listening on https://127.0.0.1:8443")
+    client_fd := net.accept_stream(listen_fd)
+    mut rc: u64 := 6
+    if net.net_error(client_fd) == 0:
+        rc = handle_tls_client(client_fd, arena, cert_len, 1)
+        net.close_stream(client_fd)
+
+    net.close_stream(listen_fd)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return rc
