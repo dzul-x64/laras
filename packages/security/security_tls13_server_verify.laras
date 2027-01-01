@@ -1,0 +1,175 @@
+#! Standalone verification suite for pure-Laras TLS 1.3 Server core (`security_tls13_server.laras`).
+#! Verifies:
+#!   1. RFC 8446 ClientHello parsing (extracts X25519 key_share + session_id)
+#!   2. Adverse ClientHello rejections (bad record type, missing cipher, missing key_share)
+#!   3. ServerHello construction (`TLS_CHACHA20_POLY1305_SHA256`, TLS 1.3 `0x0304`, X25519)
+#!   4. HKDF traffic key/IV derivation + AEAD record encrypt/decrypt roundtrip
+#!   5. 1-bit ciphertext tamper rejection (constant-time Poly1305 auth failure)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    security_tls13_server
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn build_synthetic_client_hello(buffer: slice<mut u8>, include_chacha: u64, include_x25519: u64) -> u64:
+    mut cursor: u64 := 9
+    cursor = write_be_u16(buffer, cursor, 771) # legacy_version 0x0303
+    mut random_index: u64 := 0
+    while random_index < 32:
+        buffer[cursor + random_index] = (random_index + 1) as u8
+        random_index = random_index + 1
+    cursor = cursor + 32
+    buffer[cursor] = 4 as u8 # session_id length = 4
+    cursor = cursor + 1
+    buffer[cursor + 0] = 171 as u8
+    buffer[cursor + 1] = 205 as u8
+    buffer[cursor + 2] = 239 as u8
+    buffer[cursor + 3] = 18 as u8
+    cursor = cursor + 4
+    cursor = write_be_u16(buffer, cursor, 2) # cipher_suites length
+    if include_chacha == 1:
+        cursor = write_be_u16(buffer, cursor, 4867) # 0x1303
+    else:
+        cursor = write_be_u16(buffer, cursor, 4865) # 0x1301 only
+    buffer[cursor] = 1 as u8
+    buffer[cursor + 1] = 0 as u8
+    cursor = cursor + 2
+    if include_x25519 == 1:
+        cursor = write_be_u16(buffer, cursor, 42) # extensions length
+        cursor = write_be_u16(buffer, cursor, 51) # key_share
+        cursor = write_be_u16(buffer, cursor, 38)
+        cursor = write_be_u16(buffer, cursor, 36)
+        cursor = write_be_u16(buffer, cursor, 29) # X25519
+        cursor = write_be_u16(buffer, cursor, 32)
+        mut key_index: u64 := 0
+        while key_index < 32:
+            buffer[cursor + key_index] = (100 + key_index) as u8
+            key_index = key_index + 1
+        cursor = cursor + 32
+    else:
+        cursor = write_be_u16(buffer, cursor, 0)
+    buffer[5] = 1 as u8 # ClientHello
+    _ := write_be_u24(buffer, 6, cursor - 9)
+    buffer[0] = 22 as u8 # Handshake
+    _ := write_be_u16(buffer, 1, 771)
+    _ := write_be_u16(buffer, 3, cursor - 5)
+    return cursor
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 16384, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # Buffer layout inside 16 KB arena:
+    # [0..512]=client_hello, [512..544]=client_pub, [544..576]=session_id,
+    # [576..1088]=server_hello, [1088..1120]=server_random, [1120..1152]=server_pub,
+    # [1152..1184]=secret, [1184..1216]=key, [1216..1228]=iv,
+    # [1280..1536]=plaintext, [1536..2048]=enc_record, [2048..2304]=dec_plain,
+    # [2560..3072]=work, [3072..4096]=scratch
+    client_hello_length := build_synthetic_client_hello(arena, 1, 1)
+    mut meta: List<u64> := []
+    rc_ok := security_tls13_server.parse_client_hello(slice(arena, 0, 512), client_hello_length, slice(arena, 512, 32), slice(arena, 544, 32), meta)
+    if rc_ok == 0 and meta.get(0).or(0) == 4 and (arena[512] as u64) == 100 and (arena[544] as u64) == 171:
+        passed = passed + 1
+    else:
+        println("FAIL: parse_client_hello_valid")
+    meta.free()
+
+    # Adverse 1: wrong record type
+    arena[0] = 23 as u8
+    mut meta_bad: List<u64> := []
+    if security_tls13_server.parse_client_hello(slice(arena, 0, 512), client_hello_length, slice(arena, 512, 32), slice(arena, 544, 32), meta_bad) == security_tls13_server.err_bad_record():
+        passed = passed + 1
+    else:
+        println("FAIL: reject_bad_record_type")
+    meta_bad.free()
+
+    # Adverse 2: missing TLS_CHACHA20_POLY1305_SHA256
+    no_cipher_length := build_synthetic_client_hello(arena, 0, 1)
+    mut meta_no_cipher: List<u64> := []
+    if security_tls13_server.parse_client_hello(slice(arena, 0, 512), no_cipher_length, slice(arena, 512, 32), slice(arena, 544, 32), meta_no_cipher) == security_tls13_server.err_no_cipher():
+        passed = passed + 1
+    else:
+        println("FAIL: reject_missing_cipher")
+    meta_no_cipher.free()
+
+    # Adverse 3: missing X25519 key_share
+    no_key_share_length := build_synthetic_client_hello(arena, 1, 0)
+    mut meta_no_key: List<u64> := []
+    if security_tls13_server.parse_client_hello(slice(arena, 0, 512), no_key_share_length, slice(arena, 512, 32), slice(arena, 544, 32), meta_no_key) == security_tls13_server.err_no_key_share():
+        passed = passed + 1
+    else:
+        println("FAIL: reject_missing_key_share")
+    meta_no_key.free()
+
+    # ServerHello construction (5 rec + 4 hs + 2 ver + 32 rnd + 1 slen + 4 sid + 2 cs + 1 comp + 2 elen + 6 sv + 40 ks = 99)
+    server_hello_length := security_tls13_server.build_server_hello(slice(arena, 576, 512), slice(arena, 1088, 32), slice(arena, 544, 32), 4, slice(arena, 1120, 32))
+    if server_hello_length == 99 and (arena[576] as u64) == 22 and (arena[581] as u64) == 2:
+        passed = passed + 1
+    else:
+        println("FAIL: build_server_hello len=\(server_hello_length)")
+
+    # Key derivation + AEAD encrypt/decrypt roundtrip
+    mut fill_index: u64 := 0
+    while fill_index < 32:
+        arena[1152 + fill_index] = (fill_index * 3 + 7) as u8
+        fill_index = fill_index + 1
+    kd_key := security_tls13_server.derive_traffic_secret(slice(arena, 1152, 32), 0, "key", slice(arena, 0, 0), 0, 0, slice(arena, 1184, 32), 0, 32, slice(arena, 2560, 256), slice(arena, 3072, 1024), 0)
+    kd_iv := security_tls13_server.derive_traffic_secret(slice(arena, 1152, 32), 0, "iv", slice(arena, 0, 0), 0, 0, slice(arena, 1216, 12), 0, 12, slice(arena, 2560, 256), slice(arena, 3072, 1024), 0)
+    if kd_key == 0 and kd_iv == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: derive_traffic_secret")
+
+    # Encrypt HTTP response payload "HTTP/1.1 200 OK" (15 bytes)
+    arena[1280 + 0] = 72 as u8
+    arena[1280 + 1] = 84 as u8
+    arena[1280 + 2] = 84 as u8
+    arena[1280 + 3] = 80 as u8
+    encrypted_length := security_tls13_server.encrypt_tls13_record(slice(arena, 1184, 32), 0, slice(arena, 1216, 12), 0, 1, 23, slice(arena, 1280, 16), 0, 4, slice(arena, 1536, 256), slice(arena, 3072, 1024), 0)
+    mut dec_meta: List<u64> := []
+    dec_rc := security_tls13_server.decrypt_tls13_record(slice(arena, 1184, 32), 0, slice(arena, 1216, 12), 0, 1, slice(arena, 1536, 256), encrypted_length, slice(arena, 2048, 256), dec_meta, slice(arena, 3072, 1024), 0)
+    if dec_rc == 0 and dec_meta.get(0).or(0) == 4 and dec_meta.get(1).or(0) == 23 and (arena[2048] as u64) == 72:
+        passed = passed + 1
+    else:
+        println("FAIL: record_encrypt_decrypt_roundtrip")
+    dec_meta.free()
+
+    # Adverse 4: 1-bit ciphertext tamper must fail Poly1305 authentication
+    arena[1536 + 6] = ((arena[1536 + 6] as u64) ^ 1) as u8
+    mut tamper_meta: List<u64> := []
+    tamper_rc := security_tls13_server.decrypt_tls13_record(slice(arena, 1184, 32), 0, slice(arena, 1216, 12), 0, 1, slice(arena, 1536, 256), encrypted_length, slice(arena, 2048, 256), tamper_meta, slice(arena, 3072, 1024), 0)
+    if tamper_rc == security_tls13_server.err_auth_failed():
+        passed = passed + 1
+    else:
+        println("FAIL: record_tamper_rejected")
+    tamper_meta.free()
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    println("TLS13_SERVER_VERIFY: \(passed)/8")
+    if passed == 8:
+        return 0
+    return 1

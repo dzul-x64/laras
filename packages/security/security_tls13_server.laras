@@ -1,0 +1,257 @@
+#! Pure-Laras RFC 8446 TLS 1.3 Server protocol core (TLS_CHACHA20_POLY1305_SHA256 + X25519 + Ed25519).
+#! Zero raw `linux.alloc(`; all buffers live inside caller-owned GPMDI/PACE slices.
+#! Reuses `security_hmac`, `security_tls13`, `security_x25519`, `security_ed25519`, and `security_chacha20_poly1305`.
+
+use:
+    security_hmac
+    security_tls13
+    security_chacha20_poly1305
+
+const TLS_RECORD_HANDSHAKE: u64 = 22
+const TLS_RECORD_APPLICATION_DATA: u64 = 23
+const TLS_HANDSHAKE_CLIENT_HELLO: u64 = 1
+const TLS_HANDSHAKE_SERVER_HELLO: u64 = 2
+const TLS_LEGACY_VERSION: u64 = 771        # 0x0303
+const TLS_VERSION_13: u64 = 772            # 0x0304
+const TLS_CIPHER_CHACHA20_POLY1305: u64 = 4867 # 0x1303
+const TLS_EXT_SUPPORTED_VERSIONS: u64 = 43 # 0x002B
+const TLS_EXT_KEY_SHARE: u64 = 51          # 0x0033
+const TLS_GROUP_X25519: u64 = 29           # 0x001D
+
+const TLS_SERVER_OK: u64 = 0
+const TLS_ERR_BAD_RECORD: u64 = 1
+const TLS_ERR_TRUNCATED: u64 = 2
+const TLS_ERR_NO_CIPHER: u64 = 3
+const TLS_ERR_NO_KEY_SHARE: u64 = 4
+const TLS_ERR_AUTH_FAILED: u64 = 5
+
+pub fn status_ok() -> u64:
+    return TLS_SERVER_OK
+
+pub fn err_bad_record() -> u64:
+    return TLS_ERR_BAD_RECORD
+
+pub fn err_truncated() -> u64:
+    return TLS_ERR_TRUNCATED
+
+pub fn err_no_cipher() -> u64:
+    return TLS_ERR_NO_CIPHER
+
+pub fn err_no_key_share() -> u64:
+    return TLS_ERR_NO_KEY_SHARE
+
+pub fn err_auth_failed() -> u64:
+    return TLS_ERR_AUTH_FAILED
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+fn read_be_u24(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 16) | ((buffer[offset + 1] as u64) << 8) | (buffer[offset + 2] as u64)
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn copy_region(source: slice<u8>, source_offset: u64, target: slice<mut u8>, target_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        target[target_offset + index] = source[source_offset + index]
+        index = index + 1
+    return count
+
+## Parse an RFC 8446 `ClientHello` TLS record (`record[0..record_length)`).
+## On success (return 0):
+##   - `out_client_public[0..32]` receives the client X25519 key_share public key
+##   - `out_session_id[0..32]` receives the echoed legacy session ID
+##   - `out_meta[0]` receives `session_id_length`
+pub fn parse_client_hello(record: slice<u8>, record_length: u64, out_client_public: slice<mut u8>, out_session_id: slice<mut u8>, mut out_meta: List<u64>) -> u64:
+    if record_length < 48:
+        return TLS_ERR_TRUNCATED
+    if (record[0] as u64) != TLS_RECORD_HANDSHAKE:
+        return TLS_ERR_BAD_RECORD
+    if (record[5] as u64) != TLS_HANDSHAKE_CLIENT_HELLO:
+        return TLS_ERR_BAD_RECORD
+    fragment_length := read_be_u16(record, 3)
+    if 5 + fragment_length > record_length:
+        return TLS_ERR_TRUNCATED
+    handshake_length := read_be_u24(record, 6)
+    if 9 + handshake_length > 5 + fragment_length:
+        return TLS_ERR_TRUNCATED
+    if read_be_u16(record, 9) != TLS_LEGACY_VERSION:
+        return TLS_ERR_BAD_RECORD
+
+    # Skip client_random (32 bytes) at offset 11..43.
+    mut cursor: u64 := 43
+    session_id_length := record[cursor] as u64
+    cursor = cursor + 1
+    if session_id_length > 32 or cursor + session_id_length + 2 > record_length:
+        return TLS_ERR_TRUNCATED
+    _ := copy_region(record, cursor, out_session_id, 0, session_id_length)
+    cursor = cursor + session_id_length
+
+    cipher_bytes := read_be_u16(record, cursor)
+    cursor = cursor + 2
+    if cipher_bytes < 2 or (cipher_bytes & 1) != 0 or cursor + cipher_bytes + 1 > record_length:
+        return TLS_ERR_TRUNCATED
+    mut found_cipher: u64 := 0
+    mut cipher_index: u64 := 0
+    while cipher_index < cipher_bytes:
+        if read_be_u16(record, cursor + cipher_index) == TLS_CIPHER_CHACHA20_POLY1305:
+            found_cipher = 1
+        cipher_index = cipher_index + 2
+    cursor = cursor + cipher_bytes
+    if found_cipher == 0:
+        return TLS_ERR_NO_CIPHER
+
+    compression_length := record[cursor] as u64
+    cursor = cursor + 1
+    if cursor + compression_length + 2 > record_length:
+        return TLS_ERR_TRUNCATED
+    cursor = cursor + compression_length
+
+    extensions_length := read_be_u16(record, cursor)
+    cursor = cursor + 2
+    extensions_end := cursor + extensions_length
+    if extensions_end > record_length:
+        return TLS_ERR_TRUNCATED
+
+    mut found_key_share: u64 := 0
+    while cursor + 4 <= extensions_end:
+        ext_type := read_be_u16(record, cursor)
+        ext_len := read_be_u16(record, cursor + 2)
+        cursor = cursor + 4
+        if cursor + ext_len > extensions_end:
+            return TLS_ERR_TRUNCATED
+        if ext_type == TLS_EXT_KEY_SHARE and ext_len >= 2:
+            shares_len := read_be_u16(record, cursor)
+            mut share_cursor: u64 := cursor + 2
+            shares_end := share_cursor + shares_len
+            if shares_end > cursor + ext_len:
+                return TLS_ERR_TRUNCATED
+            while share_cursor + 4 <= shares_end:
+                group_id := read_be_u16(record, share_cursor)
+                key_len := read_be_u16(record, share_cursor + 2)
+                share_cursor = share_cursor + 4
+                if share_cursor + key_len > shares_end:
+                    return TLS_ERR_TRUNCATED
+                if group_id == TLS_GROUP_X25519 and key_len == 32:
+                    _ := copy_region(record, share_cursor, out_client_public, 0, 32)
+                    found_key_share = 1
+                share_cursor = share_cursor + key_len
+        cursor = cursor + ext_len
+
+    if found_key_share == 0:
+        return TLS_ERR_NO_KEY_SHARE
+    out_meta.add(session_id_length)
+    return TLS_SERVER_OK
+
+## Build an RFC 8446 `ServerHello` TLS record selecting `TLS_CHACHA20_POLY1305_SHA256`,
+## TLS 1.3 (`0x0304`), and X25519 `key_share`. Returns total record byte length.
+pub fn build_server_hello(out_record: slice<mut u8>, server_random: slice<u8>, session_id: slice<u8>, session_id_length: u64, server_public: slice<u8>) -> u64:
+    mut cursor: u64 := 9
+    cursor = write_be_u16(out_record, cursor, TLS_LEGACY_VERSION)
+    _ := copy_region(server_random, 0, out_record, cursor, 32)
+    cursor = cursor + 32
+    out_record[cursor] = session_id_length as u8
+    cursor = cursor + 1
+    _ := copy_region(session_id, 0, out_record, cursor, session_id_length)
+    cursor = cursor + session_id_length
+    cursor = write_be_u16(out_record, cursor, TLS_CIPHER_CHACHA20_POLY1305)
+    out_record[cursor] = 0 as u8 # legacy_compression_method = null
+    cursor = cursor + 1
+
+    # Extensions: supported_versions (6 bytes) + key_share (40 bytes) = 46 bytes.
+    cursor = write_be_u16(out_record, cursor, 46)
+    cursor = write_be_u16(out_record, cursor, TLS_EXT_SUPPORTED_VERSIONS)
+    cursor = write_be_u16(out_record, cursor, 2)
+    cursor = write_be_u16(out_record, cursor, TLS_VERSION_13)
+
+    cursor = write_be_u16(out_record, cursor, TLS_EXT_KEY_SHARE)
+    cursor = write_be_u16(out_record, cursor, 36)
+    cursor = write_be_u16(out_record, cursor, TLS_GROUP_X25519)
+    cursor = write_be_u16(out_record, cursor, 32)
+    _ := copy_region(server_public, 0, out_record, cursor, 32)
+    cursor = cursor + 32
+
+    handshake_body_length := cursor - 9
+    out_record[5] = TLS_HANDSHAKE_SERVER_HELLO as u8
+    _ := write_be_u24(out_record, 6, handshake_body_length)
+    fragment_length := cursor - 5
+    out_record[0] = TLS_RECORD_HANDSHAKE as u8
+    _ := write_be_u16(out_record, 1, TLS_LEGACY_VERSION)
+    _ := write_be_u16(out_record, 3, fragment_length)
+    return cursor
+
+## Build per-record 12-byte TLS 1.3 AEAD nonce by XORing big-endian `sequence_number`
+## into the last 8 bytes of the 12-byte static IV (RFC 8446 Section 5.3).
+fn build_record_nonce(static_iv: slice<u8>, iv_offset: u64, sequence_number: u64, out_nonce: slice<mut u8>, nonce_offset: u64) -> u64:
+    mut index: u64 := 0
+    while index < 12:
+        out_nonce[nonce_offset + index] = static_iv[iv_offset + index]
+        index = index + 1
+    mut shift_index: u64 := 0
+    while shift_index < 8:
+        byte_val := (sequence_number >> (shift_index * 8)) & 255
+        target := nonce_offset + (11 - shift_index)
+        out_nonce[target] = ((out_nonce[target] as u64) ^ byte_val) as u8
+        shift_index = shift_index + 1
+    return 12
+
+## Encrypt a TLS 1.3 `TLSCiphertext` record using ChaCha20-Poly1305.
+## Appends `inner_content_type` (e.g. `23` for ApplicationData, `22` for Handshake).
+## Requires `scratch` >= 160 bytes. Returns total encrypted record length.
+pub fn encrypt_tls13_record(key: slice<u8>, key_offset: u64, static_iv: slice<u8>, iv_offset: u64, sequence_number: u64, inner_content_type: u64, plaintext: slice<u8>, plain_offset: u64, plain_length: u64, out_record: slice<mut u8>, scratch: slice<mut u8>, scratch_offset: u64) -> u64:
+    inner_length := plain_length + 1
+    ciphertext_length := inner_length + 16
+    out_record[0] = TLS_RECORD_APPLICATION_DATA as u8
+    _ := write_be_u16(out_record, 1, TLS_LEGACY_VERSION)
+    _ := write_be_u16(out_record, 3, ciphertext_length)
+
+    # Stage inner plaintext (payload || content_type) at out_record[5..] temporarily before encrypt.
+    _ := copy_region(plaintext, plain_offset, out_record, 5, plain_length)
+    out_record[5 + plain_length] = inner_content_type as u8
+
+    _ := build_record_nonce(static_iv, iv_offset, sequence_number, scratch, scratch_offset)
+    _ := security_chacha20_poly1305.aead_encrypt(key, key_offset, scratch, scratch_offset, out_record, 0, 5, out_record, 5, inner_length, out_record, 5, out_record, 5 + inner_length, scratch, scratch_offset + 16)
+    return 5 + ciphertext_length
+
+## Verify tag and decrypt a TLS 1.3 `TLSCiphertext` record using ChaCha20-Poly1305.
+## On success (return 0): writes inner plaintext to `out_plaintext[0..plain_len]`
+## and pushes `(plain_len, inner_content_type)` to `out_meta`.
+pub fn decrypt_tls13_record(key: slice<u8>, key_offset: u64, static_iv: slice<u8>, iv_offset: u64, sequence_number: u64, record: slice<u8>, record_length: u64, out_plaintext: slice<mut u8>, mut out_meta: List<u64>, scratch: slice<mut u8>, scratch_offset: u64) -> u64:
+    if record_length < 22 or (record[0] as u64) != TLS_RECORD_APPLICATION_DATA:
+        return TLS_ERR_BAD_RECORD
+    payload_length := read_be_u16(record, 3)
+    if 5 + payload_length > record_length or payload_length < 17:
+        return TLS_ERR_TRUNCATED
+    inner_length := payload_length - 16
+    _ := build_record_nonce(static_iv, iv_offset, sequence_number, scratch, scratch_offset)
+    auth_rc := security_chacha20_poly1305.aead_decrypt(key, key_offset, scratch, scratch_offset, record, 0, 5, record, 5, inner_length, record, 5 + inner_length, out_plaintext, 0, scratch, scratch_offset + 16)
+    if auth_rc != 0:
+        return TLS_ERR_AUTH_FAILED
+    mut scan_end: u64 := inner_length
+    while scan_end > 0 and (out_plaintext[scan_end - 1] as u64) == 0:
+        scan_end = scan_end - 1
+    if scan_end == 0:
+        return TLS_ERR_BAD_RECORD
+    inner_type := out_plaintext[scan_end - 1] as u64
+    out_meta.add(scan_end - 1)
+    out_meta.add(inner_type)
+    return TLS_SERVER_OK
+
+## Derive a TLS 1.3 key/IV using HKDF-Expand-Label (RFC 8446 Section 7.1).
+## Requires `work` >= 192 bytes, `scratch` >= 448 bytes.
+pub fn derive_traffic_secret(secret: slice<u8>, secret_offset: u64, label_text: string, context: slice<u8>, context_offset: u64, context_length: u64, out_key: slice<mut u8>, out_offset: u64, out_length: u64, work: slice<mut u8>, scratch: slice<mut u8>, scratch_offset: u64) -> u64:
+    label_header_len := security_tls13.encode_tls13_hkdf_label(out_length, label_text, context_length, work, 96)
+    if label_header_len == 0:
+        return TLS_ERR_TRUNCATED
+    _ := copy_region(context, context_offset, work, 96 + label_header_len, context_length)
+    return security_tls13.hkdf_expand_block(secret, secret_offset, work, 96, label_header_len + context_length, work, out_key, out_offset, out_length, scratch, scratch_offset)
