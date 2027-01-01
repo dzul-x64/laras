@@ -1,0 +1,350 @@
+#! Pure-Laras interned TypeScript Type Arena & Structural Subtyping Engine.
+#! Supports:
+#!   - Primitive, literal, union, generic param, conditional, function, and object types
+#!   - Structural object subtyping (width & depth, optional `?`, missing field, wrong type)
+#!   - Distributive conditional evaluation: `T extends U ? X : Y` over unions
+#!   - Core utility types: `Partial<T>`, `Required<T>`, `Readonly<T>`, `Pick<T, K>`
+#! Operates inside caller-owned GPMDI/PACE slices (zero raw `linux.alloc(`).
+
+# Type kinds
+pub fn ty_unknown() -> u64:
+    return 0
+pub fn ty_any() -> u64:
+    return 1
+pub fn ty_never() -> u64:
+    return 2
+pub fn ty_string() -> u64:
+    return 3
+pub fn ty_number() -> u64:
+    return 4
+pub fn ty_boolean() -> u64:
+    return 5
+pub fn ty_null() -> u64:
+    return 6
+pub fn ty_void() -> u64:
+    return 7
+pub fn ty_object() -> u64:
+    return 11
+pub fn ty_union() -> u64:
+    return 12
+pub fn ty_generic_param() -> u64:
+    return 13
+pub fn ty_lit_true() -> u64:
+    return 14
+pub fn ty_lit_false() -> u64:
+    return 15
+
+# Utility kinds
+pub fn util_partial() -> u64:
+    return 1
+pub fn util_required() -> u64:
+    return 2
+pub fn util_readonly() -> u64:
+    return 3
+pub fn util_pick() -> u64:
+    return 4
+
+# Fixed arena layout (base = 0 relative to passed pool_base):
+#   Header (64 B):
+#     [0..7]   type_count
+#     [8..15]  prop_count
+#     [16..23] sym_count
+#     [24..31] union_member_count
+#   Type Pool (base + 64, 128 entries * 24 B = 3072 B):
+#     [0..7]   kind
+#     [8..15]  payload_a (name_hash for object/generic, or member_start for union)
+#     [16..23] payload_b (flags for object, or member_count for union)
+#   Prop Pool (base + 3136, 256 entries * 32 B = 8192 B):
+#     [0..7]   owner_ty_id
+#     [8..15]  name_hash
+#     [16..23] field_ty_id
+#     [24..31] flags (bit 0 = optional, bit 1 = readonly)
+#   Union Members Pool (base + 11328, 256 entries * 8 B = 2048 B):
+#     [0..7]   member_ty_id
+#   Symbol Env (base + 13376, 128 entries * 16 B = 2048 B):
+#     [0..7]   name_hash
+#     [8..15]  ty_id
+# Total footprint: 15424 bytes (< 16 KB)
+
+const OFF_TYPES: u64 = 64
+const OFF_PROPS: u64 = 3136
+const OFF_UNIONS: u64 = 11328
+const OFF_SYMS: u64 = 13376
+const MAX_TYPES: u64 = 128
+const MAX_PROPS: u64 = 256
+const MAX_UNIONS: u64 = 256
+const MAX_SYMS: u64 = 128
+
+fn rd64(arena: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((arena[off + i] as u64) << (i * 8))
+        i = i + 1
+    return v
+
+fn wr64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        arena[off + i] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+## Overflow-safe 32-bit FNV-1a hash for identifiers/property names.
+pub fn hash_span(arena: slice<u8>, start: u64, length: u64) -> u64:
+    mut h: u64 := 2166136261
+    mut i: u64 := 0
+    while i < length:
+        h = (((h ^ (arena[start + i] as u64)) & 4294967295) * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+pub fn hash_str(text: string) -> u64:
+    mut h: u64 := 2166136261
+    mut i: u64 := 0
+    len := str.len(text)
+    while i < len:
+        h = (((h ^ (str.at(text, i) as u64)) & 4294967295) * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+## Initialize Type Pool with pre-interned primitive types at fixed IDs:
+##   0=unknown, 1=any, 2=never, 3=string, 4=number, 5=boolean, 6=null, 7=void, 8=true, 9=false
+pub fn pool_init(arena: slice<mut u8>, base: u64) -> u64:
+    _ := wr64(arena, base + 0, 10) # 10 pre-interned types
+    _ := wr64(arena, base + 8, 0)  # props
+    _ := wr64(arena, base + 16, 0) # syms
+    _ := wr64(arena, base + 24, 0) # union members
+    _ := set_type(arena, base, 0, ty_unknown(), 0, 0)
+    _ := set_type(arena, base, 1, ty_any(), 0, 0)
+    _ := set_type(arena, base, 2, ty_never(), 0, 0)
+    _ := set_type(arena, base, 3, ty_string(), 0, 0)
+    _ := set_type(arena, base, 4, ty_number(), 0, 0)
+    _ := set_type(arena, base, 5, ty_boolean(), 0, 0)
+    _ := set_type(arena, base, 6, ty_null(), 0, 0)
+    _ := set_type(arena, base, 7, ty_void(), 0, 0)
+    _ := set_type(arena, base, 8, ty_lit_true(), 0, 0)
+    _ := set_type(arena, base, 9, ty_lit_false(), 0, 0)
+    return 0
+
+pub fn id_unknown() -> u64:
+    return 0
+pub fn id_any() -> u64:
+    return 1
+pub fn id_never() -> u64:
+    return 2
+pub fn id_string() -> u64:
+    return 3
+pub fn id_number() -> u64:
+    return 4
+pub fn id_boolean() -> u64:
+    return 5
+pub fn id_null() -> u64:
+    return 6
+pub fn id_void() -> u64:
+    return 7
+pub fn id_true() -> u64:
+    return 8
+pub fn id_false() -> u64:
+    return 9
+
+fn set_type(arena: slice<mut u8>, base: u64, id: u64, kind: u64, pa: u64, pb: u64) -> u64:
+    off := base + OFF_TYPES + id * 24
+    _ := wr64(arena, off + 0, kind)
+    _ := wr64(arena, off + 8, pa)
+    _ := wr64(arena, off + 16, pb)
+    return id
+
+pub fn type_kind(arena: slice<u8>, base: u64, id: u64) -> u64:
+    if id >= MAX_TYPES:
+        return ty_unknown()
+    return rd64(arena, base + OFF_TYPES + id * 24)
+
+pub fn type_pa(arena: slice<u8>, base: u64, id: u64) -> u64:
+    return rd64(arena, base + OFF_TYPES + id * 24 + 8)
+
+pub fn type_pb(arena: slice<u8>, base: u64, id: u64) -> u64:
+    return rd64(arena, base + OFF_TYPES + id * 24 + 16)
+
+pub fn alloc_type(arena: slice<mut u8>, base: u64, kind: u64, pa: u64, pb: u64) -> u64:
+    cnt := rd64(arena, base)
+    if cnt >= MAX_TYPES:
+        return id_unknown()
+    _ := wr64(arena, base, cnt + 1)
+    return set_type(arena, base, cnt, kind, pa, pb)
+
+pub fn alloc_object(arena: slice<mut u8>, base: u64, name_hash: u64) -> u64:
+    return alloc_type(arena, base, ty_object(), name_hash, 0)
+
+pub fn add_prop(arena: slice<mut u8>, base: u64, owner_ty: u64, name_hash: u64, field_ty: u64, flags: u64) -> u64:
+    cnt := rd64(arena, base + 8)
+    if cnt >= MAX_PROPS:
+        return 1
+    off := base + OFF_PROPS + cnt * 32
+    _ := wr64(arena, off + 0, owner_ty)
+    _ := wr64(arena, off + 8, name_hash)
+    _ := wr64(arena, off + 16, field_ty)
+    _ := wr64(arena, off + 24, flags)
+    _ := wr64(arena, base + 8, cnt + 1)
+    return 0
+
+pub fn prop_count(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 8)
+
+pub fn find_prop(arena: slice<u8>, base: u64, owner_ty: u64, name_hash: u64) -> u64:
+    cnt := rd64(arena, base + 8)
+    mut i: u64 := 0
+    while i < cnt:
+        off := base + OFF_PROPS + i * 32
+        if rd64(arena, off) == owner_ty and rd64(arena, off + 8) == name_hash:
+            return i + 1 # 1-based index (0 = not found)
+        i = i + 1
+    return 0
+
+pub fn prop_field_ty(arena: slice<u8>, base: u64, idx1: u64) -> u64:
+    return rd64(arena, base + OFF_PROPS + (idx1 - 1) * 32 + 16)
+
+pub fn prop_flags(arena: slice<u8>, base: u64, idx1: u64) -> u64:
+    return rd64(arena, base + OFF_PROPS + (idx1 - 1) * 32 + 24)
+
+pub fn alloc_union2(arena: slice<mut u8>, base: u64, a_ty: u64, b_ty: u64) -> u64:
+    if a_ty == b_ty:
+        return a_ty
+    ucnt := rd64(arena, base + 24)
+    if ucnt + 2 > MAX_UNIONS:
+        return id_any()
+    _ := wr64(arena, base + OFF_UNIONS + ucnt * 8, a_ty)
+    _ := wr64(arena, base + OFF_UNIONS + (ucnt + 1) * 8, b_ty)
+    _ := wr64(arena, base + 24, ucnt + 2)
+    return alloc_type(arena, base, ty_union(), ucnt, 2)
+
+pub fn sym_bind(arena: slice<mut u8>, base: u64, name_hash: u64, ty_id: u64) -> u64:
+    cnt := rd64(arena, base + 16)
+    mut i: u64 := 0
+    while i < cnt:
+        off := base + OFF_SYMS + i * 16
+        if rd64(arena, off) == name_hash:
+            _ := wr64(arena, off + 8, ty_id)
+            return 0
+        i = i + 1
+    if cnt >= MAX_SYMS:
+        return 1
+    off := base + OFF_SYMS + cnt * 16
+    _ := wr64(arena, off + 0, name_hash)
+    _ := wr64(arena, off + 8, ty_id)
+    _ := wr64(arena, base + 16, cnt + 1)
+    return 0
+
+pub fn sym_lookup(arena: slice<u8>, base: u64, name_hash: u64) -> u64:
+    cnt := rd64(arena, base + 16)
+    mut i: u64 := 0
+    while i < cnt:
+        off := base + OFF_SYMS + i * 16
+        if rd64(arena, off) == name_hash:
+            return rd64(arena, off + 8)
+        i = i + 1
+    return id_unknown()
+
+## Structural subtyping check: returns 1 if `src_ty` is assignable to `dst_ty`, else 0.
+pub fn is_assignable(arena: slice<u8>, base: u64, src_ty: u64, dst_ty: u64, depth: u64) -> u64:
+    if depth > 16:
+        return 0
+    if src_ty == dst_ty:
+        return 1
+    sk := type_kind(arena, base, src_ty)
+    dk := type_kind(arena, base, dst_ty)
+    if dk == ty_any() or sk == ty_any() or sk == ty_never():
+        return 1
+    if sk == ty_unknown() or dk == ty_unknown():
+        return 1
+    # Boolean literals are assignable to `boolean`
+    if (sk == ty_lit_true() or sk == ty_lit_false()) and dk == ty_boolean():
+        return 1
+    # Union source: EVERY member must be assignable to dst
+    if sk == ty_union():
+        mstart := type_pa(arena, base, src_ty)
+        mcnt := type_pb(arena, base, src_ty)
+        mut mi: u64 := 0
+        while mi < mcnt:
+            mty := rd64(arena, base + OFF_UNIONS + (mstart + mi) * 8)
+            if is_assignable(arena, base, mty, dst_ty, depth + 1) == 0:
+                return 0
+            mi = mi + 1
+        return 1
+    # Union destination: AT LEAST ONE member must accept src
+    if dk == ty_union():
+        mstart := type_pa(arena, base, dst_ty)
+        mcnt := type_pb(arena, base, dst_ty)
+        mut mi: u64 := 0
+        while mi < mcnt:
+            mty := rd64(arena, base + OFF_UNIONS + (mstart + mi) * 8)
+            if is_assignable(arena, base, src_ty, mty, depth + 1) == 1:
+                return 1
+            mi = mi + 1
+        return 0
+    # Structural object subtyping: every property in dst must exist (unless optional) and match
+    if sk == ty_object() and dk == ty_object():
+        pcnt := rd64(arena, base + 8)
+        mut pi: u64 := 0
+        while pi < pcnt:
+            off := base + OFF_PROPS + pi * 32
+            if rd64(arena, off) == dst_ty:
+                pname := rd64(arena, off + 8)
+                pfty := rd64(arena, off + 16)
+                pflags := rd64(arena, off + 24)
+                is_opt := pflags & 1
+                sidx := find_prop(arena, base, src_ty, pname)
+                if sidx == 0:
+                    if is_opt == 0:
+                        return 0
+                else:
+                    sfty := prop_field_ty(arena, base, sidx)
+                    if is_assignable(arena, base, sfty, pfty, depth + 1) == 0:
+                        return 0
+            pi = pi + 1
+        return 1
+    return 0
+
+## Distributive conditional type evaluation: `check_ty extends extends_ty ? true_ty : false_ty`.
+pub fn eval_conditional(arena: slice<mut u8>, base: u64, check_ty: u64, extends_ty: u64, true_ty: u64, false_ty: u64) -> u64:
+    ck := type_kind(arena, base, check_ty)
+    if ck == ty_union():
+        mstart := type_pa(arena, base, check_ty)
+        mcnt := type_pb(arena, base, check_ty)
+        if mcnt == 2:
+            m0 := rd64(arena, base + OFF_UNIONS + mstart * 8)
+            m1 := rd64(arena, base + OFF_UNIONS + (mstart + 1) * 8)
+            r0 := eval_conditional(arena, base, m0, extends_ty, true_ty, false_ty)
+            r1 := eval_conditional(arena, base, m1, extends_ty, true_ty, false_ty)
+            return alloc_union2(arena, base, r0, r1)
+    if is_assignable(arena, base, check_ty, extends_ty, 0) == 1:
+        return true_ty
+    return false_ty
+
+## Apply core TS utility types: `Partial<T>`, `Required<T>`, `Readonly<T>`, `Pick<T, K>`.
+pub fn apply_utility(arena: slice<mut u8>, base: u64, util_kind: u64, target_ty: u64, pick_name_hash: u64) -> u64:
+    if type_kind(arena, base, target_ty) != ty_object():
+        return target_ty
+    out_obj := alloc_object(arena, base, type_pa(arena, base, target_ty))
+    pcnt := rd64(arena, base + 8)
+    mut pi: u64 := 0
+    while pi < pcnt:
+        off := base + OFF_PROPS + pi * 32
+        if rd64(arena, off) == target_ty:
+            pname := rd64(arena, off + 8)
+            pfty := rd64(arena, off + 16)
+            mut pflags: u64 := rd64(arena, off + 24)
+            mut keep: u64 := 1
+            if util_kind == util_partial():
+                pflags = pflags | 1
+            elif util_kind == util_required():
+                pflags = pflags & 18446744073709551614
+            elif util_kind == util_readonly():
+                pflags = pflags | 2
+            elif util_kind == util_pick():
+                if pname != pick_name_hash:
+                    keep = 0
+            if keep == 1:
+                _ := add_prop(arena, base, out_obj, pname, pfty, pflags)
+        pi = pi + 1
+    return out_obj

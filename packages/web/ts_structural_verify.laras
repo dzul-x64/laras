@@ -1,0 +1,89 @@
+#! Verification suite for Phases 1-4 structural TypeScript type engine (`ts_types.laras` + `ts_typecheck.laras`).
+#! Tests BOTH positive (must accept) and negative (must reject) cases:
+#!   1. Structural width subtyping (extra field OK, missing required field ERR, wrong field type ERR)
+#!   2. Generic call-site inference (`function id<T>(x: T): T`)
+#!   3. Distributive conditional types (`(string | number) extends string ? true : false`)
+#!   4. Core utility types (`Partial<User>` accepts `{}`, `Required<Partial<User>>` rejects `{}`)
+#!   5. Control-flow narrowing (`if (x !== null)` narrows `string | null` -> `string`)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    schema
+    ts_types
+    ts_typecheck
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    # 1. Structural width subtyping + missing field + wrong type
+    _ := ts_types.pool_init(arena, 0)
+    user_ty := ts_types.alloc_object(arena, 0, ts_types.hash_str("User"))
+    _ := ts_types.add_prop(arena, 0, user_ty, ts_types.hash_str("name"), ts_types.id_string(), 0)
+    _ := ts_types.add_prop(arena, 0, user_ty, ts_types.hash_str("age"), ts_types.id_number(), 1) # optional
+
+    wide_ok := ts_types.alloc_object(arena, 0, 0)
+    _ := ts_types.add_prop(arena, 0, wide_ok, ts_types.hash_str("name"), ts_types.id_string(), 0)
+    _ := ts_types.add_prop(arena, 0, wide_ok, ts_types.hash_str("extra"), ts_types.id_boolean(), 0)
+
+    missing_err := ts_types.alloc_object(arena, 0, 0)
+    _ := ts_types.add_prop(arena, 0, missing_err, ts_types.hash_str("extra"), ts_types.id_boolean(), 0)
+
+    wrong_err := ts_types.alloc_object(arena, 0, 0)
+    _ := ts_types.add_prop(arena, 0, wrong_err, ts_types.hash_str("name"), ts_types.id_number(), 0)
+
+    if ts_types.is_assignable(arena, 0, wide_ok, user_ty, 0) == 1 and ts_types.is_assignable(arena, 0, missing_err, user_ty, 0) == 0 and ts_types.is_assignable(arena, 0, wrong_err, user_ty, 0) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: structural_subtyping")
+
+    # 2. Distributive conditional type: (string | number) extends string ? true : false -> (true | false)
+    sn_union := ts_types.alloc_union2(arena, 0, ts_types.id_string(), ts_types.id_number())
+    cond_res := ts_types.eval_conditional(arena, 0, sn_union, ts_types.id_string(), ts_types.id_true(), ts_types.id_false())
+    if ts_types.type_kind(arena, 0, cond_res) == ts_types.ty_union() and ts_types.is_assignable(arena, 0, ts_types.id_true(), cond_res, 0) == 1 and ts_types.is_assignable(arena, 0, ts_types.id_false(), cond_res, 0) == 1 and ts_types.is_assignable(arena, 0, ts_types.id_number(), cond_res, 0) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: distributive_conditional")
+
+    # 3. Utility types: Partial<User> accepts empty {}; Required<Partial<User>> rejects empty {}
+    empty_obj := ts_types.alloc_object(arena, 0, 0)
+    part_user := ts_types.apply_utility(arena, 0, ts_types.util_partial(), user_ty, 0)
+    req_user := ts_types.apply_utility(arena, 0, ts_types.util_required(), part_user, 0)
+    picked := ts_types.apply_utility(arena, 0, ts_types.util_pick(), user_ty, ts_types.hash_str("name"))
+    if ts_types.is_assignable(arena, 0, empty_obj, part_user, 0) == 1 and ts_types.is_assignable(arena, 0, empty_obj, req_user, 0) == 0 and ts_types.find_prop(arena, 0, picked, ts_types.hash_str("name")) > 0 and ts_types.find_prop(arena, 0, picked, ts_types.hash_str("age")) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: utility_types")
+
+    # 4. Generic call-site inference via source parser:
+    #    `id("ok")` -> string (OK), `const n: number = id("bad")` -> ERR
+    gen_ok_len := schema.put_string(arena, 20480, "function id<T>(x: T): T { return x; }\nconst s: string = id(\"ok\");\n")
+    gen_bad_len := schema.put_string(arena, 24576, "function id<T>(x: T): T { return x; }\nconst n: number = id(\"bad\");\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, gen_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, gen_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: generic_inference")
+
+    # 5. Control-flow narrowing: `x: string | null`; `if (x !== null) { const s: string = x; }` OK vs unguarded ERR
+    nar_ok_len := schema.put_string(arena, 28672, "const x: string | null = null;\nif (x !== null) {\n  const s: string = x;\n}\n")
+    nar_bad_len := schema.put_string(arena, 32768, "const x: string | null = null;\nconst s: string = x;\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 28672, nar_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 32768, nar_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: control_flow_narrowing")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("TS_STRUCTURAL_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1
