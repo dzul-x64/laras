@@ -1,0 +1,71 @@
+#! Unit verification for Pure-Laras QUIC v1 Loss Recovery & NewReno CC (RFC 9002).
+
+use:
+    gpmdi
+    quic_recovery
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 16384, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    handle := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(handle)
+
+    mut passed: u64 := 0
+    _ := quic_recovery.init(arena, 0, 25000)
+
+    # Check 1: Initial RFC 9002 values (cwnd=12000, srtt=333ms)
+    if quic_recovery.cwnd(arena, 0) == 12000 and quic_recovery.srtt_us(arena, 0) == 333000:
+        passed = passed + 1
+    else:
+        println("FAIL 1: init values")
+
+    # Check 2: Send 5 packets (5 * 1200 = 6000 B in flight) and verify can_send
+    mut pn: u64 := 0
+    while pn < 5:
+        _ := quic_recovery.on_packet_sent(arena, 0, pn, 1200, 1000000 + pn * 1000)
+        pn = pn + 1
+    if quic_recovery.bytes_in_flight(arena, 0) == 6000 and quic_recovery.can_send(arena, 0, 6000) == 1 and quic_recovery.can_send(arena, 0, 6001) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL 2: bytes_in_flight / can_send")
+
+    # Check 3: ACK pn=4 (range=0) -> pn=0 and pn=1 lost (threshold=3!), RTT updated to 50ms, cwnd halved then grown
+    lost := quic_recovery.on_ack_received(arena, 0, 4, 0, 0, 1054000)
+    if lost == 2 and quic_recovery.lost_count(arena, 0) == 2 and quic_recovery.srtt_us(arena, 0) == 50000 and quic_recovery.ssthresh(arena, 0) == 6000:
+        passed = passed + 1
+    else:
+        sr3 := quic_recovery.srtt_us(arena, 0)
+        ss3 := quic_recovery.ssthresh(arena, 0)
+        println("FAIL 3: lost=\(lost) srtt=\(sr3) ss=\(ss3)")
+
+    # Check 4: PTO exponential backoff & persistent congestion collapse to MIN_WINDOW (2400)
+    p0 := quic_recovery.pto_timeout_us(arena, 0)
+    p1 := quic_recovery.on_pto_timeout(arena, 0)
+    _ := quic_recovery.on_pto_timeout(arena, 0)
+    _ := quic_recovery.on_pto_timeout(arena, 0)
+    if p1 == p0 * 2 and quic_recovery.cwnd(arena, 0) == 2400:
+        passed = passed + 1
+    else:
+        cw4 := quic_recovery.cwnd(arena, 0)
+        println("FAIL 4: p0=\(p0) p1=\(p1) cwnd=\(cw4)")
+
+    # Check 5: Congestion Avoidance after ACK resets pto_count to 0
+    _ := quic_recovery.on_ack_received(arena, 0, 3, 1, 0, 1100000)
+    if quic_recovery.pto_count(arena, 0) == 0 and quic_recovery.acked_count(arena, 0) == 3 and quic_recovery.bytes_in_flight(arena, 0) == 0:
+        passed = passed + 1
+    else:
+        bif5 := quic_recovery.bytes_in_flight(arena, 0)
+        ack5 := quic_recovery.acked_count(arena, 0)
+        println("FAIL 5: bif=\(bif5) acked=\(ack5)")
+
+    println("QUIC_RECOVERY_VERIFY: \(passed)/5")
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    if passed == 5:
+        return 0
+    return 1

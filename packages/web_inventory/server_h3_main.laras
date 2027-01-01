@@ -24,6 +24,7 @@ use:
     quic_varint
     quic_tls
     quic_packet
+    quic_recovery
     http3_frame
     http3_qpack
 
@@ -108,6 +109,7 @@ const H3_SETTINGS_SCRATCH: u64 = 104448 # 512
 const ED_CTX: u64 = 104960             # 128 (precomputed Ed25519 signer context)
 const PATH_BUF: u64 = 105088           # 128 (decoded QPACK :path)
 const QPACK_SC: u64 = 105216           # 512 (QPACK Huffman decode scratch)
+const RECOVERY_STATE: u64 = 105728     # 1152 (RFC 9002 loss recovery + NewReno CC)
 
 fn wr_be16(buf: slice<mut u8>, off: u64, val: u64) -> u64:
     buf[off + 0] = ((val >> 8) & 255) as u8
@@ -476,6 +478,8 @@ fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
 fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cert_len: u64) -> u64:
     # Save peer address into TX_DGRAM[0..16]
     _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
+    _ := quic_recovery.init(arena, RECOVERY_STATE, 25000)
+    mut conn_clock_us: u64 := 0
 
     mut hdr: List<u64> := [0, 0, 0, 0, 0, 0]
     if quic_packet.parse_long_header(arena, 16, 16 + dgram_len, hdr) != 0:
@@ -701,6 +705,8 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
                                 _ := copy_bytes(arena, H3_BUF, ap_cur, ctrl_len)
                                 ap_cur = ap_cur + ctrl_len
                                 hd_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, ap_cur - PKT_PAYLOAD, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
+                                conn_clock_us = conn_clock_us + 1000
+                                _ := quic_recovery.on_packet_sent(arena, RECOVERY_STATE, s_ap_pn, hd_pkt, conn_clock_us)
                                 s_ap_pn = s_ap_pn + 1
                                 _ := send_udp_dgram(udp_fd, arena, hd_pkt)
                 else:
@@ -728,14 +734,16 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
                             fc = fc + 1
                             if ft == 0 or ft == 1: # PADDING / PING
                                 need_ack = need_ack
-                            elif ft == 2 or ft == 3: # ACK
+                            elif ft == 2 or ft == 3: # ACK -> update RFC 9002 loss recovery & NewReno CC
                                 if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
                                     fc = f_end
                                 else:
+                                    ack_largest := v.get(0).or(0)
                                     fc = fc + v.get(1).or(0)
                                     if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
                                         fc = f_end
                                     else:
+                                        ack_delay := v.get(0).or(0)
                                         fc = fc + v.get(1).or(0)
                                         if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
                                             fc = f_end
@@ -745,7 +753,10 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
                                             if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
                                                 fc = f_end
                                             else:
+                                                ack_first_range := v.get(0).or(0)
                                                 fc = fc + v.get(1).or(0)
+                                                conn_clock_us = conn_clock_us + 1000
+                                                _ := quic_recovery.on_ack_received(arena, RECOVERY_STATE, ack_largest, ack_first_range, ack_delay, conn_clock_us)
                                                 mut ri: u64 := 0
                                                 while ri < rcnt and fc < f_end:
                                                     _ := quic_varint.decode_varint(arena, fc, f_end, v)
@@ -828,6 +839,8 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
                                         rp_cur = rp_cur + quic_packet.write_ack_frame(arena, rp_cur, c_ap_pn, 0)
                                         rp_cur = rp_cur + quic_packet.write_stream_frame_fin(arena, rp_cur, sid, H3_BUF, resp_len)
                                         rp_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, rp_cur - PKT_PAYLOAD, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
+                                        conn_clock_us = conn_clock_us + 1000
+                                        _ := quic_recovery.on_packet_sent(arena, RECOVERY_STATE, s_ap_pn, rp_pkt, conn_clock_us)
                                         s_ap_pn = s_ap_pn + 1
                                         _ := send_udp_dgram(udp_fd, arena, rp_pkt)
                                         need_ack = 0

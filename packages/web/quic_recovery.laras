@@ -1,0 +1,243 @@
+#! Pure-Laras QUIC v1 Loss Recovery & NewReno Congestion Control (RFC 9002 §5/§6/§7).
+#! Features:
+#!   - RFC 9002 §5.3 RTT estimator (`smoothed_rtt`, `rttvar`, `min_rtt`, `latest_rtt`)
+#!   - RFC 9002 §6.2.1 Probe Timeout (`pto_us = srtt + max(4*rttvar, 1000) + max_ack_delay`) with exponential backoff
+#!   - RFC 9002 §6.1.1 Packet-threshold loss detection (`kPacketThreshold = 3`)
+#!   - RFC 9002 §7.3 NewReno congestion controller (`cwnd`, `ssthresh`, `bytes_in_flight`, Slow Start & CA)
+#! Zero raw `linux.alloc(`; all state lives inside caller-owned GPMDI/PACE arena (1152 bytes).
+
+const MAX_DATAGRAM: u64 = 1200
+const INITIAL_WINDOW: u64 = 12000     # 10 * 1200 (RFC 9002 §7.2)
+const MIN_WINDOW: u64 = 2400          # 2 * 1200 (RFC 9002 §7.2)
+const INITIAL_RTT_US: u64 = 333000    # 333 ms (RFC 9002 §6.2.2)
+const GRANULARITY_US: u64 = 1000      # 1 ms (RFC 9002 §6.1.2)
+const PACKET_THRESHOLD: u64 = 3       # RFC 9002 §6.1.1
+const MAX_SLOTS: u64 = 32
+const SLOT_STRIDE: u64 = 32
+
+# Header layout at `base` (128 bytes):
+#   [0..8]    smoothed_rtt_us
+#   [8..16]   rttvar_us
+#   [16..24]  min_rtt_us
+#   [24..32]  latest_rtt_us
+#   [32..40]  max_ack_delay_us
+#   [40..48]  pto_count
+#   [48..56]  cwnd
+#   [56..64]  ssthresh
+#   [64..72]  bytes_in_flight
+#   [72..80]  recovery_start_us (0 = not in recovery)
+#   [80..88]  largest_acked_pn (sentinel 18446744073709551615 = none)
+#   [88..96]  has_rtt_sample (0 or 1)
+#   [96..104] total_lost_packets
+#   [104..112] total_acked_packets
+#   [112..128] reserved
+#
+# Sent-packet ring slots at `base + 128` (32 * 32 = 1024 bytes):
+#   [0..8]   packet_number
+#   [8..16]  sent_bytes
+#   [16..24] sent_time_us
+#   [24..32] active (0 = empty/acked/lost, 1 = in-flight)
+
+fn rd64(arena: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((arena[off + i] as u64) << (i * 8))
+        i = i + 1
+    return v
+
+fn wr64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        arena[off + i] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+fn abs_diff(a: u64, b: u64) -> u64:
+    if a >= b:
+        return a - b
+    return b - a
+
+## Initialize recovery & NewReno congestion controller state at `arena[base .. base + 1152]`.
+pub fn init(arena: slice<mut u8>, base: u64, max_ack_delay_us: u64) -> u64:
+    _ := wr64(arena, base + 0, INITIAL_RTT_US)
+    _ := wr64(arena, base + 8, INITIAL_RTT_US / 2)
+    _ := wr64(arena, base + 16, 0)
+    _ := wr64(arena, base + 24, 0)
+    _ := wr64(arena, base + 32, max_ack_delay_us)
+    _ := wr64(arena, base + 40, 0)
+    _ := wr64(arena, base + 48, INITIAL_WINDOW)
+    _ := wr64(arena, base + 56, 18446744073709551615) # ssthresh = inf
+    _ := wr64(arena, base + 64, 0)
+    _ := wr64(arena, base + 72, 0)
+    _ := wr64(arena, base + 80, 18446744073709551615)
+    _ := wr64(arena, base + 88, 0)
+    _ := wr64(arena, base + 96, 0)
+    _ := wr64(arena, base + 104, 0)
+    mut s: u64 := 0
+    while s < MAX_SLOTS:
+        _ := wr64(arena, base + 128 + s * SLOT_STRIDE + 24, 0)
+        s = s + 1
+    return 0
+
+pub fn srtt_us(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 0)
+pub fn rttvar_us(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 8)
+pub fn min_rtt_us(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 16)
+pub fn pto_count(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 40)
+pub fn cwnd(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 48)
+pub fn ssthresh(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 56)
+pub fn bytes_in_flight(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 64)
+pub fn lost_count(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 96)
+pub fn acked_count(arena: slice<u8>, base: u64) -> u64:
+    return rd64(arena, base + 104)
+
+## Compute current Probe Timeout (PTO) in microseconds (RFC 9002 §6.2.1).
+pub fn pto_timeout_us(arena: slice<u8>, base: u64) -> u64:
+    srtt := rd64(arena, base + 0)
+    rv := rd64(arena, base + 8)
+    mad := rd64(arena, base + 32)
+    pc := rd64(arena, base + 40)
+    mut spread: u64 := 4 * rv
+    if spread < GRANULARITY_US:
+        spread = GRANULARITY_US
+    mut base_pto: u64 := srtt + spread + mad
+    mut shift: u64 := pc
+    if shift > 6:
+        shift = 6
+    return base_pto << shift
+
+## Check whether NewReno allows sending `bytes` right now.
+pub fn can_send(arena: slice<u8>, base: u64, bytes: u64) -> u64:
+    if rd64(arena, base + 64) + bytes <= rd64(arena, base + 48):
+        return 1
+    return 0
+
+## Update RTT estimate using an acknowledged packet sample (RFC 9002 §5.3).
+pub fn update_rtt(arena: slice<mut u8>, base: u64, latest_rtt: u64, ack_delay_us: u64) -> u64:
+    _ := wr64(arena, base + 24, latest_rtt)
+    has_sample := rd64(arena, base + 88)
+    if has_sample == 0:
+        _ := wr64(arena, base + 16, latest_rtt)
+        _ := wr64(arena, base + 0, latest_rtt)
+        _ := wr64(arena, base + 8, latest_rtt / 2)
+        _ := wr64(arena, base + 88, 1)
+        return 0
+    mut mrtt: u64 := rd64(arena, base + 16)
+    if latest_rtt < mrtt:
+        mrtt = latest_rtt
+        _ := wr64(arena, base + 16, mrtt)
+    mut adj_rtt: u64 := latest_rtt
+    mut delay: u64 := ack_delay_us
+    mad := rd64(arena, base + 32)
+    if delay > mad:
+        delay = mad
+    if latest_rtt >= mrtt + delay:
+        adj_rtt = latest_rtt - delay
+    srtt := rd64(arena, base + 0)
+    rv := rd64(arena, base + 8)
+    sample_diff := abs_diff(srtt, adj_rtt)
+    new_rv := (3 * rv + sample_diff) / 4
+    new_srtt := (7 * srtt + adj_rtt) / 8
+    _ := wr64(arena, base + 0, new_srtt)
+    _ := wr64(arena, base + 8, new_rv)
+    return 0
+
+## Record an outgoing in-flight packet.
+pub fn on_packet_sent(arena: slice<mut u8>, base: u64, pn: u64, sent_bytes: u64, now_us: u64) -> u64:
+    slot := pn % MAX_SLOTS
+    soff := base + 128 + slot * SLOT_STRIDE
+    _ := wr64(arena, soff + 0, pn)
+    _ := wr64(arena, soff + 8, sent_bytes)
+    _ := wr64(arena, soff + 16, now_us)
+    _ := wr64(arena, soff + 24, 1)
+    bif := rd64(arena, base + 64)
+    _ := wr64(arena, base + 64, bif + sent_bytes)
+    return 0
+
+fn apply_congestion_event(arena: slice<mut u8>, base: u64, sent_time_us: u64, now_us: u64) -> u64:
+    rec_start := rd64(arena, base + 72)
+    if rec_start != 0 and sent_time_us <= rec_start:
+        return 0 # Already in recovery epoch
+    _ := wr64(arena, base + 72, now_us)
+    cur_cwnd := rd64(arena, base + 48)
+    mut next_ss: u64 := cur_cwnd / 2
+    if next_ss < MIN_WINDOW:
+        next_ss = MIN_WINDOW
+    _ := wr64(arena, base + 56, next_ss)
+    _ := wr64(arena, base + 48, next_ss)
+    return 0
+
+## Process an incoming ACK for `largest_acked` (single-range ack up to `largest_acked - first_ack_range`).
+## Updates RTT, clears acked packets, runs packet-threshold loss detection, and adjusts NewReno `cwnd`.
+## Returns number of newly lost packets detected.
+pub fn on_ack_received(arena: slice<mut u8>, base: u64, largest_acked: u64, first_ack_range: u64, ack_delay_us: u64, now_us: u64) -> u64:
+    _ := wr64(arena, base + 40, 0) # Reset pto_count on ACK
+    prev_largest := rd64(arena, base + 80)
+    if prev_largest == 18446744073709551615 or largest_acked > prev_largest:
+        _ := wr64(arena, base + 80, largest_acked)
+    mut range_lo: u64 := 0
+    if largest_acked >= first_ack_range:
+        range_lo = largest_acked - first_ack_range
+
+    mut acked_bytes: u64 := 0
+    mut newly_lost: u64 := 0
+    mut s: u64 := 0
+    while s < MAX_SLOTS:
+        soff := base + 128 + s * SLOT_STRIDE
+        if rd64(arena, soff + 24) == 1:
+            spn := rd64(arena, soff + 0)
+            sbytes := rd64(arena, soff + 8)
+            stime := rd64(arena, soff + 16)
+            if spn >= range_lo and spn <= largest_acked:
+                _ := wr64(arena, soff + 24, 0)
+                acked_bytes = acked_bytes + sbytes
+                _ := wr64(arena, base + 104, rd64(arena, base + 104) + 1)
+                if spn == largest_acked and now_us >= stime:
+                    _ := update_rtt(arena, base, now_us - stime, ack_delay_us)
+            elif spn + PACKET_THRESHOLD <= largest_acked:
+                # RFC 9002 §6.1.1 Packet-threshold loss detection
+                _ := wr64(arena, soff + 24, 0)
+                cur_bif := rd64(arena, base + 64)
+                if cur_bif >= sbytes:
+                    _ := wr64(arena, base + 64, cur_bif - sbytes)
+                else:
+                    _ := wr64(arena, base + 64, 0)
+                _ := wr64(arena, base + 96, rd64(arena, base + 96) + 1)
+                _ := apply_congestion_event(arena, base, stime, now_us)
+                newly_lost = newly_lost + 1
+        s = s + 1
+
+    if acked_bytes > 0:
+        cur_bif := rd64(arena, base + 64)
+        if cur_bif >= acked_bytes:
+            _ := wr64(arena, base + 64, cur_bif - acked_bytes)
+        else:
+            _ := wr64(arena, base + 64, 0)
+        cur_cwnd := rd64(arena, base + 48)
+        cur_ss := rd64(arena, base + 56)
+        if cur_cwnd < cur_ss:
+            # Slow Start
+            _ := wr64(arena, base + 48, cur_cwnd + acked_bytes)
+        else:
+            # Congestion Avoidance
+            mut inc: u64 := (MAX_DATAGRAM * acked_bytes) / cur_cwnd
+            if inc == 0:
+                inc = 1
+            _ := wr64(arena, base + 48, cur_cwnd + inc)
+    return newly_lost
+
+## Handle Probe Timeout expiration: exponential backoff, and collapse cwnd on persistent congestion (>=3 PTOs).
+pub fn on_pto_timeout(arena: slice<mut u8>, base: u64) -> u64:
+    pc := rd64(arena, base + 40) + 1
+    _ := wr64(arena, base + 40, pc)
+    if pc >= 3:
+        _ := wr64(arena, base + 48, MIN_WINDOW)
+    return pto_timeout_us(arena, base)
