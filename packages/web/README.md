@@ -36,6 +36,9 @@ Endpoints (default `http://127.0.0.1:8090`):
 
 ## Status & Limits
 
-- **Working today** on Linux x64 using **named arguments** (`fn(param: expr)`) and the D22 `signals.laras` runtime (tested with unit + live E2E HTTP suite).
-- **WASM DOM binding** is represented via the thin `bridge.js` + HTTP API seam; direct WASM-to-DOM host imports are not yet wired.
-- **Browser visual check** is still manual (automated HTTP checks verify status codes and payload contents).
+- **Working today** on Linux x64 (0 raw `linux.alloc(`, 100% GPMDI/PACE):
+  - Stages 1–4 (`65918c1`): `middleware.laras` (path-encoding guard `400`, SvelteKit-grade raw HTTP CSRF `403`), `server.laras` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`, cookie flags + overflow-free integrity tag, `Transfer-Encoding: chunked`), `ui.laras` (nested layouts, slots, ARIA `role="alert"` error boundary, `<laras-island>`), `route_gen.laras` (runnable `dispatch_route_id`), `ssg.laras` (epoch-gated SSG + 64-bit content-hash asset fingerprinting), `wasm_host.js` (5 hydration schedules + `nextIslandId` + `parseIslandState`), and `web_cli.laras` (`new`, `gen-routes`, `hash-asset`).
+  - **Real headless Chromium E2E (`agent-browser 0.45.1` + Chrome for Testing `159.0.8154.112`):**
+    - `dom_wasm.wasm` (133 bytes) + `wasm_host.js`: **`BROWSER_E2E_PASS:5/5`** (`load`, `only`, `idle`, `visible`/`IntersectionObserver`, `media`/`matchMedia`).
+    - Live `packages/web_inventory/server_main.laras` (427 KB native static binary): initial SSR (`Stok 5`, `Penjualan 0`, `Pendapatan 0`), real browser form fill/click PRG `303` (`Stok 1`, `Penjualan 1`, `Pendapatan 60000`), SSE `/events` (`{"s1":1}`), second buy conflict (`409`), raw `POST /buy` without CSRF (`403`), `/%252fadmin` (`400`), and public `/cms/preview` (`403`).
+- **Remaining limits:** no file-watcher `laras dev` yet, `gen-routes` does not yet crawl nested `routes/` directories automatically, and Windows x64 native (`B11`/`B12`) / Zed UI (`B11`) / physical Android (`PHYSICAL_APK`) remain unverified from Linux.
