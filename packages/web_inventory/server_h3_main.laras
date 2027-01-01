@@ -1,11 +1,13 @@
-#! Live pure-Laras HTTP/3 & QUIC v1 UDP server (`https://127.0.0.1:8444`).
-#! - Real Linux x64 UDP `SOCK_DGRAM` via `net.udp_bind_localhost` / `udp_recvfrom` / `udp_sendto` (host ops 431-433).
-#! - Real OS CSPRNG (`linux.getrandom`) for ephemeral X25519 keypair, `server_random`, and `server_scid`.
+#! Live epoll multi-connection pure-Laras HTTP/3 & QUIC v1 UDP server (`https://127.0.0.1:8444`).
+#! - Non-blocking Linux x64 UDP `SOCK_DGRAM` multiplexed via `linux.epoll_create/ctl_add/wait`.
+#! - Up to 8 concurrent QUIC v1 connections demuxed by 8-byte `S_SCID` (or `C_DCID` during Initial).
+#! - Non-blocking multi-packet PQ ClientHello reassembly (OpenSSL 3.5 X25519MLKEM768 + X25519).
 #! - Pure-Laras crypto:
-#!     - Initial: AES-128-GCM + AES-128-ECB Header Protection (RFC 9001 §5.2)
-#!     - Handshake & 1-RTT: TLS_CHACHA20_POLY1305_SHA256 + ChaCha20 Header Protection (RFC 9001 §5.4.4)
-#!     - Signatures: Ed25519 over `/tmp/laras_tls_seed.bin` & `/tmp/laras_tls_cert.der`
-#! - Pure-Laras HTTP/3 framing & QPACK (dynamic table capacity 4096 advertised in SETTINGS).
+#!     - Initial: AES-128-GCM (hoisted 256B S-box table) + AES-128-ECB HP (RFC 9001 §5.2)
+#!     - Handshake & 1-RTT: TLS_CHACHA20_POLY1305_SHA256 + ChaCha20 HP (RFC 9001 §5.4.4)
+#!     - Ed25519 with startup-cached signer context (`ed25519_prepare_signer` / `ed25519_sign_prepared`)
+#! - Pure-Laras HTTP/3 framing, QPACK + RFC 7541 Huffman `:path` decoding, RFC 9002 recovery + NewReno CC
+#!   backed by real `net.monotonic_ns()` (`CLOCK_MONOTONIC`), PTO retransmit, and RFC 9000 §9 migration.
 #! - Zero raw `linux.alloc(`; zero C/OpenSSL linking.
 
 use:
@@ -29,6 +31,8 @@ use:
     http3_qpack
 
 const H3_PORT: u64 = 8444
+const MAX_CONNS: u64 = 8
+const CONN_STRIDE: u64 = 8192
 
 fn shared_lock_path() -> string:
     return "/tmp/laras_inventory_shared.lock"
@@ -36,84 +40,111 @@ fn shared_lock_path() -> string:
 fn shared_data_path() -> string:
     return "/tmp/laras_inventory_shared.bin"
 
-# Arena layout (262144 bytes = 256 KB)
-const RX_DGRAM: u64 = 0              # 4096 ([0..16]=peer sockaddr_in, [16..]=datagram)
-const TX_DGRAM: u64 = 4096           # 4096 ([0..16]=peer sockaddr_in, [16..]=datagram)
-const TRANSCRIPT: u64 = 8192         # 16384
-const CERT_DER: u64 = 24576          # 4096
-const ED_SEED: u64 = 28672           # 32
-const C_DCID: u64 = 28704            # 32
-const C_SCID: u64 = 28736            # 32
-const S_SCID: u64 = 28768            # 32
-const CLIENT_PUB: u64 = 28800        # 32
-const SESSION_ID: u64 = 28832        # 32
-const SRV_PRIV: u64 = 28864          # 32
-const SRV_PUB: u64 = 28896           # 32
-const X25519_BASE: u64 = 28928       # 32
-const X25519_SHARED: u64 = 28960     # 32
-const SRV_RANDOM: u64 = 28992        # 32
-const ZEROS_32: u64 = 29024          # 32
-const EMPTY_HASH: u64 = 29056        # 32
-const EARLY_SEC: u64 = 29088         # 32
-const DERIVED_EARLY: u64 = 29120     # 32
-const HS_SEC: u64 = 29152            # 32
-const C_HS_TRAF: u64 = 29184         # 32
-const S_HS_TRAF: u64 = 29216         # 32
-const C_FIN_KEY: u64 = 29248         # 32
-const S_FIN_KEY: u64 = 29280         # 32
-const DERIVED_HS: u64 = 29312        # 32
-const MASTER_SEC: u64 = 29344        # 32
-const C_AP_TRAF: u64 = 29376         # 32
-const S_AP_TRAF: u64 = 29408         # 32
-const HASH_TMP: u64 = 29440          # 32
-const EXPECTED_FIN: u64 = 29472      # 32
+# Shared Arena Layout (262144 bytes = 256 KB; budget 524288)
+const RX_DGRAM: u64 = 0                # 4096 ([0..16]=peer sockaddr_in, [16..]=datagram)
+const TX_DGRAM: u64 = 4096             # 4096
+const TRANSCRIPT: u64 = 8192           # 16384
+const CERT_DER: u64 = 24576            # 4096
+const ED_SEED: u64 = 28672             # 32
+const CLIENT_PUB: u64 = 28704          # 32
+const SESSION_ID: u64 = 28736          # 32
+const SRV_PRIV: u64 = 28768            # 32
+const SRV_PUB: u64 = 28800             # 32
+const X25519_BASE: u64 = 28832         # 32
+const X25519_SHARED: u64 = 28864       # 32
+const SRV_RANDOM: u64 = 28896          # 32
+const ZEROS_32: u64 = 28928            # 32
+const EMPTY_HASH: u64 = 28960          # 32
+const EARLY_SEC: u64 = 28992           # 32
+const DERIVED_EARLY: u64 = 29024       # 32
+const HS_SEC: u64 = 29056              # 32
+const C_HS_TRAF: u64 = 29088           # 32
+const S_HS_TRAF: u64 = 29120           # 32
+const C_FIN_KEY: u64 = 29152           # 32
+const S_FIN_KEY: u64 = 29184           # 32
+const DERIVED_HS: u64 = 29216          # 32
+const MASTER_SEC: u64 = 29248          # 32
+const C_AP_TRAF: u64 = 29280           # 32
+const S_AP_TRAF: u64 = 29312           # 32
+const HASH_TMP: u64 = 29344            # 32
+const C_IN_SEC: u64 = 29376            # 32
+const S_IN_SEC: u64 = 29408            # 32
+const PLAIN_BUF: u64 = 32768           # 4096
+const HS_FLIGHT: u64 = 36864           # 4096
+const PKT_PAYLOAD: u64 = 40960         # 4096
+const H3_BUF: u64 = 45056              # 4096
+const HDR_BUF: u64 = 49152             # 1024
+const BODY_BUF: u64 = 50176            # 2048
+const CV_INPUT: u64 = 52224            # 512
+const WORK_BUF: u64 = 52736            # 512
+const SCRATCH: u64 = 53248             # 8192
+const STORE_OFFSET: u64 = 65536        # 2048
+const H3_SETTINGS_SCRATCH: u64 = 67584 # 512
+const ED_CTX: u64 = 68096              # 128
+const PATH_BUF: u64 = 68224            # 128
+const QPACK_SC: u64 = 68352            # 512
+const EPOLL_EVENTS: u64 = 69632        # 1024
+const CONNS_BASE: u64 = 73728          # 8 * 8192 = 65536 (ends at 139264)
 
-# QUIC Initial keys (AES-128-GCM: 16B key, 12B iv, 16B hp)
-const C_IN_SEC: u64 = 29504          # 32
-const S_IN_SEC: u64 = 29536          # 32
-const C_IN_KEY: u64 = 29568          # 32
-const C_IN_IV: u64 = 29600           # 16
-const C_IN_HP: u64 = 29616           # 32
-const S_IN_KEY: u64 = 29648          # 32
-const S_IN_IV: u64 = 29680           # 16
-const S_IN_HP: u64 = 29696           # 32
+# Per-connection slot layout (relative to `slot_base = CONNS_BASE + idx * CONN_STRIDE`):
+const C_STATE: u64 = 0        # u64: 0=free, 1=collecting CH, 2=awaiting Finished, 3=1-RTT open
+const C_DCID_LEN: u64 = 8
+const C_SCID_LEN: u64 = 16
+const C_S_HS_PN: u64 = 24
+const C_S_AP_PN: u64 = 32
+const C_INIT_PN: u64 = 40
+const C_CH_LEN: u64 = 48
+const C_NEEDED_CH: u64 = 56
+const C_MIG_PEND: u64 = 64
+const C_LAST_TX_LEN: u64 = 72
+const C_LAST_TX_US: u64 = 80
+const C_LAST_ACTIVE: u64 = 88
+const C_DCID: u64 = 128       # 32
+const C_SCID: u64 = 160       # 32
+const C_S_SCID: u64 = 192     # 8
+const C_ACT_PEER: u64 = 200   # 16
+const C_PEND_PEER: u64 = 216  # 16
+const C_PEND_CHAL: u64 = 232  # 8
+const C_EXP_FIN: u64 = 240    # 32
+const C_IN_K: u64 = 272       # 32
+const C_IN_IV: u64 = 304      # 16
+const C_IN_HP: u64 = 320      # 32
+const C_S_IN_K: u64 = 352     # 32
+const C_S_IN_IV: u64 = 384    # 16
+const C_S_IN_HP: u64 = 400    # 32
+const C_HS_K: u64 = 432       # 32
+const C_HS_IV: u64 = 464      # 16
+const C_HS_HP: u64 = 480      # 32
+const C_S_HS_K: u64 = 512     # 32
+const C_S_HS_IV: u64 = 544    # 16
+const C_S_HS_HP: u64 = 560    # 32
+const C_AP_K: u64 = 592       # 32
+const C_AP_IV: u64 = 624      # 16
+const C_AP_HP: u64 = 640      # 32
+const C_S_AP_K: u64 = 672     # 32
+const C_S_AP_IV: u64 = 704    # 16
+const C_S_AP_HP: u64 = 720    # 32
+const C_RECOV: u64 = 768      # 1152 (ends at 1920)
+const C_LAST_TX: u64 = 2048   # 2048 (ends at 4096)
+const C_CH_BUF: u64 = 4096    # 4096 (ends at 8192)
 
-# QUIC Handshake keys (ChaCha20-Poly1305: 32B key, 12B iv, 32B hp)
-const C_HS_KEY: u64 = 29728          # 32
-const C_HS_IV: u64 = 29760           # 16
-const C_HS_HP: u64 = 29776           # 32
-const S_HS_KEY: u64 = 29808          # 32
-const S_HS_IV: u64 = 29840           # 16
-const S_HS_HP: u64 = 29856           # 32
+fn slot_base(idx: u64) -> u64:
+    return CONNS_BASE + idx * CONN_STRIDE
 
-# QUIC 1-RTT keys (ChaCha20-Poly1305: 32B key, 12B iv, 32B hp)
-const C_AP_KEY: u64 = 29888          # 32
-const C_AP_IV: u64 = 29920           # 16
-const C_AP_HP: u64 = 29936           # 32
-const S_AP_KEY: u64 = 29968          # 32
-const S_AP_IV: u64 = 30000           # 16
-const S_AP_HP: u64 = 30016           # 32
+fn rd64(arena: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((arena[off + i] as u64) << (i * 8))
+        i = i + 1
+    return v
 
-const PLAIN_BUF: u64 = 32768         # 4096 (decrypted QUIC packet payload)
-const CRYPTO_BUF: u64 = 36864        # 4096 (reassembled TLS handshake messages)
-const HS_FLIGHT: u64 = 40960         # 4096 (server EE+Cert+CV+Fin)
-const PKT_PAYLOAD: u64 = 45056       # 4096 (outgoing QUIC frame payload)
-const H3_BUF: u64 = 49152            # 4096 (outgoing HTTP/3 frames)
-const HDR_BUF: u64 = 53248           # 1024 (QPACK headers scratch)
-const BODY_BUF: u64 = 54272          # 2048 (HTTP/3 body scratch)
-const CV_INPUT: u64 = 56320          # 512
-const WORK_BUF: u64 = 56832          # 512
-const SCRATCH: u64 = 57344           # 8192
-const STORE_OFFSET: u64 = 102400     # 2048
-const H3_SETTINGS_SCRATCH: u64 = 104448 # 512
-const ED_CTX: u64 = 104960             # 128 (precomputed Ed25519 signer context)
-const PATH_BUF: u64 = 105088           # 128 (decoded QPACK :path)
-const QPACK_SC: u64 = 105216           # 512 (QPACK Huffman decode scratch)
-const RECOVERY_STATE: u64 = 105728     # 1152 (RFC 9002 loss recovery + NewReno CC)
-const ACTIVE_PEER: u64 = 106880        # 16 (validated peer sockaddr_in)
-const PENDING_PEER: u64 = 106896       # 16 (candidate migration sockaddr_in)
-const PENDING_CHAL: u64 = 106912       # 8 (8-byte random PATH_CHALLENGE token)
-const LAST_TX_PAY: u64 = 106944        # 2048 (saved unacked 1-RTT payload for PTO retransmit)
+fn wr64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        arena[off + i] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
 
 fn now_us() -> u64:
     ns := net.monotonic_ns()
@@ -233,55 +264,89 @@ fn load_file_bytes(file_path: string, arena: slice<mut u8>, target_off: u64, cap
             opened = 0
     return total
 
-## Parse raw TLS 1.3 ClientHello handshake message (NO 5-byte TLS record header).
-## Extracts `session_id` (returns length in `out_meta[0]`) and X25519 `CLIENT_PUB`.
+fn send_udp_dgram(udp_fd: u64, arena: slice<mut u8>, pkt_len: u64) -> u64:
+    return net.udp_sendto(udp_fd, slice(arena, TX_DGRAM, 16 + pkt_len))
+
+fn find_slot_by_dcid(arena: slice<u8>, dcid_off: u64, dcid_len: u64) -> u64:
+    mut i: u64 := 0
+    while i < MAX_CONNS:
+        sb := slot_base(i)
+        st := rd64(arena, sb + C_STATE)
+        if st > 0 and rd64(arena, sb + C_DCID_LEN) == dcid_len and bytes_eq(arena, sb + C_DCID, dcid_off, dcid_len) == 1:
+            return i
+        i = i + 1
+    return MAX_CONNS
+
+fn find_slot_by_sscid(arena: slice<u8>, dcid_off: u64) -> u64:
+    mut i: u64 := 0
+    while i < MAX_CONNS:
+        sb := slot_base(i)
+        if rd64(arena, sb + C_STATE) >= 2 and bytes_eq(arena, sb + C_S_SCID, dcid_off, 8) == 1:
+            return i
+        i = i + 1
+    return MAX_CONNS
+
+fn alloc_slot(arena: slice<mut u8>, cur_us: u64) -> u64:
+    mut oldest_idx: u64 := 0
+    mut oldest_ts: u64 := 18446744073709551615
+    mut i: u64 := 0
+    while i < MAX_CONNS:
+        sb := slot_base(i)
+        if rd64(arena, sb + C_STATE) == 0:
+            return i
+        ts := rd64(arena, sb + C_LAST_ACTIVE)
+        if ts < oldest_ts:
+            oldest_ts = ts
+            oldest_idx = i
+        i = i + 1
+    # Evict stale slot older than 10s
+    if cur_us > oldest_ts and cur_us - oldest_ts > 10000000:
+        return oldest_idx
+    return MAX_CONNS
+
 fn parse_quic_client_hello(arena: slice<mut u8>, off: u64, len: u64, mut out_meta: List<u64>) -> u64:
-    if len < 42:
+    if len < 42 or (arena[off] as u64) != 1:
         return 1
-    if (arena[off] as u64) != 1: # ClientHello
-        return 2
     hs_len := rd_be24(arena, off + 1)
-    if 4 + hs_len > len:
-        return 3
-    if rd_be16(arena, off + 4) != 771: # legacy_version 0x0303
-        return 4
-    mut cur: u64 := off + 38 # skip msg_hdr(4) + legacy_ver(2) + client_random(32)
+    if 4 + hs_len > len or rd_be16(arena, off + 4) != 771:
+        return 2
+    mut cur: u64 := off + 38
     sid_len := arena[cur] as u64
     cur = cur + 1
     if sid_len > 32 or cur + sid_len + 2 > off + len:
-        return 5
+        return 3
     _ := copy_bytes(arena, cur, SESSION_ID, sid_len)
     cur = cur + sid_len
     cs_len := rd_be16(arena, cur)
     cur = cur + 2
     if cs_len < 2 or cur + cs_len + 1 > off + len:
-        return 6
+        return 4
     mut has_chacha: u64 := 0
     mut ci: u64 := 0
     while ci < cs_len:
-        if rd_be16(arena, cur + ci) == 4867: # 0x1303 TLS_CHACHA20_POLY1305_SHA256
+        if rd_be16(arena, cur + ci) == 4867:
             has_chacha = 1
         ci = ci + 2
     cur = cur + cs_len
     if has_chacha == 0:
-        return 7
+        return 5
     comp_len := arena[cur] as u64
     cur = cur + 1 + comp_len
     if cur + 2 > off + len:
-        return 8
+        return 6
     ext_len := rd_be16(arena, cur)
     cur = cur + 2
     ext_end := cur + ext_len
     if ext_end > off + len:
-        return 9
+        return 7
     mut has_ks: u64 := 0
     while cur + 4 <= ext_end:
         etype := rd_be16(arena, cur)
         elen := rd_be16(arena, cur + 2)
         cur = cur + 4
         if cur + elen > ext_end:
-            return 10
-        if etype == 51 and elen >= 2: # key_share (0x0033)
+            return 8
+        if etype == 51 and elen >= 2:
             shares_len := rd_be16(arena, cur)
             mut sc: u64 := cur + 2
             s_end := sc + shares_len
@@ -290,42 +355,40 @@ fn parse_quic_client_hello(arena: slice<mut u8>, off: u64, len: u64, mut out_met
                     gid := rd_be16(arena, sc)
                     klen := rd_be16(arena, sc + 2)
                     sc = sc + 4
-                    if sc + klen <= s_end and gid == 29 and klen == 32: # X25519
+                    if sc + klen <= s_end and gid == 29 and klen == 32:
                         _ := copy_bytes(arena, sc, CLIENT_PUB, 32)
                         has_ks = 1
                     sc = sc + klen
         cur = cur + elen
     if has_ks == 0:
-        return 11
+        return 9
     out_meta.set(0, sid_len)
     return 0
 
-## Build raw TLS 1.3 ServerHello handshake message (NO 5-byte TLS record header).
 fn build_quic_server_hello(arena: slice<mut u8>, out_off: u64, sid_len: u64) -> u64:
     mut cur: u64 := out_off + 4
-    cur = wr_be16(arena, cur, 771) # 0x0303
+    cur = wr_be16(arena, cur, 771)
     _ := copy_bytes(arena, SRV_RANDOM, cur, 32)
     cur = cur + 32
     arena[cur] = sid_len as u8
     cur = cur + 1
     _ := copy_bytes(arena, SESSION_ID, cur, sid_len)
     cur = cur + sid_len
-    cur = wr_be16(arena, cur, 4867) # 0x1303 TLS_CHACHA20_POLY1305_SHA256
+    cur = wr_be16(arena, cur, 4867)
     arena[cur] = 0 as u8
     cur = cur + 1
-    # Extensions: supported_versions (6B) + key_share (40B) = 46B
     cur = wr_be16(arena, cur, 46)
-    cur = wr_be16(arena, cur, 43) # supported_versions
+    cur = wr_be16(arena, cur, 43)
     cur = wr_be16(arena, cur, 2)
-    cur = wr_be16(arena, cur, 772) # TLS 1.3
-    cur = wr_be16(arena, cur, 51) # key_share
+    cur = wr_be16(arena, cur, 772)
+    cur = wr_be16(arena, cur, 51)
     cur = wr_be16(arena, cur, 36)
-    cur = wr_be16(arena, cur, 29) # X25519
+    cur = wr_be16(arena, cur, 29)
     cur = wr_be16(arena, cur, 32)
     _ := copy_bytes(arena, SRV_PUB, cur, 32)
     cur = cur + 32
     body_len := cur - (out_off + 4)
-    arena[out_off] = 2 as u8 # ServerHello
+    arena[out_off] = 2 as u8
     _ := wr_be24(arena, out_off + 1, body_len)
     return cur - out_off
 
@@ -337,7 +400,7 @@ fn write_tp_bytes(arena: slice<mut u8>, off: u64, id: u64, src: u64, len: u64) -
     return (cur + len) - off
 
 fn write_tp_varint(arena: slice<mut u8>, off: u64, id: u64, val: u64) -> u64:
-    mut tmp: u64 := SCRATCH + 4096
+    tmp := SCRATCH + 4096
     vlen := quic_varint.encode_varint(arena, tmp, val)
     mut cur: u64 := off
     cur = cur + quic_varint.encode_varint(arena, cur, id)
@@ -345,46 +408,38 @@ fn write_tp_varint(arena: slice<mut u8>, off: u64, id: u64, val: u64) -> u64:
     _ := copy_bytes(arena, tmp, cur, vlen)
     return (cur + vlen) - off
 
-## Build raw TLS 1.3 EncryptedExtensions with ALPN `h3` + RFC 9000 `quic_transport_parameters` (0x0039).
-fn build_quic_encrypted_extensions(arena: slice<mut u8>, out_off: u64, c_dcid_len: u64, s_scid_len: u64) -> u64:
-    mut cur: u64 := out_off + 6 # msg_hdr(4) + ext_list_len(2)
-    # 1) ALPN extension (0x0010): "h3"
+fn build_quic_encrypted_extensions(arena: slice<mut u8>, out_off: u64, sb: u64) -> u64:
+    c_dcid_len := rd64(arena, sb + C_DCID_LEN)
+    mut cur: u64 := out_off + 6
     cur = wr_be16(arena, cur, 16)
     cur = wr_be16(arena, cur, 5)
     cur = wr_be16(arena, cur, 3)
     arena[cur] = 2 as u8
-    arena[cur + 1] = 104 as u8 # 'h'
-    arena[cur + 2] = 51 as u8  # '3'
+    arena[cur + 1] = 104 as u8
+    arena[cur + 2] = 51 as u8
     cur = cur + 3
-    # 2) quic_transport_parameters (0x0039 = 57)
     tp_hdr := cur
     cur = cur + 4
     tp_start := cur
-    cur = cur + write_tp_bytes(arena, cur, 0, C_DCID, c_dcid_len)       # original_destination_connection_id
-    cur = cur + write_tp_bytes(arena, cur, 15, S_SCID, s_scid_len)      # initial_source_connection_id
-    cur = cur + write_tp_varint(arena, cur, 1, 30000)                   # max_idle_timeout (30s)
-    cur = cur + write_tp_varint(arena, cur, 3, 1200)                    # max_udp_payload_size
-    cur = cur + write_tp_varint(arena, cur, 4, 1048576)                 # initial_max_data (1MB)
-    cur = cur + write_tp_varint(arena, cur, 5, 262144)                  # initial_max_stream_data_bidi_local
-    cur = cur + write_tp_varint(arena, cur, 6, 262144)                  # initial_max_stream_data_bidi_remote
-    cur = cur + write_tp_varint(arena, cur, 7, 262144)                  # initial_max_stream_data_uni
-    cur = cur + write_tp_varint(arena, cur, 8, 16)                      # initial_max_streams_bidi
-    cur = cur + write_tp_varint(arena, cur, 9, 16)                      # initial_max_streams_uni
+    cur = cur + write_tp_bytes(arena, cur, 0, sb + C_DCID, c_dcid_len)
+    cur = cur + write_tp_bytes(arena, cur, 15, sb + C_S_SCID, 8)
+    cur = cur + write_tp_varint(arena, cur, 1, 30000)
+    cur = cur + write_tp_varint(arena, cur, 3, 1200)
+    cur = cur + write_tp_varint(arena, cur, 4, 1048576)
+    cur = cur + write_tp_varint(arena, cur, 5, 262144)
+    cur = cur + write_tp_varint(arena, cur, 6, 262144)
+    cur = cur + write_tp_varint(arena, cur, 7, 262144)
+    cur = cur + write_tp_varint(arena, cur, 8, 16)
+    cur = cur + write_tp_varint(arena, cur, 9, 16)
     tp_len := cur - tp_start
     _ := wr_be16(arena, tp_hdr, 57)
     _ := wr_be16(arena, tp_hdr + 2, tp_len)
     ext_len := cur - (out_off + 6)
-    arena[out_off] = 8 as u8 # EncryptedExtensions
+    arena[out_off] = 8 as u8
     _ := wr_be24(arena, out_off + 1, ext_len + 2)
     _ := wr_be16(arena, out_off + 4, ext_len)
     return cur - out_off
 
-## Send a protected UDP datagram currently placed at `TX_DGRAM[16 .. 16 + pkt_len]`.
-fn send_udp_dgram(udp_fd: u64, arena: slice<mut u8>, pkt_len: u64) -> u64:
-    return net.udp_sendto(udp_fd, slice(arena, TX_DGRAM, 16 + pkt_len))
-
-## Extract CRYPTO frame bytes from a decrypted QUIC payload into `CRYPTO_BUF`.
-## Returns total bytes copied (supports single or multi CRYPTO frames in one packet).
 fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64) -> u64:
     mut cur: u64 := off
     end_off := off + len
@@ -393,17 +448,17 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
     while cur < end_off:
         ftype := arena[cur] as u64
         cur = cur + 1
-        if ftype == 0 or ftype == 1: # PADDING / PING
+        if ftype == 0 or ftype == 1:
             cur = cur
-        elif ftype == 2 or ftype == 3: # ACK
+        elif ftype == 2 or ftype == 3:
             if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
                 v.free()
                 return max_end
-            cur = cur + v.get(1).or(0) # largest_acked
+            cur = cur + v.get(1).or(0)
             if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
                 v.free()
                 return max_end
-            cur = cur + v.get(1).or(0) # ack_delay
+            cur = cur + v.get(1).or(0)
             if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
                 v.free()
                 return max_end
@@ -412,7 +467,7 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
             if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
                 v.free()
                 return max_end
-            cur = cur + v.get(1).or(0) # first_ack_range
+            cur = cur + v.get(1).or(0)
             mut ri: u64 := 0
             while ri < rcount:
                 if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
@@ -424,7 +479,7 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
                     return max_end
                 cur = cur + v.get(1).or(0)
                 ri = ri + 1
-        elif ftype == 6: # CRYPTO
+        elif ftype == 6:
             if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
                 v.free()
                 return max_end
@@ -449,9 +504,6 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
     v.free()
     return max_end
 
-## Build HTTP/3 response (HEADERS + DATA) for a request on `stream_id`.
-## Decodes QPACK `:path` (including RFC 7541 Appendix B Huffman) before routing.
-## Returns total HTTP/3 bytes written at `arena[H3_BUF..]`.
 fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
     mut path_len: u64 := 0
     mut fmeta: List<u64> := [0, 0, 0]
@@ -473,14 +525,12 @@ fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
     else:
         body_len = schema.put_string(arena, BODY_BUF, "{\"ok\":true,\"proto\":\"h3\",\"quic\":\"v1\"}")
 
-    # QPACK header block (prefix RIC=0, Base=0 -> static & literal entries)
     mut hcur: u64 := HDR_BUF
     hcur = hcur + http3_qpack.encode_prefix(arena, hcur, 0, 0)
     hcur = hcur + http3_qpack.encode_indexed(arena, hcur, 1, http3_qpack.static_status_200())
     hcur = hcur + http3_qpack.encode_literal_static_name(arena, hcur, http3_qpack.static_content_type(), "application/json")
     hcur = hcur + http3_qpack.encode_literal_new(arena, hcur, "server", "laras-h3")
-    # content-length literal
-    mut cl_tmp: u64 := HDR_BUF + 512
+    cl_tmp := HDR_BUF + 512
     cl_end := append_u64_decimal(arena, cl_tmp, body_len)
     cl_len := cl_end - cl_tmp
     hcur = hcur + http3_qpack.encode_prefixed_int(arena, hcur, 80, 4, http3_qpack.static_content_length())
@@ -494,81 +544,19 @@ fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
     out = out + http3_frame.write_frame(arena, out, http3_frame.frame_data(), BODY_BUF, body_len)
     return out - H3_BUF
 
-## Handle one QUIC v1 connection initiated by an Initial packet already at `RX_DGRAM[16 .. 16 + dgram_len]`.
-fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cert_len: u64) -> u64:
-    # Save validated peer address & initialize RFC 9002 recovery with real OS CLOCK_MONOTONIC
-    _ := copy_bytes(arena, RX_DGRAM, ACTIVE_PEER, 16)
-    _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
-    _ := quic_recovery.init(arena, RECOVERY_STATE, 25000)
-    mut mig_pending: u64 := 0
-    mut last_tx_len: u64 := 0
-    mut last_tx_us: u64 := 0
-
-    mut hdr: List<u64> := [0, 0, 0, 0, 0, 0]
-    if quic_packet.parse_long_header(arena, 16, 16 + dgram_len, hdr) != 0:
-        hdr.free()
-        return 1
-    pkt_type := hdr.get(0).or(99)
-    ver := hdr.get(1).or(0)
-    c_dcid_off := hdr.get(2).or(0)
-    c_dcid_len := hdr.get(3).or(0)
-    c_scid_off := hdr.get(4).or(0)
-    c_scid_len := hdr.get(5).or(0)
-    hdr.free()
-    if pkt_type != 0 or ver != 1 or c_dcid_len > 20 or c_scid_len > 20:
-        return 2
-    _ := copy_bytes(arena, c_dcid_off, C_DCID, c_dcid_len)
-    _ := copy_bytes(arena, c_scid_off, C_SCID, c_scid_len)
-
-    # Derive Initial keys from Client DCID (RFC 9001 §5.2)
-    _ := quic_tls.derive_initial_secrets(arena, C_DCID, c_dcid_len, C_IN_SEC, S_IN_SEC, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, C_IN_SEC, 16, C_IN_KEY, C_IN_IV, C_IN_HP, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, S_IN_SEC, 16, S_IN_KEY, S_IN_IV, S_IN_HP, SCRATCH)
-
-    mut dec: List<u64> := [0, 0, 0]
-    if quic_packet.unprotect_long(arena, 16, 16 + dgram_len, 0, C_IN_KEY, C_IN_IV, C_IN_HP, PLAIN_BUF, SCRATCH, dec) != 0:
-        dec.free()
-        return 3
-    mut c_init_pn: u64 := dec.get(0).or(0)
-    c_init_plen := dec.get(1).or(0)
-    dec.free()
-
-    mut ch_len: u64 := extract_crypto_frames(arena, PLAIN_BUF, c_init_plen, CRYPTO_BUF)
-    # Reassemble multi-packet Initial ClientHello (e.g., OpenSSL 3.5 PQ hybrid key_share > 1200B MTU)
-    mut needed_ch: u64 := 0
-    if ch_len >= 4 and (arena[CRYPTO_BUF] as u64) == 1:
-        needed_ch = 4 + rd_be24(arena, CRYPTO_BUF + 1)
-    mut reasm_iters: u64 := 0
-    while ch_len < needed_ch and reasm_iters < 8:
-        reasm_iters = reasm_iters + 1
-        got2 := net.udp_recvfrom(udp_fd, slice(arena, RX_DGRAM, 4096))
-        if net.net_error(got2) != 0 or got2 < 32:
-            return 4
-        _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
-        mut d_more: List<u64> := [0, 0, 0]
-        rc_m := quic_packet.unprotect_long(arena, 16, 16 + got2, 0, C_IN_KEY, C_IN_IV, C_IN_HP, PLAIN_BUF, SCRATCH, d_more)
-        m_pn := d_more.get(0).or(0)
-        m_plen := d_more.get(1).or(0)
-        d_more.free()
-        if rc_m == 0:
-            if m_pn > c_init_pn:
-                c_init_pn = m_pn
-            part_end := extract_crypto_frames(arena, PLAIN_BUF, m_plen, CRYPTO_BUF)
-            if part_end > ch_len:
-                ch_len = part_end
-    if ch_len < 42:
-        return 4
+fn finish_initial_handshake(udp_fd: u64, arena: slice<mut u8>, sb: u64, cert_len: u64) -> u64:
+    ch_len := rd64(arena, sb + C_CH_LEN)
     mut ch_meta: List<u64> := [0]
-    ch_rc := parse_quic_client_hello(arena, CRYPTO_BUF, ch_len, ch_meta)
+    ch_rc := parse_quic_client_hello(arena, sb + C_CH_BUF, ch_len, ch_meta)
     sid_len := ch_meta.get(0).or(0)
     ch_meta.free()
     if ch_rc != 0:
-        return 5
+        _ := wr64(arena, sb + C_STATE, 0)
+        return 1
 
     mut tlen: u64 := 0
-    tlen = append_transcript(arena, tlen, CRYPTO_BUF, ch_len)
+    tlen = append_transcript(arena, tlen, sb + C_CH_BUF, ch_len)
 
-    # Fresh OS CSPRNG values for X25519 keypair, server_random, server_scid
     mut zi: u64 := 0
     while zi < 32:
         arena[X25519_BASE + zi] = 0 as u8
@@ -576,20 +564,21 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
         zi = zi + 1
     arena[X25519_BASE] = 9 as u8
     if linux.getrandom(slice(arena, SRV_PRIV, 32)) != 32:
-        return 6
+        _ := wr64(arena, sb + C_STATE, 0)
+        return 2
     if linux.getrandom(slice(arena, SRV_RANDOM, 32)) != 32:
-        return 6
-    if linux.getrandom(slice(arena, S_SCID, 8)) != 8:
-        return 6
-    s_scid_len: u64 := 8
+        _ := wr64(arena, sb + C_STATE, 0)
+        return 2
+    if linux.getrandom(slice(arena, sb + C_S_SCID, 8)) != 8:
+        _ := wr64(arena, sb + C_STATE, 0)
+        return 2
 
     _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, X25519_BASE, 32), 0, slice(arena, SRV_PUB, 32), 0)
     _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, CLIENT_PUB, 32), 0, slice(arena, X25519_SHARED, 32), 0)
 
-    sh_len := build_quic_server_hello(arena, CRYPTO_BUF, sid_len)
-    tlen = append_transcript(arena, tlen, CRYPTO_BUF, sh_len)
+    sh_len := build_quic_server_hello(arena, HS_FLIGHT, sid_len)
+    tlen = append_transcript(arena, tlen, HS_FLIGHT, sh_len)
 
-    # Derive TLS 1.3 Handshake secrets + QUIC Handshake keys (ChaCha20-Poly1305: 32B)
     _ := security_hmac.sha256_digest(arena, ZEROS_32, 0, arena, SCRATCH, arena, EMPTY_HASH)
     _ := security_tls13.hkdf_extract(arena, ZEROS_32, 32, arena, ZEROS_32, 32, arena, EARLY_SEC, arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, EARLY_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_EARLY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
@@ -599,28 +588,29 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
     _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "s hs traffic", arena, HASH_TMP, 32, arena, S_HS_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, S_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, C_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, C_HS_TRAF, 32, C_HS_KEY, C_HS_IV, C_HS_HP, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, S_HS_TRAF, 32, S_HS_KEY, S_HS_IV, S_HS_HP, SCRATCH)
+    _ := quic_tls.derive_packet_keys(arena, C_HS_TRAF, 32, sb + C_HS_K, sb + C_HS_IV, sb + C_HS_HP, SCRATCH)
+    _ := quic_tls.derive_packet_keys(arena, S_HS_TRAF, 32, sb + C_S_HS_K, sb + C_S_HS_IV, sb + C_S_HS_HP, SCRATCH)
 
-    # Send Server Initial packet: ACK(c_init_pn) + CRYPTO(0, ServerHello)
+    c_init_pn := rd64(arena, sb + C_INIT_PN)
+    c_scid_len := rd64(arena, sb + C_SCID_LEN)
+    _ := copy_bytes(arena, sb + C_ACT_PEER, TX_DGRAM, 16)
     mut ip_cur: u64 := PKT_PAYLOAD
     ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, quic_packet.frame_ack())
     ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, c_init_pn)
-    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, 0) # ack_delay
-    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, 0) # range_count
-    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, c_init_pn) # first_ack_range (acks 0..c_init_pn)
-    ip_cur = ip_cur + quic_packet.write_crypto_frame(arena, ip_cur, 0, CRYPTO_BUF, sh_len)
-    init_pkt_len := quic_packet.build_protected_initial(arena, TX_DGRAM + 16, C_SCID, c_scid_len, S_SCID, s_scid_len, 0, PKT_PAYLOAD, ip_cur - PKT_PAYLOAD, S_IN_KEY, S_IN_IV, S_IN_HP, SCRATCH)
+    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, 0)
+    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, 0)
+    ip_cur = ip_cur + quic_varint.encode_varint(arena, ip_cur, c_init_pn)
+    ip_cur = ip_cur + quic_packet.write_crypto_frame(arena, ip_cur, 0, HS_FLIGHT, sh_len)
+    init_pkt_len := quic_packet.build_protected_initial(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, sb + C_S_SCID, 8, 0, PKT_PAYLOAD, ip_cur - PKT_PAYLOAD, sb + C_S_IN_K, sb + C_S_IN_IV, sb + C_S_IN_HP, SCRATCH)
     _ := send_udp_dgram(udp_fd, arena, init_pkt_len)
 
-    # Build TLS 1.3 Server Handshake flight: EE + Certificate + CertificateVerify + Finished
     mut fl_cur: u64 := HS_FLIGHT
-    ee_len := build_quic_encrypted_extensions(arena, fl_cur, c_dcid_len, s_scid_len)
+    ee_len := build_quic_encrypted_extensions(arena, fl_cur, sb)
     tlen = append_transcript(arena, tlen, fl_cur, ee_len)
     fl_cur = fl_cur + ee_len
 
     cert_list_len := cert_len + 5
-    arena[fl_cur + 0] = 11 as u8 # Certificate
+    arena[fl_cur + 0] = 11 as u8
     _ := wr_be24(arena, fl_cur + 1, cert_list_len + 4)
     arena[fl_cur + 4] = 0 as u8
     _ := wr_be24(arena, fl_cur + 5, cert_list_len)
@@ -640,283 +630,364 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
     arena[ctx_end] = 0 as u8
     _ := copy_bytes(arena, HASH_TMP, ctx_end + 1, 32)
     cv_in_len := (ctx_end + 33) - CV_INPUT
-    arena[fl_cur + 0] = 15 as u8 # CertificateVerify
+    arena[fl_cur + 0] = 15 as u8
     _ := wr_be24(arena, fl_cur + 1, 68)
-    _ := wr_be16(arena, fl_cur + 4, 2055) # ed25519
+    _ := wr_be16(arena, fl_cur + 4, 2055)
     _ := wr_be16(arena, fl_cur + 6, 64)
     _ := security_ed25519.ed25519_sign_prepared(arena, ED_CTX, arena, CV_INPUT, cv_in_len, arena, fl_cur + 8, arena, SCRATCH)
     tlen = append_transcript(arena, tlen, fl_cur, 72)
     fl_cur = fl_cur + 72
 
     _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tlen, arena, SCRATCH, arena, HASH_TMP)
-    arena[fl_cur + 0] = 20 as u8 # Finished
+    arena[fl_cur + 0] = 20 as u8
     _ := wr_be24(arena, fl_cur + 1, 32)
     _ := security_hmac.hmac_sha256_digest(arena, S_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, fl_cur + 4)
     tlen = append_transcript(arena, tlen, fl_cur, 36)
     fl_cur = fl_cur + 36
     flight_len := fl_cur - HS_FLIGHT
 
-    # Derive Application secrets & QUIC 1-RTT keys (ChaCha20-Poly1305: 32B)
     _ := security_hmac.sha256_digest(arena, TRANSCRIPT, tlen, arena, SCRATCH, arena, HASH_TMP)
     _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_HS, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13.hkdf_extract(arena, DERIVED_HS, 32, arena, ZEROS_32, 32, arena, MASTER_SEC, arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "c ap traffic", arena, HASH_TMP, 32, arena, C_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "s ap traffic", arena, HASH_TMP, 32, arena, S_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, C_AP_TRAF, 32, C_AP_KEY, C_AP_IV, C_AP_HP, SCRATCH)
-    _ := quic_tls.derive_packet_keys(arena, S_AP_TRAF, 32, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-    _ := security_hmac.hmac_sha256_digest(arena, C_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, EXPECTED_FIN)
+    _ := quic_tls.derive_packet_keys(arena, C_AP_TRAF, 32, sb + C_AP_K, sb + C_AP_IV, sb + C_AP_HP, SCRATCH)
+    _ := quic_tls.derive_packet_keys(arena, S_AP_TRAF, 32, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+    _ := security_hmac.hmac_sha256_digest(arena, C_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, sb + C_EXP_FIN)
 
-    # Send Server Handshake packet: CRYPTO(0, EE || Cert || CV || Fin)
     hs_pay_len := quic_packet.write_crypto_frame(arena, PKT_PAYLOAD, 0, HS_FLIGHT, flight_len)
-    mut s_hs_pn: u64 := 0
-    mut s_ap_pn: u64 := 0
-    hs_pkt_len := quic_packet.build_protected_handshake(arena, TX_DGRAM + 16, C_SCID, c_scid_len, S_SCID, s_scid_len, s_hs_pn, PKT_PAYLOAD, hs_pay_len, S_HS_KEY, S_HS_IV, S_HS_HP, SCRATCH)
-    s_hs_pn = s_hs_pn + 1
+    hs_pkt_len := quic_packet.build_protected_handshake(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, sb + C_S_SCID, 8, 0, PKT_PAYLOAD, hs_pay_len, sb + C_S_HS_K, sb + C_S_HS_IV, sb + C_S_HS_HP, SCRATCH)
+    _ := wr64(arena, sb + C_S_HS_PN, 1)
+    _ := wr64(arena, sb + C_S_AP_PN, 0)
+    _ := wr64(arena, sb + C_STATE, 2)
+    _ := wr64(arena, sb + C_LAST_ACTIVE, now_us())
     _ := send_udp_dgram(udp_fd, arena, hs_pkt_len)
+    return 0
 
-    # Connection packet loop: receive Client Handshake Finished + HTTP/3 requests
-    mut hs_done: u64 := 0
-    mut iter: u64 := 0
-    while iter < 64:
-        iter = iter + 1
-        got := net.udp_recvfrom(udp_fd, slice(arena, RX_DGRAM, 4096))
-        if net.net_error(got) != 0 or got == 0:
-            return 7
-        _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
-        mut pos: u64 := 16
-        d_end := 16 + got
-        while pos < d_end:
-            b0 := arena[pos] as u64
-            if (b0 & 128) != 0: # Long header
-                ptype := (b0 >> 4) & 3
-                if ptype == 0: # Initial ACK from client
-                    mut d2: List<u64> := [0, 0, 0]
-                    rc_i := quic_packet.unprotect_long(arena, pos, d_end, 0, C_IN_KEY, C_IN_IV, C_IN_HP, PLAIN_BUF, SCRATCH, d2)
-                    consumed := d2.get(2).or(0)
-                    d2.free()
-                    if rc_i != 0 or consumed == 0:
-                        pos = d_end
+fn process_datagram(udp_fd: u64, arena: slice<mut u8>, got: u64, cert_len: u64) -> u64:
+    cur_us := now_us()
+    mut pos: u64 := 16
+    d_end := 16 + got
+    while pos < d_end:
+        b0 := arena[pos] as u64
+        if (b0 & 128) != 0: # Long header
+            mut hdr: List<u64> := [0, 0, 0, 0, 0, 0]
+            if quic_packet.parse_long_header(arena, pos, d_end, hdr) != 0:
+                hdr.free()
+                return 0
+            ptype := hdr.get(0).or(99)
+            ver := hdr.get(1).or(0)
+            dcid_off := hdr.get(2).or(0)
+            dcid_len := hdr.get(3).or(0)
+            scid_off := hdr.get(4).or(0)
+            scid_len := hdr.get(5).or(0)
+            hdr.free()
+            if ver != 1 or dcid_len > 20 or scid_len > 20:
+                return 0
+            if ptype == 0: # Initial
+                mut idx: u64 := find_slot_by_dcid(arena, dcid_off, dcid_len)
+                if idx == MAX_CONNS:
+                    if got < 1200:
+                        return 0
+                    idx = alloc_slot(arena, cur_us)
+                    if idx == MAX_CONNS:
+                        return 0
+                    sb := slot_base(idx)
+                    _ := wr64(arena, sb + C_STATE, 1)
+                    _ := wr64(arena, sb + C_DCID_LEN, dcid_len)
+                    _ := wr64(arena, sb + C_SCID_LEN, scid_len)
+                    _ := wr64(arena, sb + C_CH_LEN, 0)
+                    _ := wr64(arena, sb + C_NEEDED_CH, 0)
+                    _ := wr64(arena, sb + C_MIG_PEND, 0)
+                    _ := wr64(arena, sb + C_LAST_TX_LEN, 0)
+                    _ := wr64(arena, sb + C_INIT_PN, 0)
+                    _ := wr64(arena, sb + C_LAST_ACTIVE, cur_us)
+                    _ := copy_bytes(arena, dcid_off, sb + C_DCID, dcid_len)
+                    _ := copy_bytes(arena, scid_off, sb + C_SCID, scid_len)
+                    _ := copy_bytes(arena, RX_DGRAM, sb + C_ACT_PEER, 16)
+                    _ := quic_recovery.init(arena, sb + C_RECOV, 25000)
+                    _ := quic_tls.derive_initial_secrets(arena, sb + C_DCID, dcid_len, C_IN_SEC, S_IN_SEC, SCRATCH)
+                    _ := quic_tls.derive_packet_keys(arena, C_IN_SEC, 16, sb + C_IN_K, sb + C_IN_IV, sb + C_IN_HP, SCRATCH)
+                    _ := quic_tls.derive_packet_keys(arena, S_IN_SEC, 16, sb + C_S_IN_K, sb + C_S_IN_IV, sb + C_S_IN_HP, SCRATCH)
+                sb := slot_base(idx)
+                if rd64(arena, sb + C_STATE) != 1:
+                    return 0 # Ignore redundant Initial retransmits after ServerHello sent
+                mut dec: List<u64> := [0, 0, 0]
+                rc_i := quic_packet.unprotect_long(arena, pos, d_end, 0, sb + C_IN_K, sb + C_IN_IV, sb + C_IN_HP, PLAIN_BUF, SCRATCH, dec)
+                pn_i := dec.get(0).or(0)
+                plen_i := dec.get(1).or(0)
+                cons_i := dec.get(2).or(0)
+                dec.free()
+                if rc_i != 0 or cons_i == 0:
+                    return 0
+                pos = pos + cons_i
+                if pn_i > rd64(arena, sb + C_INIT_PN):
+                    _ := wr64(arena, sb + C_INIT_PN, pn_i)
+                prev_ch := rd64(arena, sb + C_CH_LEN)
+                part_end := extract_crypto_frames(arena, PLAIN_BUF, plen_i, sb + C_CH_BUF)
+                mut ch_len: u64 := prev_ch
+                if part_end > ch_len:
+                    ch_len = part_end
+                    _ := wr64(arena, sb + C_CH_LEN, ch_len)
+                mut needed: u64 := rd64(arena, sb + C_NEEDED_CH)
+                if needed == 0 and ch_len >= 4 and (arena[sb + C_CH_BUF] as u64) == 1:
+                    needed = 4 + rd_be24(arena, sb + C_CH_BUF + 1)
+                    _ := wr64(arena, sb + C_NEEDED_CH, needed)
+                if needed > 0 and ch_len >= needed:
+                    _ := finish_initial_handshake(udp_fd, arena, sb, cert_len)
+            elif ptype == 2: # Handshake
+                if dcid_len != 8:
+                    return 0
+                idx := find_slot_by_sscid(arena, dcid_off)
+                if idx == MAX_CONNS:
+                    return 0
+                sb := slot_base(idx)
+                mut dec: List<u64> := [0, 0, 0]
+                rc_h := quic_packet.unprotect_long(arena, pos, d_end, 1, sb + C_HS_K, sb + C_HS_IV, sb + C_HS_HP, PLAIN_BUF, SCRATCH, dec)
+                c_hs_pn := dec.get(0).or(0)
+                c_hs_plen := dec.get(1).or(0)
+                cons_h := dec.get(2).or(0)
+                dec.free()
+                if rc_h != 0 or cons_h == 0:
+                    return 0
+                pos = pos + cons_h
+                _ := wr64(arena, sb + C_LAST_ACTIVE, cur_us)
+                if rd64(arena, sb + C_STATE) == 2:
+                    fin_len := extract_crypto_frames(arena, PLAIN_BUF, c_hs_plen, HS_FLIGHT)
+                    if fin_len >= 36 and (arena[HS_FLIGHT] as u64) == 20:
+                        if security_hmac.digests_equal_constant_time(arena, HS_FLIGHT + 4, arena, sb + C_EXP_FIN) == 1:
+                            _ := wr64(arena, sb + C_STATE, 3)
+                            c_scid_len := rd64(arena, sb + C_SCID_LEN)
+                            _ := copy_bytes(arena, RX_DGRAM, sb + C_ACT_PEER, 16)
+                            _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
+                            s_hs_pn := rd64(arena, sb + C_S_HS_PN)
+                            ack_len := quic_packet.write_ack_frame(arena, PKT_PAYLOAD, c_hs_pn, 0)
+                            ah_pkt := quic_packet.build_protected_handshake(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, sb + C_S_SCID, 8, s_hs_pn, PKT_PAYLOAD, ack_len, sb + C_S_HS_K, sb + C_S_HS_IV, sb + C_S_HS_HP, SCRATCH)
+                            _ := wr64(arena, sb + C_S_HS_PN, s_hs_pn + 1)
+                            _ := send_udp_dgram(udp_fd, arena, ah_pkt)
+
+                            ctrl_len := http3_frame.emit_control_settings(arena, H3_BUF, H3_SETTINGS_SCRATCH)
+                            mut ap_cur: u64 := PKT_PAYLOAD
+                            ap_cur = ap_cur + quic_packet.write_handshake_done_frame(arena, ap_cur)
+                            ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, 10)
+                            ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, 3)
+                            ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, ctrl_len)
+                            _ := copy_bytes(arena, H3_BUF, ap_cur, ctrl_len)
+                            ap_cur = ap_cur + ctrl_len
+                            hd_pay_len := ap_cur - PKT_PAYLOAD
+                            if hd_pay_len <= 2048:
+                                _ := copy_bytes(arena, PKT_PAYLOAD, sb + C_LAST_TX, hd_pay_len)
+                                _ := wr64(arena, sb + C_LAST_TX_LEN, hd_pay_len)
+                                _ := wr64(arena, sb + C_LAST_TX_US, cur_us)
+                            s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                            hd_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, hd_pay_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                            _ := quic_recovery.on_packet_sent(arena, sb + C_RECOV, s_ap_pn, hd_pkt, cur_us)
+                            _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                            _ := send_udp_dgram(udp_fd, arena, hd_pkt)
+            else:
+                return 0
+        else: # Short header (1-RTT)
+            if pos + 9 > d_end:
+                return 0
+            idx := find_slot_by_sscid(arena, pos + 1)
+            if idx == MAX_CONNS:
+                return 0
+            sb := slot_base(idx)
+            if rd64(arena, sb + C_STATE) != 3:
+                return 0
+            mut dec: List<u64> := [0, 0, 0]
+            rc_s := quic_packet.unprotect_short(arena, pos, d_end, 8, sb + C_AP_K, sb + C_AP_IV, sb + C_AP_HP, PLAIN_BUF, SCRATCH, dec)
+            c_ap_pn := dec.get(0).or(0)
+            c_ap_plen := dec.get(1).or(0)
+            cons_s := dec.get(2).or(0)
+            dec.free()
+            if rc_s != 0 or cons_s == 0:
+                return 0
+            pos = pos + cons_s
+            _ := wr64(arena, sb + C_LAST_ACTIVE, cur_us)
+            c_scid_len := rd64(arena, sb + C_SCID_LEN)
+
+            # RFC 9000 §9 Connection Migration
+            if bytes_eq(arena, RX_DGRAM, sb + C_ACT_PEER, 16) == 0 and rd64(arena, sb + C_MIG_PEND) == 0:
+                _ := copy_bytes(arena, RX_DGRAM, sb + C_PEND_PEER, 16)
+                if linux.getrandom(slice(arena, sb + C_PEND_CHAL, 8)) == 8:
+                    arena[PKT_PAYLOAD] = 26 as u8
+                    _ := copy_bytes(arena, sb + C_PEND_CHAL, PKT_PAYLOAD + 1, 8)
+                    _ := copy_bytes(arena, sb + C_PEND_PEER, TX_DGRAM, 16)
+                    s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                    pc_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, 9, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                    _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                    _ := send_udp_dgram(udp_fd, arena, pc_pkt)
+                    _ := wr64(arena, sb + C_MIG_PEND, 1)
+
+            _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
+            mut fc: u64 := PLAIN_BUF
+            f_end := PLAIN_BUF + c_ap_plen
+            mut v: List<u64> := [0, 0]
+            mut need_ack: u64 := 0
+            while fc < f_end:
+                ft := arena[fc] as u64
+                fc = fc + 1
+                if ft == 0 or ft == 1:
+                    need_ack = need_ack
+                elif ft == 2 or ft == 3:
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
                     else:
-                        pos = pos + consumed
-                elif ptype == 2: # Handshake
-                    mut d2: List<u64> := [0, 0, 0]
-                    rc_h := quic_packet.unprotect_long(arena, pos, d_end, 1, C_HS_KEY, C_HS_IV, C_HS_HP, PLAIN_BUF, SCRATCH, d2)
-                    c_hs_pn := d2.get(0).or(0)
-                    c_hs_plen := d2.get(1).or(0)
-                    consumed := d2.get(2).or(0)
-                    d2.free()
-                    if rc_h != 0 or consumed == 0:
-                        pos = d_end
-                    else:
-                        pos = pos + consumed
-                        fin_len := extract_crypto_frames(arena, PLAIN_BUF, c_hs_plen, CRYPTO_BUF)
-                        if fin_len >= 36 and (arena[CRYPTO_BUF] as u64) == 20 and hs_done == 0:
-                            if security_hmac.digests_equal_constant_time(arena, CRYPTO_BUF + 4, arena, EXPECTED_FIN) == 1:
-                                hs_done = 1
-                                # 1) Send Handshake ACK
-                                ack_len := quic_packet.write_ack_frame(arena, PKT_PAYLOAD, c_hs_pn, 0)
-                                ah_pkt := quic_packet.build_protected_handshake(arena, TX_DGRAM + 16, C_SCID, c_scid_len, S_SCID, s_scid_len, s_hs_pn, PKT_PAYLOAD, ack_len, S_HS_KEY, S_HS_IV, S_HS_HP, SCRATCH)
-                                s_hs_pn = s_hs_pn + 1
-                                _ := send_udp_dgram(udp_fd, arena, ah_pkt)
-                                # 2) Send 1-RTT HANDSHAKE_DONE + HTTP/3 Control Stream (id=3) SETTINGS
-                                ctrl_len := http3_frame.emit_control_settings(arena, H3_BUF, H3_SETTINGS_SCRATCH)
-                                mut ap_cur: u64 := PKT_PAYLOAD
-                                ap_cur = ap_cur + quic_packet.write_handshake_done_frame(arena, ap_cur)
-                                ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, 10) # STREAM | LEN (0x0A, no FIN)
-                                ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, 3)  # server uni stream 3
-                                ap_cur = ap_cur + quic_varint.encode_varint(arena, ap_cur, ctrl_len)
-                                _ := copy_bytes(arena, H3_BUF, ap_cur, ctrl_len)
-                                ap_cur = ap_cur + ctrl_len
-                                hd_pay_len := ap_cur - PKT_PAYLOAD
-                                if hd_pay_len <= 2048:
-                                    _ := copy_bytes(arena, PKT_PAYLOAD, LAST_TX_PAY, hd_pay_len)
-                                    last_tx_len = hd_pay_len
-                                    last_tx_us = now_us()
-                                hd_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, hd_pay_len, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                                _ := quic_recovery.on_packet_sent(arena, RECOVERY_STATE, s_ap_pn, hd_pkt, now_us())
-                                s_ap_pn = s_ap_pn + 1
-                                _ := send_udp_dgram(udp_fd, arena, hd_pkt)
-                else:
-                    pos = d_end
-            else: # Short header (1-RTT)
-                if hs_done == 0:
-                    pos = d_end
-                else:
-                    mut d2: List<u64> := [0, 0, 0]
-                    rc_s := quic_packet.unprotect_short(arena, pos, d_end, s_scid_len, C_AP_KEY, C_AP_IV, C_AP_HP, PLAIN_BUF, SCRATCH, d2)
-                    c_ap_pn := d2.get(0).or(0)
-                    c_ap_plen := d2.get(1).or(0)
-                    consumed := d2.get(2).or(0)
-                    d2.free()
-                    if rc_s != 0 or consumed == 0:
-                        pos = d_end
-                    else:
-                        pos = pos + consumed
-                        # Real PTO retransmit check using OS monotonic clock (RFC 9002 §6.2.1)
-                        cur_us := now_us()
-                        if last_tx_len > 0 and quic_recovery.bytes_in_flight(arena, RECOVERY_STATE) > 0 and quic_recovery.pto_count(arena, RECOVERY_STATE) < 3 and cur_us > last_tx_us:
-                            if cur_us - last_tx_us >= quic_recovery.pto_timeout_us(arena, RECOVERY_STATE):
-                                _ := quic_recovery.on_pto_timeout(arena, RECOVERY_STATE)
-                                if quic_recovery.can_send(arena, RECOVERY_STATE, last_tx_len + 21) == 1:
-                                    _ := copy_bytes(arena, ACTIVE_PEER, TX_DGRAM, 16)
-                                    pto_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, LAST_TX_PAY, last_tx_len, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                                    _ := quic_recovery.on_packet_sent(arena, RECOVERY_STATE, s_ap_pn, pto_pkt, cur_us)
-                                    s_ap_pn = s_ap_pn + 1
-                                    last_tx_us = cur_us
-                                    _ := send_udp_dgram(udp_fd, arena, pto_pkt)
-                        # RFC 9000 §9 Connection Migration: challenge new peer address before switching
-                        if bytes_eq(arena, RX_DGRAM, ACTIVE_PEER, 16) == 0 and mig_pending == 0:
-                            _ := copy_bytes(arena, RX_DGRAM, PENDING_PEER, 16)
-                            if linux.getrandom(slice(arena, PENDING_CHAL, 8)) == 8:
-                                arena[PKT_PAYLOAD] = 26 as u8 # PATH_CHALLENGE
-                                _ := copy_bytes(arena, PENDING_CHAL, PKT_PAYLOAD + 1, 8)
-                                _ := copy_bytes(arena, PENDING_PEER, TX_DGRAM, 16)
-                                pc_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, 9, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                                s_ap_pn = s_ap_pn + 1
-                                _ := send_udp_dgram(udp_fd, arena, pc_pkt)
-                                mig_pending = 1
-                        _ := copy_bytes(arena, RX_DGRAM, TX_DGRAM, 16)
-                        mut fc: u64 := PLAIN_BUF
-                        f_end := PLAIN_BUF + c_ap_plen
-                        mut v: List<u64> := [0, 0]
-                        mut need_ack: u64 := 0
-                        while fc < f_end:
-                            ft := arena[fc] as u64
-                            fc = fc + 1
-                            if ft == 0 or ft == 1: # PADDING / PING
-                                need_ack = need_ack
-                            elif ft == 2 or ft == 3: # ACK -> update RFC 9002 loss recovery & NewReno CC
+                        ack_largest := v.get(0).or(0)
+                        fc = fc + v.get(1).or(0)
+                        if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                            fc = f_end
+                        else:
+                            ack_delay := v.get(0).or(0)
+                            fc = fc + v.get(1).or(0)
+                            if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                                fc = f_end
+                            else:
+                                rcnt := v.get(0).or(0)
+                                fc = fc + v.get(1).or(0)
                                 if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
                                     fc = f_end
                                 else:
-                                    ack_largest := v.get(0).or(0)
+                                    ack_first_range := v.get(0).or(0)
                                     fc = fc + v.get(1).or(0)
-                                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                        fc = f_end
-                                    else:
-                                        ack_delay := v.get(0).or(0)
-                                        fc = fc + v.get(1).or(0)
-                                        if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                            fc = f_end
-                                        else:
-                                            rcnt := v.get(0).or(0)
-                                            fc = fc + v.get(1).or(0)
-                                            if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                                fc = f_end
-                                            else:
-                                                ack_first_range := v.get(0).or(0)
-                                                fc = fc + v.get(1).or(0)
-                                                _ := quic_recovery.on_ack_received(arena, RECOVERY_STATE, ack_largest, ack_first_range, ack_delay, now_us())
-                                                if quic_recovery.bytes_in_flight(arena, RECOVERY_STATE) == 0:
-                                                    last_tx_len = 0
-                                                mut ri: u64 := 0
-                                                while ri < rcnt and fc < f_end:
-                                                    _ := quic_varint.decode_varint(arena, fc, f_end, v)
-                                                    fc = fc + v.get(1).or(0)
-                                                    _ := quic_varint.decode_varint(arena, fc, f_end, v)
-                                                    fc = fc + v.get(1).or(0)
-                                                    ri = ri + 1
-                            elif ft == 6: # CRYPTO (skip)
-                                if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                    fc = f_end
-                                else:
-                                    fc = fc + v.get(1).or(0)
-                                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                        fc = f_end
-                                    else:
-                                        clen := v.get(0).or(0)
-                                        fc = fc + v.get(1).or(0) + clen
-                            elif ft == 16 or ft == 18 or ft == 19: # MAX_DATA / MAX_STREAMS
-                                if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                    fc = f_end
-                                else:
-                                    fc = fc + v.get(1).or(0)
-                            elif ft == 17: # MAX_STREAM_DATA
-                                if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                    fc = f_end
-                                else:
-                                    fc = fc + v.get(1).or(0)
-                                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                        fc = f_end
-                                    else:
-                                        fc = fc + v.get(1).or(0)
-                            elif ft == 24: # NEW_CONNECTION_ID
-                                if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                    fc = f_end
-                                else:
-                                    fc = fc + v.get(1).or(0) # seq
-                                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                        fc = f_end
-                                    else:
-                                        fc = fc + v.get(1).or(0) # retire_prior_to
-                                        if fc < f_end:
-                                            cl := arena[fc] as u64
-                                            fc = fc + 1 + cl + 16
-                                        else:
-                                            fc = f_end
-                            elif ft == 26: # PATH_CHALLENGE (8 bytes) -> respond with PATH_RESPONSE (0x1B)
-                                if fc + 8 <= f_end:
-                                    arena[PKT_PAYLOAD] = 27 as u8 # PATH_RESPONSE
-                                    _ := copy_bytes(arena, fc, PKT_PAYLOAD + 1, 8)
-                                    pr_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, 9, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                                    s_ap_pn = s_ap_pn + 1
-                                    _ := send_udp_dgram(udp_fd, arena, pr_pkt)
-                                    fc = fc + 8
-                                else:
-                                    fc = f_end
-                            elif ft == 27: # PATH_RESPONSE (8 bytes) -> promote migrated peer if challenge matches
-                                if fc + 8 <= f_end:
-                                    if mig_pending == 1 and bytes_eq(arena, fc, PENDING_CHAL, 8) == 1:
-                                        _ := copy_bytes(arena, PENDING_PEER, ACTIVE_PEER, 16)
-                                        mig_pending = 0
-                                    fc = fc + 8
-                                else:
-                                    fc = f_end
-                            elif ft == 28 or ft == 29: # CONNECTION_CLOSE
-                                v.free()
-                                return 0
-                            elif ft >= 8 and ft <= 15: # STREAM
-                                need_ack = 1
-                                if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
-                                    fc = f_end
-                                else:
-                                    sid := v.get(0).or(0)
-                                    fc = fc + v.get(1).or(0)
-                                    if (ft & 4) != 0: # OFF bit
+                                    _ := quic_recovery.on_ack_received(arena, sb + C_RECOV, ack_largest, ack_first_range, ack_delay, cur_us)
+                                    if quic_recovery.bytes_in_flight(arena, sb + C_RECOV) == 0:
+                                        _ := wr64(arena, sb + C_LAST_TX_LEN, 0)
+                                    mut ri: u64 := 0
+                                    while ri < rcnt and fc < f_end:
                                         _ := quic_varint.decode_varint(arena, fc, f_end, v)
                                         fc = fc + v.get(1).or(0)
-                                    mut slen: u64 := f_end - fc
-                                    if (ft & 2) != 0: # LEN bit
                                         _ := quic_varint.decode_varint(arena, fc, f_end, v)
-                                        slen = v.get(0).or(0)
                                         fc = fc + v.get(1).or(0)
-                                    if fc + slen > f_end:
-                                        slen = f_end - fc
-                                    # Client-initiated bidirectional HTTP/3 request stream (id % 4 == 0)
-                                    if (sid % 4) == 0 and slen > 0:
-                                        resp_len := build_h3_response(arena, fc, slen)
-                                        mut rp_cur: u64 := PKT_PAYLOAD
-                                        rp_cur = rp_cur + quic_packet.write_ack_frame(arena, rp_cur, c_ap_pn, 0)
-                                        rp_cur = rp_cur + quic_packet.write_stream_frame_fin(arena, rp_cur, sid, H3_BUF, resp_len)
-                                        rp_pay_len := rp_cur - PKT_PAYLOAD
-                                        if rp_pay_len <= 2048:
-                                            _ := copy_bytes(arena, PKT_PAYLOAD, LAST_TX_PAY, rp_pay_len)
-                                            last_tx_len = rp_pay_len
-                                            last_tx_us = now_us()
-                                        rp_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, rp_pay_len, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                                        _ := quic_recovery.on_packet_sent(arena, RECOVERY_STATE, s_ap_pn, rp_pkt, now_us())
-                                        s_ap_pn = s_ap_pn + 1
-                                        _ := send_udp_dgram(udp_fd, arena, rp_pkt)
-                                        need_ack = 0
-                                    fc = fc + slen
+                                        ri = ri + 1
+                elif ft == 6:
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
+                    else:
+                        fc = fc + v.get(1).or(0)
+                        if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                            fc = f_end
+                        else:
+                            clen := v.get(0).or(0)
+                            fc = fc + v.get(1).or(0) + clen
+                elif ft == 16 or ft == 18 or ft == 19:
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
+                    else:
+                        fc = fc + v.get(1).or(0)
+                elif ft == 17:
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
+                    else:
+                        fc = fc + v.get(1).or(0)
+                        if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                            fc = f_end
+                        else:
+                            fc = fc + v.get(1).or(0)
+                elif ft == 24:
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
+                    else:
+                        fc = fc + v.get(1).or(0)
+                        if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                            fc = f_end
+                        else:
+                            fc = fc + v.get(1).or(0)
+                            if fc < f_end:
+                                cl := arena[fc] as u64
+                                fc = fc + 1 + cl + 16
                             else:
                                 fc = f_end
-                        if need_ack == 1:
-                            a_len := quic_packet.write_ack_frame(arena, PKT_PAYLOAD, c_ap_pn, 0)
-                            a_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, a_len, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
-                            s_ap_pn = s_ap_pn + 1
-                            _ := send_udp_dgram(udp_fd, arena, a_pkt)
-                        v.free()
+                elif ft == 26:
+                    if fc + 8 <= f_end:
+                        arena[PKT_PAYLOAD] = 27 as u8
+                        _ := copy_bytes(arena, fc, PKT_PAYLOAD + 1, 8)
+                        s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                        pr_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, 9, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                        _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                        _ := send_udp_dgram(udp_fd, arena, pr_pkt)
+                        fc = fc + 8
+                    else:
+                        fc = f_end
+                elif ft == 27:
+                    if fc + 8 <= f_end:
+                        if rd64(arena, sb + C_MIG_PEND) == 1 and bytes_eq(arena, fc, sb + C_PEND_CHAL, 8) == 1:
+                            _ := copy_bytes(arena, sb + C_PEND_PEER, sb + C_ACT_PEER, 16)
+                            _ := wr64(arena, sb + C_MIG_PEND, 0)
+                        fc = fc + 8
+                    else:
+                        fc = f_end
+                elif ft == 28 or ft == 29:
+                    _ := wr64(arena, sb + C_STATE, 0)
+                    v.free()
+                    return 0
+                elif ft >= 8 and ft <= 15:
+                    need_ack = 1
+                    if quic_varint.decode_varint(arena, fc, f_end, v) != 0:
+                        fc = f_end
+                    else:
+                        sid := v.get(0).or(0)
+                        fc = fc + v.get(1).or(0)
+                        if (ft & 4) != 0:
+                            _ := quic_varint.decode_varint(arena, fc, f_end, v)
+                            fc = fc + v.get(1).or(0)
+                        mut slen: u64 := f_end - fc
+                        if (ft & 2) != 0:
+                            _ := quic_varint.decode_varint(arena, fc, f_end, v)
+                            slen = v.get(0).or(0)
+                            fc = fc + v.get(1).or(0)
+                        if fc + slen > f_end:
+                            slen = f_end - fc
+                        if (sid % 4) == 0 and slen > 0:
+                            resp_len := build_h3_response(arena, fc, slen)
+                            mut rp_cur: u64 := PKT_PAYLOAD
+                            rp_cur = rp_cur + quic_packet.write_ack_frame(arena, rp_cur, c_ap_pn, 0)
+                            rp_cur = rp_cur + quic_packet.write_stream_frame_fin(arena, rp_cur, sid, H3_BUF, resp_len)
+                            rp_pay_len := rp_cur - PKT_PAYLOAD
+                            if rp_pay_len <= 2048:
+                                _ := copy_bytes(arena, PKT_PAYLOAD, sb + C_LAST_TX, rp_pay_len)
+                                _ := wr64(arena, sb + C_LAST_TX_LEN, rp_pay_len)
+                                _ := wr64(arena, sb + C_LAST_TX_US, cur_us)
+                            s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                            rp_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, rp_pay_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                            _ := quic_recovery.on_packet_sent(arena, sb + C_RECOV, s_ap_pn, rp_pkt, cur_us)
+                            _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                            _ := send_udp_dgram(udp_fd, arena, rp_pkt)
+                            need_ack = 0
+                        fc = fc + slen
+                else:
+                    fc = f_end
+            if need_ack == 1:
+                a_len := quic_packet.write_ack_frame(arena, PKT_PAYLOAD, c_ap_pn, 0)
+                s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                a_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, a_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                _ := send_udp_dgram(udp_fd, arena, a_pkt)
+            v.free()
+    return 0
+
+fn sweep_pto_timers(udp_fd: u64, arena: slice<mut u8>) -> u64:
+    cur_us := now_us()
+    mut i: u64 := 0
+    while i < MAX_CONNS:
+        sb := slot_base(i)
+        if rd64(arena, sb + C_STATE) == 3:
+            l_len := rd64(arena, sb + C_LAST_TX_LEN)
+            l_us := rd64(arena, sb + C_LAST_TX_US)
+            if l_len > 0 and quic_recovery.bytes_in_flight(arena, sb + C_RECOV) > 0 and quic_recovery.pto_count(arena, sb + C_RECOV) < 3 and cur_us > l_us:
+                if cur_us - l_us >= quic_recovery.pto_timeout_us(arena, sb + C_RECOV):
+                    _ := quic_recovery.on_pto_timeout(arena, sb + C_RECOV)
+                    if quic_recovery.can_send(arena, sb + C_RECOV, l_len + 21) == 1:
+                        _ := copy_bytes(arena, sb + C_ACT_PEER, TX_DGRAM, 16)
+                        s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                        c_scid_len := rd64(arena, sb + C_SCID_LEN)
+                        pto_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, sb + C_LAST_TX, l_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                        _ := quic_recovery.on_packet_sent(arena, sb + C_RECOV, s_ap_pn, pto_pkt, cur_us)
+                        _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                        _ := wr64(arena, sb + C_LAST_TX_US, cur_us)
+                        _ := send_udp_dgram(udp_fd, arena, pto_pkt)
+        i = i + 1
     return 0
 
 pub fn main() -> u64:
@@ -933,6 +1004,11 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 3
     mut arena := gpmdi.bytes(handle)
+
+    mut si: u64 := 0
+    while si < MAX_CONNS:
+        _ := wr64(arena, slot_base(si) + C_STATE, 0)
+        si = si + 1
 
     seed_len := load_file_bytes("/tmp/laras_tls_seed.bin", arena, ED_SEED, 32)
     cert_len := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_DER, 4096)
@@ -953,16 +1029,36 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 5
 
-    println("WEB_INVENTORY_H3_SERVER: listening on https://127.0.0.1:8444 (udp quic-v1)")
+    epfd := linux.epoll_create()
+    if epfd > 1048576:
+        println("H3_ERR: epoll_create failed")
+        net.close_stream(udp_fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 6
+    _ := linux.set_nonblock(udp_fd)
+    if linux.epoll_ctl_add(epfd, udp_fd) != 0:
+        println("H3_ERR: epoll_ctl_add failed")
+        net.close_stream(udp_fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 7
+
+    println("WEB_INVENTORY_H3_SERVER: listening on https://127.0.0.1:8444 (epoll multi-conn udp quic-v1)")
     mut running: u64 := 1
     while running == 1:
-        got := net.udp_recvfrom(udp_fd, slice(arena, RX_DGRAM, 4096))
-        if net.net_error(got) != 0:
+        ready := linux.epoll_wait(epfd, slice(arena, EPOLL_EVENTS, 1024))
+        if ready > 0 and ready <= 64:
+            mut draining: u64 := 1
+            while draining == 1:
+                got := net.udp_recvfrom(udp_fd, slice(arena, RX_DGRAM, 4096))
+                if net.net_error(got) != 0 or got == 0:
+                    draining = 0
+                else:
+                    _ := process_datagram(udp_fd, arena, got, cert_len)
+            _ := sweep_pto_timers(udp_fd, arena)
+        elif ready > 1048576:
             running = 0
-        elif got >= 1200:
-            rc := handle_quic_connection(udp_fd, arena, got, cert_len)
-            if rc != 0:
-                println("H3_CONN_ERR: rc=\(rc)")
 
     net.close_stream(udp_fd)
     gpmdi.release_region(owner, ticket)
