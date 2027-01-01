@@ -137,6 +137,11 @@ pub fn write_ack_frame(arena: slice<mut u8>, out_off: u64, largest_acked: u64, a
     cur = cur + quic_varint.encode_varint(arena, cur, 0) # First ACK range = 0
     return cur - out_off
 
+## Encode a QUIC HANDSHAKE_DONE frame (RFC 9000 §19.20): type=0x1E.
+pub fn write_handshake_done_frame(arena: slice<mut u8>, out_off: u64) -> u64:
+    arena[out_off] = frame_handshake_done() as u8
+    return 1
+
 ## Build & protect a QUIC v1 Initial Long Header packet using AES-128-GCM + AES-128-ECB HP.
 ## Returns total UDP datagram payload bytes written at `arena[out_off..]`.
 pub fn build_protected_initial(
@@ -186,6 +191,243 @@ pub fn build_protected_initial(
     # Header protection (sample starts at pn_off + 4)
     _ := apply_hp_aes128(arena, hp_key_off, pn_off + 4, out_off, pn_off, 4, 15, sc_off + 32)
     return hdr_len + payload_len + 16
+
+## Build & protect a QUIC v1 Handshake Long Header packet using ChaCha20-Poly1305 + ChaCha20 HP.
+## Returns total packet bytes written at `arena[out_off..]`.
+pub fn build_protected_handshake(
+    arena: slice<mut u8>,
+    out_off: u64,
+    dcid_off: u64,
+    dcid_len: u64,
+    scid_off: u64,
+    scid_len: u64,
+    pkt_num: u64,
+    payload_off: u64,
+    payload_len: u64,
+    key_off: u64,
+    iv_off: u64,
+    hp_key_off: u64,
+    sc_off: u64
+) -> u64:
+    # sc_off needs 256 bytes scratch (nonce[12], chacha scratch[128])
+    mut cur: u64 := out_off
+    arena[cur] = 227 as u8 # 0xE3: Long Header, Fixed=1, Type=Handshake(10), Reserved=00, PN len=4(11)
+    cur = cur + 1
+    cur = wr_be32(arena, cur, quic_version_1())
+    arena[cur] = dcid_len as u8
+    cur = cur + 1
+    mut di: u64 := 0
+    while di < dcid_len:
+        arena[cur + di] = arena[dcid_off + di]
+        di = di + 1
+    cur = cur + dcid_len
+    arena[cur] = scid_len as u8
+    cur = cur + 1
+    mut si: u64 := 0
+    while si < scid_len:
+        arena[cur + si] = arena[scid_off + si]
+        si = si + 1
+    cur = cur + scid_len
+    # Length = 4 (PN) + payload_len + 16 (Poly1305 tag)
+    cur = cur + quic_varint.encode_varint(arena, cur, 4 + payload_len + 16)
+    pn_off := cur
+    cur = wr_be32(arena, cur, pkt_num)
+    hdr_len := cur - out_off
+    _ := make_packet_nonce(arena, iv_off, pkt_num, arena, sc_off)
+    _ := security_chacha20_poly1305.aead_encrypt(arena, key_off, arena, sc_off, arena, out_off, hdr_len, arena, payload_off, payload_len, arena, cur, arena, cur + payload_len, arena, sc_off + 32)
+    _ := apply_hp_chacha20(arena, hp_key_off, pn_off + 4, out_off, pn_off, 4, 15, sc_off + 32)
+    return hdr_len + payload_len + 16
+
+## Build & protect a QUIC v1 Short Header (1-RTT) packet using ChaCha20-Poly1305 + ChaCha20 HP.
+## Returns total packet bytes written at `arena[out_off..]`.
+pub fn build_protected_short(
+    arena: slice<mut u8>,
+    out_off: u64,
+    dcid_off: u64,
+    dcid_len: u64,
+    pkt_num: u64,
+    payload_off: u64,
+    payload_len: u64,
+    key_off: u64,
+    iv_off: u64,
+    hp_key_off: u64,
+    sc_off: u64
+) -> u64:
+    # sc_off needs 256 bytes scratch
+    mut cur: u64 := out_off
+    arena[cur] = 67 as u8 # 0x43: Short Header(0), Fixed=1, Spin=0, Reserved=00, KeyPhase=0, PN len=4(11)
+    cur = cur + 1
+    mut di: u64 := 0
+    while di < dcid_len:
+        arena[cur + di] = arena[dcid_off + di]
+        di = di + 1
+    cur = cur + dcid_len
+    pn_off := cur
+    cur = wr_be32(arena, cur, pkt_num)
+    hdr_len := cur - out_off
+    _ := make_packet_nonce(arena, iv_off, pkt_num, arena, sc_off)
+    _ := security_chacha20_poly1305.aead_encrypt(arena, key_off, arena, sc_off, arena, out_off, hdr_len, arena, payload_off, payload_len, arena, cur, arena, cur + payload_len, arena, sc_off + 32)
+    _ := apply_hp_chacha20(arena, hp_key_off, pn_off + 4, out_off, pn_off, 4, 31, sc_off + 32)
+    return hdr_len + payload_len + 16
+
+## Unprotect an incoming QUIC v1 Long Header packet (Initial if `is_handshake==0`, Handshake if `is_handshake==1`).
+## Mutates header bytes in-place to remove HP; writes decrypted plaintext to `arena[out_plain_off..]`.
+## Writes `out[0]=pkt_num`, `out[1]=plain_len`, `out[2]=total_pkt_bytes_consumed`.
+## Returns 0 on success, non-zero on error/auth failure.
+pub fn unprotect_long(
+    arena: slice<mut u8>,
+    pkt_off: u64,
+    end_off: u64,
+    is_handshake: u64,
+    key_off: u64,
+    iv_off: u64,
+    hp_key_off: u64,
+    out_plain_off: u64,
+    sc_off: u64,
+    mut out: List<u64>
+) -> u64:
+    if pkt_off + 7 > end_off:
+        return 1
+    mut cur: u64 := pkt_off + 5
+    dcid_len := arena[cur] as u64
+    cur = cur + 1 + dcid_len
+    if cur + 1 > end_off:
+        return 1
+    scid_len := arena[cur] as u64
+    cur = cur + 1 + scid_len
+    if cur >= end_off:
+        return 1
+    mut v: List<u64> := [0, 0]
+    if is_handshake == 0:
+        # Initial has Token Length + Token
+        if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
+            v.free()
+            return 2
+        tok_len := v.get(0).or(0)
+        cur = cur + v.get(1).or(0) + tok_len
+        if cur >= end_off:
+            v.free()
+            return 2
+    if quic_varint.decode_varint(arena, cur, end_off, v) != 0:
+        v.free()
+        return 3
+    pkt_len := v.get(0).or(0)
+    cur = cur + v.get(1).or(0)
+    v.free()
+    if pkt_len < 20 or cur + pkt_len > end_off:
+        return 4
+    pn_off := cur
+    sample_off := pn_off + 4
+    if sample_off + 16 > end_off:
+        return 5
+    # Compute HP mask and unmask first byte to discover pn_len
+    if is_handshake == 0:
+        _ := security_aes128_gcm.aes128_key_expand(arena, hp_key_off, arena, sc_off + 32)
+        _ := security_aes128_gcm.aes128_encrypt_block(arena, sc_off + 32, arena, sample_off, arena, sc_off + 208)
+        mask0 := arena[sc_off + 208] as u64
+        arena[pkt_off] = ((arena[pkt_off] as u64) ^ (mask0 & 15)) as u8
+        pn_len := ((arena[pkt_off] as u64) & 3) + 1
+        mut pi: u64 := 0
+        while pi < pn_len:
+            arena[pn_off + pi] = ((arena[pn_off + pi] as u64) ^ (arena[sc_off + 209 + pi] as u64)) as u8
+            pi = pi + 1
+        mut pn: u64 := 0
+        mut pj: u64 := 0
+        while pj < pn_len:
+            pn = (pn << 8) | (arena[pn_off + pj] as u64)
+            pj = pj + 1
+        hdr_len := (pn_off + pn_len) - pkt_off
+        ct_off := pn_off + pn_len
+        if pkt_len < pn_len + 16:
+            return 6
+        plain_len := pkt_len - pn_len - 16
+        tag_off := ct_off + plain_len
+        _ := make_packet_nonce(arena, iv_off, pn, arena, sc_off)
+        rc := security_aes128_gcm.aes128_gcm_decrypt(arena, key_off, sc_off, pkt_off, hdr_len, ct_off, plain_len, tag_off, out_plain_off, sc_off + 32)
+        if rc != 0:
+            return 7
+        out.set(0, pn)
+        out.set(1, plain_len)
+        out.set(2, (ct_off + plain_len + 16) - pkt_off)
+        return 0
+    # Handshake: ChaCha20 HP + ChaCha20-Poly1305 AEAD
+    counter := (arena[sample_off + 0] as u64) | ((arena[sample_off + 1] as u64) << 8) | ((arena[sample_off + 2] as u64) << 16) | ((arena[sample_off + 3] as u64) << 24)
+    _ := security_chacha20_poly1305.chacha20_block(arena, hp_key_off, counter, arena, sample_off + 4, arena, sc_off + 32)
+    mask0 := arena[sc_off + 32] as u64
+    arena[pkt_off] = ((arena[pkt_off] as u64) ^ (mask0 & 15)) as u8
+    pn_len := ((arena[pkt_off] as u64) & 3) + 1
+    mut pi: u64 := 0
+    while pi < pn_len:
+        arena[pn_off + pi] = ((arena[pn_off + pi] as u64) ^ (arena[sc_off + 33 + pi] as u64)) as u8
+        pi = pi + 1
+    mut pn: u64 := 0
+    mut pj: u64 := 0
+    while pj < pn_len:
+        pn = (pn << 8) | (arena[pn_off + pj] as u64)
+        pj = pj + 1
+    hdr_len := (pn_off + pn_len) - pkt_off
+    ct_off := pn_off + pn_len
+    if pkt_len < pn_len + 16:
+        return 6
+    plain_len := pkt_len - pn_len - 16
+    tag_off := ct_off + plain_len
+    _ := make_packet_nonce(arena, iv_off, pn, arena, sc_off)
+    rc := security_chacha20_poly1305.aead_decrypt(arena, key_off, arena, sc_off, arena, pkt_off, hdr_len, arena, ct_off, plain_len, arena, tag_off, arena, out_plain_off, arena, sc_off + 32)
+    if rc != 0:
+        return 8
+    out.set(0, pn)
+    out.set(1, plain_len)
+    out.set(2, (ct_off + plain_len + 16) - pkt_off)
+    return 0
+
+## Unprotect an incoming QUIC v1 Short Header (1-RTT) packet using ChaCha20 HP + ChaCha20-Poly1305.
+## Writes `out[0]=pkt_num`, `out[1]=plain_len`, `out[2]=total_pkt_bytes_consumed`.
+## Returns 0 on success, non-zero on error/auth failure.
+pub fn unprotect_short(
+    arena: slice<mut u8>,
+    pkt_off: u64,
+    end_off: u64,
+    dcid_len: u64,
+    key_off: u64,
+    iv_off: u64,
+    hp_key_off: u64,
+    out_plain_off: u64,
+    sc_off: u64,
+    mut out: List<u64>
+) -> u64:
+    pn_off := pkt_off + 1 + dcid_len
+    sample_off := pn_off + 4
+    if sample_off + 16 > end_off:
+        return 1
+    counter := (arena[sample_off + 0] as u64) | ((arena[sample_off + 1] as u64) << 8) | ((arena[sample_off + 2] as u64) << 16) | ((arena[sample_off + 3] as u64) << 24)
+    _ := security_chacha20_poly1305.chacha20_block(arena, hp_key_off, counter, arena, sample_off + 4, arena, sc_off + 32)
+    mask0 := arena[sc_off + 32] as u64
+    arena[pkt_off] = ((arena[pkt_off] as u64) ^ (mask0 & 31)) as u8
+    pn_len := ((arena[pkt_off] as u64) & 3) + 1
+    mut pi: u64 := 0
+    while pi < pn_len:
+        arena[pn_off + pi] = ((arena[pn_off + pi] as u64) ^ (arena[sc_off + 33 + pi] as u64)) as u8
+        pi = pi + 1
+    mut pn: u64 := 0
+    mut pj: u64 := 0
+    while pj < pn_len:
+        pn = (pn << 8) | (arena[pn_off + pj] as u64)
+        pj = pj + 1
+    hdr_len := (pn_off + pn_len) - pkt_off
+    ct_off := pn_off + pn_len
+    rem := end_off - ct_off
+    if rem < 16:
+        return 2
+    plain_len := rem - 16
+    tag_off := ct_off + plain_len
+    _ := make_packet_nonce(arena, iv_off, pn, arena, sc_off)
+    rc := security_chacha20_poly1305.aead_decrypt(arena, key_off, arena, sc_off, arena, pkt_off, hdr_len, arena, ct_off, plain_len, arena, tag_off, arena, out_plain_off, arena, sc_off + 32)
+    if rc != 0:
+        return 3
+    out.set(0, pn)
+    out.set(1, plain_len)
+    out.set(2, end_off - pkt_off)
+    return 0
 
 ## Parse & validate basic QUIC Long Header fields.
 ## Writes `out[0]=pkt_type`, `out[1]=version`, `out[2]=dcid_off`, `out[3]=dcid_len`, `out[4]=scid_off`, `out[5]=scid_len`.
