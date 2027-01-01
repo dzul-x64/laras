@@ -1,0 +1,81 @@
+#! Pure-Laras dev/watcher core backed by the 5 Linux-first syscalls:
+#!   - `linux.list_dir` (`SYS_getdents64`)
+#!   - `linux.spawn_path` (`SYS_fork` + `SYS_execve`)
+#!   - `linux.wait_pid` (`SYS_wait4`)
+#!   - `linux.sleep_ms` (`SYS_nanosleep`)
+#!   - `linux.terminate` (`SYS_kill`)
+#! Zero raw `linux.alloc(`; zero Python dependency; Linux x64 target only (`LARAS_70` elsewhere).
+
+use:
+    linux
+    gpmdi
+
+## Count non-dot entries (`.`, `..`) inside a directory via `SYS_getdents64`.
+## Parses `struct linux_dirent64`: offset 16 = uint16 `d_reclen`, offset 19 = NUL-terminated `d_name`.
+pub fn count_directory_entries(directory_path: string, scratch: slice<mut u8>, scratch_length: u64) -> u64:
+    mut directory_fd: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(directory_path):
+        ok(fd):
+            directory_fd = fd
+            opened = 1
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        return 0
+    mut entry_count: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1:
+        bytes_read := linux.list_dir(directory_fd, scratch)
+        if bytes_read == 0 or bytes_read > scratch_length:
+            reading = 0
+        else:
+            mut offset: u64 := 0
+            while offset + 19 < bytes_read:
+                record_length := (scratch[offset + 16] as u64) | ((scratch[offset + 17] as u64) << 8)
+                if record_length == 0 or offset + record_length > bytes_read:
+                    break
+                first_char := scratch[offset + 19] as u64
+                second_char := scratch[offset + 20] as u64
+                is_dot := first_char == 46 and second_char == 0
+                is_dot_dot := first_char == 46 and second_char == 46 and (scratch[offset + 21] as u64) == 0
+                if is_dot == false and is_dot_dot == false:
+                    entry_count = entry_count + 1
+                offset = offset + record_length
+    match linux.close(directory_fd):
+        ok(closed):
+            opened = 0
+        err(close_error):
+            opened = 0
+    return entry_count
+
+## Spawn a child binary, wait `grace_ms`, send SIGTERM (15), and reap it cleanly (0 orphans).
+pub fn spawn_and_stop_gracefully(binary_path: string, grace_ms: u64) -> u64:
+    child_pid := linux.spawn_path(binary_path)
+    if child_pid == 0:
+        return 1
+    _ := linux.sleep_ms(grace_ms)
+    _ := linux.terminate(child_pid, 15)
+    reaped := linux.wait_pid(child_pid)
+    if reaped == child_pid:
+        return 0
+    return 2
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 32768)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 8192, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut scratch := gpmdi.bytes(payload)
+    entries := count_directory_entries("packages/web", scratch, 8192)
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    if entries >= 10:
+        println("PURE_LARAS_DEV_CORE_OK: entries=\(entries)")
+        return 0
+    println("PURE_LARAS_DEV_CORE_FAIL: entries=\(entries)")
+    return 3

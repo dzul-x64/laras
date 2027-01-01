@@ -3229,7 +3229,7 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
         if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:
@@ -6694,6 +6694,133 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
             # syscall
             b_u8(code, 15)
             b_u8(code, 5)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_wait_pid():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            # mov rdi, rax
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 199)
+            # xor esi, esi (status = NULL)
+            b_u8(code, 49)
+            b_u8(code, 246)
+            # xor edx, edx (options = 0)
+            b_u8(code, 49)
+            b_u8(code, 210)
+            # xor r10d, r10d (rusage = NULL)
+            b_u8(code, 69)
+            b_u8(code, 49)
+            b_u8(code, 210)
+            # mov eax, 61 (SYS_wait4)
+            b_u8(code, 184)
+            b_u32(code, 61)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_getdents():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            emit_mov_rcx_slot(code, a2)
+            # mov rdi, rax (fd)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 199)
+            # mov rsi, [rcx] (ptr)
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 49)
+            # mov rdx, [rcx+8] (len)
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 81)
+            b_u8(code, 8)
+            # mov eax, 217 (SYS_getdents64)
+            b_u8(code, 184)
+            b_u32(code, 217)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_spawn_path():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            # sub rsp, 0x400
+            b_u8(code, 72)
+            b_u8(code, 129)
+            b_u8(code, 236)
+            b_u32(code, 1024)
+            # mov rdi, rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            spawn_copy_patch := emit_path_copy(code)
+            # mov eax, 57 (SYS_fork)
+            b_u8(code, 184)
+            b_u32(code, 57)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # test rax, rax
+            b_u8(code, 72)
+            b_u8(code, 133)
+            b_u8(code, 192)
+            # jne parent (skip child execve)
+            b_u8(code, 15)
+            b_u8(code, 133)
+            spawn_parent_patch := code.len()
+            b_u32(code, 0)
+            # child: rdi = rsp (path), argv = { path, NULL }, envp = NULL
+            # mov rdi, rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 231)
+            # xor edx, edx (envp = NULL)
+            b_u8(code, 49)
+            b_u8(code, 210)
+            # push rdx (argv[1] = NULL)
+            b_u8(code, 82)
+            # push rdi (argv[0] = path)
+            b_u8(code, 87)
+            # mov rsi, rsp (argv)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 230)
+            # mov eax, 59 (SYS_execve)
+            b_u8(code, 184)
+            b_u32(code, 59)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # execve failed -> exit_group(127)
+            # mov edi, 127
+            b_u8(code, 191)
+            b_u32(code, 127)
+            # mov eax, 231 (SYS_exit_group)
+            b_u8(code, 184)
+            b_u32(code, 231)
+            # syscall
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # parent / copy-error landing pad
+            spawn_parent_target := code.len()
+            patch_u32_at(code, spawn_parent_patch, spawn_parent_target - (spawn_parent_patch + 4))
+            patch_u32_at(code, spawn_copy_patch, spawn_parent_target - (spawn_copy_patch + 4))
+            # add rsp, 0x400
+            b_u8(code, 72)
+            b_u8(code, 129)
+            b_u8(code, 196)
+            b_u32(code, 1024)
             emit_mov_slot_rax(code, digit_value)
             index = index + 1
             continue
