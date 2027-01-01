@@ -2,7 +2,56 @@
 
 **Made for humans. Built for machines.**
 
-Laras is an experimental general-purpose language that compiles readable, typed programs to native executables. *Laras* is Indonesian for harmony or alignment. The idea is to bring the code I want to read closer to the work I want the machine to do.
+Laras is a general-purpose programming language designed to be readable by humans and efficient for machines to execute. The name comes from the Indonesian word *laras*, meaning harmony or alignment. In this context, the alignment between humans and machines.
+
+Experimental · [First time here](#first-time-here) · [Documentation](docs/README.md) · [Status](#status)
+
+## Why?
+
+Well, I have a few problems with existing programming languages.
+
+For instance, I don't particularly enjoy reading something like this.
+
+```cpp
+template <typename T>
+std::enable_if_t<std::is_arithmetic_v<T>, T>
+sum(const std::vector<T>& values) {
+    return std::accumulate(values.begin(), values.end(), T{});
+}
+```
+
+Or this.
+
+```rust
+fn sum<T>(values: &[T]) -> T
+where
+    T: Copy + std::iter::Sum<T>,
+{
+    values.iter().copied().sum()
+}
+```
+
+And sometimes, I'm just too lazy to type all of this.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, World!");
+    }
+}
+```
+
+Fuck you, Java. I've hated this language ever since my university decided to use it for my Object-Oriented Programming course.
+
+Anyway, I've spent quite some time exploring different programming languages, and I'm genuinely impressed by what people have managed to accomplish with them. What bothers me is how many seemingly unnecessary trade-offs I have to deal with just to enjoy their advantages.
+
+I like Rust's approach to memory safety, but the amount of time and storage consumed during development is ridiculous. I like Go's simplicity, but it comes with a garbage collector, which, in my opinion, is the garbage itself. I like Dart's developer experience, but I'd rather have that experience without paying as much for its development runtime.
+
+And before anyone tells me to buy a better laptop, I have a better idea. How about we make better software?
+
+That's pretty much how Laras came into existence. I wanted a language that I could comfortably read, write, compile, and run on my own machine without constantly having to reconsider my hardware specifications.
+
+## What does it look like?
 
 ```laras
 use:
@@ -13,38 +62,73 @@ pub fn main() -> u64:
     return 0
 ```
 
-## Status
+## Philosophy
 
-- **Version**: `laras 0.9.0-alpha.1` (experimental)
-- **Targets**: Linux x86-64 (ELF), Windows x86-64 (PE, verified fixed-point `g1 == g2 == g3` under Wine), and `freestanding-x64` (verified in QEMU)
-- **Module syntax**: `use:` blocks only (legacy `import` keyword removed)
-- **Bootstrap**: Verified self-hosting C11 bootstrap pair in `bootstrap/C/`
-- **Tooling**: `laras`, `laras-native`, `laras-lsp`, and Zed editor extension (`extensions/zed-laras/`)
-- **Note**: No external signed release authority or independent seed exists yet; builds are verified locally from source.
+I'm particularly interested in how much complexity we can eliminate from programming without sacrificing the capabilities that made things complex in the first place.
 
-## Download & First Install (Linux x86-64)
+There's a difference between eliminating complexity and hiding it somewhere else. I'd prefer to do the former whenever possible. When complexity is unavoidable, at least make it explicit, understandable, and worth its existence.
 
-No pre-built signed release archive is published yet. Install locally from source.
+A few things I care about:
 
-Prerequisites: `bash`, `gcc`, GNU `coreutils`, `diffutils`.
+- **Readability.** I shouldn't have to mentally transpile someone else's code into a language I understand.
+- **Simplicity.** If we already have a perfectly reasonable way to do something, why introduce three more?
+- **Correctness.** Let the compiler deal with mistakes it can identify instead of making me discover them at runtime.
+- **Performance.** I paid for my hardware. I'd like to actually benefit from it.
+- **Productivity.** Compilation time, memory consumption, disk writes, and tooling responsiveness are part of the developer experience.
+- **Independence.** Installing an entire collection of unrelated development tools just to compile a program feels a little excessive.
+- **Predictability.** I want to know when my program allocates memory, releases resources, performs expensive operations, or does something potentially stupid.
+
+Also, no garbage collector. I'm quite serious about that one.
+
+
+The same idea applies across the ecosystem. When two tools need the same behavior, I want to share the implementation. When they need different guarantees, I want to see exactly where they differ and what each choice costs.
+
+[Design decisions and influences](docs/spec/Laras_Philosophy.md)
+
+## First time here
+
+On Linux x86-64, start at the repository root. Choose one path.
+
+### Check the compiler without an existing Laras installation
+
+Use Bash, GCC, GNU coreutils and diffutils. The [C bootstrap](bootstrap/C/bootstrap.sh) checks the pinned snapshot, rebuilds the E1 compiler twice, compares the binaries and runs a sample project.
 
 ```sh
-# Path A: Clean machine with NO Laras installed yet (pinned C11 cold recovery, bootstrap/C/)
-bash bootstrap/C/bootstrap.sh "$HOME/.local/opt/laras"
+work=$(mktemp -d)
+CC=gcc bash bootstrap/C/bootstrap.sh "$work"
+```
 
-# Path B: From an existing trusted Laras binary / native seed executable
-laras build tools/bootstrap/laras_bootstrap.laras /tmp/laras-bootstrap
-/tmp/laras-bootstrap install /path/to/laras-native "$HOME/.local/opt/laras"
-# Optional C11 recovery wrapper once laras-bootstrap is built:
-/tmp/laras-bootstrap recover "$HOME/.local/opt/laras"
+Look for `C_BOOTSTRAP: PASS`. The directory contains a working E1 compiler and a sample. Run it again with the explicit Linux sysroot.
 
+```sh
+"$work/native2" "$PWD/compiler/sysroot/linux" run "$work/app/src/app/main.laras" "$work/again"
+```
+
+This path stops at E1. It leaves the full `laras` CLI uninstalled. A clean machine still needs a trusted native toolchain for the installation below.
+
+### Install with an existing toolchain
+
+Use a working `laras` CLI and a trusted `laras-native` on your path. The [installer](tools/bootstrap/laras_bootstrap.laras) requires a new destination. It rebuilds the native compiler, compares generations two and three and publishes the binaries together.
+
+```sh
+work=$(mktemp -d)
+seed=$(command -v laras-native) &&
+laras build tools/bootstrap/laras_bootstrap.laras "$work/laras-bootstrap" &&
+"$work/laras-bootstrap" install "$seed" "$HOME/.local/opt/laras"
+```
+
+### Put Laras on PATH
+
+After `BOOTSTRAP_INSTALL: PASS`, run these commands in your shell.
+
+```sh
 export PATH="$HOME/.local/opt/laras:$PATH"
 laras --version
 ```
 
-The installer creates missing parent directories, stages an isolated build tree with `PATH=/nonexistent`, verifies `g2 == g3` byte-identical regeneration, builds `laras`, `laras-native`, and `laras-lsp`, runs the 13/13 LSP verification suite, and validates project creation before publishing atomically.
-
 ## Quick Start
+
+With the CLI installed, [write a single file](docs/book/README.md) or create a project.
 
 ```sh
 laras new hello
@@ -58,11 +142,16 @@ laras build hello hello/hello
 - **`Permission denied` running `bootstrap/C/bootstrap.sh`**: invoke with `bash bootstrap/C/bootstrap.sh ...`.
 - **`PAIR: FAIL input_digest mismatch`**: pinned inputs (`bootstrap/C/snapshot.c`, `bootstrap/C/snapshot.c.meta.json`, `compiler/sysroot/linux/linux.laras`, `bootstrap/E1/src/app/main.laras`) must match `bootstrap/C/pair_pin.txt`. Never edit the pin to bypass verification.
 - **`laras: command not found`**: add your install directory (e.g. `$HOME/.local/opt/laras`) to `PATH`.
-- **Editor diagnostics / LSP**: verify `laras verify lsp $(command -v laras-lsp)` passes 13/13 and check [docs/reference/EDITORS.md](docs/reference/EDITORS.md).
+- **Editor diagnostics / LSP**: verify `laras verify lsp "$(command -v laras-lsp)"` passes and check [docs/reference/EDITORS.md](docs/reference/EDITORS.md).
 
-## Philosophy & Inspiration
+## Status
 
-Laras prioritizes readability, safety, truthful diagnostics, visible cost, deterministic cleanup, fast feedback, and standalone native binaries without a mandatory C toolchain, foreign runtime, or GC. Full design decisions and provenance references are maintained in [Laras_Philosophy.md](docs/spec/Laras_Philosophy.md).
+- **Version**: `laras 0.9.0-alpha.1` (experimental)
+- **Targets**: Linux x86-64 (ELF), Windows x86-64 (PE, verified fixed-point `g1 == g2 == g3` under Wine), and `freestanding-x64` (verified in QEMU)
+- **Module syntax**: `use:` blocks only (legacy `import` keyword removed)
+- **Bootstrap**: Verified self-hosting C11 bootstrap pair in `bootstrap/C/`
+- **Tooling**: `laras`, `laras-native`, `laras-lsp`, and Zed editor extension (`extensions/zed-laras/`)
+- **Note**: No external signed release authority or independent seed exists yet; builds are verified locally from source.
 
 ## Repository Layout
 

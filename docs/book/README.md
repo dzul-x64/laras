@@ -1,9 +1,14 @@
 # Your first program
 
-If you have never installed Laras, [start with the Linux installation](../../README.md#first-time-here). No Laras compiler is needed for that path. Verify the installation with `laras --version`, then create a directory containing one file named `hello.laras`.
+These steps use the full `laras` CLI. [Choose a bootstrap path](../../README.md#first-time-here) if you are starting from source. The standalone E1 check uses a separate command.
+
+Verify the installation with `laras --version`, then create a directory containing one file named `hello.laras`.
 
 ```laras
-fn main() -> u64:
+use:
+    linux
+
+pub fn main() -> u64:
     println("Hello, World!")
     return 0
 ```
