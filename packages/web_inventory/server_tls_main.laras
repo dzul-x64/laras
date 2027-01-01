@@ -1,0 +1,511 @@
+#! Live multi-connection pure-Laras TLS 1.3 HTTPS server (`127.0.0.1:8443`)
+#! wrapping the real `packages/web_inventory/` + `packages/cms/` + `packages/web/` routes.
+#!
+#! - Uses OS CSPRNG (`linux.getrandom`, `SYS_getrandom=318`) for fresh ephemeral
+#!   X25519 keypair + `server_random` on EVERY TLS 1.3 connection (fail-closed).
+#! - Uses ONLY pure-Laras cryptography (`security_tls13_server`, `security_tls13`,
+#!   `security_x25519`, `security_ed25519`, `security_hmac`, `security_chacha20_poly1305`).
+#! - Zero raw `linux.alloc(` (all buffers in caller-owned GPMDI/PACE arena).
+#! - Zero C/OpenSSL linking. Loads Ed25519 32-byte seed from `/tmp/laras_tls_seed.bin`
+#!   and X.509 DER cert from `/tmp/laras_tls_cert.der`.
+
+use:
+    gpmdi
+    linux
+    std: net
+    schema
+    router
+    ui
+    server
+    middleware
+    domain_inventory
+    storage_adapter
+    ledger_adapter
+    outbox_adapter
+    controller_ssr
+    cms_model
+    cms_delivery
+    security_hmac
+    security_tls13
+    security_tls13_server
+    security_x25519
+    security_ed25519
+
+const TLS_PORT: u64 = 8443
+const CSRF_TOKEN_VALUE: u64 = 98765
+const HTTP_METHOD_GET: u64 = 1
+const HTTP_METHOD_POST: u64 = 2
+const RECORD_CCS: u64 = 20
+const RECORD_ALERT: u64 = 21
+const RECORD_HANDSHAKE: u64 = 22
+const RECORD_APP_DATA: u64 = 23
+
+# Arena layout (196608 bytes = 192 KB)
+const RX_BUF: u64 = 0              # 4096
+const TX_BUF: u64 = 4096           # 8192
+const TRANSCRIPT: u64 = 12288      # 16384
+const CERT_DER: u64 = 28672        # 4096
+const ED_SEED: u64 = 32768         # 32
+const CLIENT_PUB: u64 = 32800      # 32
+const SESSION_ID: u64 = 32832      # 32
+const SRV_PRIV: u64 = 32864        # 32
+const SRV_PUB: u64 = 32896         # 32
+const X25519_BASE: u64 = 32928     # 32
+const X25519_SHARED: u64 = 32960   # 32
+const SRV_RANDOM: u64 = 32992      # 32
+const ZEROS_32: u64 = 33024        # 32
+const EMPTY_HASH: u64 = 33056      # 32
+const EARLY_SEC: u64 = 33088       # 32
+const DERIVED_EARLY: u64 = 33120   # 32
+const HS_SEC: u64 = 33152          # 32
+const C_HS_TRAF: u64 = 33184       # 32
+const S_HS_TRAF: u64 = 33216       # 32
+const C_HS_KEY: u64 = 33248        # 32
+const C_HS_IV: u64 = 33280         # 32
+const S_HS_KEY: u64 = 33312        # 32
+const S_HS_IV: u64 = 33344         # 32
+const S_FIN_KEY: u64 = 33376       # 32
+const C_FIN_KEY: u64 = 33408       # 32
+const DERIVED_HS: u64 = 33440      # 32
+const MASTER_SEC: u64 = 33472      # 32
+const C_AP_TRAF: u64 = 33504       # 32
+const S_AP_TRAF: u64 = 33536       # 32
+const C_AP_KEY: u64 = 33568        # 32
+const C_AP_IV: u64 = 33600         # 32
+const S_AP_KEY: u64 = 33632        # 32
+const S_AP_IV: u64 = 33664         # 32
+const HASH_TMP: u64 = 33696        # 32
+const EXPECTED_FIN: u64 = 33728    # 32
+const MSG_BUF: u64 = 34816         # 4096 (TLS handshake flight & HTTP response)
+const PLAIN_BUF: u64 = 38912       # 4096 (decrypted HTTP request)
+const BODY_BUF: u64 = 43008        # 4096 (HTML/JSON body scratch)
+const CV_INPUT: u64 = 47104        # 512
+const WORK_BUF: u64 = 47616        # 512
+const SCRATCH: u64 = 48128         # 8192
+const STORE_OFFSET: u64 = 102400   # 2048
+const LEDGER_OFFSET: u64 = 104448  # 2048
+const OUTBOX_OFFSET: u64 = 106496  # 2048
+const OUTBOX_SCRATCH: u64 = 108544 # 2048
+const CMS_OFFSET: u64 = 110592     # 2048
+const PARSE_SCRATCH: u64 = 112640  # 2048
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+fn copy_bytes(arena: slice<mut u8>, source_offset: u64, target_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[target_offset + index] = arena[source_offset + index]
+        index = index + 1
+    return count
+
+fn append_text(arena: slice<mut u8>, target_offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[target_offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return target_offset + length
+
+fn append_u64_decimal(arena: slice<mut u8>, target_offset: u64, value: u64) -> u64:
+    if value == 0:
+        arena[target_offset] = 48 as u8
+        return target_offset + 1
+    mut digits: List<u64> := []
+    mut remaining: u64 := value
+    while remaining > 0:
+        digits.add(48 + (remaining % 10))
+        remaining = remaining / 10
+    mut cursor: u64 := target_offset
+    mut count: u64 := digits.len()
+    while count > 0:
+        count = count - 1
+        arena[cursor] = digits.get(count).or(48) as u8
+        cursor = cursor + 1
+    digits.free()
+    return cursor
+
+fn append_transcript(arena: slice<mut u8>, cursor: u64, source_offset: u64, count: u64) -> u64:
+    _ := copy_bytes(arena, source_offset, TRANSCRIPT + cursor, count)
+    return cursor + count
+
+fn load_file_bytes(file_path: string, arena: slice<mut u8>, target_offset: u64, capacity: u64) -> u64:
+    mut descriptor: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(file_path):
+        ok(fd):
+            descriptor = fd
+            opened = 1
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        return 0
+    mut total: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total < capacity:
+        match linux.read(descriptor, slice(arena, target_offset + total, capacity - total)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    total = total + chunk
+            err(read_error):
+                reading = 0
+    match linux.close(descriptor):
+        ok(done):
+            opened = 0
+        err(close_error):
+            opened = 0
+    return total
+
+fn read_exact_bytes(socket_fd: u64, arena: slice<mut u8>, target_offset: u64, count: u64) -> u64:
+    mut total: u64 := 0
+    while total < count:
+        got := net.receive_bytes(socket_fd, slice(arena, target_offset + total, count - total))
+        if net.net_error(got) != 0 or got == 0:
+            return 0
+        total = total + got
+    return total
+
+fn read_tls_record(socket_fd: u64, arena: slice<mut u8>, target_offset: u64, capacity: u64) -> u64:
+    if read_exact_bytes(socket_fd, arena, target_offset, 5) != 5:
+        return 0
+    payload_length := read_be_u16(arena, target_offset + 3)
+    if 5 + payload_length > capacity:
+        return 0
+    if read_exact_bytes(socket_fd, arena, target_offset + 5, payload_length) != payload_length:
+        return 0
+    return 5 + payload_length
+
+fn send_handshake_flight_msg(socket_fd: u64, arena: slice<mut u8>, message_length: u64, sequence_number: u64) -> u64:
+    record_length := security_tls13_server.encrypt_tls13_record(slice(arena, S_HS_KEY, 32), 0, slice(arena, S_HS_IV, 12), 0, sequence_number, RECORD_HANDSHAKE, slice(arena, MSG_BUF, message_length), 0, message_length, slice(arena, TX_BUF, 8192), arena, SCRATCH)
+    sent := net.send_bytes(socket_fd, slice(arena, TX_BUF, record_length))
+    if sent != 0:
+        return 0
+    return 1
+
+fn build_http_response(arena: slice<mut u8>, status_line: string, content_type: string, set_cookie: u64, location: string, body_offset: u64, body_length: u64) -> u64:
+    mut cursor: u64 := MSG_BUF
+    cursor = append_text(arena, cursor, "HTTP/1.1 ")
+    cursor = append_text(arena, cursor, status_line)
+    cursor = append_text(arena, cursor, "\r\nContent-Type: ")
+    cursor = append_text(arena, cursor, content_type)
+    cursor = append_text(arena, cursor, "\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains")
+    cursor = append_text(arena, cursor, "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close")
+    if set_cookie == 1:
+        cursor = append_text(arena, cursor, "\r\nSet-Cookie: laras_csrf=")
+        cursor = append_u64_decimal(arena, cursor, CSRF_TOKEN_VALUE)
+        cursor = append_text(arena, cursor, "; HttpOnly; SameSite=Lax; Secure; Path=/")
+    if str.len(location) > 0:
+        cursor = append_text(arena, cursor, "\r\nLocation: ")
+        cursor = append_text(arena, cursor, location)
+    cursor = append_text(arena, cursor, "\r\nContent-Length: ")
+    cursor = append_u64_decimal(arena, cursor, body_length)
+    cursor = append_text(arena, cursor, "\r\n\r\n")
+    _ := copy_bytes(arena, body_offset, cursor, body_length)
+    cursor = cursor + body_length
+    return cursor - MSG_BUF
+
+fn emit_inventory_page(arena: slice<mut u8>) -> u64:
+    stock := storage_adapter.store_stock(arena, STORE_OFFSET)
+    sales := storage_adapter.store_sales_count(arena, STORE_OFFSET)
+    revenue := storage_adapter.store_revenue_idr(arena, STORE_OFFSET)
+    _ := ui.begin(arena, BODY_BUF)
+    _ := ui.document(arena, "Laras HTTPS Inventori", "/styles.css")
+    _ := ui.open_tag(arena, "main", "card")
+    _ := ui.heading(arena, "title", "Laras HTTPS Inventori")
+    _ := ui.hydrated_metric(arena, 1, "metric", "Stok", stock)
+    _ := ui.hydrated_metric(arena, 2, "metric", "Penjualan", sales)
+    _ := ui.hydrated_metric(arena, 3, "metric", "Pendapatan (Rp)", revenue)
+    _ := ui.form_open(arena, "buy-form", "/buy", "post")
+    _ := ui.hidden_input(arena, "csrf", CSRF_TOKEN_VALUE)
+    _ := ui.labeled_input(arena, "request_key", "number", "ID Transaksi", "request_key")
+    _ := ui.labeled_input(arena, "quantity", "number", "Jumlah", "quantity")
+    _ := ui.submit_button(arena, "btn", "Beli Sekarang")
+    _ := ui.close_tag(arena, "form")
+    _ := ui.close_tag(arena, "main")
+    _ := ui.document_end(arena, "")
+    return ui.finish(arena)
+
+fn dispatch_https_request(arena: slice<mut u8>, request_length: u64) -> u64:
+    if request_length < 5:
+        body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"bad_request\"}")
+        return build_http_response(arena, "400 Bad Request", "application/json", 0, "", BODY_BUF, body_length)
+    method := router.parse_method(slice(arena, PLAIN_BUF, request_length), request_length)
+    path_start := PLAIN_BUF + router.path_start_for_method(method)
+    path_end := server.parse_path_end(arena, path_start, PLAIN_BUF + request_length)
+    if middleware.validate_path_encoding(arena, path_start, path_end) != middleware.status_ok():
+        body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid_encoding\"}")
+        return build_http_response(arena, "400 Bad Request", "application/json", 0, "", BODY_BUF, body_length)
+    path_length := path_end - path_start
+    if server.has_traversal(arena, path_start, path_length) == 1:
+        body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid_path\"}")
+        return build_http_response(arena, "400 Bad Request", "application/json", 0, "", BODY_BUF, body_length)
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/health") == 1:
+        body_length := schema.put_string(arena, BODY_BUF, "{\"ok\":true,\"tls\":\"1.3\",\"cipher\":\"TLS_CHACHA20_POLY1305_SHA256\"}")
+        return build_http_response(arena, "200 OK", "application/json", 0, "", BODY_BUF, body_length)
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/") == 1:
+        body_length := emit_inventory_page(arena)
+        return build_http_response(arena, "200 OK", "text/html; charset=utf-8", 1, "", BODY_BUF, body_length)
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/stock") == 1:
+        json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
+        body_length := schema.put_string(arena, BODY_BUF, json_text)
+        return build_http_response(arena, "200 OK", "application/json", 0, "", BODY_BUF, body_length)
+
+    if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/cms/preview") == 1:
+        mut role_value: u64 := cms_delivery.role_public()
+        if router.cookie_find_u64(arena, PLAIN_BUF, PLAIN_BUF + request_length, "laras_role", PARSE_SCRATCH) == 1:
+            role_value = schema.get_u64_le(arena, PARSE_SCRATCH)
+        status_code := cms_delivery.authorize_delivery(arena, CMS_OFFSET, 1, cms_model.locale_id(), role_value, 1)
+        if status_code != cms_delivery.http_ok():
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"forbidden\"}")
+            return build_http_response(arena, "403 Forbidden", "application/json", 0, "", BODY_BUF, body_length)
+        preview_html := cms_delivery.render_entry_html(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1)
+        body_length := schema.put_string(arena, BODY_BUF, preview_html)
+        return build_http_response(arena, "200 OK", "text/html; charset=utf-8", 0, "", BODY_BUF, body_length)
+
+    if method == HTTP_METHOD_POST and server.eq_string(arena, path_start, path_length, "/buy") == 1:
+        body_start := PLAIN_BUF + server.find_body_start(arena, PLAIN_BUF, request_length)
+        if router.form_find_u64(arena, body_start, PLAIN_BUF + request_length, "csrf", PARSE_SCRATCH) != 1:
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"csrf_missing\"}")
+            return build_http_response(arena, "403 Forbidden", "application/json", 0, "", BODY_BUF, body_length)
+        supplied_csrf := schema.get_u64_le(arena, PARSE_SCRATCH)
+        if router.form_find_u64(arena, body_start, PLAIN_BUF + request_length, "request_key", PARSE_SCRATCH + 8) != 1:
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"request_key_required\"}")
+            return build_http_response(arena, "422 Unprocessable Entity", "application/json", 0, "", BODY_BUF, body_length)
+        request_key := schema.get_u64_le(arena, PARSE_SCRATCH + 8)
+        if router.form_find_u64(arena, body_start, PLAIN_BUF + request_length, "quantity", PARSE_SCRATCH + 16) != 1:
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"quantity_required\"}")
+            return build_http_response(arena, "422 Unprocessable Entity", "application/json", 0, "", BODY_BUF, body_length)
+        quantity := schema.get_u64_le(arena, PARSE_SCRATCH + 16)
+        http_status := controller_ssr.handle_buy_request(arena, STORE_OFFSET, 1, CSRF_TOKEN_VALUE, supplied_csrf, request_key, quantity)
+        if http_status == controller_ssr.http_ok():
+            charge := domain_inventory.compute_purchase_charge(quantity, 15000)
+            _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
+            _ := outbox_adapter.outbox_publish_sale(arena, OUTBOX_OFFSET, OUTBOX_SCRATCH, request_key, quantity, 1000)
+            return build_http_response(arena, "303 See Other", "text/plain", 0, "/", BODY_BUF, 0)
+        if http_status == controller_ssr.http_forbidden():
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"csrf_invalid\"}")
+            return build_http_response(arena, "403 Forbidden", "application/json", 0, "", BODY_BUF, body_length)
+        if http_status == controller_ssr.http_conflict():
+            body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"conflict\"}")
+            return build_http_response(arena, "409 Conflict", "application/json", 0, "", BODY_BUF, body_length)
+        body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid\"}")
+        return build_http_response(arena, "422 Unprocessable Entity", "application/json", 0, "", BODY_BUF, body_length)
+
+    body_length := schema.put_string(arena, BODY_BUF, "{\"error\":\"not_found\"}")
+    return build_http_response(arena, "404 Not Found", "application/json", 0, "", BODY_BUF, body_length)
+
+fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_length: u64) -> u64:
+    client_hello_length := read_tls_record(client_fd, arena, RX_BUF, 4096)
+    if client_hello_length < 48:
+        return 1
+    mut hello_meta: List<u64> := []
+    hello_status := security_tls13_server.parse_client_hello(slice(arena, RX_BUF, 4096), client_hello_length, slice(arena, CLIENT_PUB, 32), slice(arena, SESSION_ID, 32), hello_meta)
+    session_id_length := hello_meta.get(0).or(0)
+    hello_meta.free()
+    if hello_status != 0:
+        return 2
+
+    mut transcript_length: u64 := 0
+    transcript_length = append_transcript(arena, transcript_length, RX_BUF + 5, client_hello_length - 5)
+
+    mut zero_index: u64 := 0
+    while zero_index < 32:
+        arena[X25519_BASE + zero_index] = 0 as u8
+        arena[ZEROS_32 + zero_index] = 0 as u8
+        zero_index = zero_index + 1
+    arena[X25519_BASE] = 9 as u8
+    private_random_bytes := linux.getrandom(slice(arena, SRV_PRIV, 32))
+    server_random_bytes := linux.getrandom(slice(arena, SRV_RANDOM, 32))
+    if private_random_bytes != 32 or server_random_bytes != 32:
+        println("TLS_ERR: OS getrandom failed")
+        return 12
+    _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, X25519_BASE, 32), 0, slice(arena, SRV_PUB, 32), 0)
+    _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, CLIENT_PUB, 32), 0, slice(arena, X25519_SHARED, 32), 0)
+
+    server_hello_length := security_tls13_server.build_server_hello(slice(arena, TX_BUF, 8192), slice(arena, SRV_RANDOM, 32), slice(arena, SESSION_ID, 32), session_id_length, slice(arena, SRV_PUB, 32))
+    transcript_length = append_transcript(arena, transcript_length, TX_BUF + 5, server_hello_length - 5)
+    if net.send_bytes(client_fd, slice(arena, TX_BUF, server_hello_length)) != 0:
+        return 3
+    arena[TX_BUF + 0] = RECORD_CCS as u8
+    arena[TX_BUF + 1] = 3 as u8
+    arena[TX_BUF + 2] = 3 as u8
+    arena[TX_BUF + 3] = 0 as u8
+    arena[TX_BUF + 4] = 1 as u8
+    arena[TX_BUF + 5] = 1 as u8
+    _ := net.send_bytes(client_fd, slice(arena, TX_BUF, 6))
+
+    _ := security_hmac.sha256_digest(arena, ZEROS_32, 0, arena, SCRATCH, arena, EMPTY_HASH)
+    _ := security_tls13.hkdf_extract(arena, ZEROS_32, 32, arena, ZEROS_32, 32, arena, EARLY_SEC, arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, EARLY_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_EARLY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13.hkdf_extract(arena, DERIVED_EARLY, 32, arena, X25519_SHARED, 32, arena, HS_SEC, arena, SCRATCH)
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, transcript_length, arena, SCRATCH, arena, HASH_TMP)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "c hs traffic", arena, HASH_TMP, 32, arena, C_HS_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "s hs traffic", arena, HASH_TMP, 32, arena, S_HS_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "key", arena, ZEROS_32, 0, arena, C_HS_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "iv", arena, ZEROS_32, 0, arena, C_HS_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "key", arena, ZEROS_32, 0, arena, S_HS_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "iv", arena, ZEROS_32, 0, arena, S_HS_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, S_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, C_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+
+    arena[MSG_BUF + 0] = 8 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 2)
+    _ := write_be_u16(arena, MSG_BUF + 4, 0)
+    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, 6)
+    if send_handshake_flight_msg(client_fd, arena, 6, 0) == 0:
+        return 4
+
+    certificate_list_length := certificate_length + 5
+    arena[MSG_BUF + 0] = 11 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, certificate_list_length + 4)
+    arena[MSG_BUF + 4] = 0 as u8
+    _ := write_be_u24(arena, MSG_BUF + 5, certificate_list_length)
+    _ := write_be_u24(arena, MSG_BUF + 8, certificate_length)
+    _ := copy_bytes(arena, CERT_DER, MSG_BUF + 11, certificate_length)
+    _ := write_be_u16(arena, MSG_BUF + 11 + certificate_length, 0)
+    certificate_message_length := 13 + certificate_length
+    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, certificate_message_length)
+    if send_handshake_flight_msg(client_fd, arena, certificate_message_length, 1) == 0:
+        return 5
+
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, transcript_length, arena, SCRATCH, arena, HASH_TMP)
+    mut space_index: u64 := 0
+    while space_index < 64:
+        arena[CV_INPUT + space_index] = 32 as u8
+        space_index = space_index + 1
+    context_end := append_text(arena, CV_INPUT + 64, "TLS 1.3, server CertificateVerify")
+    arena[context_end] = 0 as u8
+    _ := copy_bytes(arena, HASH_TMP, context_end + 1, 32)
+    verify_input_length := (context_end + 33) - CV_INPUT
+    arena[MSG_BUF + 0] = 15 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 68)
+    _ := write_be_u16(arena, MSG_BUF + 4, 2055)
+    _ := write_be_u16(arena, MSG_BUF + 6, 64)
+    _ := security_ed25519.ed25519_sign(arena, ED_SEED, arena, CV_INPUT, verify_input_length, arena, MSG_BUF + 8, arena, SCRATCH)
+    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, 72)
+    if send_handshake_flight_msg(client_fd, arena, 72, 2) == 0:
+        return 6
+
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, transcript_length, arena, SCRATCH, arena, HASH_TMP)
+    arena[MSG_BUF + 0] = 20 as u8
+    _ := write_be_u24(arena, MSG_BUF + 1, 32)
+    _ := security_hmac.hmac_sha256_digest(arena, S_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, MSG_BUF + 4)
+    transcript_length = append_transcript(arena, transcript_length, MSG_BUF, 36)
+    if send_handshake_flight_msg(client_fd, arena, 36, 3) == 0:
+        return 7
+
+    _ := security_hmac.sha256_digest(arena, TRANSCRIPT, transcript_length, arena, SCRATCH, arena, HASH_TMP)
+    _ := security_tls13_server.derive_traffic_secret(arena, HS_SEC, "derived", arena, EMPTY_HASH, 32, arena, DERIVED_HS, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13.hkdf_extract(arena, DERIVED_HS, 32, arena, ZEROS_32, 32, arena, MASTER_SEC, arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "c ap traffic", arena, HASH_TMP, 32, arena, C_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, MASTER_SEC, "s ap traffic", arena, HASH_TMP, 32, arena, S_AP_TRAF, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_AP_TRAF, "key", arena, ZEROS_32, 0, arena, C_AP_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, C_AP_TRAF, "iv", arena, ZEROS_32, 0, arena, C_AP_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_AP_TRAF, "key", arena, ZEROS_32, 0, arena, S_AP_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_tls13_server.derive_traffic_secret(arena, S_AP_TRAF, "iv", arena, ZEROS_32, 0, arena, S_AP_IV, 12, slice(arena, WORK_BUF, 512), arena, SCRATCH)
+    _ := security_hmac.hmac_sha256_digest(arena, C_FIN_KEY, 32, arena, HASH_TMP, 32, arena, SCRATCH, arena, EXPECTED_FIN)
+
+    mut finished_length: u64 := 0
+    mut waiting_finished: u64 := 1
+    while waiting_finished == 1:
+        finished_length = read_tls_record(client_fd, arena, RX_BUF, 4096)
+        if finished_length == 0:
+            return 8
+        if (arena[RX_BUF] as u64) != RECORD_CCS:
+            waiting_finished = 0
+    mut finished_meta: List<u64> := []
+    finished_status := security_tls13_server.decrypt_tls13_record(slice(arena, C_HS_KEY, 32), 0, slice(arena, C_HS_IV, 12), 0, 0, slice(arena, RX_BUF, 4096), finished_length, slice(arena, PLAIN_BUF, 4096), finished_meta, arena, SCRATCH)
+    plain_finished_length := finished_meta.get(0).or(0)
+    plain_finished_type := finished_meta.get(1).or(0)
+    finished_meta.free()
+    if finished_status != 0 or plain_finished_length != 36 or plain_finished_type != RECORD_HANDSHAKE:
+        return 9
+    if security_hmac.digests_equal_constant_time(arena, PLAIN_BUF + 4, arena, EXPECTED_FIN) != 1:
+        return 10
+
+    request_record_length := read_tls_record(client_fd, arena, RX_BUF, 4096)
+    if request_record_length > 0 and (arena[RX_BUF] as u64) == RECORD_APP_DATA:
+        mut request_meta: List<u64> := []
+        request_status := security_tls13_server.decrypt_tls13_record(slice(arena, C_AP_KEY, 32), 0, slice(arena, C_AP_IV, 12), 0, 0, slice(arena, RX_BUF, 4096), request_record_length, slice(arena, PLAIN_BUF, 4096), request_meta, arena, SCRATCH)
+        request_length := request_meta.get(0).or(0)
+        request_meta.free()
+        if request_status == 0:
+            response_length := dispatch_https_request(arena, request_length)
+            encrypted_response_length := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, 0, RECORD_APP_DATA, slice(arena, MSG_BUF, response_length), 0, response_length, slice(arena, TX_BUF, 8192), arena, SCRATCH)
+            _ := net.send_bytes(client_fd, slice(arena, TX_BUF, encrypted_response_length))
+            arena[MSG_BUF + 0] = 1 as u8
+            arena[MSG_BUF + 1] = 0 as u8
+            encrypted_alert_length := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, 1, RECORD_ALERT, slice(arena, MSG_BUF, 2), 0, 2, slice(arena, TX_BUF, 8192), arena, SCRATCH)
+            _ := net.send_bytes(client_fd, slice(arena, TX_BUF, encrypted_alert_length))
+            return 0
+    return 11
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 524288)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 196608, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+
+    seed_length := load_file_bytes("/tmp/laras_tls_seed.bin", arena, ED_SEED, 32)
+    certificate_length := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_DER, 4096)
+    if seed_length != 32 or certificate_length == 0:
+        println("TLS_ERR: missing /tmp/laras_tls_seed.bin (32B) or /tmp/laras_tls_cert.der")
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+
+    _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
+    _ := ledger_adapter.ledger_init(arena, LEDGER_OFFSET)
+    _ := outbox_adapter.outbox_init(arena, OUTBOX_OFFSET, 8, 2, 100)
+    _ := cms_model.cms_init(arena, CMS_OFFSET)
+    _ := cms_model.cms_create_draft(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1001)
+    _ := cms_model.cms_submit_review(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_approve(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_publish(arena, CMS_OFFSET, 1, cms_model.locale_id())
+    _ := cms_model.cms_update_draft(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1002)
+
+    listen_fd := net.listen_localhost(TLS_PORT)
+    if net.net_error(listen_fd) != 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 5
+
+    println("WEB_INVENTORY_HTTPS_SERVER: listening on https://127.0.0.1:8443")
+    mut running: u64 := 1
+    while running == 1:
+        client_fd := net.accept_stream(listen_fd)
+        if net.net_error(client_fd) == 0:
+            _ := handle_tls_connection(client_fd, arena, certificate_length)
+            net.close_stream(client_fd)
+        else:
+            running = 0
+
+    net.close_stream(listen_fd)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    return 0

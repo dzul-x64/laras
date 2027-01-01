@@ -1,0 +1,209 @@
+#! Pure-Laras recursive directory watcher & graceful child restart runner.
+#! Built 100% on Linux-first syscalls (`linux.list_dir`, `linux.open_path`, `linux.read`,
+#! `linux.spawn_path`, `linux.sleep_ms`, `linux.terminate`, `linux.wait_pid`) and
+#! caller-owned GPMDI/PACE memory (zero raw `linux.alloc(`, zero Python dependency).
+
+use:
+    linux
+    gpmdi
+
+const FINGERPRINT_SEED: u64 = 2166136261
+const FINGERPRINT_MASK: u64 = 4294967295
+const FINGERPRINT_PRIME: u64 = 16777619
+const DIR_DT_DIR: u64 = 4
+const DIR_DT_REG: u64 = 8
+const MAX_DEPTH: u64 = 8
+
+## Overflow-safe 32-bit-masked mixing step (avoids trapping 64-bit multiply overflow).
+fn mix_byte(current_hash: u64, byte_value: u64) -> u64:
+    xored := (current_hash ^ (byte_value & 255)) & FINGERPRINT_MASK
+    return (xored * FINGERPRINT_PRIME) & FINGERPRINT_MASK
+
+fn write_path_bytes(arena: slice<mut u8>, target_offset: u64, source: slice<u8>, source_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[target_offset + index] = source[source_offset + index]
+        index = index + 1
+    return count
+
+fn read_cstr_length(arena: slice<u8>, start_offset: u64, max_length: u64) -> u64:
+    mut length: u64 := 0
+    while length < max_length and (arena[start_offset + length] as u64) != 0:
+        length = length + 1
+    return length
+
+fn is_ignored_name(arena: slice<u8>, name_offset: u64, name_length: u64) -> u64:
+    if name_length == 1 and (arena[name_offset] as u64) == 46:
+        return 1
+    if name_length == 2 and (arena[name_offset] as u64) == 46 and (arena[name_offset + 1] as u64) == 46:
+        return 1
+    if name_length == 4 and (arena[name_offset] as u64) == 46 and (arena[name_offset + 1] as u64) == 103 and (arena[name_offset + 2] as u64) == 105 and (arena[name_offset + 3] as u64) == 116:
+        return 1
+    return 0
+
+## Hash the content bytes of a single regular file using `path_slice`.
+fn hash_file_contents(path_slice: slice<u8>, read_buffer: slice<mut u8>, read_capacity: u64, initial_hash: u64) -> u64:
+    mut descriptor: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(path_slice):
+        ok(fd):
+            descriptor = fd
+            opened = 1
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        return initial_hash
+    mut hash_value: u64 := initial_hash
+    mut reading: u64 := 1
+    while reading == 1:
+        match linux.read(descriptor, slice(read_buffer, 0, read_capacity)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    mut index: u64 := 0
+                    while index < chunk:
+                        hash_value = mix_byte(hash_value, read_buffer[index] as u64)
+                        index = index + 1
+            err(read_error):
+                reading = 0
+    match linux.close(descriptor):
+        ok(done):
+            opened = 0
+        err(close_error):
+            opened = 0
+    return hash_value
+
+## Recursively scan `path_offset[0..path_length)` using `SYS_getdents64`.
+## Updates `stats[0]` (file count) and `stats[1]` (fingerprint).
+## Arena slices:
+##   - `dirent_base` (depth * 4096, 4096 bytes per level)
+##   - `path_base` (512 bytes scratch for child paths)
+##   - `read_base` (4096 bytes file read scratch)
+pub fn scan_tree_recursive(
+    arena: slice<mut u8>,
+    path_offset: u64,
+    path_length: u64,
+    depth: u64,
+    dirent_base: u64,
+    path_scratch: u64,
+    read_base: u64,
+    mut stats: List<u64>
+) -> u64:
+    if depth >= MAX_DEPTH:
+        return 0
+    mut directory_fd: u64 := 0
+    mut opened: u64 := 0
+    match linux.open_path(slice(arena, path_offset, path_length)):
+        ok(fd):
+            directory_fd = fd
+            opened = 1
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        return 0
+
+    level_buffer_offset := dirent_base + depth * 4096
+    mut reading: u64 := 1
+    while reading == 1:
+        bytes_read := linux.list_dir(directory_fd, slice(arena, level_buffer_offset, 4096))
+        if bytes_read == 0 or bytes_read > 4096:
+            reading = 0
+        else:
+            mut offset: u64 := 0
+            while offset + 19 < bytes_read:
+                record_length := (arena[level_buffer_offset + offset + 16] as u64) | ((arena[level_buffer_offset + offset + 17] as u64) << 8)
+                if record_length == 0 or offset + record_length > bytes_read:
+                    break
+                entry_type := arena[level_buffer_offset + offset + 18] as u64
+                name_offset := level_buffer_offset + offset + 19
+                name_length := read_cstr_length(arena, name_offset, record_length - 19)
+                if name_length > 0 and is_ignored_name(arena, name_offset, name_length) == 0:
+                    if path_length + 1 + name_length < 510:
+                        child_offset := path_scratch + depth * 512
+                        _ := write_path_bytes(arena, child_offset, arena, path_offset, path_length)
+                        arena[child_offset + path_length] = 47 as u8 # '/'
+                        _ := write_path_bytes(arena, child_offset + path_length + 1, arena, name_offset, name_length)
+                        child_length := path_length + 1 + name_length
+
+                        mut next_hash: u64 := stats.get(1).or(FINGERPRINT_SEED)
+                        mut name_index: u64 := 0
+                        while name_index < name_length:
+                            next_hash = mix_byte(next_hash, arena[name_offset + name_index] as u64)
+                            name_index = name_index + 1
+
+                        if entry_type == DIR_DT_DIR:
+                            stats.set(1, next_hash)
+                            _ := scan_tree_recursive(arena, child_offset, child_length, depth + 1, dirent_base, path_scratch, read_base, stats)
+                        else:
+                            if entry_type == DIR_DT_REG or entry_type == 0:
+                                file_hash := hash_file_contents(slice(arena, child_offset, child_length), slice(arena, read_base, 4096), 4096, next_hash)
+                                stats.set(0, stats.get(0).or(0) + 1)
+                                stats.set(1, file_hash)
+                offset = offset + record_length
+
+    match linux.close(directory_fd):
+        ok(done):
+            opened = 0
+        err(close_error):
+            opened = 0
+    return stats.get(0).or(0)
+
+## Write a string into `arena[target_offset..]` and return its length.
+fn put_literal(arena: slice<mut u8>, target_offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[target_offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+## Gracefully stop an old child PID (SIGTERM + wait4), then spawn a new one.
+pub fn restart_child_gracefully(old_pid: u64, binary_path: string, grace_ms: u64) -> u64:
+    if old_pid > 0:
+        _ := linux.terminate(old_pid, 15)
+        _ := linux.sleep_ms(grace_ms)
+        _ := linux.wait_pid(old_pid)
+    return linux.spawn_path(binary_path)
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+
+    # Layout in 64 KB arena:
+    # [0..32768]     dirent buffers (8 levels * 4096)
+    # [32768..36864] path scratch (8 levels * 512)
+    # [36864..40960] file read buffer (4096)
+    # [40960..41472] root path buffer (512)
+    root_length := put_literal(arena, 40960, "packages/web")
+
+    mut stats_first: List<u64> := [0, FINGERPRINT_SEED]
+    _ := scan_tree_recursive(arena, 40960, root_length, 0, 0, 32768, 36864, stats_first)
+    file_count := stats_first.get(0).or(0)
+    hash_first := stats_first.get(1).or(0)
+    stats_first.free()
+
+    mut stats_second: List<u64> := [0, FINGERPRINT_SEED]
+    _ := scan_tree_recursive(arena, 40960, root_length, 0, 0, 32768, 36864, stats_second)
+    hash_second := stats_second.get(1).or(0)
+    stats_second.free()
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+
+    if file_count >= 20 and hash_first == hash_second and hash_first != FINGERPRINT_SEED:
+        println("PURE_LARAS_DEV_WATCHER_OK: files=\(file_count) fingerprint=\(hash_first)")
+        return 0
+    println("PURE_LARAS_DEV_WATCHER_FAIL: files=\(file_count) h1=\(hash_first) h2=\(hash_second)")
+    return 4
