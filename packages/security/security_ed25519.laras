@@ -472,6 +472,105 @@ pub fn ed25519_public_key(
     ed_encode_point(px, py, pz, out_public, public_offset)
     return ED25519_OK
 
+## Precompute Ed25519 signing context once from 32-byte `secret_seed`.
+## Writes 128 bytes to `ctx[ctx_off..]`:
+##   [0..32]   clamped scalar `a`
+##   [32..64]  SHA-512 hash prefix (bytes 32..63)
+##   [64..96]  encoded public key `A`
+## Requires caller-owned `scratch` >= 256 bytes.
+pub fn ed25519_prepare_signer(
+    secret_seed: slice<u8>,
+    seed_offset: u64,
+    ctx: slice<mut u8>,
+    ctx_off: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    security_sha512.sha512_digest(secret_seed, seed_offset, 32, scratch, scratch_offset, scratch, scratch_offset + 128)
+    mut scalar_a := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut index: u64 := 0
+    while index < 32:
+        scalar_a.set(index, scratch[scratch_offset + 128 + index] as u64)
+        index = index + 1
+    clamp_scalar_32(scalar_a)
+    mut si: u64 := 0
+    while si < 32:
+        ctx[ctx_off + si] = scalar_a.get(si).or(0) as u8
+        ctx[ctx_off + 32 + si] = scratch[scratch_offset + 128 + 32 + si]
+        si = si + 1
+    mut ax := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ay := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut az := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut at := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar_a, ax, ay, az, at)
+    ed_encode_point(ax, ay, az, ctx, ctx_off + 64)
+    return ED25519_OK
+
+## Sign a message using a precomputed context from `ed25519_prepare_signer`.
+## Skips recomputing public key `A` (~2x faster per TLS handshake!).
+## Requires caller-owned `scratch` >= `512 + message_length` bytes.
+pub fn ed25519_sign_prepared(
+    ctx: slice<u8>,
+    ctx_off: u64,
+    message: slice<u8>,
+    message_offset: u64,
+    message_length: u64,
+    out_signature: slice<mut u8>,
+    sig_offset: u64,
+    scratch: slice<mut u8>,
+    scratch_offset: u64
+) -> u64:
+    mut scalar_a := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut copy_idx: u64 := 0
+    while copy_idx < 32:
+        scalar_a.set(copy_idx, ctx[ctx_off + copy_idx] as u64)
+        scratch[scratch_offset + 320 + copy_idx] = ctx[ctx_off + 32 + copy_idx]
+        scratch[scratch_offset + 192 + copy_idx] = ctx[ctx_off + 64 + copy_idx]
+        copy_idx = copy_idx + 1
+    mut msg_idx: u64 := 0
+    while msg_idx < message_length:
+        scratch[scratch_offset + 352 + msg_idx] = message[message_offset + msg_idx]
+        msg_idx = msg_idx + 1
+    security_sha512.sha512_digest(scratch, scratch_offset + 320, 32 + message_length, scratch, scratch_offset, scratch, scratch_offset + 224)
+
+    mut digest_r := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut scalar_r := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut r_idx: u64 := 0
+    while r_idx < 64:
+        digest_r.set(r_idx, scratch[scratch_offset + 224 + r_idx] as u64)
+        r_idx = r_idx + 1
+    sc_reduce_64(digest_r, scalar_r)
+
+    mut rx := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ry := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rz := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut rt := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ed_basepoint_mult(scalar_r, rx, ry, rz, rt)
+    ed_encode_point(rx, ry, rz, out_signature, sig_offset)
+
+    mut k_in_idx: u64 := 0
+    while k_in_idx < 32:
+        scratch[scratch_offset + 288 + k_in_idx] = out_signature[sig_offset + k_in_idx]
+        scratch[scratch_offset + 320 + k_in_idx] = scratch[scratch_offset + 192 + k_in_idx]
+        k_in_idx = k_in_idx + 1
+    security_sha512.sha512_digest(scratch, scratch_offset + 288, 64 + message_length, scratch, scratch_offset, scratch, scratch_offset + 224)
+
+    mut digest_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut scalar_k := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut k_idx: u64 := 0
+    while k_idx < 64:
+        digest_k.set(k_idx, scratch[scratch_offset + 224 + k_idx] as u64)
+        k_idx = k_idx + 1
+    sc_reduce_64(digest_k, scalar_k)
+
+    mut scalar_s := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    sc_muladd(scalar_k, scalar_a, scalar_r, scalar_s)
+    mut s_idx: u64 := 0
+    while s_idx < 32:
+        out_signature[sig_offset + 32 + s_idx] = scalar_s.get(s_idx).or(0) as u8
+        s_idx = s_idx + 1
+    return ED25519_OK
+
 ## Sign a message using RFC 8032 Ed25519 (deterministic signature).
 ## Requires caller-owned `scratch` >= `512 + message_length` bytes.
 pub fn ed25519_sign(

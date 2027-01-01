@@ -8,6 +8,7 @@
 
 use:
     quic_varint
+    http2_hpack
 
 const QPACK_MAX_DYNAMIC_BYTES: u64 = 4096
 const QPACK_MAX_DYN_ENTRIES: u64 = 64
@@ -232,4 +233,116 @@ pub fn qpack_dyn_get_rel(arena: slice<u8>, dyn_base: u64, rel_idx: u64, mut out_
     out_meta.set(1, rd16(arena, eoff + 0))
     out_meta.set(2, eoff + 68)
     out_meta.set(3, rd16(arena, eoff + 2))
+    return 0
+
+## Decode the `:path` pseudo-header from a QPACK-encoded HTTP/3 HEADERS payload (plain or Huffman).
+## Writes decoded path bytes to `arena[out_off .. out_off + path_len]`.
+## Uses `arena[sc_off .. sc_off + 256]` as temporary decode scratch.
+## Returns decoded path length (>= 1), or 0 if not found.
+pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out_off: u64, out_cap: u64, sc_off: u64) -> u64:
+    end_off := blk_off + blk_len
+    if blk_len < 3:
+        return 0
+    # 1) Skip Required Insert Count (8-bit prefix) and Delta Base (7-bit prefix)
+    mut im: List<u64> := []
+    if http2_hpack.decode_hpack_int(arena, blk_off, end_off, 8, im) != 0:
+        im.free()
+        return 0
+    mut cur: u64 := im.get(1).or(end_off)
+    im.free()
+    mut im2: List<u64> := []
+    if http2_hpack.decode_hpack_int(arena, cur, end_off, 7, im2) != 0:
+        im2.free()
+        return 0
+    cur = im2.get(1).or(end_off)
+    im2.free()
+
+    # 2) Scan QPACK field lines (RFC 9204 §4.5)
+    while cur < end_off:
+        b := arena[cur] as u64
+        if (b & 128) != 0:
+            # Indexed Field Line (1Txxxxxx): T=1 static, T=0 dynamic
+            is_static := (b >> 6) & 1
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 6, m)
+            idx := m.get(0).or(0)
+            nxt := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return 0
+            if is_static == 1 and idx == 1:
+                if out_cap >= 1:
+                    arena[out_off] = 47 as u8 # "/"
+                    return 1
+            cur = nxt
+        elif (b & 192) == 64:
+            # Literal Field Line with Name Reference (01NTxxxx): N=never-index, T=static
+            is_static := (b >> 4) & 1
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 4, m)
+            idx := m.get(0).or(0)
+            val_off := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return 0
+            mut sm: List<u64> := []
+            src_rc := http2_hpack.decode_string_literal(arena, val_off, end_off, arena, sc_off, 256, sm)
+            dlen := sm.get(0).or(0)
+            nxt := sm.get(1).or(end_off)
+            sm.free()
+            if src_rc != 0:
+                return 0
+            if is_static == 1 and idx == 1:
+                mut copy_len: u64 := dlen
+                if copy_len > out_cap:
+                    copy_len = out_cap
+                mut ci: u64 := 0
+                while ci < copy_len:
+                    arena[out_off + ci] = arena[sc_off + ci]
+                    ci = ci + 1
+                return copy_len
+            cur = nxt
+        elif (b & 224) == 32:
+            # Literal Field Line with Literal Name (001NHxxx)
+            is_huff := (b >> 3) & 1
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 3, m)
+            nlen := m.get(0).or(0)
+            nstart := m.get(1).or(end_off)
+            m.free()
+            if rc != 0 or nstart + nlen > end_off:
+                return 0
+            mut name_len: u64 := nlen
+            if is_huff == 1:
+                mut hm: List<u64> := []
+                hrc := http2_hpack.huffman_decode(arena, nstart, nlen, arena, sc_off, 128, hm)
+                name_len = hm.get(0).or(0)
+                hm.free()
+                if hrc != 0:
+                    return 0
+            else:
+                mut ni: u64 := 0
+                while ni < nlen and ni < 128:
+                    arena[sc_off + ni] = arena[nstart + ni]
+                    ni = ni + 1
+            mut sm: List<u64> := []
+            vrc := http2_hpack.decode_string_literal(arena, nstart + nlen, end_off, arena, sc_off + 128, 128, sm)
+            vlen := sm.get(0).or(0)
+            nxt := sm.get(1).or(end_off)
+            sm.free()
+            if vrc != 0:
+                return 0
+            if name_len == 5 and (arena[sc_off] as u64) == 58 and (arena[sc_off + 1] as u64) == 112 and (arena[sc_off + 2] as u64) == 97 and (arena[sc_off + 3] as u64) == 116 and (arena[sc_off + 4] as u64) == 104:
+                mut copy_len: u64 := vlen
+                if copy_len > out_cap:
+                    copy_len = out_cap
+                mut ci: u64 := 0
+                while ci < copy_len:
+                    arena[out_off + ci] = arena[sc_off + 128 + ci]
+                    ci = ci + 1
+                return copy_len
+            cur = nxt
+        else:
+            # Post-base indexed / literal (unsupported for initial GET requests)
+            return 0
     return 0

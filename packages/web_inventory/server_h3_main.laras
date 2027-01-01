@@ -105,6 +105,9 @@ const WORK_BUF: u64 = 56832          # 512
 const SCRATCH: u64 = 57344           # 8192
 const STORE_OFFSET: u64 = 102400     # 2048
 const H3_SETTINGS_SCRATCH: u64 = 104448 # 512
+const ED_CTX: u64 = 104960             # 128 (precomputed Ed25519 signer context)
+const PATH_BUF: u64 = 105088           # 128 (decoded QPACK :path)
+const QPACK_SC: u64 = 105216           # 512 (QPACK Huffman decode scratch)
 
 fn wr_be16(buf: slice<mut u8>, off: u64, val: u64) -> u64:
     buf[off + 0] = ((val >> 8) & 255) as u8
@@ -425,13 +428,26 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
     return max_end
 
 ## Build HTTP/3 response (HEADERS + DATA) for a request on `stream_id`.
+## Decodes QPACK `:path` (including RFC 7541 Appendix B Huffman) before routing.
 ## Returns total HTTP/3 bytes written at `arena[H3_BUF..]`.
 fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
+    mut path_len: u64 := 0
+    mut fmeta: List<u64> := [0, 0, 0]
+    if http3_frame.read_frame_header(arena, req_off, req_off + req_len, fmeta) == 0:
+        ftype := fmeta.get(0).or(99)
+        flen := fmeta.get(1).or(0)
+        foff := fmeta.get(2).or(0)
+        if ftype == http3_frame.frame_headers() and flen > 0:
+            path_len = http3_qpack.decode_request_path(arena, foff, flen, PATH_BUF, 128, QPACK_SC)
+    fmeta.free()
+
     mut body_len: u64 := 0
-    if contains_ascii(arena, req_off, req_len, "stock") == 1:
+    if path_len >= 6 and contains_ascii(arena, PATH_BUF, path_len, "/stock") == 1:
         _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         j := controller_ssr.render_stock_json(arena, STORE_OFFSET)
         body_len = schema.put_string(arena, BODY_BUF, j)
+    elif path_len == 1 and (arena[PATH_BUF] as u64) == 47:
+        body_len = schema.put_string(arena, BODY_BUF, "{\"ok\":true,\"proto\":\"h3\",\"quic\":\"v1\",\"path\":\"/\"}")
     else:
         body_len = schema.put_string(arena, BODY_BUF, "{\"ok\":true,\"proto\":\"h3\",\"quic\":\"v1\"}")
 
@@ -601,7 +617,7 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
     _ := wr_be24(arena, fl_cur + 1, 68)
     _ := wr_be16(arena, fl_cur + 4, 2055) # ed25519
     _ := wr_be16(arena, fl_cur + 6, 64)
-    _ := security_ed25519.ed25519_sign(arena, ED_SEED, arena, CV_INPUT, cv_in_len, arena, fl_cur + 8, arena, SCRATCH)
+    _ := security_ed25519.ed25519_sign_prepared(arena, ED_CTX, arena, CV_INPUT, cv_in_len, arena, fl_cur + 8, arena, SCRATCH)
     tlen = append_transcript(arena, tlen, fl_cur, 72)
     fl_cur = fl_cur + 72
 
@@ -775,6 +791,16 @@ fn handle_quic_connection(udp_fd: u64, arena: slice<mut u8>, dgram_len: u64, cer
                                             fc = fc + 1 + cl + 16
                                         else:
                                             fc = f_end
+                            elif ft == 26: # PATH_CHALLENGE (8 bytes) -> respond with PATH_RESPONSE (0x1B)
+                                if fc + 8 <= f_end:
+                                    arena[PKT_PAYLOAD] = 27 as u8 # PATH_RESPONSE
+                                    _ := copy_bytes(arena, fc, PKT_PAYLOAD + 1, 8)
+                                    pr_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, 9, S_AP_KEY, S_AP_IV, S_AP_HP, SCRATCH)
+                                    s_ap_pn = s_ap_pn + 1
+                                    _ := send_udp_dgram(udp_fd, arena, pr_pkt)
+                                    fc = fc + 8
+                                else:
+                                    fc = f_end
                             elif ft == 28 or ft == 29: # CONNECTION_CLOSE
                                 v.free()
                                 return 0
@@ -839,6 +865,7 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 4
 
+    _ := security_ed25519.ed25519_prepare_signer(arena, ED_SEED, arena, ED_CTX, arena, SCRATCH)
     _ := storage_adapter.store_init(arena, STORE_OFFSET, storage_adapter.adapter_wal_btree(), 5, 15000)
     _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
 
