@@ -154,7 +154,7 @@ fn send_handshake_flight_msg(socket_fd: u64, arena: slice<mut u8>, msg_len: u64,
         return 0
     return 1
 
-fn handle_tls_client(client_fd: u64, arena: slice<mut u8>, cert_len: u64, conn_nonce: u64) -> u64:
+fn handle_tls_client(client_fd: u64, arena: slice<mut u8>, cert_len: u64) -> u64:
     # 1. Read ClientHello record
     ch_len := read_tls_record(client_fd, arena, RX_BUF, 4096)
     if ch_len < 48:
@@ -171,15 +171,18 @@ fn handle_tls_client(client_fd: u64, arena: slice<mut u8>, cert_len: u64, conn_n
     mut tr_len: u64 := 0
     tr_len = append_transcript(arena, tr_len, RX_BUF + 5, ch_len - 5)
 
-    # 2. Generate ephemeral X25519 keypair + shared secret (RFC 7748)
+    # 2. Generate ephemeral X25519 keypair + server_random from OS CSPRNG (SYS_getrandom)
     mut idx: u64 := 0
     while idx < 32:
         arena[X25519_BASE + idx] = 0 as u8
         arena[ZEROS_32 + idx] = 0 as u8
-        arena[SRV_PRIV + idx] = ((idx * 37 + conn_nonce * 13 + 73) & 255) as u8
-        arena[SRV_RANDOM + idx] = ((idx * 53 + conn_nonce * 29 + 19) & 255) as u8
         idx = idx + 1
     arena[X25519_BASE] = 9 as u8
+    priv_rand_bytes := linux.getrandom(slice(arena, SRV_PRIV, 32))
+    rand_bytes := linux.getrandom(slice(arena, SRV_RANDOM, 32))
+    if priv_rand_bytes != 32 or rand_bytes != 32:
+        println("TLS_ERR: OS getrandom failed (priv=\(priv_rand_bytes), random=\(rand_bytes))")
+        return 12
     _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, X25519_BASE, 32), 0, slice(arena, SRV_PUB, 32), 0)
     _ := security_x25519.x25519_scalarmult(slice(arena, SRV_PRIV, 32), 0, slice(arena, CLIENT_PUB, 32), 0, slice(arena, X25519_SHARED, 32), 0)
 
@@ -347,7 +350,7 @@ pub fn main() -> u64:
     client_fd := net.accept_stream(listen_fd)
     mut rc: u64 := 6
     if net.net_error(client_fd) == 0:
-        rc = handle_tls_client(client_fd, arena, cert_len, 1)
+        rc = handle_tls_client(client_fd, arena, cert_len)
         net.close_stream(client_fd)
 
     net.close_stream(listen_fd)
