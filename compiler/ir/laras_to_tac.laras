@@ -928,6 +928,26 @@ fn find_constant(source: string, sts: List<u64>, lens: List<u64>, modules: List<
         index = index + 1
     return 0
 
+## Resolve a cross-module `pub const NAME: u64 = <int>` declaration regardless of
+## module order in the shared source buffer. Returns the declaration value token
+## index (or `0` when not found / not `pub`).
+fn find_imported_constant_value(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, modules: List<u64>, module_position: u64, name_position: u64, mut out_value: List<u64>) -> u64:
+    base := imported_source(source, modules, sts.get(module_position).or(0), lens.get(module_position).or(0))
+    if base == 0:
+        return 0
+    target_offset := sts.get(name_position).or(0)
+    target_size := lens.get(name_position).or(0)
+    mut index := 0
+    while index + 6 < kinds.len():
+        if tac_state.tk_at(kinds, index) == 1 and tac_state.tk_at(kinds, index + 1) == 64 and tac_state.tk_at(kinds, index + 2) == 10 and tac_state.tk_at(kinds, index + 3) == 22 and token_word_eq(source, sts, lens, index + 4, "u64") == 1 and tac_state.tk_at(kinds, index + 5) == 25 and tac_state.tk_at(kinds, index + 6) == 11:
+            name_start := sts.get(index + 2).or(0)
+            if target_size == lens.get(index + 2).or(0) and source_start(modules, name_start) == base:
+                if consts.span_eq(source, target_offset, name_start, target_size) == 1:
+                    out_value.add(vals.get(index + 6).or(0))
+                    return 1
+        index = index + 1
+    return 0
+
 # Keep bounded buffer views intact across the host ABI. Raw integers cannot
 # supply a pointer argument. The service is selected statically at lowering.
 fn parse_service(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, result: u64, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
@@ -1446,15 +1466,27 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                         tac_state.st_set(st_buffer, 3, 53)
                                         return 0
                                     mut sv := find_sym_vreg(sym_h, sym_v, nh)
+                                    mut resolved_imported_const := 0
                                     if sv == 999999:
                                         constant := find_constant(source_text, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor)
                                         if constant != 0 and tac_state.tk_at(kinds, constant - 1) == 64:
                                             sv = tac_state.fresh_vreg(st_buffer)
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), sv, vals.get(constant + 4).or(0), 0, rules.type_u64())
+                                    if sv == 999999 and tac_state.tk_at(kinds, cursor + 1) == 27 and tac_state.tk_at(kinds, cursor + 2) == 10:
+                                        mut const_box: List<u64> := []
+                                        found_pub := find_imported_constant_value(source_text, kinds, vals, sts, lens, modules, cursor, cursor + 2, const_box)
+                                        if found_pub == 1:
+                                            sv = tac_state.fresh_vreg(st_buffer)
+                                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), sv, const_box.get(0).or(0), 0, rules.type_u64())
+                                            resolved_imported_const = 1
+                                        const_box.free()
                                     if sv == 999999:
                                         tac_state.st_set(st_buffer, 3, 83)
                                         return 0
-                                    if sv >= 4294967296:
+                                    if resolved_imported_const == 1:
+                                        lhs_v = sv
+                                        tac_state.st_set(st_buffer, 0, cursor + 3)
+                                    elif sv >= 4294967296:
                                         if tac_state.tk_at(kinds, cursor + 1) == 75:
                                             lhs_v = emit_try_enum(source_text, kinds, sts, lens, sym_h, sym_v, nh, sv - 4294967296, cursor, st_buffer, ops, dsts, a1s, a2s, tys)
                                             if tac_state.st_get(st_buffer, 3) != 0:
@@ -2587,6 +2619,41 @@ fn parse_print_statement(source: string, kinds: List<u64>, vals: List<u64>, sts:
     tac_state.st_set(st_buffer, 3, 94)
     return 94
 
+## C1 slice return safety check: reject returning a slice view derived from a
+## function-local `op_stack_bytes` / `op_stack_words` buffer (prevents dangling
+## stack slice escapes). Scans backwards from `search_end` so self-defining
+## `op_limit_view(lhs_v, lhs_v, size)` chains walk to the preceding `op_tail_view`.
+fn prev_def_index(ops: List<u64>, dsts: List<u64>, vreg: u64, search_end: u64) -> u64:
+    mut index := search_end
+    while index > 0:
+        index = index - 1
+        opcode := ops.get(index).or(0)
+        if opcode == tac.op_fn_begin():
+            return 999999
+        if opcode != tac.op_label() and opcode != tac.op_jmp() and opcode != tac.op_br_false() and opcode != tac.op_param() and opcode != tac.op_ret() and opcode != tac.op_fn_end() and opcode != tac.op_print_string() and opcode != tac.op_print_u64() and opcode != tac.op_print_string_value() and opcode != tac.op_byte_set() and opcode != tac.op_word_set() and opcode != tac.op_list_set() and opcode != tac.op_list_add() and opcode != tac.op_list_free() and opcode != tac.op_sb_byte() and opcode != tac.op_sb_string() and opcode != tac.op_sb_flush() and opcode != tac.op_sb_reset():
+            if dsts.get(index).or(0) == vreg:
+                return index
+    return 999999
+
+fn is_stack_slice_escape(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, vreg: u64) -> u64:
+    mut current := vreg
+    mut search_end := ops.len()
+    mut hop := 0
+    while hop < 16:
+        def_index := prev_def_index(ops, dsts, current, search_end)
+        if def_index == 999999:
+            return 0
+        opcode := ops.get(def_index).or(0)
+        if opcode == tac.op_stack_bytes() or opcode == tac.op_stack_words():
+            return 1
+        if opcode == tac.op_tail_view() or opcode == tac.op_word_tail() or opcode == tac.op_limit_view() or opcode == tac.op_copy():
+            current = a1s.get(def_index).or(0)
+            search_end = def_index
+            hop = hop + 1
+        else:
+            return 0
+    return 0
+
 fn parse_return_statement(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
     cursor := tac_state.st_get(st_buffer, 0)
     tac_state.st_set(st_buffer, 0, cursor + 1)
@@ -2607,6 +2674,10 @@ fn parse_return_statement(source: string, kinds: List<u64>, vals: List<u64>, sts
         tac_state.st_set(st_buffer, 0, cursor + 1)
         tac_state.st_set(st_buffer, 3, result_error)
         return result_error
+    if (result_type_kind == rules.type_bytes() or result_type_kind == rules.type_mut_bytes() or rules.word_view(result_type_kind) == 1) and is_stack_slice_escape(ops, dsts, a1s, rv) == 1:
+        tac_state.st_set(st_buffer, 0, cursor + 1)
+        tac_state.st_set(st_buffer, 3, 93)
+        return 93
     emit_with_frees(st_buffer, ops, dsts, a1s, a2s, tys, 0, 0)
     emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, rv, 0, result_type_kind)
