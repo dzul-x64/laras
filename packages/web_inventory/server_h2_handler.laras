@@ -26,6 +26,9 @@ use:
     http2_hpack
     http2_stream
     shared_store
+    telemetry
+    i18n
+    linux
 
 fn shared_lock_path() -> string:
     return "/tmp/laras_inventory_shared.lock"
@@ -206,6 +209,14 @@ fn send_h2_response(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, status
     hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 31, content_type)
     hcur = encode_u64_header_val(arena, hcur, 28, body_length)
     hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 56, "max-age=31536000; includeSubDomains")
+    # Attach W3C traceparent header using OS CSPRNG (zero raw linux.alloc)
+    _ := linux.getrandom(slice(arena, SCRATCH + 2048, 24))
+    tp_len := telemetry.format_traceparent(slice(arena, SCRATCH + 2048, 16), slice(arena, SCRATCH + 2064, 8), 1, arena, SCRATCH + 2072)
+    hcur = http2_hpack.encode_hpack_int(arena, hcur, 0, 4, 0)
+    hcur = http2_hpack.encode_string_literal(arena, hcur, "traceparent")
+    hcur = http2_hpack.encode_hpack_int(arena, hcur, 0, 7, tp_len)
+    _ := copy_bytes(arena, SCRATCH + 2072, hcur, tp_len)
+    hcur = hcur + tp_len
     if set_cookie == 1:
         hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 55, "laras_csrf=98765; HttpOnly; SameSite=Lax; Secure; Path=/")
     if str.len(location) > 0:
@@ -256,6 +267,18 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
     if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/cms/preview") == 1:
         bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"forbidden\"}")
         return send_h2_response(socket_fd, arena, stream_id, 403, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/id/meta") == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"locale\":\"id\",\"greeting\":\"Halo Laras HTTP/2\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/en/meta") == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"locale\":\"en\",\"greeting\":\"Hello Laras HTTP/2\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_POST and eq_slice_str(arena, path_start, path_length, "/__rpc/ping") == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"rpc\":\"ok\",\"http\":\"2\",\"tls\":\"1.3\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
 
     if method == HTTP_METHOD_POST and eq_slice_str(arena, path_start, path_length, "/buy") == 1:
         body_end := body_start + body_length
