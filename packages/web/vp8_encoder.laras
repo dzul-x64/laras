@@ -14,7 +14,8 @@ use:
 
 # Biased signed integer representation inside `u64` (zero underflow/overflow risk):
 #   real_value = biased_u64 - SBIAS
-const SBIAS: u64 = 1073741824 # 2^30
+fn sbias_v() -> u64:
+    return 1073741824 # 2^30
 
 fn write_le32(arena: slice<mut u8>, off: u64, v: u64) -> u64:
     arena[off + 0] = (v & 255) as u8
@@ -32,45 +33,181 @@ fn read_le16(arena: slice<u8>, off: u64) -> u64:
     return (arena[off + 0] as u64) | ((arena[off + 1] as u64) << 8)
 
 fn s_from_u(v: u64) -> u64:
-    return SBIAS + v
+    return sbias_v() + v
 
 fn s_add(a: u64, b: u64) -> u64:
-    return (a + b) - SBIAS
+    return (a + b) - sbias_v()
 
 fn s_sub(a: u64, b: u64) -> u64:
-    return (a + SBIAS) - b
+    return (a + sbias_v()) - b
 
 fn s_mul_pos(a: u64, k: u64) -> u64:
-    if a >= SBIAS:
-        return SBIAS + (a - SBIAS) * k
-    return SBIAS - (SBIAS - a) * k
+    if a >= sbias_v():
+        return sbias_v() + (a - sbias_v()) * k
+    return sbias_v() - (sbias_v() - a) * k
 
 fn s_shr(a: u64, bits: u64) -> u64:
-    if a >= SBIAS:
-        return SBIAS + ((a - SBIAS) >> bits)
-    mag := SBIAS - a
+    if a >= sbias_v():
+        return sbias_v() + ((a - sbias_v()) >> bits)
+    mag := sbias_v() - a
     q := mag >> bits
     if (mag & ((1 << bits) - 1)) != 0:
-        return SBIAS - (q + 1)
-    return SBIAS - q
+        return sbias_v() - (q + 1)
+    return sbias_v() - q
 
 fn s_qdiv(a: u64, q: u64) -> u64:
     if q == 0:
-        return SBIAS
+        return sbias_v()
     half := q / 2
-    if a >= SBIAS:
-        return SBIAS + ((a - SBIAS) + half) / q
-    return SBIAS - ((SBIAS - a) + half) / q
+    if a >= sbias_v():
+        return sbias_v() + ((a - sbias_v()) + half) / q
+    return sbias_v() - ((sbias_v() - a) + half) / q
 
 fn s_is_neg(a: u64) -> u64:
-    if a < SBIAS:
+    if a < sbias_v():
         return 1
     return 0
 
 fn s_abs(a: u64) -> u64:
-    if a >= SBIAS:
-        return a - SBIAS
-    return SBIAS - a
+    if a >= sbias_v():
+        return a - sbias_v()
+    return sbias_v() - a
+
+# ---------------------------------------------------------------------------
+# Closed-loop reconstruction (bit-exact mirror of the RFC 6386 §14.3/§14.4 decoder)
+# so DC_PRED neighbours equal what the decoder reconstructs.
+# ---------------------------------------------------------------------------
+
+fn vp8_mul1(a: u64) -> u64:
+    return s_add(s_shr(s_mul_pos(a, 20091), 16), a)
+
+fn vp8_mul2(a: u64) -> u64:
+    return s_shr(s_mul_pos(a, 35468), 16)
+
+fn vp8_clip_add(px: u64, delta: u64) -> u64:
+    t := s_add(s_from_u(px), delta)
+    if t < sbias_v():
+        return 0
+    u := t - sbias_v()
+    if u > 255:
+        return 255
+    return u
+
+fn vp8_idct_add(arena: slice<mut u8>, coef: List<u64>, off: u64, stride: u64) -> u64:
+    mut tmp: List<u64> := []
+    mut zi: u64 := 0
+    while zi < 16:
+        tmp.add(sbias_v())
+        zi = zi + 1
+    mut i: u64 := 0
+    while i < 4:
+        i0 := coef.get(i).or(sbias_v())
+        i4 := coef.get(4 + i).or(sbias_v())
+        i8 := coef.get(8 + i).or(sbias_v())
+        i12 := coef.get(12 + i).or(sbias_v())
+        a := s_add(i0, i8)
+        b := s_sub(i0, i8)
+        c := s_sub(vp8_mul2(i4), vp8_mul1(i12))
+        d := s_add(vp8_mul1(i4), vp8_mul2(i12))
+        tmp.set(i * 4 + 0, s_add(a, d))
+        tmp.set(i * 4 + 1, s_add(b, c))
+        tmp.set(i * 4 + 2, s_sub(b, c))
+        tmp.set(i * 4 + 3, s_sub(a, d))
+        i = i + 1
+    i = 0
+    while i < 4:
+        t0 := tmp.get(i).or(sbias_v())
+        t4 := tmp.get(4 + i).or(sbias_v())
+        t8 := tmp.get(8 + i).or(sbias_v())
+        t12 := tmp.get(12 + i).or(sbias_v())
+        dc := s_add(t0, s_from_u(4))
+        a := s_add(dc, t8)
+        b := s_sub(dc, t8)
+        c := s_sub(vp8_mul2(t4), vp8_mul1(t12))
+        d := s_add(vp8_mul1(t4), vp8_mul2(t12))
+        row := off + i * stride
+        arena[row + 0] = vp8_clip_add(arena[row + 0] as u64, s_shr(s_add(a, d), 3)) as u8
+        arena[row + 1] = vp8_clip_add(arena[row + 1] as u64, s_shr(s_add(b, c), 3)) as u8
+        arena[row + 2] = vp8_clip_add(arena[row + 2] as u64, s_shr(s_sub(b, c), 3)) as u8
+        arena[row + 3] = vp8_clip_add(arena[row + 3] as u64, s_shr(s_sub(a, d), 3)) as u8
+        i = i + 1
+    tmp.free()
+    return 0
+
+## Inverse WHT of the dequantised Y2 block; writes 16 biased DCs (raster block order).
+fn vp8_iwht(q: List<u64>, q_dc: u64, q_ac: u64, mut dcs: List<u64>) -> u64:
+    mut inp: List<u64> := []
+    mut tmp: List<u64> := []
+    mut zi: u64 := 0
+    while zi < 16:
+        mut k: u64 := q_ac
+        if zi == 0:
+            k = q_dc
+        inp.add(s_mul_pos(q.get(zi).or(sbias_v()), k))
+        tmp.add(sbias_v())
+        zi = zi + 1
+    mut i: u64 := 0
+    while i < 4:
+        a0 := s_add(inp.get(i).or(sbias_v()), inp.get(12 + i).or(sbias_v()))
+        a1 := s_add(inp.get(4 + i).or(sbias_v()), inp.get(8 + i).or(sbias_v()))
+        a2 := s_sub(inp.get(4 + i).or(sbias_v()), inp.get(8 + i).or(sbias_v()))
+        a3 := s_sub(inp.get(i).or(sbias_v()), inp.get(12 + i).or(sbias_v()))
+        tmp.set(i, s_add(a0, a1))
+        tmp.set(8 + i, s_sub(a0, a1))
+        tmp.set(4 + i, s_add(a3, a2))
+        tmp.set(12 + i, s_sub(a3, a2))
+        i = i + 1
+    i = 0
+    while i < 4:
+        dc := s_add(tmp.get(i * 4).or(sbias_v()), s_from_u(3))
+        t3 := tmp.get(i * 4 + 3).or(sbias_v())
+        a0 := s_add(dc, t3)
+        a1 := s_add(tmp.get(i * 4 + 1).or(sbias_v()), tmp.get(i * 4 + 2).or(sbias_v()))
+        a2 := s_sub(tmp.get(i * 4 + 1).or(sbias_v()), tmp.get(i * 4 + 2).or(sbias_v()))
+        a3 := s_sub(dc, t3)
+        dcs.set(i * 4 + 0, s_shr(s_add(a0, a1), 3))
+        dcs.set(i * 4 + 1, s_shr(s_add(a3, a2), 3))
+        dcs.set(i * 4 + 2, s_shr(s_sub(a0, a1), 3))
+        dcs.set(i * 4 + 3, s_shr(s_sub(a3, a2), 3))
+        i = i + 1
+    inp.free()
+    tmp.free()
+    return 0
+
+## Dequantise `q` into `coef` (biased); `dc_override` replaces coef[0] when `use_dc` != 0.
+fn vp8_dequant(q: List<u64>, q_dc: u64, q_ac: u64, use_dc: u64, dc_override: u64, mut coef: List<u64>) -> u64:
+    mut i: u64 := 0
+    while i < 16:
+        mut k: u64 := q_ac
+        if i == 0:
+            k = q_dc
+        coef.set(i, s_mul_pos(q.get(i).or(sbias_v()), k))
+        i = i + 1
+    if use_dc != 0:
+        coef.set(0, dc_override)
+    return 0
+
+## RFC 6386 §12.2 DC_PRED for an n x n (16 or 8) block from reconstructed neighbours.
+fn vp8_dc_pred(arena: slice<u8>, plane: u64, stride: u64, px: u64, py: u64, n: u64, have_t: u64, have_l: u64) -> u64:
+    mut sum: u64 := 0
+    mut i: u64 := 0
+    if have_t != 0:
+        while i < n:
+            sum = sum + (arena[plane + (py - 1) * stride + px + i] as u64)
+            i = i + 1
+    i = 0
+    if have_l != 0:
+        while i < n:
+            sum = sum + (arena[plane + (py + i) * stride + px - 1] as u64)
+            i = i + 1
+    mut lg: u64 := 4
+    if n == 8:
+        lg = 3
+    if have_t != 0 and have_l != 0:
+        return (sum + n) >> (lg + 1)
+    if have_t != 0 or have_l != 0:
+        return (sum + (n >> 1)) >> lg
+    return 128
 
 # ---------------------------------------------------------------------------
 # Bit-exact VP8 Boolean Arithmetic Encoder (RFC 6386 §7.3)
@@ -140,15 +277,15 @@ fn fdct4x4(inp: List<u64>, mut out: List<u64>) -> u64:
     mut tmp: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        tmp.add(SBIAS)
+        tmp.add(sbias_v())
         zi = zi + 1
     mut i: u64 := 0
     while i < 4:
         r := i * 4
-        a := s_mul_pos(s_add(inp.get(r + 0).or(SBIAS), inp.get(r + 3).or(SBIAS)), 8)
-        b := s_mul_pos(s_add(inp.get(r + 1).or(SBIAS), inp.get(r + 2).or(SBIAS)), 8)
-        c := s_mul_pos(s_sub(inp.get(r + 1).or(SBIAS), inp.get(r + 2).or(SBIAS)), 8)
-        d := s_mul_pos(s_sub(inp.get(r + 0).or(SBIAS), inp.get(r + 3).or(SBIAS)), 8)
+        a := s_mul_pos(s_add(inp.get(r + 0).or(sbias_v()), inp.get(r + 3).or(sbias_v())), 8)
+        b := s_mul_pos(s_add(inp.get(r + 1).or(sbias_v()), inp.get(r + 2).or(sbias_v())), 8)
+        c := s_mul_pos(s_sub(inp.get(r + 1).or(sbias_v()), inp.get(r + 2).or(sbias_v())), 8)
+        d := s_mul_pos(s_sub(inp.get(r + 0).or(sbias_v()), inp.get(r + 3).or(sbias_v())), 8)
         tmp.set(r + 0, s_add(a, b))
         tmp.set(r + 2, s_sub(a, b))
         t1 := s_add(s_add(s_mul_pos(c, 2217), s_mul_pos(d, 5352)), s_from_u(14500))
@@ -158,14 +295,14 @@ fn fdct4x4(inp: List<u64>, mut out: List<u64>) -> u64:
         i = i + 1
     i = 0
     while i < 4:
-        a := s_add(tmp.get(0 + i).or(SBIAS), tmp.get(12 + i).or(SBIAS))
-        b := s_add(tmp.get(4 + i).or(SBIAS), tmp.get(8 + i).or(SBIAS))
-        c := s_sub(tmp.get(4 + i).or(SBIAS), tmp.get(8 + i).or(SBIAS))
-        d := s_sub(tmp.get(0 + i).or(SBIAS), tmp.get(12 + i).or(SBIAS))
+        a := s_add(tmp.get(0 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
+        b := s_add(tmp.get(4 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
+        c := s_sub(tmp.get(4 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
+        d := s_sub(tmp.get(0 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
         out.set(0 + i, s_shr(s_add(s_add(a, b), s_from_u(7)), 4))
         out.set(8 + i, s_shr(s_sub(s_add(a, s_from_u(7)), b), 4))
         mut v1 := s_shr(s_add(s_add(s_mul_pos(c, 2217), s_mul_pos(d, 5352)), s_from_u(12000)), 16)
-        if d != SBIAS:
+        if d != sbias_v():
             v1 = s_add(v1, s_from_u(1))
         out.set(4 + i, v1)
         out.set(12 + i, s_shr(s_add(s_sub(s_mul_pos(d, 2217), s_mul_pos(c, 5352)), s_from_u(51000)), 16))
@@ -177,15 +314,15 @@ fn fwht4x4(inp: List<u64>, mut out: List<u64>) -> u64:
     mut tmp: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        tmp.add(SBIAS)
+        tmp.add(sbias_v())
         zi = zi + 1
     mut i: u64 := 0
     while i < 4:
         r := i * 4
-        a := s_add(inp.get(r + 0).or(SBIAS), inp.get(r + 2).or(SBIAS))
-        d := s_add(inp.get(r + 1).or(SBIAS), inp.get(r + 3).or(SBIAS))
-        b := s_sub(inp.get(r + 1).or(SBIAS), inp.get(r + 3).or(SBIAS))
-        c := s_sub(inp.get(r + 0).or(SBIAS), inp.get(r + 2).or(SBIAS))
+        a := s_add(inp.get(r + 0).or(sbias_v()), inp.get(r + 2).or(sbias_v()))
+        d := s_add(inp.get(r + 1).or(sbias_v()), inp.get(r + 3).or(sbias_v()))
+        b := s_sub(inp.get(r + 1).or(sbias_v()), inp.get(r + 3).or(sbias_v()))
+        c := s_sub(inp.get(r + 0).or(sbias_v()), inp.get(r + 2).or(sbias_v()))
         tmp.set(r + 0, s_add(a, d))
         tmp.set(r + 1, s_add(b, c))
         tmp.set(r + 2, s_sub(a, d))
@@ -193,10 +330,10 @@ fn fwht4x4(inp: List<u64>, mut out: List<u64>) -> u64:
         i = i + 1
     i = 0
     while i < 4:
-        a := s_add(tmp.get(0 + i).or(SBIAS), tmp.get(8 + i).or(SBIAS))
-        d := s_add(tmp.get(4 + i).or(SBIAS), tmp.get(12 + i).or(SBIAS))
-        b := s_sub(tmp.get(4 + i).or(SBIAS), tmp.get(12 + i).or(SBIAS))
-        c := s_sub(tmp.get(0 + i).or(SBIAS), tmp.get(8 + i).or(SBIAS))
+        a := s_add(tmp.get(0 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
+        d := s_add(tmp.get(4 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
+        b := s_sub(tmp.get(4 + i).or(sbias_v()), tmp.get(12 + i).or(sbias_v()))
+        c := s_sub(tmp.get(0 + i).or(sbias_v()), tmp.get(8 + i).or(sbias_v()))
         out.set(0 + i, s_shr(s_add(s_add(a, d), s_from_u(1)), 1))
         out.set(4 + i, s_shr(s_add(s_add(b, c), s_from_u(1)), 1))
         out.set(8 + i, s_shr(s_add(s_sub(a, d), s_from_u(1)), 1))
@@ -275,7 +412,7 @@ fn encode_block(arena: slice<mut u8>, dflt_off: u64, mut be: List<u64>, qc: List
     mut scan: u64 := 16
     while scan > first_coeff:
         scan = scan - 1
-        if qc.get(zigzag(scan)).or(SBIAS) != SBIAS:
+        if qc.get(zigzag(scan)).or(sbias_v()) != sbias_v():
             last_nz = scan
             last_nz_ok = 1
             scan = first_coeff
@@ -292,8 +429,8 @@ fn encode_block(arena: slice<mut u8>, dflt_off: u64, mut be: List<u64>, qc: List
             return 1
         if prev_zero == 0:
             _ := be_put(arena, be, 1, dflt_prob(arena, dflt_off, plane, bd, ctx, 0))
-        v := qc.get(zigzag(i)).or(SBIAS)
-        if v == SBIAS:
+        v := qc.get(zigzag(i)).or(sbias_v())
+        if v == sbias_v():
             _ := be_put(arena, be, 0, dflt_prob(arena, dflt_off, plane, bd, ctx, 1))
             ctx = 0
             prev_zero = 1
@@ -384,7 +521,14 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
     dflt_off := scratch_off + 1088     # 1056
     dcq_off := scratch_off + 2176      # 128
     acq_off := scratch_off + 2304      # 256 (u16 LE)
-    p0_off := scratch_off + 2560       # Partition 0 staging
+    mb_w := (width + 15) / 16
+    mb_h := (height + 15) / 16
+    ystride := mb_w * 16
+    cstride := mb_w * 8
+    recon_y := scratch_off + 4096
+    recon_u := recon_y + ystride * mb_h * 16
+    recon_v := recon_u + cstride * mb_h * 8
+    p0_off := recon_v + cstride * mb_h * 8 + 64   # Partition 0 staging
     _ := vp8_tables.fill_coeff_update_probs(arena, upd_off)
     _ := vp8_tables.fill_default_coeff_probs(arena, dflt_off)
     _ := vp8_tables.fill_dc_qlookup(arena, dcq_off)
@@ -403,8 +547,6 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
         q_uv_dc = 132
     q_uv_ac := q_y_ac
 
-    mb_w := (width + 15) / 16
-    mb_h := (height + 15) / 16
     total_mbs := mb_w * mb_h
 
     # 1. Encode Partition 0 with EXACT RFC 6386 §13.4 coeff_update_probs
@@ -464,16 +606,23 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
     mut blk_q: List<u64> := []
     mut y_dcs: List<u64> := []
     mut y_all_q: List<u64> := []
+    mut y_rdc: List<u64> := []
+    mut rcoef: List<u64> := []
     mut zi: u64 := 0
     while zi < 16:
-        blk_in.add(SBIAS)
-        blk_dct.add(SBIAS)
-        blk_q.add(SBIAS)
-        y_dcs.add(SBIAS)
+        blk_in.add(sbias_v())
+        blk_dct.add(sbias_v())
+        blk_q.add(sbias_v())
+        y_dcs.add(sbias_v())
+        zi = zi + 1
+    zi = 0
+    while zi < 16:
+        y_rdc.add(sbias_v())
+        rcoef.add(sbias_v())
         zi = zi + 1
     zi = 0
     while zi < 256:
-        y_all_q.add(SBIAS)
+        y_all_q.add(sbias_v())
         zi = zi + 1
 
     mut mby: u64 := 0
@@ -484,6 +633,15 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
         mut left_v: List<u64> := [0, 0]
         mut mbx: u64 := 0
         while mbx < mb_w:
+            mut have_t: u64 := 0
+            mut have_l: u64 := 0
+            if mby > 0:
+                have_t = 1
+            if mbx > 0:
+                have_l = 1
+            pred_y := vp8_dc_pred(arena, recon_y, ystride, mbx * 16, mby * 16, 16, have_t, have_l)
+            pred_u := vp8_dc_pred(arena, recon_u, cstride, mbx * 8, mby * 8, 8, have_t, have_l)
+            pred_v := vp8_dc_pred(arena, recon_v, cstride, mbx * 8, mby * 8, 8, have_t, have_l)
             # 16 Y 4x4 subblocks
             mut by: u64 := 0
             while by < 4:
@@ -504,27 +662,28 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
                             g := arena[poff + 1] as u64
                             b := arena[poff + 2] as u64
                             luma := ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16
-                            blk_in.set(ry * 4 + rx, s_sub(s_from_u(luma), s_from_u(128)))
+                            blk_in.set(ry * 4 + rx, s_sub(s_from_u(luma), s_from_u(pred_y)))
                             rx = rx + 1
                         ry = ry + 1
                     _ := fdct4x4(blk_in, blk_dct)
                     bidx := by * 4 + bx
-                    y_dcs.set(bidx, blk_dct.get(0).or(SBIAS))
-                    y_all_q.set(bidx * 16 + 0, SBIAS)
+                    y_dcs.set(bidx, blk_dct.get(0).or(sbias_v()))
+                    y_all_q.set(bidx * 16 + 0, sbias_v())
                     mut ki: u64 := 1
                     while ki < 16:
-                        y_all_q.set(bidx * 16 + ki, s_qdiv(blk_dct.get(ki).or(SBIAS), q_y_ac))
+                        y_all_q.set(bidx * 16 + ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_y_ac))
                         ki = ki + 1
                     bx = bx + 1
                 by = by + 1
 
             # Y2 Walsh-Hadamard block
             _ := fwht4x4(y_dcs, blk_dct)
-            blk_q.set(0, s_qdiv(blk_dct.get(0).or(SBIAS), q_y2_dc))
+            blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_y2_dc))
             mut wi: u64 := 1
             while wi < 16:
-                blk_q.set(wi, s_qdiv(blk_dct.get(wi).or(SBIAS), q_y2_ac))
+                blk_q.set(wi, s_qdiv(blk_dct.get(wi).or(sbias_v()), q_y2_ac))
                 wi = wi + 1
+            _ := vp8_iwht(blk_q, q_y2_dc, q_y2_ac, y_rdc)
             nz2 := encode_block(arena, dflt_off, t0, blk_q, 1, 0, top_y2.get(mbx).or(0) + left_y2)
             top_y2.set(mbx, nz2)
             left_y2 = nz2
@@ -537,8 +696,18 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
                     bidx := by * 4 + bx
                     mut ki: u64 := 0
                     while ki < 16:
-                        blk_q.set(ki, y_all_q.get(bidx * 16 + ki).or(SBIAS))
+                        blk_q.set(ki, y_all_q.get(bidx * 16 + ki).or(sbias_v()))
                         ki = ki + 1
+                    _ := vp8_dequant(blk_q, q_y_dc, q_y_ac, 1, y_rdc.get(bidx).or(sbias_v()), rcoef)
+                    yoff := recon_y + (mby * 16 + by * 4) * ystride + mbx * 16 + bx * 4
+                    mut fy: u64 := 0
+                    while fy < 4:
+                        mut fx: u64 := 0
+                        while fx < 4:
+                            arena[yoff + fy * ystride + fx] = pred_y as u8
+                            fx = fx + 1
+                        fy = fy + 1
+                    _ := vp8_idct_add(arena, rcoef, yoff, ystride)
                     ctx := top_y.get(mbx * 4 + bx).or(0) + left_y.get(by).or(0)
                     nzy := encode_block(arena, dflt_off, t0, blk_q, 0, 1, ctx)
                     top_y.set(mbx * 4 + bx, nzy)
@@ -566,15 +735,25 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
                             g := arena[poff + 1] as u64
                             b := arena[poff + 2] as u64
                             cb_s := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(b), 112), s_mul_pos(s_from_u(r), 38)), s_mul_pos(s_from_u(g), 74)), s_from_u(128)), 8)
-                            blk_in.set(ry * 4 + rx, cb_s)
+                            blk_in.set(ry * 4 + rx, s_sub(s_add(cb_s, s_from_u(128)), s_from_u(pred_u)))
                             rx = rx + 1
                         ry = ry + 1
                     _ := fdct4x4(blk_in, blk_dct)
-                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(SBIAS), q_uv_dc))
+                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_uv_dc))
                     mut ki: u64 := 1
                     while ki < 16:
-                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(SBIAS), q_uv_ac))
+                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_uv_ac))
                         ki = ki + 1
+                    _ := vp8_dequant(blk_q, q_uv_dc, q_uv_ac, 0, 0, rcoef)
+                    uoff := recon_u + (mby * 8 + by * 4) * cstride + mbx * 8 + bx * 4
+                    mut fy: u64 := 0
+                    while fy < 4:
+                        mut fx: u64 := 0
+                        while fx < 4:
+                            arena[uoff + fy * cstride + fx] = pred_u as u8
+                            fx = fx + 1
+                        fy = fy + 1
+                    _ := vp8_idct_add(arena, rcoef, uoff, cstride)
                     ctx := top_u.get(mbx * 2 + bx).or(0) + left_u.get(by).or(0)
                     nzu := encode_block(arena, dflt_off, t0, blk_q, 2, 0, ctx)
                     top_u.set(mbx * 2 + bx, nzu)
@@ -602,15 +781,25 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
                             g := arena[poff + 1] as u64
                             b := arena[poff + 2] as u64
                             cr_s := s_shr(s_add(s_sub(s_sub(s_mul_pos(s_from_u(r), 112), s_mul_pos(s_from_u(g), 94)), s_mul_pos(s_from_u(b), 18)), s_from_u(128)), 8)
-                            blk_in.set(ry * 4 + rx, cr_s)
+                            blk_in.set(ry * 4 + rx, s_sub(s_add(cr_s, s_from_u(128)), s_from_u(pred_v)))
                             rx = rx + 1
                         ry = ry + 1
                     _ := fdct4x4(blk_in, blk_dct)
-                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(SBIAS), q_uv_dc))
+                    blk_q.set(0, s_qdiv(blk_dct.get(0).or(sbias_v()), q_uv_dc))
                     mut ki: u64 := 1
                     while ki < 16:
-                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(SBIAS), q_uv_ac))
+                        blk_q.set(ki, s_qdiv(blk_dct.get(ki).or(sbias_v()), q_uv_ac))
                         ki = ki + 1
+                    _ := vp8_dequant(blk_q, q_uv_dc, q_uv_ac, 0, 0, rcoef)
+                    voff := recon_v + (mby * 8 + by * 4) * cstride + mbx * 8 + bx * 4
+                    mut fy: u64 := 0
+                    while fy < 4:
+                        mut fx: u64 := 0
+                        while fx < 4:
+                            arena[voff + fy * cstride + fx] = pred_v as u8
+                            fx = fx + 1
+                        fy = fy + 1
+                    _ := vp8_idct_add(arena, rcoef, voff, cstride)
                     ctx := top_v.get(mbx * 2 + bx).or(0) + left_v.get(by).or(0)
                     nzv := encode_block(arena, dflt_off, t0, blk_q, 2, 0, ctx)
                     top_v.set(mbx * 2 + bx, nzv)
@@ -629,6 +818,8 @@ pub fn encode_webp_vp8_lossy_full_rgba(arena: slice<mut u8>, rgba_off: u64, widt
     blk_q.free()
     y_dcs.free()
     y_all_q.free()
+    y_rdc.free()
+    rcoef.free()
     top_y.free()
     top_y2.free()
     top_u.free()
