@@ -64,4 +64,13 @@ Endpoints (default `http://127.0.0.1:8090`):
     - `packages/web/deploy.laras` (minimal `FROM scratch` **`Dockerfile`** generator only).
     - `packages/web/session.laras` (stateless 72-byte `HMAC-SHA256` session token with `linux.getrandom` nonce, constant-time verify, expiry reject).
     - `packages/web/telemetry.laras` (W3C `traceparent` parser/generator + structured JSON access log).
-- **Remaining limits:** `server_tls_main.laras` processes accepted TCP connections sequentially (multi-worker/async epoll loop is optional future scaling). `dev_runner.py` remains available alongside the pure-Laras runner modules. Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.
+  - **Unified pure-Laras CLI (`packages/web/web_cli.laras`, Python `dev_runner.py` removed):**
+    - Subcommands: `new <dir>`, `gen-routes <out_file>`, `scan-routes <routes_dir> <out_openapi_json>`, `dockerfile <binary_name> <port> <out_file>`, `bundle-js <in_js> <out_js>`, `hash-asset <in> <out_dir> <stem> <ext>`, `watch <dir> <binary> [max_polls]`.
+    - Verified end-to-end as a standalone native Linux x64 binary (`ALL_WEB_CLI_TESTS_OK`: `new`, `scan-routes` OpenAPI 3.1.0, `dockerfile` 129 B `FROM scratch`, `bundle-js` tree-shaking `deadFn` out while keeping `liveFn`, `watch`).
+  - **Opt-in SPA client router & pure-Laras bundler (`SPA_BUNDLER_VERIFY: 3/3`):**
+    - `packages/web/router_client.js`: opt-in soft navigation (`a[data-laras-nav]`), LRU-16 prefetch cache, `document.startViewTransition` fallback, and `popstate` support (default SSR remains 0 KB JS; syntax-verified with `node --check`).
+    - `packages/web/bundler.laras`: CSS comment-stripping/minification, overflow-safe 32-bit bundle hashing, and ES module export reachability tree-shaking.
+  - **Linux-first `epoll` + `O_NONBLOCK` syscalls (`G2 == G3`, `04199b05...`, `LARAS_70` on `windows-x64`):**
+    - `linux.epoll_create()`, `linux.epoll_ctl_add(epfd, fd)`, `linux.epoll_wait(epfd, events_slice)`, `linux.set_nonblock(fd)` wired into `server_tls_main.laras`.
+    - Live `epoll` oracle verification: `curl --http2` (`200 /health`, `403` no CSRF, `303` valid buy, `{"stock":1,"sales":1,"revenue_idr":60000}`), `curl --http1.1` (`200 OK`), `h2load -n 64 -c 4 -m 8`: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`4.85s`, `13.20 req/s`).
+- **Remaining limits:** `server_tls_main.laras` uses a single-process `epoll` (`epoll_create1`, `O_NONBLOCK`, `epoll_ctl_add`, `epoll_wait`) accept loop over TLS 1.3 + HTTP/2 (multi-worker `SO_REUSEPORT` or full per-connection non-blocking multiplexing is optional future scaling). Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.

@@ -1,0 +1,136 @@
+#! Pure-Laras CSS/JS bundler with comment/whitespace minification,
+#! 32-bit overflow-safe content hashing, and ES module export reachability tree-shaking.
+#! Zero raw `linux.alloc(`; zero external Node/esbuild dependency.
+
+use:
+    assets
+
+fn is_space(byte_value: u64) -> u64:
+    if byte_value == 32 or byte_value == 9 or byte_value == 10 or byte_value == 13:
+        return 1
+    return 0
+
+fn is_ident_char(byte_value: u64) -> u64:
+    if (byte_value >= 97 and byte_value <= 122) or (byte_value >= 65 and byte_value <= 90) or (byte_value >= 48 and byte_value <= 57) or byte_value == 95 or byte_value == 36:
+        return 1
+    return 0
+
+fn match_literal(arena: slice<u8>, offset: u64, end_offset: u64, literal: string) -> u64:
+    length := str.len(literal)
+    if offset + length > end_offset:
+        return 0
+    mut index: u64 := 0
+    while index < length:
+        if (arena[offset + index] as u64) != (str.at(literal, index) as u64):
+            return 0
+        index = index + 1
+    return 1
+
+fn count_identifier_uses(arena: slice<u8>, start: u64, length: u64, name_offset: u64, name_length: u64) -> u64:
+    end_offset := start + length
+    mut count: u64 := 0
+    mut cursor: u64 := start
+    while cursor + name_length <= end_offset:
+        mut matched: u64 := 1
+        mut index: u64 := 0
+        while index < name_length:
+            if (arena[cursor + index] as u64) != (arena[name_offset + index] as u64):
+                matched = 0
+                break
+            index = index + 1
+        if matched == 1:
+            mut left_ok: u64 := 1
+            mut right_ok: u64 := 1
+            if cursor > start and is_ident_char(arena[cursor - 1] as u64) == 1:
+                left_ok = 0
+            if cursor + name_length < end_offset and is_ident_char(arena[cursor + name_length] as u64) == 1:
+                right_ok = 0
+            if left_ok == 1 and right_ok == 1:
+                count = count + 1
+                cursor = cursor + name_length
+            else:
+                cursor = cursor + 1
+        else:
+            cursor = cursor + 1
+    return count
+
+## Minify CSS by stripping `/* ... */` comments and collapsing redundant whitespace.
+## Returns output byte length written into `arena[out_offset..]`.
+pub fn minify_css(arena: slice<mut u8>, src_offset: u64, src_length: u64, out_offset: u64) -> u64:
+    end_offset := src_offset + src_length
+    mut read_cursor: u64 := src_offset
+    mut write_cursor: u64 := out_offset
+    mut last_space: u64 := 1
+    while read_cursor < end_offset:
+        ch := arena[read_cursor] as u64
+        if ch == 47 and read_cursor + 1 < end_offset and (arena[read_cursor + 1] as u64) == 42:
+            read_cursor = read_cursor + 2
+            while read_cursor + 1 < end_offset and not ((arena[read_cursor] as u64) == 42 and (arena[read_cursor + 1] as u64) == 47):
+                read_cursor = read_cursor + 1
+            if read_cursor + 1 < end_offset:
+                read_cursor = read_cursor + 2
+        elif is_space(ch) == 1:
+            if last_space == 0:
+                arena[write_cursor] = 32 as u8
+                write_cursor = write_cursor + 1
+                last_space = 1
+            read_cursor = read_cursor + 1
+        else:
+            arena[write_cursor] = ch as u8
+            write_cursor = write_cursor + 1
+            last_space = 0
+            read_cursor = read_cursor + 1
+    if write_cursor > out_offset and (arena[write_cursor - 1] as u64) == 32:
+        write_cursor = write_cursor - 1
+    return write_cursor - out_offset
+
+## Tree-shake unreachable `export function <name>(...) { ... }` blocks from JS source.
+## Keeps every exported function whose identifier is referenced at least once outside
+## its own declaration header (`count_identifier_uses >= 2`), plus all non-export code.
+## Returns output byte length written into `arena[out_offset..]`.
+pub fn tree_shake_js(arena: slice<mut u8>, src_offset: u64, src_length: u64, out_offset: u64) -> u64:
+    end_offset := src_offset + src_length
+    mut read_cursor: u64 := src_offset
+    mut write_cursor: u64 := out_offset
+    while read_cursor < end_offset:
+        if match_literal(arena, read_cursor, end_offset, "export function ") == 1:
+            decl_start := read_cursor
+            name_start := read_cursor + 16
+            mut name_end: u64 := name_start
+            while name_end < end_offset and is_ident_char(arena[name_end] as u64) == 1:
+                name_end = name_end + 1
+            name_len := name_end - name_start
+            # Scan forward to matching closing brace '}'
+            mut scan: u64 := name_end
+            mut brace_depth: u64 := 0
+            mut saw_open: u64 := 0
+            while scan < end_offset:
+                sc := arena[scan] as u64
+                if sc == 123: # '{'
+                    brace_depth = brace_depth + 1
+                    saw_open = 1
+                elif sc == 125: # '}'
+                    if brace_depth > 0:
+                        brace_depth = brace_depth - 1
+                    if saw_open == 1 and brace_depth == 0:
+                        scan = scan + 1
+                        break
+                scan = scan + 1
+            decl_end := scan
+            uses := count_identifier_uses(arena, src_offset, src_length, name_start, name_len)
+            if uses >= 2:
+                mut copy_cursor: u64 := decl_start
+                while copy_cursor < decl_end:
+                    arena[write_cursor] = arena[copy_cursor]
+                    write_cursor = write_cursor + 1
+                    copy_cursor = copy_cursor + 1
+            read_cursor = decl_end
+        else:
+            arena[write_cursor] = arena[read_cursor]
+            write_cursor = write_cursor + 1
+            read_cursor = read_cursor + 1
+    return write_cursor - out_offset
+
+## Return 32-bit overflow-safe bundle content hash for cache-busting filenames.
+pub fn bundle_hash(arena: slice<u8>, offset: u64, length: u64) -> u64:
+    return assets.content_hash32(slice(arena, offset, length), length)

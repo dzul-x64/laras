@@ -92,6 +92,7 @@ const PARSE_SCRATCH: u64 = 112640  # 2048
 const CERT_TMP: u64 = 114688       # 4096 (hot reload staging)
 const SEED_TMP: u64 = 118784       # 32   (hot reload staging)
 const SNI_HOST: u64 = 118816       # 256  (parsed ClientHello SNI)
+const EPOLL_EVENTS: u64 = 119296   # 1024 (64 * 16-byte epoll_event scratch)
 
 fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
     buffer[offset] = ((value >> 8) & 255) as u8
@@ -526,24 +527,45 @@ pub fn main() -> u64:
     mut active_cert_length: u64 := certificate_length
     mut active_cred_hash: u64 := fingerprint_credentials(arena, ED_SEED, CERT_DER, active_cert_length)
 
-    println("WEB_INVENTORY_HTTPS_SERVER: listening on https://127.0.0.1:8443")
+    epfd := linux.epoll_create()
+    if epfd > 1048576:
+        println("TLS_ERR: epoll_create failed")
+        net.close_stream(listen_fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 6
+    _ := linux.set_nonblock(listen_fd)
+    if linux.epoll_ctl_add(epfd, listen_fd) != 0:
+        println("TLS_ERR: epoll_ctl_add failed")
+        net.close_stream(listen_fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 7
+
+    println("WEB_INVENTORY_HTTPS_SERVER: listening on https://127.0.0.1:8443 (epoll)")
     mut running: u64 := 1
     while running == 1:
-        client_fd := net.accept_stream(listen_fd)
-        if net.net_error(client_fd) == 0:
-            next_seed_length := load_file_bytes("/tmp/laras_tls_seed.bin", arena, SEED_TMP, 32)
-            next_cert_length := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_TMP, 4096)
-            if next_seed_length == 32 and next_cert_length > 0:
-                next_hash := fingerprint_credentials(arena, SEED_TMP, CERT_TMP, next_cert_length)
-                if next_hash != active_cred_hash:
-                    _ := copy_bytes(arena, SEED_TMP, ED_SEED, 32)
-                    _ := copy_bytes(arena, CERT_TMP, CERT_DER, next_cert_length)
-                    active_cert_length = next_cert_length
-                    active_cred_hash = next_hash
-                    println("TLS_CERT_RELOADED: len=\(active_cert_length) hash=\(active_cred_hash)")
-            _ := handle_tls_connection(client_fd, arena, active_cert_length)
-            net.close_stream(client_fd)
-        else:
+        ready_count := linux.epoll_wait(epfd, slice(arena, EPOLL_EVENTS, 1024))
+        if ready_count > 0 and ready_count <= 64:
+            mut draining: u64 := 1
+            while draining == 1:
+                client_fd := net.accept_stream(listen_fd)
+                if net.net_error(client_fd) == 0:
+                    next_seed_length := load_file_bytes("/tmp/laras_tls_seed.bin", arena, SEED_TMP, 32)
+                    next_cert_length := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_TMP, 4096)
+                    if next_seed_length == 32 and next_cert_length > 0:
+                        next_hash := fingerprint_credentials(arena, SEED_TMP, CERT_TMP, next_cert_length)
+                        if next_hash != active_cred_hash:
+                            _ := copy_bytes(arena, SEED_TMP, ED_SEED, 32)
+                            _ := copy_bytes(arena, CERT_TMP, CERT_DER, next_cert_length)
+                            active_cert_length = next_cert_length
+                            active_cred_hash = next_hash
+                            println("TLS_CERT_RELOADED: len=\(active_cert_length) hash=\(active_cred_hash)")
+                    _ := handle_tls_connection(client_fd, arena, active_cert_length)
+                    net.close_stream(client_fd)
+                else:
+                    draining = 0
+        elif ready_count > 1048576:
             running = 0
 
     net.close_stream(listen_fd)

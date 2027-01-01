@@ -3229,7 +3229,7 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
         if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:
@@ -7022,6 +7022,130 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
             b_u8(code, 129)
             b_u8(code, 196)
             b_u32(code, 2304)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_epoll_create():
+            if is_linux != 1:
+                return 70
+            # mov edi, 0x80000 (EPOLL_CLOEXEC)
+            b_u8(code, 191)
+            b_u32(code, 524288)
+            # mov eax, 291 (SYS_epoll_create1)
+            b_u8(code, 184)
+            b_u32(code, 291)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_epoll_ctl():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            emit_mov_rcx_slot(code, a2)
+            # sub rsp, 16; struct epoll_event { u32 events=1 (EPOLLIN), u64 data=rcx }
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 236)
+            b_u8(code, 16)
+            # mov dword [rsp], 1
+            b_u8(code, 199)
+            b_u8(code, 4)
+            b_u8(code, 36)
+            b_u32(code, 1)
+            # mov qword [rsp+4], rcx
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 76)
+            b_u8(code, 36)
+            b_u8(code, 4)
+            # mov rdi, rax (epfd); mov esi, 1 (EPOLL_CTL_ADD); mov rdx, rcx (fd); mov r10, rsp
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 199)
+            b_u8(code, 190)
+            b_u32(code, 1)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 202)
+            b_u8(code, 73)
+            b_u8(code, 137)
+            b_u8(code, 226)
+            # mov eax, 233 (SYS_epoll_ctl); syscall
+            b_u8(code, 184)
+            b_u32(code, 233)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # add rsp, 16
+            b_u8(code, 72)
+            b_u8(code, 131)
+            b_u8(code, 196)
+            b_u8(code, 16)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_epoll_wait():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            emit_mov_rcx_slot(code, a2)
+            # mov rdi, rax (epfd); mov rsi, [rcx] (events ptr); mov rdx, [rcx+8] (bytes); shr rdx, 4 (safe maxevents <= len/16)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 199)
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 49)
+            b_u8(code, 72)
+            b_u8(code, 139)
+            b_u8(code, 81)
+            b_u8(code, 8)
+            b_u8(code, 72)
+            b_u8(code, 193)
+            b_u8(code, 234)
+            b_u8(code, 4)
+            # mov r10d, 100 (timeout 100 ms)
+            b_u8(code, 65)
+            b_u8(code, 186)
+            b_u32(code, 100)
+            # mov eax, 232 (SYS_epoll_wait); syscall
+            b_u8(code, 184)
+            b_u32(code, 232)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            emit_mov_slot_rax(code, digit_value)
+            index = index + 1
+            continue
+        if opcode == tac.op_set_nonblock():
+            if is_linux != 1:
+                return 70
+            emit_mov_rax_slot(code, a1)
+            # mov rdi, rax; mov esi, 3 (F_GETFL); xor edx, edx; mov eax, 72 (SYS_fcntl); syscall
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 199)
+            b_u8(code, 190)
+            b_u32(code, 3)
+            b_u8(code, 49)
+            b_u8(code, 210)
+            b_u8(code, 184)
+            b_u32(code, 72)
+            b_u8(code, 15)
+            b_u8(code, 5)
+            # or rax, 0x800 (O_NONBLOCK); mov rdx, rax; mov esi, 4 (F_SETFL); mov eax, 72; syscall
+            b_u8(code, 72)
+            b_u8(code, 13)
+            b_u32(code, 2048)
+            b_u8(code, 72)
+            b_u8(code, 137)
+            b_u8(code, 194)
+            b_u8(code, 190)
+            b_u32(code, 4)
+            b_u8(code, 184)
+            b_u32(code, 72)
+            b_u8(code, 15)
+            b_u8(code, 5)
             emit_mov_slot_rax(code, digit_value)
             index = index + 1
             continue

@@ -1,9 +1,13 @@
 #! Standalone pure-Laras CLI for the Web Meta-Framework (`packages/web/`).
 #! Subcommands:
-#!   new <dir>                              scaffold laras.toml, main.laras, and styles.css
-#!   gen-routes <out_file>                  emit precedence-sorted generated_routes.laras
+#!   new <dir>                                    scaffold laras.toml, main.laras, and styles.css
+#!   gen-routes <out_file>                        emit precedence-sorted generated_routes.laras
+#!   scan-routes <routes_dir> <out_openapi_json>  recursively scan routes/ & emit OpenAPI 3.1.0 JSON
+#!   dockerfile <binary_name> <port> <out_file>   emit minimal FROM scratch Dockerfile
+#!   bundle-js <in_js> <out_js>                   tree-shake unreachable export functions
 #!   hash-asset <in_file> <out_dir> <stem> <ext>  fingerprint static asset via FNV-style 64-bit hash
-#!   --help                                 show usage
+#!   watch <dir> <binary> [max_polls]             pure-Laras watcher with graceful restart (SIGTERM+wait4)
+#!   --help                                       show usage
 #! Zero raw `linux.alloc(`; uses bounded GPMDI region.
 
 use:
@@ -13,6 +17,10 @@ use:
     route_manifest
     route_gen
     ssg
+    deploy
+    bundler
+    pure_laras_route_scanner
+    pure_laras_dev_watcher
 
 fn string_matches(left: string, right: string) -> bool:
     left_length := str.len(left)
@@ -55,10 +63,14 @@ fn write_slice_to_file(path_bytes: slice<u8>, content_bytes: slice<u8>, content_
 fn command_help() -> u64:
     println("usage: laras run packages/web/web_cli.laras -- <command> [args]")
     println("commands:")
-    println("  new <dir>                                  scaffold laras.toml, main.laras, styles.css")
-    println("  gen-routes <out_file>                      emit precedence-sorted generated_routes.laras")
-    println("  hash-asset <in> <out_dir> <stem> <ext>     write content-hashed static asset")
-    println("  --help                                     show this help")
+    println("  new <dir>                                    scaffold laras.toml, main.laras, styles.css")
+    println("  gen-routes <out_file>                        emit precedence-sorted generated_routes.laras")
+    println("  scan-routes <routes_dir> <out_openapi_json>  scan routes/ & emit OpenAPI 3.1.0 JSON")
+    println("  dockerfile <binary_name> <port> <out_file>   emit minimal FROM scratch Dockerfile")
+    println("  bundle-js <in_js> <out_js>                   tree-shake unreachable export functions")
+    println("  hash-asset <in> <out_dir> <stem> <ext>       write content-hashed static asset")
+    println("  watch <dir> <binary> [max_polls]             watch directory & restart child gracefully")
+    println("  --help                                       show this help")
     return 0
 
 fn command_new(arena: slice<mut u8>, target_directory: string) -> u64:
@@ -151,6 +163,120 @@ fn command_hash_asset(arena: slice<mut u8>, input_path: string, output_directory
     println("WEB_CLI_HASH_ASSET_OK: bytes=\(total_bytes)")
     return 0
 
+fn command_scan_routes(arena: slice<mut u8>, routes_dir: string, out_file: string) -> u64:
+    root_len := schema.put_string(arena, 30720, routes_dir)
+    mut out_cursor: u64 := 32768 + schema.put_string(arena, 32768, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Laras Routes\",\"version\":\"1.0.0\"},\"paths\":{")
+    mut state: List<u64> := [0, out_cursor]
+    count := pure_laras_route_scanner.scan_routes_to_openapi(arena, 30720, root_len, 31232, 0, 0, 0, 24576, 27648, state)
+    out_cursor = state.get(1).or(out_cursor)
+    state.free()
+    out_cursor = out_cursor + schema.put_string(arena, out_cursor, "}}")
+    total_bytes := out_cursor - 32768
+    out_path_len := schema.put_string(arena, 31744, out_file)
+    if write_slice_to_file(slice(arena, 31744, out_path_len), slice(arena, 32768, total_bytes), total_bytes) != 0:
+        println("WEB_CLI_ERROR: failed to write OpenAPI JSON")
+        return 1
+    println("WEB_CLI_SCAN_ROUTES_OK: routes=\(count) bytes=\(total_bytes)")
+    return 0
+
+fn command_dockerfile(arena: slice<mut u8>, binary_name: string, port_text: string, out_file: string) -> u64:
+    mut port_number: u64 := 0
+    mut index: u64 := 0
+    while index < str.len(port_text):
+        digit := str.at(port_text, index) as u64
+        if digit >= 48 and digit <= 57:
+            port_number = port_number * 10 + (digit - 48)
+        index = index + 1
+    if port_number == 0:
+        port_number = 8443
+    df_len := deploy.emit_dockerfile(arena, 4096, binary_name, port_number)
+    out_path_len := schema.put_string(arena, 0, out_file)
+    if write_slice_to_file(slice(arena, 0, out_path_len), slice(arena, 4096, df_len), df_len) != 0:
+        println("WEB_CLI_ERROR: failed to write Dockerfile")
+        return 1
+    println("WEB_CLI_DOCKERFILE_OK: bytes=\(df_len) port=\(port_number)")
+    return 0
+
+fn command_bundle_js(arena: slice<mut u8>, input_path: string, output_path: string) -> u64:
+    in_len := schema.put_string(arena, 0, input_path)
+    mut opened: u64 := 0
+    mut file_fd: u64 := 0
+    match linux.open_path(slice(arena, 0, in_len)):
+        ok(fd):
+            file_fd = fd
+            opened = 1
+        err(open_err):
+            opened = 0
+    if opened == 0:
+        println("WEB_CLI_ERROR: cannot open JS input")
+        return 1
+    mut total_bytes: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total_bytes < 24576:
+        match linux.read(file_fd, slice(arena, 4096 + total_bytes, 24576 - total_bytes)):
+            ok(chunk):
+                if chunk == 0:
+                    reading = 0
+                else:
+                    total_bytes = total_bytes + chunk
+            err(read_err):
+                reading = 0
+    match linux.close(file_fd):
+        ok(done):
+            opened = 0
+        err(close_err):
+            opened = 0
+    shaken_len := bundler.tree_shake_js(arena, 4096, total_bytes, 32768)
+    hash_val := bundler.bundle_hash(arena, 32768, shaken_len)
+    out_len := schema.put_string(arena, 0, output_path)
+    if write_slice_to_file(slice(arena, 0, out_len), slice(arena, 32768, shaken_len), shaken_len) != 0:
+        println("WEB_CLI_ERROR: failed to write bundled JS")
+        return 1
+    println("WEB_CLI_BUNDLE_JS_OK: in=\(total_bytes) out=\(shaken_len) hash=\(hash_val)")
+    return 0
+
+fn parse_u64_decimal(text: string) -> u64:
+    mut value: u64 := 0
+    mut index: u64 := 0
+    while index < str.len(text):
+        digit := str.at(text, index) as u64
+        if digit >= 48 and digit <= 57:
+            value = value * 10 + (digit - 48)
+        index = index + 1
+    return value
+
+fn command_watch(arena: slice<mut u8>, watch_dir: string, binary_path: string, max_polls: u64) -> u64:
+    root_len := schema.put_string(arena, 40960, watch_dir)
+    mut stats: List<u64> := [0, 2166136261]
+    _ := pure_laras_dev_watcher.scan_tree_recursive(arena, 40960, root_len, 0, 0, 32768, 36864, stats)
+    mut last_files: u64 := stats.get(0).or(0)
+    mut last_hash: u64 := stats.get(1).or(2166136261)
+    stats.free()
+    mut child_pid: u64 := 0
+    if str.len(binary_path) > 0 and string_matches(binary_path, "none") == false:
+        child_pid = linux.spawn_path(binary_path)
+    println("WEB_CLI_WATCH_START: files=\(last_files) fingerprint=\(last_hash) pid=\(child_pid)")
+    mut polls: u64 := 0
+    while max_polls == 0 or polls < max_polls:
+        _ := linux.sleep_ms(100)
+        mut next_stats: List<u64> := [0, 2166136261]
+        _ := pure_laras_dev_watcher.scan_tree_recursive(arena, 40960, root_len, 0, 0, 32768, 36864, next_stats)
+        next_files := next_stats.get(0).or(0)
+        next_hash := next_stats.get(1).or(2166136261)
+        next_stats.free()
+        if next_hash != last_hash:
+            last_files = next_files
+            last_hash = next_hash
+            if child_pid > 0:
+                child_pid = pure_laras_dev_watcher.restart_child_gracefully(child_pid, binary_path, 50)
+            println("WEB_CLI_WATCH_RELOAD: files=\(last_files) fingerprint=\(last_hash) pid=\(child_pid)")
+        polls = polls + 1
+    if child_pid > 0:
+        _ := linux.terminate(child_pid, 15)
+        _ := linux.wait_pid(child_pid)
+    println("WEB_CLI_WATCH_OK: polls=\(polls) files=\(last_files)")
+    return 0
+
 fn main() -> u64:
     if linux.argc() < 2:
         return command_help()
@@ -177,8 +303,18 @@ fn main() -> u64:
         result_code = command_new(arena, linux.arg(2))
     elif string_matches(subcommand, "gen-routes") and linux.argc() == 3:
         result_code = command_gen_routes(arena, linux.arg(2))
+    elif string_matches(subcommand, "scan-routes") and linux.argc() == 4:
+        result_code = command_scan_routes(arena, linux.arg(2), linux.arg(3))
+    elif string_matches(subcommand, "dockerfile") and linux.argc() == 5:
+        result_code = command_dockerfile(arena, linux.arg(2), linux.arg(3), linux.arg(4))
+    elif string_matches(subcommand, "bundle-js") and linux.argc() == 4:
+        result_code = command_bundle_js(arena, linux.arg(2), linux.arg(3))
     elif string_matches(subcommand, "hash-asset") and linux.argc() == 6:
         result_code = command_hash_asset(arena, linux.arg(2), linux.arg(3), linux.arg(4), linux.arg(5))
+    elif string_matches(subcommand, "watch") and linux.argc() == 4:
+        result_code = command_watch(arena, linux.arg(2), linux.arg(3), 0)
+    elif string_matches(subcommand, "watch") and linux.argc() == 5:
+        result_code = command_watch(arena, linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
     else:
         _ := command_help()
         result_code = 1

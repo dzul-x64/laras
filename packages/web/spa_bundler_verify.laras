@@ -1,0 +1,79 @@
+#! Standalone verification suite for `packages/web/bundler.laras`:
+#!   1. CSS comment stripping + whitespace minification
+#!   2. Deterministic 32-bit overflow-safe bundle hash
+#!   3. JS ES module export reachability tree-shaking (removes dead export, keeps live export)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    bundler
+
+fn put_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn has_substring(arena: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    needle_length := str.len(needle)
+    if needle_length == 0 or needle_length > length:
+        return 0
+    mut offset: u64 := 0
+    while offset + needle_length <= length:
+        mut matched: u64 := 1
+        mut index: u64 := 0
+        while index < needle_length:
+            if (arena[start + offset + index] as u64) != (str.at(needle, index) as u64):
+                matched = 0
+                break
+            index = index + 1
+        if matched == 1:
+            return 1
+        offset = offset + 1
+    return 0
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 32768)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 16384, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. CSS minify
+    css_len := put_text(arena, 0, "/* comment */  body {   color:  red;  }")
+    min_len := bundler.minify_css(arena, 0, css_len, 512)
+    if min_len < css_len and has_substring(arena, 512, min_len, "comment") == 0 and has_substring(arena, 512, min_len, "body { color: red; }") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: minify_css len=\(min_len)")
+
+    # 2. Bundle hash determinism
+    h1 := bundler.bundle_hash(arena, 512, min_len)
+    h2 := bundler.bundle_hash(arena, 512, min_len)
+    if h1 == h2 and h1 != 0:
+        passed = passed + 1
+    else:
+        println("FAIL: bundle_hash")
+
+    # 3. JS tree-shaking: keep `usedFn`, drop `unusedFn`
+    js_src := "export function unusedFn() { return 1; }\nexport function usedFn() { return 2; }\nconsole.log(usedFn());"
+    js_len := put_text(arena, 1024, js_src)
+    shaken_len := bundler.tree_shake_js(arena, 1024, js_len, 2048)
+    if shaken_len < js_len and has_substring(arena, 2048, shaken_len, "unusedFn") == 0 and has_substring(arena, 2048, shaken_len, "usedFn") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: tree_shake_js len=\(shaken_len)")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("SPA_BUNDLER_VERIFY: \(passed)/3")
+    if passed == 3:
+        return 0
+    return 1
