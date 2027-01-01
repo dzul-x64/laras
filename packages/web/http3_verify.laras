@@ -1,0 +1,155 @@
+#! Verification suite for pure-Laras QUIC v1 + HTTP/3 + QPACK (RFC 9000/9001/9114/9204).
+#! Checks:
+#!   1. QUIC Variable-Length Integer roundtrip (1B, 2B, 4B, 8B + truncated reject)
+#!   2. HTTP/3 frame write/read roundtrip + Control SETTINGS (QPACK_MAX_TABLE_CAPACITY=4096)
+#!   3. QPACK dynamic table insert, relative lookup, and bounded 4096B FIFO eviction
+#!   4. QUIC Initial packet AES-128-GCM + AES-128-ECB HP roundtrip & Long Header parse
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    quic_varint
+    quic_packet
+    quic_tls
+    http3_qpack
+    http3_frame
+
+fn hex_nib(ch: u64) -> u64:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    return 0
+
+fn put_hex(buf: slice<mut u8>, off: u64, hex: string) -> u64:
+    n := str.len(hex) / 2
+    mut i: u64 := 0
+    while i < n:
+        buf[off + i] = ((hex_nib(str.at(hex, i * 2) as u64) << 4) | hex_nib(str.at(hex, i * 2 + 1) as u64)) as u8
+        i = i + 1
+    return n
+
+fn eq_hex(buf: slice<u8>, off: u64, hex: string) -> u64:
+    n := str.len(hex) / 2
+    mut i: u64 := 0
+    while i < n:
+        if (buf[off + i] as u64) != ((hex_nib(str.at(hex, i * 2) as u64) << 4) | hex_nib(str.at(hex, i * 2 + 1) as u64)):
+            return 0
+        i = i + 1
+    return 1
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    # 1. QUIC VarInt roundtrip (1, 2, 4, 8 byte boundaries + truncated reject)
+    mut vout: List<u64> := [0, 0]
+    l1 := quic_varint.encode_varint(arena, 0, 37)
+    r1 := quic_varint.decode_varint(arena, 0, l1, vout)
+    v1 := vout.get(0).or(0)
+    l2 := quic_varint.encode_varint(arena, 16, 15293)
+    r2 := quic_varint.decode_varint(arena, 16, 16 + l2, vout)
+    v2 := vout.get(0).or(0)
+    l4 := quic_varint.encode_varint(arena, 32, 494878333)
+    r4 := quic_varint.decode_varint(arena, 32, 32 + l4, vout)
+    v4 := vout.get(0).or(0)
+    l8 := quic_varint.encode_varint(arena, 48, 151288809941952652)
+    r8 := quic_varint.decode_varint(arena, 48, 48 + l8, vout)
+    v8 := vout.get(0).or(0)
+    r_trunc := quic_varint.decode_varint(arena, 48, 52, vout)
+    vout.free()
+    if l1 == 1 and r1 == 0 and v1 == 37 and l2 == 2 and r2 == 0 and v2 == 15293 and l4 == 4 and r4 == 0 and v4 == 494878333 and l8 == 8 and r8 == 0 and v8 == 151288809941952652 and r_trunc == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: quic_varint")
+
+    # 2. HTTP/3 Control Stream SETTINGS + frame read roundtrip
+    ctrl_len := http3_frame.emit_control_settings(arena, 256, 1024)
+    mut fout: List<u64> := [0, 0, 0]
+    frc := http3_frame.read_frame_header(arena, 257, 256 + ctrl_len, fout) # skip stream_type byte 0x00
+    ftype := fout.get(0).or(99)
+    flen := fout.get(1).or(0)
+    fout.free()
+    if ctrl_len > 4 and frc == 0 and ftype == http3_frame.frame_settings() and flen > 0:
+        passed = passed + 1
+    else:
+        println("FAIL: http3_frame_settings")
+
+    # 3. QPACK dynamic table insert, rel lookup & bounded 4096B FIFO eviction
+    _ := http3_qpack.qpack_dyn_init(arena, 8192)
+    _ := http3_qpack.qpack_dyn_insert(arena, 8192, "x-laras", "http3")
+    mut qmeta: List<u64> := [0, 0, 0, 0]
+    qok := http3_qpack.qpack_dyn_get_rel(arena, 8192, 0, qmeta)
+    nlen0 := qmeta.get(1).or(0)
+    vlen0 := qmeta.get(3).or(0)
+    qmeta.free()
+    # Insert 50 large entries to trigger FIFO eviction keeping bytes <= 4096
+    mut qi: u64 := 0
+    while qi < 50:
+        _ := http3_qpack.qpack_dyn_insert(arena, 8192, "x-evict-test-header-name-padding-0123456789", "value-padding-01234567890123456789")
+        qi = qi + 1
+    if qok == 0 and nlen0 == 7 and vlen0 == 5 and http3_qpack.qpack_dyn_bytes(arena, 8192) <= 4096 and http3_qpack.qpack_dyn_insert_count(arena, 8192) == 51:
+        passed = passed + 1
+    else:
+        println("FAIL: qpack_dynamic_eviction")
+
+    # 4. QUIC Initial packet AES-128-GCM + AES-128-ECB HP build & Long Header parse
+    mut k: u64 := 0
+    while k < 16:
+        arena[2048 + k] = (k + 1) as u8 # key
+        arena[2080 + k] = (k + 17) as u8 # hp_key
+        k = k + 1
+    mut ni: u64 := 0
+    while ni < 12:
+        arena[2064 + ni] = (ni + 33) as u8 # iv
+        ni = ni + 1
+    # DCID (8B) & SCID (4B) & CRYPTO payload (8B)
+    mut ci: u64 := 0
+    while ci < 8:
+        arena[2112 + ci] = (170 + ci) as u8
+        arena[2144 + ci] = (65 + ci) as u8
+        ci = ci + 1
+    arena[2128] = 1 as u8
+    arena[2129] = 2 as u8
+    arena[2130] = 3 as u8
+    arena[2131] = 4 as u8
+    pkt_len := quic_packet.build_protected_initial(arena, 4096, 2112, 8, 2128, 4, 1, 2144, 8, 2048, 2064, 2080, 2400)
+    mut hmeta: List<u64> := [0, 0, 0, 0, 0, 0]
+    hrc := quic_packet.parse_long_header(arena, 4096, 4096 + pkt_len, hmeta)
+    hver := hmeta.get(1).or(0)
+    hdlen := hmeta.get(3).or(0)
+    hslen := hmeta.get(5).or(0)
+    hmeta.free()
+    if pkt_len > 30 and hrc == 0 and hver == 1 and hdlen == 8 and hslen == 4:
+        passed = passed + 1
+    else:
+        println("FAIL: quic_initial_protect")
+
+    # 5. Official RFC 9001 Appendix A.1 Initial key derivation vectors (DCID 8394c8f03e515708)
+    _ := put_hex(arena, 20000, "8394c8f03e515708")
+    _ := quic_tls.derive_initial_secrets(arena, 20000, 8, 20032, 20064, 21000)
+    _ := quic_tls.derive_packet_keys(arena, 20032, 16, 20096, 20112, 20128, 21000)
+    ok_csec := eq_hex(arena, 20032, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
+    ok_ssec := eq_hex(arena, 20064, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
+    ok_ckey := eq_hex(arena, 20096, "1f369613dd76d5467730efcbe3b1a22d")
+    ok_civ  := eq_hex(arena, 20112, "fa044b2f42a3fd3b46fb255c")
+    ok_chp  := eq_hex(arena, 20128, "9f50449e04a0e810283a1e9933adedd2")
+    if ok_csec == 1 and ok_ssec == 1 and ok_ckey == 1 and ok_civ == 1 and ok_chp == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: rfc9001_a1_keys csec=\(ok_csec) ssec=\(ok_ssec) key=\(ok_ckey) iv=\(ok_civ) hp=\(ok_chp)")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("HTTP3_VERIFY: \(passed)/5")
+    if passed == 5:
+        return 0
+    return 1

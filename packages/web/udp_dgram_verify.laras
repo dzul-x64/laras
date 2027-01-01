@@ -1,0 +1,49 @@
+#! Verification probe for real Linux x64 UDP SOCK_DGRAM host ops (431-433).
+#! Binds 127.0.0.1:18444, receives 1 datagram (peer sockaddr_in in [0..16], payload in [16..]),
+#! echoes the exact payload back to the peer via udp_sendto, and closes the socket.
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    std: net
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 4096, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload)
+
+    fd := net.udp_bind_localhost(18444)
+    if net.net_error(fd) != 0:
+        println("UDP_BIND_ERR: \(net.net_error(fd))")
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    println("UDP_READY: 18444")
+
+    got := net.udp_recvfrom(fd, slice(arena, 0, 2048))
+    if net.net_error(got) != 0 or got == 0:
+        println("UDP_RECV_ERR: \(net.net_error(got))")
+        _ := net.close_stream(fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 4
+
+    sent := net.udp_sendto(fd, slice(arena, 0, 16 + got))
+    if net.net_error(sent) != 0 or sent != got:
+        println("UDP_SEND_ERR: \(net.net_error(sent))")
+        _ := net.close_stream(fd)
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 5
+
+    _ := net.close_stream(fd)
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("UDP_ECHO_OK: bytes=\(got)")
+    return 0

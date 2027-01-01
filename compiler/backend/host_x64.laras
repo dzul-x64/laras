@@ -1020,6 +1020,80 @@ fn listen_local(mut code: List<u64>) -> u64:
 
 ## Bind a listening socket to 127.0.0.1 with SO_REUSEADDR + SO_REUSEPORT (backlog 64)
 ## so multiple worker processes can accept connections concurrently on the same port.
+fn udp_bind_local(mut code: List<u64>) -> u64:
+    emit(code, "488d78ff")  # lea    rdi,[rax-0x1]
+    emit(code, "4881fffeff0000")  # cmp    rdi,0xfffe
+    emit(code, "48c7c7eaffffff")  # mov    rdi,-22
+    emit(code, "7758")  # ja     invalid
+    emit(code, "66c1c808")  # ror    ax,0x8
+    emit(code, "c1e010")  # shl    eax,0x10
+    emit(code, "83c802")  # or     eax,0x2
+    emit(code, "6a00")  # push   0x0
+    emit(code, "50")  # push   rax
+    emit(code, "c74424047f000001")  # mov    DWORD PTR [rsp+0x4],0x100007f
+    emit(code, "bf02000000")  # mov    edi,0x2 (AF_INET)
+    emit(code, "be02000800")  # mov    esi,0x80002 (SOCK_DGRAM|SOCK_CLOEXEC)
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b829000000")  # mov    eax,0x29 (SYS_socket)
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7825")  # js     done
+    emit(code, "4889c7")  # mov    rdi,rax
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba10000000")  # mov    edx,0x10
+    emit(code, "b831000000")  # mov    eax,0x31 (SYS_bind)
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7805")  # js     failed
+    emit(code, "4889f8")  # mov    rax,rdi
+    emit(code, "eb09")  # jmp    done
+    emit(code, "50")  # push   rax
+    emit(code, "b803000000")  # mov    eax,0x3 (SYS_close)
+    emit(code, "0f05")  # syscall
+    emit(code, "58")  # pop    rax
+    emit(code, "4883c410")  # add    rsp,0x10
+    emit(code, "eb03")  # jmp    end
+    emit(code, "4889f8")  # mov    rax,rdi
+    return 0
+
+fn udp_recvfrom_local(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4889cf")  # mov    rdi,rcx
+    emit(code, "498b30")  # mov    rsi,QWORD PTR [r8]
+    emit(code, "498b5008")  # mov    rdx,QWORD PTR [r8+0x8]
+    emit(code, "4883fa10")  # cmp    rdx,0x10
+    emit(code, "7220")  # jb     invalid
+    emit(code, "4883ea10")  # sub    rdx,0x10
+    emit(code, "4989f0")  # mov    r8,rsi
+    emit(code, "4883c610")  # add    rsi,0x10
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "6a10")  # push   0x10
+    emit(code, "4989e1")  # mov    r9,rsp
+    emit(code, "b82d000000")  # mov    eax,0x2d (SYS_recvfrom)
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c408")  # add    rsp,0x8
+    emit(code, "eb07")  # jmp    end
+    emit(code, "48c7c0eaffffff")  # mov    rax,-22
+    return 0
+
+fn udp_sendto_local(mut code: List<u64>) -> u64:
+    emit(code, "4989c0")  # mov    r8,rax
+    emit(code, "4889cf")  # mov    rdi,rcx
+    emit(code, "498b30")  # mov    rsi,QWORD PTR [r8]
+    emit(code, "498b5008")  # mov    rdx,QWORD PTR [r8+0x8]
+    emit(code, "4883fa10")  # cmp    rdx,0x10
+    emit(code, "721d")  # jb     invalid
+    emit(code, "4883ea10")  # sub    rdx,0x10
+    emit(code, "4989f0")  # mov    r8,rsi
+    emit(code, "4883c610")  # add    rsi,0x10
+    emit(code, "4531d2")  # xor    r10d,r10d
+    emit(code, "41b910000000")  # mov    r9d,0x10
+    emit(code, "b82c000000")  # mov    eax,0x2c (SYS_sendto)
+    emit(code, "0f05")  # syscall
+    emit(code, "eb07")  # jmp    end
+    emit(code, "48c7c0eaffffff")  # mov    rax,-22
+    return 0
+
 fn listen_local_reuseport(mut code: List<u64>) -> u64:
     emit(code, "488d78ff")  # lea    rdi,[rax-0x1]
     emit(code, "4881fffeff0000")  # cmp    rdi,0xfffe
@@ -1233,6 +1307,12 @@ pub fn dispatch(mut code: List<u64>, service: u64) -> u64:
         return connect_local(code)
     if service == 428:
         return listen_local_reuseport(code)
+    if service == 431:
+        return udp_bind_local(code)
+    if service == 432:
+        return udp_recvfrom_local(code)
+    if service == 433:
+        return udp_sendto_local(code)
     if service == 421:
         return is_executable(code)
     if service == 422:

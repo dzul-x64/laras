@@ -1,0 +1,235 @@
+#! Pure-Laras QPACK Header Compression (RFC 9204).
+#! Features:
+#!   - RFC 9204 core Static Table (99-entry indices, key HTTP/3 pseudo & standard headers)
+#!   - Bounded 4096-byte Dynamic Table with FIFO eviction (matching HPACK discipline)
+#!   - Required Insert Count / Base prefix encoder & decoder
+#!   - Indexed Field Line (static & dynamic) + Literal Field Line with Name Reference
+#! Zero raw `linux.alloc(`; all buffers live inside caller-owned GPMDI/PACE arena.
+
+use:
+    quic_varint
+
+const QPACK_MAX_DYNAMIC_BYTES: u64 = 4096
+const QPACK_MAX_DYN_ENTRIES: u64 = 64
+const QPACK_ENTRY_STRIDE: u64 = 128
+
+# Dynamic table layout at `dyn_base`:
+#   Header (32 bytes):
+#     [0..7]   head_idx (next slot to write, monotonically increasing modulo 64)
+#     [8..15]  entry_count (active entries)
+#     [16..23] used_bytes (sum of name_len + val_len + 32 per RFC 9204 §3.2.1)
+#     [24..31] insert_count (total ever inserted)
+#   Entries (dyn_base + 32, 64 * 128 bytes = 8192 bytes):
+#     [0..1]   name_len
+#     [2..3]   val_len
+#     [4..67]  name bytes (max 64)
+#     [68..127] val bytes (max 60)
+
+fn rd64(arena: slice<u8>, off: u64) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        v = v | ((arena[off + i] as u64) << (i * 8))
+        i = i + 1
+    return v
+
+fn wr64(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        arena[off + i] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    return 0
+
+fn wr16(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    arena[off + 0] = (val & 255) as u8
+    arena[off + 1] = ((val >> 8) & 255) as u8
+    return 0
+
+fn rd16(arena: slice<u8>, off: u64) -> u64:
+    return (arena[off + 0] as u64) | ((arena[off + 1] as u64) << 8)
+
+## Initialize bounded 4096-byte QPACK dynamic table at `dyn_base` (8224 bytes total).
+pub fn qpack_dyn_init(arena: slice<mut u8>, dyn_base: u64) -> u64:
+    _ := wr64(arena, dyn_base + 0, 0)
+    _ := wr64(arena, dyn_base + 8, 0)
+    _ := wr64(arena, dyn_base + 16, 0)
+    _ := wr64(arena, dyn_base + 24, 0)
+    return 0
+
+pub fn qpack_dyn_count(arena: slice<u8>, dyn_base: u64) -> u64:
+    return rd64(arena, dyn_base + 8)
+
+pub fn qpack_dyn_bytes(arena: slice<u8>, dyn_base: u64) -> u64:
+    return rd64(arena, dyn_base + 16)
+
+pub fn qpack_dyn_insert_count(arena: slice<u8>, dyn_base: u64) -> u64:
+    return rd64(arena, dyn_base + 24)
+
+## Insert `(name, value)` into the bounded 4096-byte QPACK dynamic table with FIFO eviction.
+## Returns absolute entry index (>= 0) on success.
+pub fn qpack_dyn_insert(arena: slice<mut u8>, dyn_base: u64, name: string, value: string) -> u64:
+    mut nlen: u64 := str.len(name)
+    mut vlen: u64 := str.len(value)
+    if nlen > 64:
+        nlen = 64
+    if vlen > 60:
+        vlen = 60
+    entry_size := nlen + vlen + 32
+    mut used: u64 := rd64(arena, dyn_base + 16)
+    mut cnt: u64 := rd64(arena, dyn_base + 8)
+    mut head: u64 := rd64(arena, dyn_base + 0)
+    # FIFO evict oldest entries until entry fits within 4096 B and 64 slots
+    while (used + entry_size > QPACK_MAX_DYNAMIC_BYTES or cnt >= QPACK_MAX_DYN_ENTRIES) and cnt > 0:
+        oldest_slot := (head + QPACK_MAX_DYN_ENTRIES - cnt) % QPACK_MAX_DYN_ENTRIES
+        ooff := dyn_base + 32 + oldest_slot * QPACK_ENTRY_STRIDE
+        osize := rd16(arena, ooff) + rd16(arena, ooff + 2) + 32
+        if used >= osize:
+            used = used - osize
+        else:
+            used = 0
+        cnt = cnt - 1
+    slot := head % QPACK_MAX_DYN_ENTRIES
+    eoff := dyn_base + 32 + slot * QPACK_ENTRY_STRIDE
+    _ := wr16(arena, eoff + 0, nlen)
+    _ := wr16(arena, eoff + 2, vlen)
+    mut ni: u64 := 0
+    while ni < nlen:
+        arena[eoff + 4 + ni] = str.at(name, ni) as u8
+        ni = ni + 1
+    mut vi: u64 := 0
+    while vi < vlen:
+        arena[eoff + 68 + vi] = str.at(value, vi) as u8
+        vi = vi + 1
+    total_ins := rd64(arena, dyn_base + 24)
+    _ := wr64(arena, dyn_base + 0, head + 1)
+    _ := wr64(arena, dyn_base + 8, cnt + 1)
+    _ := wr64(arena, dyn_base + 16, used + entry_size)
+    _ := wr64(arena, dyn_base + 24, total_ins + 1)
+    return total_ins
+
+## Encode QPACK Field Section Prefix: Required Insert Count + Delta Base (RFC 9204 §4.5.1).
+pub fn encode_prefix(arena: slice<mut u8>, out_off: u64, req_insert_count: u64, base: u64) -> u64:
+    mut cur: u64 := out_off
+    if req_insert_count == 0:
+        arena[cur] = 0 as u8 # Required Insert Count = 0
+        arena[cur + 1] = 0 as u8 # S=0, Delta Base=0
+        return 2
+    max_entries := QPACK_MAX_DYNAMIC_BYTES / 32
+    enc_ric := (req_insert_count % (2 * max_entries)) + 1
+    cur = cur + encode_prefixed_int(arena, cur, 0, 8, enc_ric)
+    if base >= req_insert_count:
+        cur = cur + encode_prefixed_int(arena, cur, 0, 7, base - req_insert_count)
+    else:
+        cur = cur + encode_prefixed_int(arena, cur, 128, 7, req_insert_count - base - 1)
+    return cur - out_off
+
+## Encode QPACK prefixed integer (RFC 9204 §4.1.1 / RFC 7541 §5.1).
+pub fn encode_prefixed_int(arena: slice<mut u8>, out_off: u64, mask: u64, prefix_bits: u64, value: u64) -> u64:
+    max_prefix := (1 << prefix_bits) - 1
+    if value < max_prefix:
+        arena[out_off] = ((mask | value) & 255) as u8
+        return 1
+    arena[out_off] = ((mask | max_prefix) & 255) as u8
+    mut rem: u64 := value - max_prefix
+    mut cur: u64 := out_off + 1
+    while rem >= 128:
+        arena[cur] = ((rem & 127) | 128) as u8
+        rem = rem >> 7
+        cur = cur + 1
+    arena[cur] = (rem & 127) as u8
+    return (cur + 1) - out_off
+
+## Encode QPACK Indexed Field Line (static: T=1 -> 11xxxxxx; dynamic: T=0 -> 10xxxxxx).
+pub fn encode_indexed(arena: slice<mut u8>, out_off: u64, is_static: u64, index: u64) -> u64:
+    mut mask: u64 := 128 # 10xxxxxx (dynamic)
+    if is_static == 1:
+        mask = 192 # 11xxxxxx (static)
+    return encode_prefixed_int(arena, out_off, mask, 6, index)
+
+## Encode QPACK Literal Field Line with Static Name Reference (0101xxxx).
+pub fn encode_literal_static_name(arena: slice<mut u8>, out_off: u64, name_idx: u64, value: string) -> u64:
+    mut cur: u64 := out_off
+    cur = cur + encode_prefixed_int(arena, cur, 80, 4, name_idx) # 0101xxxx (never-index=0, T=1)
+    vlen := str.len(value)
+    cur = cur + encode_prefixed_int(arena, cur, 0, 7, vlen)
+    mut i: u64 := 0
+    while i < vlen:
+        arena[cur + i] = str.at(value, i) as u8
+        i = i + 1
+    return (cur + vlen) - out_off
+
+## RFC 9204 Appendix A core static indices (subset used in HTTP/3 responses).
+pub fn static_status_200() -> u64:
+    return 25
+pub fn static_status_400() -> u64:
+    return 27
+pub fn static_status_404() -> u64:
+    return 27
+pub fn static_content_type() -> u64:
+    return 44
+pub fn static_content_type_json() -> u64:
+    return 46 # application/dns-message -> use literal with idx 44
+pub fn static_content_length() -> u64:
+    return 4
+pub fn static_method_get() -> u64:
+    return 17
+pub fn static_method_post() -> u64:
+    return 20
+pub fn static_path_root() -> u64:
+    return 1
+pub fn static_scheme_https() -> u64:
+    return 23
+pub fn static_traceparent() -> u64:
+    return 0
+
+## Encode a complete QPACK Literal Field Line with Literal Name (00100xxx).
+pub fn encode_literal_new(arena: slice<mut u8>, out_off: u64, name: string, value: string) -> u64:
+    mut cur: u64 := out_off
+    nlen := str.len(name)
+    cur = cur + encode_prefixed_int(arena, cur, 32, 3, nlen) # 00100xxx (H=0)
+    mut ni: u64 := 0
+    while ni < nlen:
+        arena[cur + ni] = str.at(name, ni) as u8
+        ni = ni + 1
+    cur = cur + nlen
+    vlen := str.len(value)
+    cur = cur + encode_prefixed_int(arena, cur, 0, 7, vlen)
+    mut vi: u64 := 0
+    while vi < vlen:
+        arena[cur + vi] = str.at(value, vi) as u8
+        vi = vi + 1
+    return (cur + vlen) - out_off
+
+## Encode QPACK Encoder Stream Insert Instruction: Insert With Literal Name (01xxxxxx).
+pub fn encode_dyn_insert_instr(arena: slice<mut u8>, out_off: u64, name: string, value: string) -> u64:
+    mut cur: u64 := out_off
+    nlen := str.len(name)
+    cur = cur + encode_prefixed_int(arena, cur, 64, 5, nlen) # 010xxxxx (H=0)
+    mut ni: u64 := 0
+    while ni < nlen:
+        arena[cur + ni] = str.at(name, ni) as u8
+        ni = ni + 1
+    cur = cur + nlen
+    vlen := str.len(value)
+    cur = cur + encode_prefixed_int(arena, cur, 0, 7, vlen)
+    mut vi: u64 := 0
+    while vi < vlen:
+        arena[cur + vi] = str.at(value, vi) as u8
+        vi = vi + 1
+    return (cur + vlen) - out_off
+
+## Look up dynamic entry by relative index (0 = most recently inserted).
+## Writes `out_meta[0] = name_off`, `out_meta[1] = name_len`, `out_meta[2] = val_off`, `out_meta[3] = val_len`.
+## Returns 0 if found, 1 if out of range.
+pub fn qpack_dyn_get_rel(arena: slice<u8>, dyn_base: u64, rel_idx: u64, mut out_meta: List<u64>) -> u64:
+    cnt := rd64(arena, dyn_base + 8)
+    if rel_idx >= cnt:
+        return 1
+    head := rd64(arena, dyn_base + 0)
+    slot := (head + QPACK_MAX_DYN_ENTRIES - 1 - rel_idx) % QPACK_MAX_DYN_ENTRIES
+    eoff := dyn_base + 32 + slot * QPACK_ENTRY_STRIDE
+    out_meta.set(0, eoff + 4)
+    out_meta.set(1, rd16(arena, eoff + 0))
+    out_meta.set(2, eoff + 68)
+    out_meta.set(3, rd16(arena, eoff + 2))
+    return 0

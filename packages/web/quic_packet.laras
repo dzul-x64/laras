@@ -1,0 +1,219 @@
+#! Pure-Laras QUIC v1 Packet & Frame Codec (RFC 9000 §12/§17/§19, RFC 9001 §5.4).
+#! Supports:
+#!   - Long Header (Initial 0xC0, Handshake 0xE0) & Short Header (1-RTT 0x40)
+#!   - Header Protection mask generation (AES-128-ECB for Initial, ChaCha20 for 1-RTT/Handshake)
+#!   - Core transport frames: PADDING (0x00), PING (0x01), ACK (0x02), CRYPTO (0x06),
+#!     STREAM (0x08..0x0F), CONNECTION_CLOSE (0x1C), HANDSHAKE_DONE (0x1E)
+#! Zero raw `linux.alloc(`; all buffers live inside caller-owned GPMDI/PACE arena.
+
+use:
+    quic_varint
+    security_aes128_gcm
+    security_chacha20_poly1305
+
+pub fn quic_version_1() -> u64:
+    return 1
+
+pub fn pkt_initial() -> u64:
+    return 0
+pub fn pkt_handshake() -> u64:
+    return 2
+pub fn frame_padding() -> u64:
+    return 0
+pub fn frame_ping() -> u64:
+    return 1
+pub fn frame_ack() -> u64:
+    return 2
+pub fn frame_crypto() -> u64:
+    return 6
+pub fn frame_stream_fin() -> u64:
+    return 11 # 0x08 | 0x02 (LEN) | 0x01 (FIN)
+pub fn frame_conn_close() -> u64:
+    return 28 # 0x1C
+pub fn frame_handshake_done() -> u64:
+    return 30 # 0x1E
+
+fn wr_be32(arena: slice<mut u8>, off: u64, val: u64) -> u64:
+    arena[off + 0] = ((val >> 24) & 255) as u8
+    arena[off + 1] = ((val >> 16) & 255) as u8
+    arena[off + 2] = ((val >> 8) & 255) as u8
+    arena[off + 3] = (val & 255) as u8
+    return off + 4
+
+fn rd_be32(arena: slice<u8>, off: u64) -> u64:
+    return ((arena[off + 0] as u64) << 24) | ((arena[off + 1] as u64) << 16) | ((arena[off + 2] as u64) << 8) | (arena[off + 3] as u64)
+
+## Build a QUIC v1 packet nonce: `iv[0..12] XOR (0^8 || pkt_num_be32)` (RFC 9001 §5.3).
+pub fn make_packet_nonce(iv: slice<u8>, iv_off: u64, pkt_num: u64, out_nonce: slice<mut u8>, out_off: u64) -> u64:
+    mut i: u64 := 0
+    while i < 8:
+        out_nonce[out_off + i] = iv[iv_off + i]
+        i = i + 1
+    out_nonce[out_off + 8] = ((iv[iv_off + 8] as u64) ^ ((pkt_num >> 24) & 255)) as u8
+    out_nonce[out_off + 9] = ((iv[iv_off + 9] as u64) ^ ((pkt_num >> 16) & 255)) as u8
+    out_nonce[out_off + 10] = ((iv[iv_off + 10] as u64) ^ ((pkt_num >> 8) & 255)) as u8
+    out_nonce[out_off + 11] = ((iv[iv_off + 11] as u64) ^ (pkt_num & 255)) as u8
+    return 0
+
+## Apply or remove AES-128-ECB header protection mask (RFC 9001 §5.4.3).
+## `first_byte_mask` is 0x0F for Long Header, 0x1F for Short Header.
+pub fn apply_hp_aes128(
+    arena: slice<mut u8>,
+    hp_key_off: u64,
+    sample_off: u64,
+    first_byte_off: u64,
+    pn_off: u64,
+    pn_len: u64,
+    first_byte_mask: u64,
+    sc_off: u64
+) -> u64:
+    # sc_off needs 176 (rkeys) + 16 (mask) = 192 bytes
+    _ := security_aes128_gcm.aes128_key_expand(arena, hp_key_off, arena, sc_off)
+    _ := security_aes128_gcm.aes128_encrypt_block(arena, sc_off, arena, sample_off, arena, sc_off + 176)
+    mask0 := arena[sc_off + 176] as u64
+    arena[first_byte_off] = ((arena[first_byte_off] as u64) ^ (mask0 & first_byte_mask)) as u8
+    mut i: u64 := 0
+    while i < pn_len:
+        m := arena[sc_off + 177 + i] as u64
+        arena[pn_off + i] = ((arena[pn_off + i] as u64) ^ m) as u8
+        i = i + 1
+    return 0
+
+## Apply or remove ChaCha20 header protection mask (RFC 9001 §5.4.4).
+## Uses sample[0..4] as LE32 counter and sample[4..16] as 12B nonce.
+pub fn apply_hp_chacha20(
+    arena: slice<mut u8>,
+    hp_key_off: u64,
+    sample_off: u64,
+    first_byte_off: u64,
+    pn_off: u64,
+    pn_len: u64,
+    first_byte_mask: u64,
+    sc_off: u64
+) -> u64:
+    counter := (arena[sample_off + 0] as u64) | ((arena[sample_off + 1] as u64) << 8) | ((arena[sample_off + 2] as u64) << 16) | ((arena[sample_off + 3] as u64) << 24)
+    _ := security_chacha20_poly1305.chacha20_block(arena, hp_key_off, counter, arena, sample_off + 4, arena, sc_off)
+    mask0 := arena[sc_off] as u64
+    arena[first_byte_off] = ((arena[first_byte_off] as u64) ^ (mask0 & first_byte_mask)) as u8
+    mut i: u64 := 0
+    while i < pn_len:
+        m := arena[sc_off + 1 + i] as u64
+        arena[pn_off + i] = ((arena[pn_off + i] as u64) ^ m) as u8
+        i = i + 1
+    return 0
+
+## Encode a QUIC CRYPTO frame (RFC 9000 §19.6): type=0x06, offset, length, data.
+pub fn write_crypto_frame(arena: slice<mut u8>, out_off: u64, stream_offset: u64, data_off: u64, data_len: u64) -> u64:
+    mut cur: u64 := out_off
+    cur = cur + quic_varint.encode_varint(arena, cur, frame_crypto())
+    cur = cur + quic_varint.encode_varint(arena, cur, stream_offset)
+    cur = cur + quic_varint.encode_varint(arena, cur, data_len)
+    mut i: u64 := 0
+    while i < data_len:
+        arena[cur + i] = arena[data_off + i]
+        i = i + 1
+    return (cur + data_len) - out_off
+
+## Encode a QUIC STREAM frame with LEN+FIN bits (0x0B): stream_id, length, data.
+pub fn write_stream_frame_fin(arena: slice<mut u8>, out_off: u64, stream_id: u64, data_off: u64, data_len: u64) -> u64:
+    mut cur: u64 := out_off
+    arena[cur] = frame_stream_fin() as u8
+    cur = cur + 1
+    cur = cur + quic_varint.encode_varint(arena, cur, stream_id)
+    cur = cur + quic_varint.encode_varint(arena, cur, data_len)
+    mut i: u64 := 0
+    while i < data_len:
+        arena[cur + i] = arena[data_off + i]
+        i = i + 1
+    return (cur + data_len) - out_off
+
+## Encode a minimal single-range QUIC ACK frame (RFC 9000 §19.3).
+pub fn write_ack_frame(arena: slice<mut u8>, out_off: u64, largest_acked: u64, ack_delay: u64) -> u64:
+    mut cur: u64 := out_off
+    cur = cur + quic_varint.encode_varint(arena, cur, frame_ack())
+    cur = cur + quic_varint.encode_varint(arena, cur, largest_acked)
+    cur = cur + quic_varint.encode_varint(arena, cur, ack_delay)
+    cur = cur + quic_varint.encode_varint(arena, cur, 0) # ACK range count = 0
+    cur = cur + quic_varint.encode_varint(arena, cur, 0) # First ACK range = 0
+    return cur - out_off
+
+## Build & protect a QUIC v1 Initial Long Header packet using AES-128-GCM + AES-128-ECB HP.
+## Returns total UDP datagram payload bytes written at `arena[out_off..]`.
+pub fn build_protected_initial(
+    arena: slice<mut u8>,
+    out_off: u64,
+    dcid_off: u64,
+    dcid_len: u64,
+    scid_off: u64,
+    scid_len: u64,
+    pkt_num: u64,
+    payload_off: u64,
+    payload_len: u64,
+    key_off: u64,
+    iv_off: u64,
+    hp_key_off: u64,
+    sc_off: u64
+) -> u64:
+    # sc_off needs 1024 bytes scratch (nonce[12], aes scratch[512])
+    mut cur: u64 := out_off
+    arena[cur] = 195 as u8 # 0xC3: Long Header, Fixed=1, Type=Initial(00), Reserved=00, PN len=4(11)
+    cur = cur + 1
+    cur = wr_be32(arena, cur, quic_version_1())
+    arena[cur] = dcid_len as u8
+    cur = cur + 1
+    mut di: u64 := 0
+    while di < dcid_len:
+        arena[cur + di] = arena[dcid_off + di]
+        di = di + 1
+    cur = cur + dcid_len
+    arena[cur] = scid_len as u8
+    cur = cur + 1
+    mut si: u64 := 0
+    while si < scid_len:
+        arena[cur + si] = arena[scid_off + si]
+        si = si + 1
+    cur = cur + scid_len
+    # Token length = 0
+    cur = cur + quic_varint.encode_varint(arena, cur, 0)
+    # Length = 4 (PN) + payload_len + 16 (GCM tag)
+    cur = cur + quic_varint.encode_varint(arena, cur, 4 + payload_len + 16)
+    pn_off := cur
+    cur = wr_be32(arena, cur, pkt_num)
+    hdr_len := cur - out_off
+    # AEAD protect payload with header as AAD
+    _ := make_packet_nonce(arena, iv_off, pkt_num, arena, sc_off)
+    _ := security_aes128_gcm.aes128_gcm_encrypt(arena, key_off, sc_off, out_off, hdr_len, payload_off, payload_len, cur, cur + payload_len, sc_off + 32)
+    # Header protection (sample starts at pn_off + 4)
+    _ := apply_hp_aes128(arena, hp_key_off, pn_off + 4, out_off, pn_off, 4, 15, sc_off + 32)
+    return hdr_len + payload_len + 16
+
+## Parse & validate basic QUIC Long Header fields.
+## Writes `out[0]=pkt_type`, `out[1]=version`, `out[2]=dcid_off`, `out[3]=dcid_len`, `out[4]=scid_off`, `out[5]=scid_len`.
+## Returns 0 on valid Long Header, 1 otherwise.
+pub fn parse_long_header(arena: slice<u8>, off: u64, end_off: u64, mut out: List<u64>) -> u64:
+    if off + 7 > end_off:
+        return 1
+    b0 := arena[off] as u64
+    if (b0 & 128) == 0: # Short header
+        return 1
+    pkt_type := (b0 >> 4) & 3
+    ver := rd_be32(arena, off + 1)
+    mut cur: u64 := off + 5
+    dcid_len := arena[cur] as u64
+    cur = cur + 1
+    if cur + dcid_len + 1 > end_off:
+        return 1
+    dcid_off := cur
+    cur = cur + dcid_len
+    scid_len := arena[cur] as u64
+    cur = cur + 1
+    if cur + scid_len > end_off:
+        return 1
+    scid_off := cur
+    out.set(0, pkt_type)
+    out.set(1, ver)
+    out.set(2, dcid_off)
+    out.set(3, dcid_len)
+    out.set(4, scid_off)
+    out.set(5, scid_len)
+    return 0

@@ -1,0 +1,83 @@
+#! Pure-Laras HTTP/3 Framing (RFC 9114 §7).
+#! Frame types: DATA (0x00), HEADERS (0x01), SETTINGS (0x04), GOAWAY (0x07).
+#! Unidirectional stream types: Control (0x00), QPACK Encoder (0x02), QPACK Decoder (0x03).
+#! Zero raw `linux.alloc(`.
+
+use:
+    quic_varint
+
+pub fn frame_data() -> u64:
+    return 0
+pub fn frame_headers() -> u64:
+    return 1
+pub fn frame_settings() -> u64:
+    return 4
+pub fn frame_goaway() -> u64:
+    return 7
+
+pub fn stream_control() -> u64:
+    return 0
+pub fn stream_qpack_encoder() -> u64:
+    return 2
+pub fn stream_qpack_decoder() -> u64:
+    return 3
+
+pub fn setting_qpack_max_table_capacity() -> u64:
+    return 1
+pub fn setting_max_field_section_size() -> u64:
+    return 6
+pub fn setting_qpack_blocked_streams() -> u64:
+    return 7
+
+## Write an HTTP/3 frame header + payload copied from `payload_off[0..payload_len)`.
+## Returns total frame bytes written at `arena[out_off..]`.
+pub fn write_frame(arena: slice<mut u8>, out_off: u64, frame_type: u64, payload_off: u64, payload_len: u64) -> u64:
+    mut cur: u64 := out_off
+    cur = cur + quic_varint.encode_varint(arena, cur, frame_type)
+    cur = cur + quic_varint.encode_varint(arena, cur, payload_len)
+    mut i: u64 := 0
+    while i < payload_len:
+        arena[cur + i] = arena[payload_off + i]
+        i = i + 1
+    return (cur + payload_len) - out_off
+
+## Parse an HTTP/3 frame header at `arena[offset..end_offset)`.
+## Writes `out[0]=type`, `out[1]=payload_len`, `out[2]=payload_offset`.
+## Returns 0 on success, 1 if truncated.
+pub fn read_frame_header(arena: slice<u8>, offset: u64, end_offset: u64, mut out: List<u64>) -> u64:
+    mut v: List<u64> := [0, 0]
+    rc1 := quic_varint.decode_varint(arena, offset, end_offset, v)
+    if rc1 != 0:
+        v.free()
+        return 1
+    ftype := v.get(0).or(0)
+    cur := offset + v.get(1).or(0)
+    rc2 := quic_varint.decode_varint(arena, cur, end_offset, v)
+    if rc2 != 0:
+        v.free()
+        return 1
+    flen := v.get(0).or(0)
+    p_off := cur + v.get(1).or(0)
+    v.free()
+    if p_off + flen > end_offset:
+        return 1
+    out.set(0, ftype)
+    out.set(1, flen)
+    out.set(2, p_off)
+    return 0
+
+## Write HTTP/3 Control Stream preface + SETTINGS frame advertising
+## QPACK_MAX_TABLE_CAPACITY=4096, QPACK_BLOCKED_STREAMS=16, MAX_FIELD_SECTION_SIZE=16384.
+pub fn emit_control_settings(arena: slice<mut u8>, out_off: u64, scratch_off: u64) -> u64:
+    mut scur: u64 := scratch_off
+    scur = scur + quic_varint.encode_varint(arena, scur, setting_qpack_max_table_capacity())
+    scur = scur + quic_varint.encode_varint(arena, scur, 4096)
+    scur = scur + quic_varint.encode_varint(arena, scur, setting_qpack_blocked_streams())
+    scur = scur + quic_varint.encode_varint(arena, scur, 16)
+    scur = scur + quic_varint.encode_varint(arena, scur, setting_max_field_section_size())
+    scur = scur + quic_varint.encode_varint(arena, scur, 16384)
+    plen := scur - scratch_off
+    mut cur: u64 := out_off
+    cur = cur + quic_varint.encode_varint(arena, cur, stream_control())
+    cur = cur + write_frame(arena, cur, frame_settings(), scratch_off, plen)
+    return cur - out_off

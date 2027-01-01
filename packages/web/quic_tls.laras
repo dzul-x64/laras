@@ -1,0 +1,56 @@
+#! Pure-Laras QUIC v1 TLS 1.3 Key Schedule (RFC 9001 §5.1/§5.2).
+#! Derives:
+#!   - Initial Secret = HKDF-Extract(QUIC v1 salt, Client DCID)
+#!   - Client/Server Initial Traffic Secrets (`client in`, `server in`)
+#!   - Packet protection keys (`quic key`, `quic iv`, `quic hp`)
+#!   - Handshake / 1-RTT ChaCha20-Poly1305 keys (32B key, 12B iv, 32B hp)
+#! Zero raw `linux.alloc(`; reuses `security_tls13` (`hkdf_extract`, `hkdf_expand_label`).
+
+use:
+    security_tls13
+
+# RFC 9001 §5.2 QUIC v1 Initial Salt (20 bytes):
+# 38762cf7f55934b34d179ae6a4c80cadccbb7f0a
+fn write_quic_v1_salt(buf: slice<mut u8>, off: u64) -> u64:
+    mut salt: List<u64> := [56, 118, 44, 247, 245, 89, 52, 179, 77, 23, 154, 230, 164, 200, 12, 173, 204, 187, 127, 10]
+    mut i: u64 := 0
+    while i < 20:
+        buf[off + i] = salt.get(i).or(0) as u8
+        i = i + 1
+    salt.free()
+    return 20
+
+## Derive QUIC v1 Initial traffic secrets from Client DCID.
+## Writes 32B `client_initial_secret` at `out_client_off` and 32B `server_initial_secret` at `out_server_off`.
+## Requires `sc_off` scratch space of at least 1024 bytes.
+pub fn derive_initial_secrets(
+    arena: slice<mut u8>,
+    dcid_off: u64,
+    dcid_len: u64,
+    out_client_off: u64,
+    out_server_off: u64,
+    sc_off: u64
+) -> u64:
+    # sc_off layout: [0..20]=salt, [32..64]=initial_secret, [64..256]=hkdf_work, [256..704]=hmac_scratch, [704..736]=empty ctx
+    _ := write_quic_v1_salt(arena, sc_off)
+    _ := security_tls13.hkdf_extract(arena, sc_off, 20, arena, dcid_off, dcid_len, arena, sc_off + 32, arena, sc_off + 256)
+    _ := security_tls13.hkdf_expand_label(arena, sc_off + 32, "client in", arena, sc_off + 704, 0, arena, out_client_off, 32, arena, sc_off + 64, arena, sc_off + 256)
+    _ := security_tls13.hkdf_expand_label(arena, sc_off + 32, "server in", arena, sc_off + 704, 0, arena, out_server_off, 32, arena, sc_off + 64, arena, sc_off + 256)
+    return 0
+
+## Derive QUIC packet protection keys from a 32-byte traffic secret.
+## `key_len`: 16 for AES-128-GCM (Initial), 32 for ChaCha20-Poly1305 (Handshake/1-RTT).
+## Requires `sc_off` scratch space of at least 1024 bytes.
+pub fn derive_packet_keys(
+    arena: slice<mut u8>,
+    secret_off: u64,
+    key_len: u64,
+    out_key_off: u64,
+    out_iv_off: u64,
+    out_hp_off: u64,
+    sc_off: u64
+) -> u64:
+    _ := security_tls13.hkdf_expand_label(arena, secret_off, "quic key", arena, sc_off + 704, 0, arena, out_key_off, key_len, arena, sc_off + 64, arena, sc_off + 256)
+    _ := security_tls13.hkdf_expand_label(arena, secret_off, "quic iv", arena, sc_off + 704, 0, arena, out_iv_off, 12, arena, sc_off + 64, arena, sc_off + 256)
+    _ := security_tls13.hkdf_expand_label(arena, secret_off, "quic hp", arena, sc_off + 704, 0, arena, out_hp_off, key_len, arena, sc_off + 64, arena, sc_off + 256)
+    return 0

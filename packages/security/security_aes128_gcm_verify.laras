@@ -1,0 +1,97 @@
+#! Verification suite for pure-Laras AES-128-GCM (`security_aes128_gcm.laras`).
+#! Checks:
+#!   1. FIPS-197 Appendix B known-answer AES-128 block vector
+#!   2. NIST SP 800-38D Test Case 1 (empty plaintext, zero key/nonce -> GHASH/tag vector)
+#!   3. Encrypt -> decrypt roundtrip with AAD + tampered tag rejection (constant-time)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    security_aes128_gcm
+
+fn put_hex(buf: slice<mut u8>, off: u64, hex: string) -> u64:
+    n := str.len(hex) / 2
+    mut i: u64 := 0
+    while i < n:
+        hi := hex_nibble(str.at(hex, i * 2) as u64)
+        lo := hex_nibble(str.at(hex, i * 2 + 1) as u64)
+        buf[off + i] = ((hi << 4) | lo) as u8
+        i = i + 1
+    return n
+
+fn hex_nibble(ch: u64) -> u64:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    return 0
+
+fn eq_hex(buf: slice<u8>, off: u64, hex: string) -> u64:
+    n := str.len(hex) / 2
+    mut i: u64 := 0
+    while i < n:
+        hi := hex_nibble(str.at(hex, i * 2) as u64)
+        lo := hex_nibble(str.at(hex, i * 2 + 1) as u64)
+        if (buf[off + i] as u64) != ((hi << 4) | lo):
+            return 0
+        i = i + 1
+    return 1
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 32768, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload)
+    mut passed: u64 := 0
+
+    # 1. FIPS-197 Appendix B AES-128 KAT:
+    #    key = 2b7e151628aed2a6abf7158809cf4f3c
+    #    in  = 3243f6a8885a308d313198a2e0370734
+    #    out = 3925841d02dc09fbdc118597196a0b32
+    _ := put_hex(arena, 0, "2b7e151628aed2a6abf7158809cf4f3c")
+    _ := put_hex(arena, 32, "3243f6a8885a308d313198a2e0370734")
+    _ := security_aes128_gcm.aes128_key_expand(arena, 0, arena, 1024)
+    _ := security_aes128_gcm.aes128_encrypt_block(arena, 1024, arena, 32, arena, 64)
+    if eq_hex(arena, 64, "3925841d02dc09fbdc118597196a0b32") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: fips197_aes128_kat")
+
+    # 2. NIST SP 800-38D Test Case 1 (zero key, zero 12B nonce, empty AAD/PT)
+    #    expected tag = 58e2fccefa7e3061367f1d57a4e7455a
+    _ := put_hex(arena, 0, "00000000000000000000000000000000")
+    _ := put_hex(arena, 32, "000000000000000000000000")
+    _ := security_aes128_gcm.aes128_gcm_encrypt(arena, 0, 32, 64, 0, 64, 0, 128, 256, 2048)
+    if eq_hex(arena, 256, "58e2fccefa7e3061367f1d57a4e7455a") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: nist_gcm_tc1")
+
+    # 3. Roundtrip with AAD + tampered-tag rejection
+    _ := put_hex(arena, 0, "000102030405060708090a0b0c0d0e0f")
+    _ := put_hex(arena, 32, "cafebabefacedbaddecaf888")
+    _ := put_hex(arena, 64, "feedfacedeadbeef") # 8B AAD
+    _ := put_hex(arena, 96, "48656c6c6f205155494321") # "Hello QUIC!" (11B)
+    _ := security_aes128_gcm.aes128_gcm_encrypt(arena, 0, 32, 64, 8, 96, 11, 128, 256, 2048)
+    rc_ok := security_aes128_gcm.aes128_gcm_decrypt(arena, 0, 32, 64, 8, 128, 11, 256, 320, 2048)
+    # Tamper 1 bit of tag
+    arena[256] = ((arena[256] as u64) ^ 1) as u8
+    rc_bad := security_aes128_gcm.aes128_gcm_decrypt(arena, 0, 32, 64, 8, 128, 11, 256, 384, 2048)
+    if rc_ok == 0 and rc_bad == 1 and eq_hex(arena, 320, "48656c6c6f205155494321") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: gcm_roundtrip_and_tamper")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("AES128_GCM_VERIFY: \(passed)/3")
+    if passed == 3:
+        return 0
+    return 1

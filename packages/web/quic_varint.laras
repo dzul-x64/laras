@@ -1,0 +1,60 @@
+#! Pure-Laras QUIC Variable-Length Integer codec (RFC 9000 §16).
+#! Encodes/decodes 1, 2, 4, or 8 byte big-endian varints with 2-bit length prefix.
+#! Zero raw `linux.alloc(`.
+
+## Encode `value` (up to 62 bits) at `arena[out_off..]`. Returns bytes written (1, 2, 4, or 8).
+pub fn encode_varint(arena: slice<mut u8>, out_off: u64, value: u64) -> u64:
+    if value <= 63:
+        arena[out_off] = (value & 63) as u8
+        return 1
+    if value <= 16383:
+        arena[out_off + 0] = (64 | ((value >> 8) & 63)) as u8
+        arena[out_off + 1] = (value & 255) as u8
+        return 2
+    if value <= 1073741823:
+        arena[out_off + 0] = (128 | ((value >> 24) & 63)) as u8
+        arena[out_off + 1] = ((value >> 16) & 255) as u8
+        arena[out_off + 2] = ((value >> 8) & 255) as u8
+        arena[out_off + 3] = (value & 255) as u8
+        return 4
+    arena[out_off + 0] = (192 | ((value >> 56) & 63)) as u8
+    arena[out_off + 1] = ((value >> 48) & 255) as u8
+    arena[out_off + 2] = ((value >> 40) & 255) as u8
+    arena[out_off + 3] = ((value >> 32) & 255) as u8
+    arena[out_off + 4] = ((value >> 24) & 255) as u8
+    arena[out_off + 5] = ((value >> 16) & 255) as u8
+    arena[out_off + 6] = ((value >> 8) & 255) as u8
+    arena[out_off + 7] = (value & 255) as u8
+    return 8
+
+## Decode a QUIC varint from `arena[offset..end_offset)`.
+## Writes `out[0] = value`, `out[1] = bytes_consumed`. Returns 0 on success, 1 if truncated.
+pub fn decode_varint(arena: slice<u8>, offset: u64, end_offset: u64, mut out: List<u64>) -> u64:
+    if offset >= end_offset:
+        return 1
+    first := arena[offset] as u64
+    prefix := first >> 6
+    if prefix == 0:
+        out.set(0, first & 63)
+        out.set(1, 1)
+        return 0
+    if prefix == 1:
+        if offset + 2 > end_offset:
+            return 1
+        val := ((first & 63) << 8) | (arena[offset + 1] as u64)
+        out.set(0, val)
+        out.set(1, 2)
+        return 0
+    if prefix == 2:
+        if offset + 4 > end_offset:
+            return 1
+        val := ((first & 63) << 24) | ((arena[offset + 1] as u64) << 16) | ((arena[offset + 2] as u64) << 8) | (arena[offset + 3] as u64)
+        out.set(0, val)
+        out.set(1, 4)
+        return 0
+    if offset + 8 > end_offset:
+        return 1
+    val := ((first & 63) << 56) | ((arena[offset + 1] as u64) << 48) | ((arena[offset + 2] as u64) << 40) | ((arena[offset + 3] as u64) << 32) | ((arena[offset + 4] as u64) << 24) | ((arena[offset + 5] as u64) << 16) | ((arena[offset + 6] as u64) << 8) | (arena[offset + 7] as u64)
+    out.set(0, val)
+    out.set(1, 8)
+    return 0
