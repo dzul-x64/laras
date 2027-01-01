@@ -50,11 +50,18 @@ Endpoints (default `http://127.0.0.1:8090`):
     - 7 Linux-first syscalls added (`linux.sleep_ms`, `linux.terminate`, `linux.wait_pid`, `linux.list_dir`, `linux.spawn_path`, `linux.getrandom`, `linux.spawn_argv`), rejecting non-Linux targets with `LARAS_70`.
     - `packages/web/pure_laras_dev_core.laras` (`PURE_LARAS_DEV_CORE_OK: entries=26`), `packages/web/pure_laras_dev_watcher.laras` (`PURE_LARAS_DEV_WATCHER_OK: files=28`), and `packages/web/pure_laras_route_scanner.laras` (`PURE_LARAS_ROUTE_SCANNER_OK: routes=1 openapi_bytes=142`, recursive `SYS_getdents64` + OpenAPI 3.1.0 emitter).
     - `packages/security/security_tls13_https_server.laras` (`aa07ad1`): live RFC 8446 TLS 1.3 HTTPS server using `linux.getrandom` per connection (`CSPRNG_RANDOMNESS_VERIFIED: ServerHello differs across runs`).
-    - `packages/web_inventory/server_tls_main.laras`: live multi-connection TLS 1.3 HTTPS server wrapping real `packages/web_inventory/` + `packages/cms/` + `packages/web/` routes (**`HTTPS_E2E_PASS: 8/8`** against OpenSSL 3.5.10) with **SNI**, **ALPN `http/1.1`** negotiation (explicit reject on `h2`-only), and **fail-safe hot certificate/seed reload** (`TLS_CERT_RELOADED`, keeps old cert on corrupt/empty file).
+    - `packages/web_inventory/server_tls_main.laras`: live multi-connection TLS 1.3 HTTPS server wrapping real `packages/web_inventory/` + `packages/cms/` + `packages/web/` routes with **SNI**, **ALPN `h2` priority** (`http/1.1` fallback), and **fail-safe hot certificate/seed reload** (`TLS_CERT_RELOADED`, keeps old cert on corrupt/empty file).
+  - **Pure-Laras HTTP/2 (RFC 9113) + HPACK (RFC 7541) over TLS 1.3 ALPN `h2` (0 raw `linux.alloc(`):**
+    - `packages/web/http2_frame.laras`, `packages/web/http2_stream.laras` (16 bounded streams), `packages/web/http2_hpack.laras` (61-entry static table, **bounded 4096 B dynamic table** with FIFO eviction, canonical Huffman trie with Kraft sum == `2^30`), `packages/web_inventory/server_h2_handler.laras`.
+    - `HTTP2_VERIFY: 7/7` (RFC 7541 Appendix C vectors `www.example.com` & `no-cache`, integer coding, dynamic eviction, stream guards).
+    - Real independent oracle verification against `curl 8.24.0` (`nghttp2/1.70.0`), `nghttp`, and `h2load`:
+      - `curl --http2`: `HTTP/2 200 /health`, `HTTP/2 200 /` (`Secure` CSRF cookie), `POST /buy` no-CSRF `403`, valid `POST /buy` `303`, `GET /stock` `{"stock":1,"sales":1,"revenue_idr":60000}`.
+      - `curl --http1.1`: `HTTP/1.1 200 OK` regression clean.
+      - `h2load -n 64 -c 4 -m 8`: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`4.98s`, `12.86 req/s`).
   - **Advanced meta-framework modules (`METAFRAMEWORK_PROD_VERIFY: 6/6`, 0 raw `linux.alloc(`):**
     - `packages/web/i18n.laras` (default locale `en`, secondary `id`, URL prefix + cookie + `Accept-Language` negotiation).
     - `packages/web/assets.laras` (MIME detection, overflow-safe 32-bit hash, `Link` preload, `Cache-Control: immutable`, `<picture>`).
     - `packages/web/deploy.laras` (minimal `FROM scratch` **`Dockerfile`** generator only).
     - `packages/web/session.laras` (stateless 72-byte `HMAC-SHA256` session token with `linux.getrandom` nonce, constant-time verify, expiry reject).
     - `packages/web/telemetry.laras` (W3C `traceparent` parser/generator + structured JSON access log).
-- **Remaining limits:** Full binary HTTP/2 framing + HPACK is tracked as a separate project (ALPN currently negotiates `http/1.1` and explicitly rejects `h2`-only clients). `dev_runner.py` remains available alongside the pure-Laras runner modules. Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.
+- **Remaining limits:** `server_tls_main.laras` processes accepted TCP connections sequentially (multi-worker/async epoll loop is optional future scaling). `dev_runner.py` remains available alongside the pure-Laras runner modules. Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.

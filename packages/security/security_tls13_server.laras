@@ -352,11 +352,22 @@ pub fn parse_client_hello_sni_alpn(record: slice<u8>, record_length: u64, out_sn
     return TLS_SERVER_OK
 
 ## Build RFC 8446 `EncryptedExtensions` handshake message.
-## When `select_http11 == 1`, includes RFC 7301 ALPN extension selecting `"http/1.1"` (21 bytes).
+## When `selected_alpn == ALPN_H2`, selects `"h2"` (15 bytes).
+## When `selected_alpn == ALPN_HTTP11`, selects `"http/1.1"` (21 bytes).
 ## Otherwise emits empty `EncryptedExtensions` (6 bytes).
-pub fn build_encrypted_extensions_alpn(out_buffer: slice<mut u8>, select_http11: u64) -> u64:
+pub fn build_encrypted_extensions_alpn_proto(out_buffer: slice<mut u8>, selected_alpn: u64) -> u64:
     out_buffer[0] = 8 as u8
-    if select_http11 != 1:
+    if selected_alpn == ALPN_H2:
+        _ := write_be_u24(out_buffer, 1, 11)
+        _ := write_be_u16(out_buffer, 4, 9)
+        _ := write_be_u16(out_buffer, 6, TLS_EXT_ALPN)
+        _ := write_be_u16(out_buffer, 8, 5)
+        _ := write_be_u16(out_buffer, 10, 3)
+        out_buffer[12] = 2 as u8
+        out_buffer[13] = 104 as u8 # 'h'
+        out_buffer[14] = 50 as u8  # '2'
+        return 15
+    if selected_alpn != ALPN_HTTP11:
         _ := write_be_u24(out_buffer, 1, 2)
         _ := write_be_u16(out_buffer, 4, 0)
         return 6
@@ -375,3 +386,9 @@ pub fn build_encrypted_extensions_alpn(out_buffer: slice<mut u8>, select_http11:
     out_buffer[19] = 46 as u8  # '.'
     out_buffer[20] = 49 as u8  # '1'
     return 21
+
+## Backward-compatible wrapper selecting `http/1.1` when `select_http11 == 1`.
+pub fn build_encrypted_extensions_alpn(out_buffer: slice<mut u8>, select_http11: u64) -> u64:
+    if select_http11 == 1:
+        return build_encrypted_extensions_alpn_proto(out_buffer, ALPN_HTTP11)
+    return build_encrypted_extensions_alpn_proto(out_buffer, ALPN_NONE)

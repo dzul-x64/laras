@@ -1,0 +1,130 @@
+#! Pure-Laras bounded RFC 9113 HTTP/2 stream table (16 concurrent streams).
+#! Zero raw `linux.alloc(`; state lives in caller-owned GPMDI/PACE slices.
+#! Slot layout: 16 slots * 64 bytes = 1024 bytes:
+#!   [0..8]   stream_id (u64 LE)
+#!   [8..16]  state (0=IDLE, 1=OPEN, 2=HALF_CLOSED_REMOTE, 3=CLOSED)
+#!   [16..24] method_code (0=UNKNOWN, 1=GET, 2=POST, 3=PUT, 4=PATCH, 5=DELETE)
+#!   [24..32] path_offset (inside request scratch)
+#!   [32..40] path_length
+#!   [40..48] body_offset
+#!   [48..56] body_length
+#!   [56..64] send_window (initial 65535)
+
+const MAX_STREAMS: u64 = 16
+const SLOT_BYTES: u64 = 64
+const STATE_IDLE: u64 = 0
+const STATE_OPEN: u64 = 1
+const STATE_HALF_CLOSED_REMOTE: u64 = 2
+const STATE_CLOSED: u64 = 3
+const INITIAL_WINDOW: u64 = 65535
+
+const STREAM_OK: u64 = 0
+const STREAM_ERR_PROTOCOL: u64 = 1
+const STREAM_ERR_FULL: u64 = 7
+
+pub fn table_bytes() -> u64:
+    return MAX_STREAMS * SLOT_BYTES
+
+pub fn state_idle() -> u64:
+    return STATE_IDLE
+
+pub fn state_open() -> u64:
+    return STATE_OPEN
+
+pub fn state_half_closed_remote() -> u64:
+    return STATE_HALF_CLOSED_REMOTE
+
+pub fn state_closed() -> u64:
+    return STATE_CLOSED
+
+fn write_u64_le(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut index: u64 := 0
+    while index < 8:
+        buffer[offset + index] = ((value >> (index * 8)) & 255) as u8
+        index = index + 1
+    return offset + 8
+
+fn read_u64_le(buffer: slice<u8>, offset: u64) -> u64:
+    mut value: u64 := 0
+    mut index: u64 := 0
+    while index < 8:
+        value = value | ((buffer[offset + index] as u64) << (index * 8))
+        index = index + 1
+    return value
+
+pub fn init_table(arena: slice<mut u8>, table_offset: u64) -> u64:
+    mut index: u64 := 0
+    while index < MAX_STREAMS * SLOT_BYTES:
+        arena[table_offset + index] = 0 as u8
+        index = index + 1
+    return MAX_STREAMS
+
+pub fn find_slot(arena: slice<u8>, table_offset: u64, stream_id: u64) -> u64:
+    mut slot: u64 := 0
+    while slot < MAX_STREAMS:
+        base := table_offset + slot * SLOT_BYTES
+        if read_u64_le(arena, base) == stream_id and read_u64_le(arena, base + 8) != STATE_CLOSED and read_u64_le(arena, base + 8) != STATE_IDLE:
+            return slot
+        slot = slot + 1
+    return MAX_STREAMS
+
+## Open a new client-initiated stream. Enforces odd stream ID and monotonic ordering.
+pub fn open_client_stream(arena: slice<mut u8>, table_offset: u64, stream_id: u64, last_stream_id: u64, mut out_slot: List<u64>) -> u64:
+    if stream_id == 0 or (stream_id & 1) == 0 or stream_id <= last_stream_id:
+        return STREAM_ERR_PROTOCOL
+    mut slot: u64 := 0
+    while slot < MAX_STREAMS:
+        base := table_offset + slot * SLOT_BYTES
+        current_state := read_u64_le(arena, base + 8)
+        if current_state == STATE_IDLE or current_state == STATE_CLOSED:
+            _ := write_u64_le(arena, base + 0, stream_id)
+            _ := write_u64_le(arena, base + 8, STATE_OPEN)
+            _ := write_u64_le(arena, base + 16, 0)
+            _ := write_u64_le(arena, base + 24, 0)
+            _ := write_u64_le(arena, base + 32, 0)
+            _ := write_u64_le(arena, base + 40, 0)
+            _ := write_u64_le(arena, base + 48, 0)
+            _ := write_u64_le(arena, base + 56, INITIAL_WINDOW)
+            out_slot.add(slot)
+            return STREAM_OK
+        slot = slot + 1
+    return STREAM_ERR_FULL
+
+pub fn set_stream_state(arena: slice<mut u8>, table_offset: u64, slot: u64, new_state: u64) -> u64:
+    base := table_offset + slot * SLOT_BYTES
+    _ := write_u64_le(arena, base + 8, new_state)
+    return STREAM_OK
+
+pub fn get_stream_state(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 8)
+
+pub fn set_stream_method(arena: slice<mut u8>, table_offset: u64, slot: u64, method_code: u64) -> u64:
+    _ := write_u64_le(arena, table_offset + slot * SLOT_BYTES + 16, method_code)
+    return STREAM_OK
+
+pub fn get_stream_method(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 16)
+
+pub fn set_stream_path(arena: slice<mut u8>, table_offset: u64, slot: u64, path_offset: u64, path_length: u64) -> u64:
+    base := table_offset + slot * SLOT_BYTES
+    _ := write_u64_le(arena, base + 24, path_offset)
+    _ := write_u64_le(arena, base + 32, path_length)
+    return STREAM_OK
+
+pub fn get_stream_path_offset(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 24)
+
+pub fn get_stream_path_length(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 32)
+
+pub fn set_stream_body(arena: slice<mut u8>, table_offset: u64, slot: u64, body_offset: u64, body_length: u64) -> u64:
+    base := table_offset + slot * SLOT_BYTES
+    _ := write_u64_le(arena, base + 40, body_offset)
+    _ := write_u64_le(arena, base + 48, body_length)
+    return STREAM_OK
+
+pub fn get_stream_body_offset(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 40)
+
+pub fn get_stream_body_length(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
+    return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 48)

@@ -1,0 +1,215 @@
+#! Pure-Laras RFC 9113 HTTP/2 binary frame codec.
+#! Zero raw `linux.alloc(`; all operations use caller-owned GPMDI/PACE slices.
+
+const FRAME_HEADER_BYTES: u64 = 9
+const CLIENT_PREFACE_BYTES: u64 = 24
+
+const FRAME_DATA: u64 = 0
+const FRAME_HEADERS: u64 = 1
+const FRAME_PRIORITY: u64 = 2
+const FRAME_RST_STREAM: u64 = 3
+const FRAME_SETTINGS: u64 = 4
+const FRAME_PUSH_PROMISE: u64 = 5
+const FRAME_PING: u64 = 6
+const FRAME_GOAWAY: u64 = 7
+const FRAME_WINDOW_UPDATE: u64 = 8
+const FRAME_CONTINUATION: u64 = 9
+
+const FLAG_END_STREAM: u64 = 1
+const FLAG_ACK: u64 = 1
+const FLAG_END_HEADERS: u64 = 4
+const FLAG_PADDED: u64 = 8
+const FLAG_PRIORITY: u64 = 32
+
+const ERR_NO_ERROR: u64 = 0
+const ERR_PROTOCOL_ERROR: u64 = 1
+const ERR_INTERNAL_ERROR: u64 = 2
+const ERR_FLOW_CONTROL_ERROR: u64 = 3
+const ERR_FRAME_SIZE_ERROR: u64 = 6
+const ERR_REFUSED_STREAM: u64 = 7
+
+const SETTINGS_HEADER_TABLE_SIZE: u64 = 1
+const SETTINGS_ENABLE_PUSH: u64 = 2
+const SETTINGS_MAX_CONCURRENT_STREAMS: u64 = 3
+const SETTINGS_INITIAL_WINDOW_SIZE: u64 = 4
+const SETTINGS_MAX_FRAME_SIZE: u64 = 5
+const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 6
+
+const DEFAULT_MAX_FRAME_SIZE: u64 = 16384
+const DEFAULT_MAX_CONCURRENT_STREAMS: u64 = 16
+const DEFAULT_HEADER_TABLE_SIZE: u64 = 4096
+const DEFAULT_INITIAL_WINDOW_SIZE: u64 = 65535
+const DEFAULT_MAX_HEADER_LIST_SIZE: u64 = 8192
+
+pub fn header_bytes() -> u64:
+    return FRAME_HEADER_BYTES
+
+pub fn preface_bytes() -> u64:
+    return CLIENT_PREFACE_BYTES
+
+pub fn frame_data() -> u64:
+    return FRAME_DATA
+
+pub fn frame_headers() -> u64:
+    return FRAME_HEADERS
+
+pub fn frame_priority() -> u64:
+    return FRAME_PRIORITY
+
+pub fn frame_rst_stream() -> u64:
+    return FRAME_RST_STREAM
+
+pub fn frame_settings() -> u64:
+    return FRAME_SETTINGS
+
+pub fn frame_ping() -> u64:
+    return FRAME_PING
+
+pub fn frame_goaway() -> u64:
+    return FRAME_GOAWAY
+
+pub fn frame_window_update() -> u64:
+    return FRAME_WINDOW_UPDATE
+
+pub fn frame_continuation() -> u64:
+    return FRAME_CONTINUATION
+
+pub fn flag_end_stream() -> u64:
+    return FLAG_END_STREAM
+
+pub fn flag_ack() -> u64:
+    return FLAG_ACK
+
+pub fn flag_end_headers() -> u64:
+    return FLAG_END_HEADERS
+
+pub fn flag_padded() -> u64:
+    return FLAG_PADDED
+
+pub fn flag_priority() -> u64:
+    return FLAG_PRIORITY
+
+pub fn err_no_error() -> u64:
+    return ERR_NO_ERROR
+
+pub fn err_protocol_error() -> u64:
+    return ERR_PROTOCOL_ERROR
+
+pub fn err_frame_size_error() -> u64:
+    return ERR_FRAME_SIZE_ERROR
+
+pub fn max_frame_size() -> u64:
+    return DEFAULT_MAX_FRAME_SIZE
+
+pub fn max_concurrent_streams() -> u64:
+    return DEFAULT_MAX_CONCURRENT_STREAMS
+
+pub fn header_table_size() -> u64:
+    return DEFAULT_HEADER_TABLE_SIZE
+
+fn write_be_u24(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset + 0] = ((value >> 16) & 255) as u8
+    buffer[offset + 1] = ((value >> 8) & 255) as u8
+    buffer[offset + 2] = (value & 255) as u8
+    return offset + 3
+
+fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset + 0] = ((value >> 8) & 255) as u8
+    buffer[offset + 1] = (value & 255) as u8
+    return offset + 2
+
+fn write_be_u32(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    buffer[offset + 0] = ((value >> 24) & 255) as u8
+    buffer[offset + 1] = ((value >> 16) & 255) as u8
+    buffer[offset + 2] = ((value >> 8) & 255) as u8
+    buffer[offset + 3] = (value & 255) as u8
+    return offset + 4
+
+fn read_be_u24(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset + 0] as u64) << 16) | ((buffer[offset + 1] as u64) << 8) | (buffer[offset + 2] as u64)
+
+pub fn read_be_u32(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset + 0] as u64) << 24) | ((buffer[offset + 1] as u64) << 16) | ((buffer[offset + 2] as u64) << 8) | (buffer[offset + 3] as u64)
+
+## Check exact 24-byte RFC 9113 client connection preface: `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`.
+pub fn is_valid_client_preface(buffer: slice<u8>, offset: u64, available: u64) -> u64:
+    if available < CLIENT_PREFACE_BYTES:
+        return 0
+    expected := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    mut index: u64 := 0
+    while index < CLIENT_PREFACE_BYTES:
+        if (buffer[offset + index] as u64) != (str.at(expected, index) as u64):
+            return 0
+        index = index + 1
+    return 1
+
+## Parse a 9-byte RFC 9113 HTTP/2 frame header.
+## Appends `(length, frame_type, flags, stream_id)` to `out_meta`.
+pub fn parse_frame_header(buffer: slice<u8>, offset: u64, available: u64, mut out_meta: List<u64>) -> u64:
+    if available < FRAME_HEADER_BYTES:
+        return ERR_FRAME_SIZE_ERROR
+    payload_length := read_be_u24(buffer, offset)
+    frame_type := buffer[offset + 3] as u64
+    flags := buffer[offset + 4] as u64
+    stream_id := read_be_u32(buffer, offset + 5) & 2147483647 # mask reserved R bit
+    out_meta.add(payload_length)
+    out_meta.add(frame_type)
+    out_meta.add(flags)
+    out_meta.add(stream_id)
+    return ERR_NO_ERROR
+
+## Write a 9-byte RFC 9113 HTTP/2 frame header. Returns `offset + 9`.
+pub fn write_frame_header(buffer: slice<mut u8>, offset: u64, payload_length: u64, frame_type: u64, flags: u64, stream_id: u64) -> u64:
+    _ := write_be_u24(buffer, offset, payload_length)
+    buffer[offset + 3] = (frame_type & 255) as u8
+    buffer[offset + 4] = (flags & 255) as u8
+    _ := write_be_u32(buffer, offset + 5, stream_id & 2147483647)
+    return offset + FRAME_HEADER_BYTES
+
+## Write server initial `SETTINGS` frame (5 settings = 30-byte payload, 39 bytes total).
+pub fn write_server_settings(buffer: slice<mut u8>, offset: u64) -> u64:
+    mut cursor: u64 := write_frame_header(buffer, offset, 30, FRAME_SETTINGS, 0, 0)
+    cursor = write_be_u16(buffer, cursor, SETTINGS_HEADER_TABLE_SIZE)
+    cursor = write_be_u32(buffer, cursor, DEFAULT_HEADER_TABLE_SIZE)
+    cursor = write_be_u16(buffer, cursor, SETTINGS_MAX_CONCURRENT_STREAMS)
+    cursor = write_be_u32(buffer, cursor, DEFAULT_MAX_CONCURRENT_STREAMS)
+    cursor = write_be_u16(buffer, cursor, SETTINGS_INITIAL_WINDOW_SIZE)
+    cursor = write_be_u32(buffer, cursor, DEFAULT_INITIAL_WINDOW_SIZE)
+    cursor = write_be_u16(buffer, cursor, SETTINGS_MAX_FRAME_SIZE)
+    cursor = write_be_u32(buffer, cursor, DEFAULT_MAX_FRAME_SIZE)
+    cursor = write_be_u16(buffer, cursor, SETTINGS_MAX_HEADER_LIST_SIZE)
+    cursor = write_be_u32(buffer, cursor, DEFAULT_MAX_HEADER_LIST_SIZE)
+    return cursor - offset
+
+## Write empty `SETTINGS` ACK frame (9 bytes).
+pub fn write_settings_ack(buffer: slice<mut u8>, offset: u64) -> u64:
+    _ := write_frame_header(buffer, offset, 0, FRAME_SETTINGS, FLAG_ACK, 0)
+    return FRAME_HEADER_BYTES
+
+## Write `PING` ACK frame echoing 8 opaque bytes (17 bytes total).
+pub fn write_ping_ack(buffer: slice<mut u8>, offset: u64, opaque_source: slice<u8>, opaque_offset: u64) -> u64:
+    cursor := write_frame_header(buffer, offset, 8, FRAME_PING, FLAG_ACK, 0)
+    mut index: u64 := 0
+    while index < 8:
+        buffer[cursor + index] = opaque_source[opaque_offset + index]
+        index = index + 1
+    return 17
+
+## Write `WINDOW_UPDATE` frame (13 bytes total).
+pub fn write_window_update(buffer: slice<mut u8>, offset: u64, stream_id: u64, increment: u64) -> u64:
+    cursor := write_frame_header(buffer, offset, 4, FRAME_WINDOW_UPDATE, 0, stream_id)
+    _ := write_be_u32(buffer, cursor, increment & 2147483647)
+    return 13
+
+## Write `RST_STREAM` frame (13 bytes total).
+pub fn write_rst_stream(buffer: slice<mut u8>, offset: u64, stream_id: u64, error_code: u64) -> u64:
+    cursor := write_frame_header(buffer, offset, 4, FRAME_RST_STREAM, 0, stream_id)
+    _ := write_be_u32(buffer, cursor, error_code)
+    return 13
+
+## Write `GOAWAY` frame (17 bytes total).
+pub fn write_goaway(buffer: slice<mut u8>, offset: u64, last_stream_id: u64, error_code: u64) -> u64:
+    mut cursor: u64 := write_frame_header(buffer, offset, 8, FRAME_GOAWAY, 0, 0)
+    cursor = write_be_u32(buffer, cursor, last_stream_id & 2147483647)
+    _ := write_be_u32(buffer, cursor, error_code)
+    return 17

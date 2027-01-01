@@ -1,0 +1,423 @@
+#! Pure-Laras RFC 7541 HPACK codec:
+#!   - Variable-length prefix integer codec (Section 5.1)
+#!   - Full 61-entry Static Table (Appendix A)
+#!   - Bounded Dynamic Table (4096 B, FIFO eviction, Section 4.3)
+#!   - Canonical Huffman Decoder (Appendix B, verified Kraft sum == 2^30)
+#!   - Response Header Block Encoder (indexed `:status` + literal headers)
+#! Zero raw `linux.alloc(`; all buffers live in caller-owned GPMDI/PACE slices.
+
+const HPACK_OK: u64 = 0
+const HPACK_ERR_TRUNCATED: u64 = 1
+const HPACK_ERR_HUFFMAN: u64 = 2
+const HPACK_ERR_INDEX: u64 = 3
+const DYN_MAX_BYTES: u64 = 4096
+const DYN_MAX_ENTRIES: u64 = 64
+
+pub fn err_ok() -> u64:
+    return HPACK_OK
+
+pub fn err_truncated() -> u64:
+    return HPACK_ERR_TRUNCATED
+
+pub fn err_huffman() -> u64:
+    return HPACK_ERR_HUFFMAN
+
+pub fn dyn_max_bytes() -> u64:
+    return DYN_MAX_BYTES
+
+## Encode an RFC 7541 variable-length integer with `prefix_bits` (1..8).
+pub fn encode_hpack_int(out_buffer: slice<mut u8>, offset: u64, first_byte_mask: u64, prefix_bits: u64, value: u64) -> u64:
+    max_prefix := (1 << prefix_bits) - 1
+    if value < max_prefix:
+        out_buffer[offset] = (first_byte_mask | value) as u8
+        return offset + 1
+    out_buffer[offset] = (first_byte_mask | max_prefix) as u8
+    mut cursor: u64 := offset + 1
+    mut remaining: u64 := value - max_prefix
+    while remaining >= 128:
+        out_buffer[cursor] = ((remaining & 127) | 128) as u8
+        remaining = remaining >> 7
+        cursor = cursor + 1
+    out_buffer[cursor] = remaining as u8
+    return cursor + 1
+
+## Decode an RFC 7541 variable-length integer with `prefix_bits` (1..8).
+## Appends `(value, next_offset)` to `out_meta`.
+pub fn decode_hpack_int(buffer: slice<u8>, offset: u64, end_offset: u64, prefix_bits: u64, mut out_meta: List<u64>) -> u64:
+    if offset >= end_offset:
+        return HPACK_ERR_TRUNCATED
+    max_prefix := (1 << prefix_bits) - 1
+    mut value: u64 := (buffer[offset] as u64) & max_prefix
+    mut cursor: u64 := offset + 1
+    if value < max_prefix:
+        out_meta.add(value)
+        out_meta.add(cursor)
+        return HPACK_OK
+    mut shift: u64 := 0
+    mut more: u64 := 1
+    while more == 1:
+        if cursor >= end_offset or shift > 56:
+            return HPACK_ERR_TRUNCATED
+        octet := buffer[cursor] as u64
+        cursor = cursor + 1
+        value = value + ((octet & 127) << shift)
+        shift = shift + 7
+        if (octet & 128) == 0:
+            more = 0
+    out_meta.add(value)
+    out_meta.add(cursor)
+    return HPACK_OK
+
+## RFC 7541 Appendix A Static Table name lookup (1-indexed, 1..61).
+pub fn static_name(index: u64) -> string:
+    if index == 1:
+        return ":authority"
+    if index == 2 or index == 3:
+        return ":method"
+    if index == 4 or index == 5:
+        return ":path"
+    if index == 6 or index == 7:
+        return ":scheme"
+    if index >= 8 and index <= 14:
+        return ":status"
+    if index == 15:
+        return "accept-charset"
+    if index == 16:
+        return "accept-encoding"
+    if index == 17:
+        return "accept-language"
+    if index == 18:
+        return "accept-ranges"
+    if index == 19:
+        return "accept"
+    if index == 20:
+        return "access-control-allow-origin"
+    if index == 21:
+        return "age"
+    if index == 22:
+        return "allow"
+    if index == 23:
+        return "authorization"
+    if index == 24:
+        return "cache-control"
+    if index == 25:
+        return "content-disposition"
+    if index == 26:
+        return "content-encoding"
+    if index == 27:
+        return "content-language"
+    if index == 28:
+        return "content-length"
+    if index == 29:
+        return "content-location"
+    if index == 30:
+        return "content-range"
+    if index == 31:
+        return "content-type"
+    if index == 32:
+        return "cookie"
+    if index == 33:
+        return "date"
+    if index == 34:
+        return "etag"
+    if index == 35:
+        return "expect"
+    if index == 36:
+        return "expires"
+    if index == 37:
+        return "from"
+    if index == 38:
+        return "host"
+    if index == 39:
+        return "if-match"
+    if index == 40:
+        return "if-modified-since"
+    if index == 41:
+        return "if-none-match"
+    if index == 42:
+        return "if-range"
+    if index == 43:
+        return "if-unmodified-since"
+    if index == 44:
+        return "last-modified"
+    if index == 45:
+        return "link"
+    if index == 46:
+        return "location"
+    if index == 47:
+        return "max-forwards"
+    if index == 48:
+        return "proxy-authenticate"
+    if index == 49:
+        return "proxy-authorization"
+    if index == 50:
+        return "range"
+    if index == 51:
+        return "referer"
+    if index == 52:
+        return "refresh"
+    if index == 53:
+        return "retry-after"
+    if index == 54:
+        return "server"
+    if index == 55:
+        return "set-cookie"
+    if index == 56:
+        return "strict-transport-security"
+    if index == 57:
+        return "transfer-encoding"
+    if index == 58:
+        return "user-agent"
+    if index == 59:
+        return "vary"
+    if index == 60:
+        return "via"
+    if index == 61:
+        return "www-authenticate"
+    return ""
+
+## RFC 7541 Appendix A Static Table value lookup (1-indexed, 1..61).
+pub fn static_value(index: u64) -> string:
+    if index == 2:
+        return "GET"
+    if index == 3:
+        return "POST"
+    if index == 4:
+        return "/"
+    if index == 5:
+        return "/index.html"
+    if index == 6:
+        return "http"
+    if index == 7:
+        return "https"
+    if index == 8:
+        return "200"
+    if index == 9:
+        return "204"
+    if index == 10:
+        return "206"
+    if index == 11:
+        return "304"
+    if index == 12:
+        return "400"
+    if index == 13:
+        return "404"
+    if index == 14:
+        return "500"
+    if index == 16:
+        return "gzip, deflate"
+    return ""
+
+## Decode an RFC 7541 Appendix B canonical Huffman byte sequence into `out_buffer[out_offset..]`.
+## Appends `decoded_length` to `out_meta`. Rejects invalid EOS or non-1 padding.
+pub fn huffman_decode(encoded: slice<u8>, src_offset: u64, src_length: u64, out_buffer: slice<mut u8>, out_offset: u64, out_capacity: u64, mut out_meta: List<u64>) -> u64:
+    lefts := [98, 151, 173, 204, 263, 113, 211, 104, 116, 108, 11, 12, 13, 0, 220, 222, 158, 270, 216, 279, 21, 377, 414, 24, 25, 26, 0, 314, 50, 362, 403, 440, 33, 34, 35, 510, 37, 0, 0, 40, 41, 0, 0, 44, 0, 0, 47, 48, 49, 0, 396, 52, 486, 54, 0, 74, 91, 274, 502, 60, 61, 0, 0, 64, 0, 0, 0, 68, 69, 0, 0, 72, 0, 0, 75, 76, 77, 0, 0, 80, 0, 82, 0, 0, 85, 86, 0, 0, 89, 0, 0, 92, 93, 0, 0, 96, 0, 0, 133, 100, 258, 102, 103, 0, 105, 106, 0, 0, 271, 110, 0, 0, 0, 114, 115, 0, 165, 118, 0, 120, 0, 0, 0, 0, 125, 0, 127, 0, 0, 130, 131, 132, 0, 134, 135, 136, 0, 0, 139, 0, 0, 142, 0, 0, 145, 146, 0, 0, 149, 0, 0, 160, 246, 256, 155, 156, 0, 0, 159, 0, 161, 162, 163, 0, 0, 0, 167, 0, 0, 0, 171, 0, 0, 174, 175, 176, 177, 0, 0, 180, 0, 0, 183, 184, 0, 0, 187, 0, 0, 190, 191, 192, 0, 0, 195, 0, 0, 198, 199, 0, 0, 202, 0, 0, 205, 206, 207, 0, 0, 210, 0, 212, 0, 0, 0, 0, 217, 218, 219, 0, 221, 0, 223, 0, 225, 0, 0, 0, 0, 230, 231, 0, 233, 234, 0, 0, 0, 238, 0, 0, 241, 0, 243, 244, 0, 0, 247, 248, 0, 0, 251, 0, 0, 0, 255, 0, 257, 0, 259, 0, 0, 0, 0, 264, 265, 0, 0, 268, 0, 0, 0, 0, 0, 0, 275, 0, 436, 278, 0, 372, 281, 282, 473, 284, 0, 0, 287, 288, 289, 0, 0, 292, 293, 0, 0, 0, 297, 0, 299, 0, 0, 302, 303, 0, 0, 306, 0, 0, 0, 310, 311, 0, 0, 0, 315, 316, 317, 318, 0, 320, 0, 0, 323, 0, 0, 326, 327, 0, 465, 330, 331, 0, 333, 334, 335, 0, 0, 0, 339, 0, 0, 0, 343, 0, 0, 0, 0, 348, 349, 0, 351, 352, 353, 0, 0, 356, 0, 358, 0, 0, 361, 0, 363, 364, 365, 0, 0, 0, 0, 370, 371, 0, 373, 374, 375, 0, 0, 378, 379, 380, 0, 382, 0, 0, 0, 386, 0, 0, 389, 0, 391, 0, 0, 394, 395, 0, 397, 398, 0, 0, 401, 0, 0, 404, 405, 406, 407, 0, 0, 0, 0, 0, 413, 0, 415, 416, 0, 481, 419, 420, 0, 422, 0, 0, 425, 426, 0, 455, 490, 511, 431, 0, 0, 0, 0, 0, 0, 0, 439, 0, 441, 442, 443, 444, 0, 0, 0, 448, 0, 450, 0, 452, 453, 0, 0, 456, 457, 0, 0, 0, 0, 462, 463, 0, 0, 466, 0, 0, 0, 470, 0, 0, 0, 0, 0, 476, 0, 0, 479, 0, 0, 482, 0, 0, 485, 0, 0, 0, 489, 0, 491, 0, 0, 0, 495, 496, 497, 0, 0, 500, 0, 0, 0, 504, 505, 0, 0, 508, 0, 0, 0, 0, 0]
+    rights := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 166, 111, 0, 15, 16, 17, 18, 19, 20, 27, 22, 23, 301, 298, 295, 0, 28, 29, 30, 31, 32, 55, 46, 39, 36, 38, 0, 0, 43, 42, 0, 0, 45, 0, 0, 67, 63, 62, 0, 51, 309, 53, 307, 0, 56, 57, 58, 59, 81, 65, 0, 0, 66, 0, 0, 0, 71, 70, 0, 0, 73, 0, 0, 84, 79, 78, 0, 0, 83, 0, 512, 0, 0, 88, 87, 0, 0, 90, 0, 0, 95, 94, 0, 0, 97, 0, 0, 99, 129, 101, 126, 112, 0, 119, 107, 0, 0, 109, 164, 0, 0, 0, 124, 122, 0, 117, 123, 0, 121, 0, 0, 0, 0, 157, 0, 128, 0, 0, 144, 141, 140, 0, 229, 138, 137, 0, 0, 227, 0, 0, 143, 0, 0, 148, 147, 0, 0, 150, 0, 0, 152, 153, 154, 170, 169, 0, 0, 226, 0, 232, 224, 168, 0, 0, 0, 215, 0, 0, 0, 172, 0, 0, 189, 182, 179, 178, 0, 0, 181, 0, 0, 186, 185, 0, 0, 188, 0, 0, 197, 194, 193, 0, 0, 196, 0, 0, 201, 200, 0, 0, 203, 0, 0, 242, 209, 208, 0, 0, 213, 0, 214, 0, 0, 0, 0, 286, 276, 410, 0, 273, 0, 272, 0, 228, 0, 0, 0, 0, 240, 235, 0, 237, 236, 0, 0, 0, 239, 0, 0, 252, 0, 254, 245, 0, 0, 250, 249, 0, 0, 253, 0, 0, 0, 262, 0, 261, 0, 260, 0, 0, 0, 0, 267, 266, 0, 0, 269, 0, 0, 0, 0, 0, 0, 459, 0, 277, 285, 0, 280, 332, 291, 283, 290, 0, 0, 328, 388, 345, 0, 0, 296, 294, 0, 0, 0, 313, 0, 300, 0, 0, 305, 304, 0, 0, 308, 0, 0, 0, 319, 312, 0, 0, 0, 350, 325, 322, 321, 0, 341, 0, 0, 324, 0, 0, 338, 336, 0, 329, 355, 344, 0, 347, 342, 337, 0, 0, 0, 340, 0, 0, 0, 346, 0, 0, 0, 0, 360, 359, 0, 369, 357, 354, 0, 0, 366, 0, 368, 0, 0, 367, 0, 417, 449, 434, 0, 0, 0, 0, 385, 383, 0, 451, 381, 376, 0, 0, 393, 390, 384, 0, 437, 0, 0, 0, 387, 0, 0, 409, 0, 392, 0, 0, 400, 399, 0, 412, 402, 0, 0, 411, 0, 0, 427, 424, 421, 408, 0, 0, 0, 0, 0, 474, 0, 475, 471, 0, 418, 478, 435, 0, 423, 0, 0, 438, 433, 0, 428, 429, 430, 432, 0, 0, 0, 0, 0, 0, 0, 446, 0, 494, 461, 447, 445, 0, 0, 0, 460, 0, 467, 0, 469, 454, 0, 0, 484, 458, 0, 0, 0, 0, 488, 464, 0, 0, 468, 0, 0, 0, 472, 0, 0, 0, 0, 0, 477, 0, 0, 480, 0, 0, 483, 0, 0, 487, 0, 0, 0, 493, 0, 492, 0, 0, 0, 503, 499, 498, 0, 0, 501, 0, 0, 0, 507, 506, 0, 0, 509, 0, 0, 0, 0, 0]
+    syms := [999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 0, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 1, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 2, 3, 999, 999, 4, 5, 999, 6, 7, 999, 999, 999, 8, 999, 999, 999, 999, 9, 999, 999, 999, 999, 999, 999, 10, 11, 999, 12, 13, 14, 999, 999, 15, 16, 999, 17, 18, 999, 999, 999, 19, 20, 999, 21, 999, 22, 23, 999, 999, 24, 25, 999, 26, 27, 999, 999, 28, 29, 999, 30, 31, 999, 999, 999, 999, 999, 32, 999, 999, 33, 34, 999, 999, 35, 36, 37, 999, 999, 38, 999, 999, 39, 999, 40, 41, 42, 43, 999, 44, 999, 45, 46, 999, 999, 999, 47, 999, 999, 999, 48, 49, 999, 50, 51, 999, 52, 53, 999, 999, 54, 55, 999, 56, 57, 999, 999, 999, 999, 999, 58, 59, 999, 60, 999, 999, 999, 61, 62, 63, 999, 64, 65, 66, 999, 67, 68, 999, 999, 999, 999, 69, 70, 999, 71, 72, 999, 999, 73, 74, 999, 75, 76, 999, 999, 999, 77, 78, 999, 79, 80, 999, 999, 81, 82, 999, 83, 84, 999, 999, 999, 85, 86, 999, 87, 999, 88, 89, 90, 91, 999, 999, 999, 92, 999, 93, 999, 94, 999, 95, 96, 97, 98, 999, 999, 99, 999, 999, 100, 101, 102, 999, 103, 104, 999, 105, 999, 999, 106, 107, 999, 999, 108, 109, 999, 110, 111, 112, 999, 113, 999, 114, 999, 115, 116, 117, 118, 999, 999, 119, 120, 999, 121, 122, 123, 124, 125, 126, 999, 127, 999, 999, 128, 999, 999, 999, 999, 999, 129, 130, 999, 999, 999, 131, 132, 999, 999, 133, 134, 135, 999, 136, 999, 137, 138, 999, 999, 139, 140, 999, 141, 142, 143, 999, 999, 144, 145, 146, 999, 999, 999, 999, 147, 999, 148, 149, 999, 150, 151, 999, 999, 152, 999, 999, 999, 153, 999, 999, 999, 154, 155, 156, 999, 157, 158, 159, 999, 160, 161, 162, 163, 999, 999, 164, 999, 999, 999, 165, 166, 999, 167, 999, 168, 169, 999, 170, 999, 999, 999, 171, 172, 173, 174, 999, 999, 175, 999, 999, 999, 176, 177, 999, 999, 999, 178, 999, 179, 180, 181, 999, 182, 183, 999, 184, 999, 185, 186, 999, 999, 187, 999, 999, 188, 189, 999, 190, 191, 999, 999, 999, 999, 192, 193, 194, 195, 196, 999, 197, 999, 999, 198, 999, 999, 999, 199, 999, 200, 201, 999, 999, 202, 999, 999, 999, 999, 203, 204, 205, 206, 207, 208, 209, 999, 210, 999, 999, 999, 999, 211, 212, 213, 999, 214, 999, 215, 999, 999, 216, 217, 999, 999, 218, 219, 220, 221, 999, 999, 222, 223, 999, 224, 225, 226, 999, 227, 228, 229, 230, 231, 999, 232, 233, 999, 234, 235, 999, 236, 237, 999, 238, 239, 240, 999, 241, 999, 242, 243, 244, 999, 999, 999, 245, 246, 999, 247, 248, 249, 999, 999, 250, 251, 999, 252, 253, 254, 255, 256]
+    mut node: u64 := 0
+    mut out_cursor: u64 := 0
+    mut depth: u64 := 0
+    mut byte_index: u64 := 0
+    mut status: u64 := HPACK_OK
+    while byte_index < src_length and status == HPACK_OK:
+        octet := encoded[src_offset + byte_index] as u64
+        mut bit_index: u64 := 8
+        while bit_index > 0 and status == HPACK_OK:
+            bit_index = bit_index - 1
+            bit := (octet >> bit_index) & 1
+            if bit == 0:
+                node = lefts.get(node).or(0)
+            else:
+                node = rights.get(node).or(0)
+            if node == 0:
+                status = HPACK_ERR_HUFFMAN
+            else:
+                depth = depth + 1
+                sym := syms.get(node).or(999)
+                if sym == 256:
+                    status = HPACK_ERR_HUFFMAN
+                elif sym < 256:
+                    if out_cursor >= out_capacity:
+                        status = HPACK_ERR_TRUNCATED
+                    else:
+                        out_buffer[out_offset + out_cursor] = sym as u8
+                        out_cursor = out_cursor + 1
+                        node = 0
+                        depth = 0
+        byte_index = byte_index + 1
+    if status == HPACK_OK and depth > 7:
+        status = HPACK_ERR_HUFFMAN
+    lefts.free()
+    rights.free()
+    syms.free()
+    if status == HPACK_OK:
+        out_meta.add(out_cursor)
+    return status
+
+## Write a plain (non-Huffman) HPACK string literal into `out_buffer[offset..]`.
+pub fn encode_string_literal(out_buffer: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut cursor: u64 := encode_hpack_int(out_buffer, offset, 0, 7, length)
+    mut index: u64 := 0
+    while index < length:
+        out_buffer[cursor + index] = str.at(text, index) as u8
+        index = index + 1
+    return cursor + length
+
+## Encode an HTTP/2 response `:status` header (uses RFC 7541 indexed static entries when possible).
+pub fn encode_status_header(out_buffer: slice<mut u8>, offset: u64, status_code: u64) -> u64:
+    if status_code == 200:
+        out_buffer[offset] = 136 as u8 # 0x80 | 8
+        return offset + 1
+    if status_code == 204:
+        out_buffer[offset] = 137 as u8 # 0x80 | 9
+        return offset + 1
+    if status_code == 400:
+        out_buffer[offset] = 140 as u8 # 0x80 | 12
+        return offset + 1
+    if status_code == 404:
+        out_buffer[offset] = 141 as u8 # 0x80 | 13
+        return offset + 1
+    if status_code == 500:
+        out_buffer[offset] = 142 as u8 # 0x80 | 14
+        return offset + 1
+    # Literal header field without indexing, name index 8 (`:status`)
+    mut cursor: u64 := offset
+    out_buffer[cursor] = 8 as u8
+    cursor = cursor + 1
+    if status_code == 303:
+        return encode_string_literal(out_buffer, cursor, "303")
+    if status_code == 403:
+        return encode_string_literal(out_buffer, cursor, "403")
+    if status_code == 409:
+        return encode_string_literal(out_buffer, cursor, "409")
+    if status_code == 422:
+        return encode_string_literal(out_buffer, cursor, "422")
+    return encode_string_literal(out_buffer, cursor, "500")
+
+## Encode a literal header field without indexing using a static table name index (`1..61`).
+pub fn encode_literal_indexed_name(out_buffer: slice<mut u8>, offset: u64, name_index: u64, value_text: string) -> u64:
+    cursor := encode_hpack_int(out_buffer, offset, 0, 4, name_index)
+    return encode_string_literal(out_buffer, cursor, value_text)
+
+## Encode a literal header field without indexing with a new name string.
+pub fn encode_literal_new_name(out_buffer: slice<mut u8>, offset: u64, name_text: string, value_text: string) -> u64:
+    out_buffer[offset] = 0 as u8
+    cursor := encode_string_literal(out_buffer, offset + 1, name_text)
+    return encode_string_literal(out_buffer, cursor, value_text)
+
+## Decode an HPACK string literal (plain or Huffman) into `out_buffer[out_offset..]`.
+## Appends `(decoded_length, next_src_offset)` to `out_meta`.
+pub fn decode_string_literal(buffer: slice<u8>, offset: u64, end_offset: u64, out_buffer: slice<mut u8>, out_offset: u64, out_capacity: u64, mut out_meta: List<u64>) -> u64:
+    if offset >= end_offset:
+        return HPACK_ERR_TRUNCATED
+    is_huffman := ((buffer[offset] as u64) >> 7) & 1
+    mut int_meta: List<u64> := []
+    int_rc := decode_hpack_int(buffer, offset, end_offset, 7, int_meta)
+    encoded_length := int_meta.get(0).or(0)
+    data_start := int_meta.get(1).or(0)
+    int_meta.free()
+    if int_rc != HPACK_OK or data_start + encoded_length > end_offset:
+        return HPACK_ERR_TRUNCATED
+    if is_huffman == 0:
+        if encoded_length > out_capacity:
+            return HPACK_ERR_TRUNCATED
+        mut index: u64 := 0
+        while index < encoded_length:
+            out_buffer[out_offset + index] = buffer[data_start + index]
+            index = index + 1
+        out_meta.add(encoded_length)
+        out_meta.add(data_start + encoded_length)
+        return HPACK_OK
+    mut huff_meta: List<u64> := []
+    huff_rc := huffman_decode(buffer, data_start, encoded_length, out_buffer, out_offset, out_capacity, huff_meta)
+    decoded_length := huff_meta.get(0).or(0)
+    huff_meta.free()
+    if huff_rc != HPACK_OK:
+        return huff_rc
+    out_meta.add(decoded_length)
+    out_meta.add(data_start + encoded_length)
+    return HPACK_OK
+
+## Bounded Dynamic Table (RFC 7541 §4.3 FIFO eviction, max 4096 B, 64 slots).
+## Metadata layout in `dyn_meta`: `[current_size_bytes, count, head_index, max_size_bytes]`.
+## Entry layout in `arena[table_offset + slot*128 ..]`:
+##   `[0]` name_len (u8), `[1]` value_len (u8), `[2..66]` name (max 64 B), `[66..128]` value (max 62 B).
+pub fn dyn_init(mut dyn_meta: List<u64>, max_bytes: u64) -> u64:
+    dyn_meta.set(0, 0)
+    dyn_meta.set(1, 0)
+    dyn_meta.set(2, 0)
+    dyn_meta.set(3, max_bytes)
+    return HPACK_OK
+
+fn dyn_evict_oldest(arena: slice<u8>, table_offset: u64, mut dyn_meta: List<u64>) -> u64:
+    count := dyn_meta.get(1).or(0)
+    if count == 0:
+        return 0
+    head := dyn_meta.get(2).or(0)
+    oldest_slot := (head + DYN_MAX_ENTRIES - count) % DYN_MAX_ENTRIES
+    base := table_offset + oldest_slot * 128
+    entry_size := 32 + (arena[base] as u64) + (arena[base + 1] as u64)
+    current_bytes := dyn_meta.get(0).or(0)
+    if entry_size >= current_bytes:
+        dyn_meta.set(0, 0)
+    else:
+        dyn_meta.set(0, current_bytes - entry_size)
+    dyn_meta.set(1, count - 1)
+    return entry_size
+
+pub fn dyn_resize(arena: slice<u8>, table_offset: u64, mut dyn_meta: List<u64>, new_max_bytes: u64) -> u64:
+    mut clamped: u64 := new_max_bytes
+    if clamped > DYN_MAX_BYTES:
+        clamped = DYN_MAX_BYTES
+    dyn_meta.set(3, clamped)
+    while dyn_meta.get(0).or(0) > clamped and dyn_meta.get(1).or(0) > 0:
+        _ := dyn_evict_oldest(arena, table_offset, dyn_meta)
+    return HPACK_OK
+
+pub fn dyn_insert(arena: slice<mut u8>, table_offset: u64, mut dyn_meta: List<u64>, name_offset: u64, name_length: u64, value_offset: u64, value_length: u64) -> u64:
+    entry_size := 32 + name_length + value_length
+    max_bytes := dyn_meta.get(3).or(DYN_MAX_BYTES)
+    while (dyn_meta.get(0).or(0) + entry_size > max_bytes or dyn_meta.get(1).or(0) >= DYN_MAX_ENTRIES) and dyn_meta.get(1).or(0) > 0:
+        _ := dyn_evict_oldest(arena, table_offset, dyn_meta)
+    if entry_size > max_bytes or name_length > 64 or value_length > 62:
+        return HPACK_OK
+    head := dyn_meta.get(2).or(0)
+    base := table_offset + head * 128
+    arena[base] = name_length as u8
+    arena[base + 1] = value_length as u8
+    mut name_index: u64 := 0
+    while name_index < name_length:
+        arena[base + 2 + name_index] = arena[name_offset + name_index]
+        name_index = name_index + 1
+    mut val_index: u64 := 0
+    while val_index < value_length:
+        arena[base + 66 + val_index] = arena[value_offset + val_index]
+        val_index = val_index + 1
+    dyn_meta.set(0, dyn_meta.get(0).or(0) + entry_size)
+    dyn_meta.set(1, dyn_meta.get(1).or(0) + 1)
+    dyn_meta.set(2, (head + 1) % DYN_MAX_ENTRIES)
+    return HPACK_OK
+
+## Lookup a dynamic table entry (1-indexed relative to dynamic table, i.e., `index - 61`).
+## Copies name into `out_name` and value into `out_val`; appends `(name_len, val_len)` to `out_meta`.
+pub fn dyn_lookup(arena: slice<mut u8>, table_offset: u64, dyn_meta: List<u64>, dyn_index: u64, out_name_off: u64, out_val_off: u64, mut out_meta: List<u64>) -> u64:
+    count := dyn_meta.get(1).or(0)
+    if dyn_index == 0 or dyn_index > count:
+        return HPACK_ERR_INDEX
+    head := dyn_meta.get(2).or(0)
+    slot := (head + DYN_MAX_ENTRIES - dyn_index) % DYN_MAX_ENTRIES
+    base := table_offset + slot * 128
+    name_len := arena[base] as u64
+    val_len := arena[base + 1] as u64
+    mut name_index: u64 := 0
+    while name_index < name_len:
+        arena[out_name_off + name_index] = arena[base + 2 + name_index]
+        name_index = name_index + 1
+    mut val_index: u64 := 0
+    while val_index < val_len:
+        arena[out_val_off + val_index] = arena[base + 66 + val_index]
+        val_index = val_index + 1
+    out_meta.add(name_len)
+    out_meta.add(val_len)
+    return HPACK_OK

@@ -1,0 +1,175 @@
+#! Standalone verification suite for pure-Laras HTTP/2 (RFC 9113) + HPACK (RFC 7541).
+#! Verifies:
+#!   1. Client connection preface validation & rejection
+#!   2. Frame header roundtrip, reserved-bit masking, SETTINGS/PING/GOAWAY builders
+#!   3. HPACK variable-length integer codec (RFC 7541 C.1.1 / C.1.2 / C.1.3)
+#!   4. HPACK Huffman decode vectors (RFC 7541 C.4.1 `www.example.com` & `no-cache`)
+#!   5. Bounded Dynamic Table (insert, lookup, FIFO eviction, resize)
+#!   6. Response `:status` encoding (0x88 / 0x8d) & stream monotonicity/odd-ID guards
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    http2_frame
+    http2_hpack
+    http2_stream
+
+fn put_text(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn eq_bytes(arena: slice<u8>, offset: u64, length: u64, expected: string) -> u64:
+    if length != str.len(expected):
+        return 0
+    mut index: u64 := 0
+    while index < length:
+        if (arena[offset + index] as u64) != (str.at(expected, index) as u64):
+            return 0
+        index = index + 1
+    return 1
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 32768, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. Client connection preface
+    preface_len := put_text(arena, 0, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    ok_pref := http2_frame.is_valid_client_preface(arena, 0, preface_len)
+    arena[0] = 88 as u8
+    bad_pref := http2_frame.is_valid_client_preface(arena, 0, preface_len)
+    if ok_pref == 1 and bad_pref == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: preface")
+
+    # 2. Frame header roundtrip + reserved bit masking + builders
+    _ := http2_frame.write_frame_header(arena, 64, 512, http2_frame.frame_headers(), http2_frame.flag_end_headers(), 2147483651)
+    mut fh_meta: List<u64> := []
+    fh_rc := http2_frame.parse_frame_header(arena, 64, 9, fh_meta)
+    fh_len := fh_meta.get(0).or(0)
+    fh_type := fh_meta.get(1).or(0)
+    fh_flags := fh_meta.get(2).or(0)
+    fh_sid := fh_meta.get(3).or(0)
+    fh_meta.free()
+    settings_len := http2_frame.write_server_settings(arena, 128)
+    goaway_len := http2_frame.write_goaway(arena, 192, 5, http2_frame.err_no_error())
+    if fh_rc == 0 and fh_len == 512 and fh_type == 1 and fh_flags == 4 and fh_sid == 3 and settings_len == 39 and goaway_len == 17:
+        passed = passed + 1
+    else:
+        println("FAIL: frame_header")
+
+    # 3. HPACK integer coding (10 on 5-bit, 1337 on 5-bit)
+    end1 := http2_hpack.encode_hpack_int(arena, 256, 0, 5, 10)
+    end2 := http2_hpack.encode_hpack_int(arena, 260, 0, 5, 1337)
+    mut i1: List<u64> := []
+    _ := http2_hpack.decode_hpack_int(arena, 256, end1, 5, i1)
+    val1 := i1.get(0).or(0)
+    i1.free()
+    mut i2: List<u64> := []
+    _ := http2_hpack.decode_hpack_int(arena, 260, end2, 5, i2)
+    val2 := i2.get(0).or(0)
+    i2.free()
+    if val1 == 10 and val2 == 1337 and (arena[260] as u64) == 31 and (arena[261] as u64) == 154 and (arena[262] as u64) == 10:
+        passed = passed + 1
+    else:
+        println("FAIL: hpack_int v1=\(val1) v2=\(val2)")
+
+    # 4. Huffman decode vector: RFC 7541 C.4.1 `www.example.com` (f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff)
+    arena[300 + 0] = 241 as u8
+    arena[300 + 1] = 227 as u8
+    arena[300 + 2] = 194 as u8
+    arena[300 + 3] = 229 as u8
+    arena[300 + 4] = 242 as u8
+    arena[300 + 5] = 58 as u8
+    arena[300 + 6] = 107 as u8
+    arena[300 + 7] = 160 as u8
+    arena[300 + 8] = 171 as u8
+    arena[300 + 9] = 144 as u8
+    arena[300 + 10] = 244 as u8
+    arena[300 + 11] = 255 as u8
+    mut huff1: List<u64> := []
+    hrc1 := http2_hpack.huffman_decode(arena, 300, 12, arena, 360, 64, huff1)
+    hlen1 := huff1.get(0).or(0)
+    huff1.free()
+    if hrc1 == 0 and eq_bytes(arena, 360, hlen1, "www.example.com") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: huffman_example rc=\(hrc1) len=\(hlen1)")
+
+    # 5. Huffman decode vector: `no-cache` (a8 eb 10 64 9c bf)
+    arena[420 + 0] = 168 as u8
+    arena[420 + 1] = 235 as u8
+    arena[420 + 2] = 16 as u8
+    arena[420 + 3] = 100 as u8
+    arena[420 + 4] = 156 as u8
+    arena[420 + 5] = 191 as u8
+    mut huff2: List<u64> := []
+    hrc2 := http2_hpack.huffman_decode(arena, 420, 6, arena, 460, 64, huff2)
+    hlen2 := huff2.get(0).or(0)
+    huff2.free()
+    if hrc2 == 0 and eq_bytes(arena, 460, hlen2, "no-cache") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: huffman_nocache rc=\(hrc2) len=\(hlen2)")
+
+    # 6. Bounded Dynamic Table (insert, lookup, FIFO eviction)
+    mut dyn_meta: List<u64> := [0, 0, 0, 0]
+    _ := http2_hpack.dyn_init(dyn_meta, 80)
+    n1_len := put_text(arena, 512, "x-one")
+    v1_len := put_text(arena, 540, "val1")
+    n2_len := put_text(arena, 560, "x-two")
+    v2_len := put_text(arena, 588, "val2")
+    _ := http2_hpack.dyn_insert(arena, 8192, dyn_meta, 512, n1_len, 540, v1_len) # size = 41
+    _ := http2_hpack.dyn_insert(arena, 8192, dyn_meta, 560, n2_len, 588, v2_len) # size = 82 > 80 -> evicts x-one!
+    mut dlook: List<u64> := []
+    dl_rc := http2_hpack.dyn_lookup(arena, 8192, dyn_meta, 1, 640, 720, dlook)
+    dl_nlen := dlook.get(0).or(0)
+    dl_vlen := dlook.get(1).or(0)
+    dlook.free()
+    dyn_count := dyn_meta.get(1).or(0)
+    dyn_meta.free()
+    if dl_rc == 0 and dyn_count == 1 and eq_bytes(arena, 640, dl_nlen, "x-two") == 1 and eq_bytes(arena, 720, dl_vlen, "val2") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: dyn_table count=\(dyn_count)")
+
+    # 7. Response status encoding + stream table guards
+    st_end := http2_hpack.encode_status_header(arena, 780, 200)
+    st_end2 := http2_hpack.encode_status_header(arena, st_end, 404)
+    _ := http2_stream.init_table(arena, 16384)
+    mut s_ok: List<u64> := []
+    rc_open1 := http2_stream.open_client_stream(arena, 16384, 1, 0, s_ok)
+    s_ok.free()
+    mut s_even: List<u64> := []
+    rc_even := http2_stream.open_client_stream(arena, 16384, 2, 1, s_even)
+    s_even.free()
+    mut s_mono: List<u64> := []
+    rc_mono := http2_stream.open_client_stream(arena, 16384, 1, 1, s_mono)
+    s_mono.free()
+    if (arena[780] as u64) == 136 and (arena[st_end] as u64) == 141 and st_end2 == 782 and rc_open1 == 0 and rc_even != 0 and rc_mono != 0:
+        passed = passed + 1
+    else:
+        println("FAIL: status_and_streams")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("HTTP2_VERIFY: \(passed)/7")
+    if passed == 7:
+        return 0
+    return 1

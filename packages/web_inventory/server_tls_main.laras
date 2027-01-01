@@ -30,6 +30,7 @@ use:
     security_tls13_server
     security_x25519
     security_ed25519
+    server_h2_handler
 
 const TLS_PORT: u64 = 8443
 const CSRF_TOKEN_VALUE: u64 = 98765
@@ -332,9 +333,11 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
     offered_http11 := ext_meta.get(1).or(0)
     offered_h2 := ext_meta.get(2).or(0)
     ext_meta.free()
-    if offered_h2 == 1 and offered_http11 == 0:
-        println("TLS_ERR: client requires h2 only (HTTP/2 framing is a separate project)")
-        return 13
+    mut selected_alpn: u64 := security_tls13_server.alpn_none()
+    if offered_h2 == 1:
+        selected_alpn = security_tls13_server.alpn_h2()
+    elif offered_http11 == 1:
+        selected_alpn = security_tls13_server.alpn_http11()
 
     mut zero_index: u64 := 0
     while zero_index < 32:
@@ -376,7 +379,7 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
     _ := security_tls13_server.derive_traffic_secret(arena, S_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, S_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
     _ := security_tls13_server.derive_traffic_secret(arena, C_HS_TRAF, "finished", arena, ZEROS_32, 0, arena, C_FIN_KEY, 32, slice(arena, WORK_BUF, 512), arena, SCRATCH)
 
-    extensions_length := security_tls13_server.build_encrypted_extensions_alpn(slice(arena, MSG_BUF, 4096), offered_http11)
+    extensions_length := security_tls13_server.build_encrypted_extensions_alpn_proto(slice(arena, MSG_BUF, 4096), selected_alpn)
     transcript_length = append_transcript(arena, transcript_length, MSG_BUF, extensions_length)
     if send_handshake_flight_msg(client_fd, arena, extensions_length, 0) == 0:
         return 4
@@ -449,6 +452,9 @@ fn handle_tls_connection(client_fd: u64, arena: slice<mut u8>, certificate_lengt
     if security_hmac.digests_equal_constant_time(arena, PLAIN_BUF + 4, arena, EXPECTED_FIN) != 1:
         return 10
 
+    if selected_alpn == security_tls13_server.alpn_h2():
+        return server_h2_handler.serve_h2_connection(client_fd, arena)
+
     request_record_length := read_tls_record(client_fd, arena, RX_BUF, 4096)
     if request_record_length > 0 and (arena[RX_BUF] as u64) == RECORD_APP_DATA:
         mut request_meta: List<u64> := []
@@ -482,7 +488,7 @@ pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: 524288)
     if owner == 0:
         return 1
-    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 196608, alignment: 8)
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 262144, alignment: 8)
     if ticket == 0:
         gpmdi.close_store(owner)
         return 2

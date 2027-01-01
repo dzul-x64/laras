@@ -1,0 +1,492 @@
+#! Pure-Laras RFC 9113 HTTP/2 + RFC 7541 HPACK connection handler over TLS 1.3.
+#! Supports:
+#!   - Client connection preface verification (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`)
+#!   - Server `SETTINGS` (`HEADER_TABLE_SIZE=4096`, `MAX_CONCURRENT_STREAMS=16`)
+#!   - `SETTINGS` ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`
+#!   - Full HPACK decoding (static 61-entry + bounded 4096 B dynamic table + Huffman)
+#!   - Full multiplexed streams dispatching to `packages/web_inventory/` + `packages/cms/`
+#! Zero raw `linux.alloc(`; all buffers live inside caller-owned GPMDI/PACE arena.
+
+use:
+    std: net
+    schema
+    router
+    ui
+    server
+    middleware
+    domain_inventory
+    storage_adapter
+    ledger_adapter
+    outbox_adapter
+    controller_ssr
+    cms_model
+    cms_delivery
+    security_tls13_server
+    http2_frame
+    http2_hpack
+    http2_stream
+
+const CSRF_TOKEN_VALUE: u64 = 98765
+const RECORD_ALERT: u64 = 21
+const RECORD_APP_DATA: u64 = 23
+const HTTP_METHOD_GET: u64 = 1
+const HTTP_METHOD_POST: u64 = 2
+
+# Shared arena offsets (matching server_tls_main.laras)
+const RX_BUF: u64 = 0
+const TX_BUF: u64 = 4096
+const C_AP_KEY: u64 = 33568
+const C_AP_IV: u64 = 33600
+const S_AP_KEY: u64 = 33632
+const S_AP_IV: u64 = 33664
+const PLAIN_BUF: u64 = 38912
+const BODY_BUF: u64 = 43008
+const SCRATCH: u64 = 48128
+const STORE_OFFSET: u64 = 102400
+const LEDGER_OFFSET: u64 = 104448
+const OUTBOX_OFFSET: u64 = 106496
+const OUTBOX_SCRATCH: u64 = 108544
+const CMS_OFFSET: u64 = 110592
+const PARSE_SCRATCH: u64 = 112640
+
+# Dedicated HTTP/2 arena offsets (120832..166912 inside 262144-byte arena)
+const H2_DYN_TABLE: u64 = 120832    # 8192 (64 * 128)
+const H2_STREAM_TABLE: u64 = 129024 # 1024 (16 * 64)
+const H2_RX_RING: u64 = 130048      # 16384
+const H2_FRAME_BUF: u64 = 146432    # 4096
+const H2_TX_BUF: u64 = 150528       # 4096
+const H2_HDR_NAME: u64 = 154624     # 512
+const H2_HDR_VAL: u64 = 155136      # 1024
+const H2_RESP_HDR: u64 = 156160     # 2048
+const H2_PATH_BUF: u64 = 158720     # 4096 (16 * 256)
+const H2_BODY_BUF: u64 = 162816     # 4096 (16 * 256)
+
+fn read_be_u16(buffer: slice<u8>, offset: u64) -> u64:
+    return ((buffer[offset] as u64) << 8) | (buffer[offset + 1] as u64)
+
+fn copy_bytes(arena: slice<mut u8>, src_off: u64, dst_off: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[dst_off + index] = arena[src_off + index]
+        index = index + 1
+    return count
+
+fn eq_slice_str(arena: slice<u8>, offset: u64, length: u64, literal: string) -> u64:
+    if length != str.len(literal):
+        return 0
+    mut index: u64 := 0
+    while index < length:
+        if (arena[offset + index] as u64) != (str.at(literal, index) as u64):
+            return 0
+        index = index + 1
+    return 1
+
+fn read_exact_tcp(socket_fd: u64, arena: slice<mut u8>, target_offset: u64, count: u64) -> u64:
+    mut total: u64 := 0
+    while total < count:
+        got := net.receive_bytes(socket_fd, slice(arena, target_offset + total, count - total))
+        if net.net_error(got) != 0 or got == 0:
+            return 0
+        total = total + got
+    return total
+
+fn read_tls_app_record(socket_fd: u64, arena: slice<mut u8>, mut seq_state: List<u64>) -> u64:
+    if read_exact_tcp(socket_fd, arena, RX_BUF, 5) != 5:
+        return 0
+    payload_length := read_be_u16(arena, RX_BUF + 3)
+    if 5 + payload_length > 4096:
+        return 0
+    if read_exact_tcp(socket_fd, arena, RX_BUF + 5, payload_length) != payload_length:
+        return 0
+    if (arena[RX_BUF] as u64) != RECORD_APP_DATA:
+        return 0
+    c_seq := seq_state.get(0).or(0)
+    mut meta: List<u64> := []
+    rc := security_tls13_server.decrypt_tls13_record(slice(arena, C_AP_KEY, 32), 0, slice(arena, C_AP_IV, 12), 0, c_seq, slice(arena, RX_BUF, 4096), 5 + payload_length, slice(arena, PLAIN_BUF, 4096), meta, arena, SCRATCH)
+    plain_len := meta.get(0).or(0)
+    inner_type := meta.get(1).or(0)
+    meta.free()
+    if rc != 0:
+        return 0
+    seq_state.set(0, c_seq + 1)
+    if inner_type != RECORD_APP_DATA:
+        return 0
+    return plain_len
+
+fn send_tls_h2_bytes(socket_fd: u64, arena: slice<mut u8>, src_off: u64, byte_len: u64, mut seq_state: List<u64>) -> u64:
+    s_seq := seq_state.get(1).or(0)
+    rec_len := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, s_seq, RECORD_APP_DATA, slice(arena, src_off, byte_len), 0, byte_len, slice(arena, TX_BUF, 8192), arena, SCRATCH)
+    sent := net.send_bytes(socket_fd, slice(arena, TX_BUF, rec_len))
+    if sent != 0:
+        return 0
+    seq_state.set(1, s_seq + 1)
+    return 1
+
+## Ensure at least `needed` bytes sit in `H2_RX_RING[rx_state[0]..rx_state[1])`.
+fn ensure_rx_bytes(socket_fd: u64, arena: slice<mut u8>, needed: u64, mut seq_state: List<u64>, mut rx_state: List<u64>) -> u64:
+    while (rx_state.get(1).or(0) - rx_state.get(0).or(0)) < needed:
+        read_pos := rx_state.get(0).or(0)
+        write_pos := rx_state.get(1).or(0)
+        avail := write_pos - read_pos
+        if read_pos > 0:
+            _ := copy_bytes(arena, H2_RX_RING + read_pos, H2_RX_RING, avail)
+            rx_state.set(0, 0)
+            rx_state.set(1, avail)
+        plain_len := read_tls_app_record(socket_fd, arena, seq_state)
+        if plain_len == 0:
+            return 0
+        cur_write := rx_state.get(1).or(0)
+        if cur_write + plain_len > 16384:
+            return 0
+        _ := copy_bytes(arena, PLAIN_BUF, H2_RX_RING + cur_write, plain_len)
+        rx_state.set(1, cur_write + plain_len)
+    return 1
+
+fn consume_rx_bytes(arena: slice<mut u8>, dst_off: u64, count: u64, mut rx_state: List<u64>) -> u64:
+    read_pos := rx_state.get(0).or(0)
+    _ := copy_bytes(arena, H2_RX_RING + read_pos, dst_off, count)
+    rx_state.set(0, read_pos + count)
+    return count
+
+fn str_decimal(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        arena[offset] = 48 as u8
+        return 1
+    mut digits: List<u64> := []
+    mut rem: u64 := value
+    while rem > 0:
+        digits.add(48 + (rem % 10))
+        rem = rem / 10
+    mut cursor: u64 := 0
+    mut count: u64 := digits.len()
+    while count > 0:
+        count = count - 1
+        arena[offset + cursor] = digits.get(count).or(48) as u8
+        cursor = cursor + 1
+    digits.free()
+    return cursor
+
+fn encode_u64_header_val(arena: slice<mut u8>, out_off: u64, name_index: u64, value: u64) -> u64:
+    mut cursor: u64 := http2_hpack.encode_hpack_int(arena, out_off, 0, 4, name_index)
+    len_bytes := str_decimal(arena, H2_HDR_VAL, value)
+    cursor = http2_hpack.encode_hpack_int(arena, cursor, 0, 7, len_bytes)
+    _ := copy_bytes(arena, H2_HDR_VAL, cursor, len_bytes)
+    return cursor + len_bytes
+
+fn emit_inventory_page_h2(arena: slice<mut u8>) -> u64:
+    stock := storage_adapter.store_stock(arena, STORE_OFFSET)
+    sales := storage_adapter.store_sales_count(arena, STORE_OFFSET)
+    revenue := storage_adapter.store_revenue_idr(arena, STORE_OFFSET)
+    _ := ui.begin(arena, BODY_BUF)
+    _ := ui.document(arena, "Laras HTTP/2 Inventori", "/styles.css")
+    _ := ui.open_tag(arena, "main", "card")
+    _ := ui.heading(arena, "title", "Laras HTTP/2 Inventori")
+    _ := ui.hydrated_metric(arena, 1, "metric", "Stok", stock)
+    _ := ui.hydrated_metric(arena, 2, "metric", "Penjualan", sales)
+    _ := ui.hydrated_metric(arena, 3, "metric", "Pendapatan (Rp)", revenue)
+    _ := ui.form_open(arena, "buy-form", "/buy", "post")
+    _ := ui.hidden_input(arena, "csrf", CSRF_TOKEN_VALUE)
+    _ := ui.labeled_input(arena, "request_key", "number", "ID Transaksi", "request_key")
+    _ := ui.labeled_input(arena, "quantity", "number", "Jumlah", "quantity")
+    _ := ui.submit_button(arena, "btn", "Beli Sekarang")
+    _ := ui.close_tag(arena, "form")
+    _ := ui.close_tag(arena, "main")
+    _ := ui.document_end(arena, "")
+    return ui.finish(arena)
+
+fn send_h2_response(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, status_code: u64, content_type: string, set_cookie: u64, location: string, body_offset: u64, body_length: u64, mut seq_state: List<u64>) -> u64:
+    mut hcur: u64 := http2_hpack.encode_status_header(arena, H2_RESP_HDR, status_code)
+    hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 31, content_type)
+    hcur = encode_u64_header_val(arena, hcur, 28, body_length)
+    hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 56, "max-age=31536000; includeSubDomains")
+    if set_cookie == 1:
+        hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 55, "laras_csrf=98765; HttpOnly; SameSite=Lax; Secure; Path=/")
+    if str.len(location) > 0:
+        hcur = http2_hpack.encode_literal_indexed_name(arena, hcur, 46, location)
+    hblock_len := hcur - H2_RESP_HDR
+    mut hdr_flags: u64 := http2_frame.flag_end_headers()
+    if body_length == 0:
+        hdr_flags = hdr_flags | http2_frame.flag_end_stream()
+    mut fcur: u64 := http2_frame.write_frame_header(arena, H2_TX_BUF, hblock_len, http2_frame.frame_headers(), hdr_flags, stream_id)
+    _ := copy_bytes(arena, H2_RESP_HDR, fcur, hblock_len)
+    fcur = fcur + hblock_len
+    if body_length > 0:
+        fcur = http2_frame.write_frame_header(arena, fcur, body_length, http2_frame.frame_data(), http2_frame.flag_end_stream(), stream_id)
+        _ := copy_bytes(arena, body_offset, fcur, body_length)
+        fcur = fcur + body_length
+    return send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, fcur - H2_TX_BUF, seq_state)
+
+fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot: u64, mut seq_state: List<u64>) -> u64:
+    method := http2_stream.get_stream_method(arena, H2_STREAM_TABLE, slot)
+    path_start := http2_stream.get_stream_path_offset(arena, H2_STREAM_TABLE, slot)
+    path_length := http2_stream.get_stream_path_length(arena, H2_STREAM_TABLE, slot)
+    body_start := http2_stream.get_stream_body_offset(arena, H2_STREAM_TABLE, slot)
+    body_length := http2_stream.get_stream_body_length(arena, H2_STREAM_TABLE, slot)
+    _ := http2_stream.set_stream_state(arena, H2_STREAM_TABLE, slot, http2_stream.state_closed())
+
+    if middleware.validate_path_encoding(arena, path_start, path_start + path_length) != middleware.status_ok():
+        bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid_encoding\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 400, "application/json", 0, "", BODY_BUF, bl, seq_state)
+    if server.has_traversal(arena, path_start, path_length) == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid_path\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 400, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/health") == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"ok\":true,\"http\":\"2\",\"tls\":\"1.3\",\"cipher\":\"TLS_CHACHA20_POLY1305_SHA256\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/") == 1:
+        bl := emit_inventory_page_h2(arena)
+        return send_h2_response(socket_fd, arena, stream_id, 200, "text/html; charset=utf-8", 1, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/stock") == 1:
+        json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
+        bl := schema.put_string(arena, BODY_BUF, json_text)
+        return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/cms/preview") == 1:
+        bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"forbidden\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 403, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    if method == HTTP_METHOD_POST and eq_slice_str(arena, path_start, path_length, "/buy") == 1:
+        body_end := body_start + body_length
+        if router.form_find_u64(arena, body_start, body_end, "csrf", PARSE_SCRATCH) != 1:
+            bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"csrf_missing\"}")
+            return send_h2_response(socket_fd, arena, stream_id, 403, "application/json", 0, "", BODY_BUF, bl, seq_state)
+        supplied_csrf := schema.get_u64_le(arena, PARSE_SCRATCH)
+        if router.form_find_u64(arena, body_start, body_end, "request_key", PARSE_SCRATCH + 8) != 1:
+            bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"request_key_required\"}")
+            return send_h2_response(socket_fd, arena, stream_id, 422, "application/json", 0, "", BODY_BUF, bl, seq_state)
+        request_key := schema.get_u64_le(arena, PARSE_SCRATCH + 8)
+        if router.form_find_u64(arena, body_start, body_end, "quantity", PARSE_SCRATCH + 16) != 1:
+            bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"quantity_required\"}")
+            return send_h2_response(socket_fd, arena, stream_id, 422, "application/json", 0, "", BODY_BUF, bl, seq_state)
+        quantity := schema.get_u64_le(arena, PARSE_SCRATCH + 16)
+        http_status := controller_ssr.handle_buy_request(arena, STORE_OFFSET, 1, CSRF_TOKEN_VALUE, supplied_csrf, request_key, quantity)
+        if http_status == controller_ssr.http_ok():
+            charge := domain_inventory.compute_purchase_charge(quantity, 15000)
+            _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
+            _ := outbox_adapter.outbox_publish_sale(arena, OUTBOX_OFFSET, OUTBOX_SCRATCH, request_key, quantity, 1000)
+            return send_h2_response(socket_fd, arena, stream_id, 303, "text/plain", 0, "/", BODY_BUF, 0, seq_state)
+        if http_status == controller_ssr.http_forbidden():
+            bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"csrf_invalid\"}")
+            return send_h2_response(socket_fd, arena, stream_id, 403, "application/json", 0, "", BODY_BUF, bl, seq_state)
+        if http_status == controller_ssr.http_conflict():
+            bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"conflict\"}")
+            return send_h2_response(socket_fd, arena, stream_id, 409, "application/json", 0, "", BODY_BUF, bl, seq_state)
+        bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"invalid\"}")
+        return send_h2_response(socket_fd, arena, stream_id, 422, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+    bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"not_found\"}")
+    return send_h2_response(socket_fd, arena, stream_id, 404, "application/json", 0, "", BODY_BUF, bl, seq_state)
+
+fn put_name_from_static(arena: slice<mut u8>, dst_off: u64, static_index: u64) -> u64:
+    return schema.put_string(arena, dst_off, http2_hpack.static_name(static_index))
+
+fn put_val_from_static(arena: slice<mut u8>, dst_off: u64, static_index: u64) -> u64:
+    return schema.put_string(arena, dst_off, http2_hpack.static_value(static_index))
+
+fn apply_header_pair(arena: slice<mut u8>, slot: u64, name_len: u64, val_len: u64) -> u64:
+    if eq_slice_str(arena, H2_HDR_NAME, name_len, ":method") == 1:
+        if eq_slice_str(arena, H2_HDR_VAL, val_len, "GET") == 1:
+            _ := http2_stream.set_stream_method(arena, H2_STREAM_TABLE, slot, HTTP_METHOD_GET)
+        elif eq_slice_str(arena, H2_HDR_VAL, val_len, "POST") == 1:
+            _ := http2_stream.set_stream_method(arena, H2_STREAM_TABLE, slot, HTTP_METHOD_POST)
+    elif eq_slice_str(arena, H2_HDR_NAME, name_len, ":path") == 1:
+        mut clamped_len: u64 := val_len
+        if clamped_len > 255:
+            clamped_len = 255
+        path_dst := H2_PATH_BUF + slot * 256
+        _ := copy_bytes(arena, H2_HDR_VAL, path_dst, clamped_len)
+        _ := http2_stream.set_stream_path(arena, H2_STREAM_TABLE, slot, path_dst, clamped_len)
+    return 0
+
+fn decode_hpack_headers(arena: slice<mut u8>, block_off: u64, block_len: u64, slot: u64, mut dyn_meta: List<u64>) -> u64:
+    mut cursor: u64 := block_off
+    end_off := block_off + block_len
+    while cursor < end_off:
+        lead := arena[cursor] as u64
+        if (lead & 128) != 0:
+            # Indexed Header Field (1xxxxxxx)
+            mut idx_meta: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cursor, end_off, 7, idx_meta)
+            h_index := idx_meta.get(0).or(0)
+            cursor = idx_meta.get(1).or(end_off)
+            idx_meta.free()
+            if rc != 0 or h_index == 0:
+                return 1
+            if h_index <= 61:
+                nl := put_name_from_static(arena, H2_HDR_NAME, h_index)
+                vl := put_val_from_static(arena, H2_HDR_VAL, h_index)
+                _ := apply_header_pair(arena, slot, nl, vl)
+            else:
+                mut dlook: List<u64> := []
+                drc := http2_hpack.dyn_lookup(arena, H2_DYN_TABLE, dyn_meta, h_index - 61, H2_HDR_NAME, H2_HDR_VAL, dlook)
+                nl := dlook.get(0).or(0)
+                vl := dlook.get(1).or(0)
+                dlook.free()
+                if drc == 0:
+                    _ := apply_header_pair(arena, slot, nl, vl)
+        elif (lead & 224) == 32:
+            # Dynamic Table Size Update (001xxxxx)
+            mut sz_meta: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cursor, end_off, 5, sz_meta)
+            new_size := sz_meta.get(0).or(0)
+            cursor = sz_meta.get(1).or(end_off)
+            sz_meta.free()
+            if rc != 0:
+                return 1
+            _ := http2_hpack.dyn_resize(arena, H2_DYN_TABLE, dyn_meta, new_size)
+        else:
+            # Literal Header Field (with/without/never indexing)
+            mut prefix_bits: u64 := 4
+            mut do_index: u64 := 0
+            if (lead & 192) == 64:
+                prefix_bits = 6
+                do_index = 1
+            mut ni_meta: List<u64> := []
+            rc_ni := http2_hpack.decode_hpack_int(arena, cursor, end_off, prefix_bits, ni_meta)
+            name_index := ni_meta.get(0).or(0)
+            cursor = ni_meta.get(1).or(end_off)
+            ni_meta.free()
+            if rc_ni != 0:
+                return 1
+            mut name_len: u64 := 0
+            if name_index == 0:
+                mut nm_meta: List<u64> := []
+                rc_nm := http2_hpack.decode_string_literal(arena, cursor, end_off, arena, H2_HDR_NAME, 512, nm_meta)
+                name_len = nm_meta.get(0).or(0)
+                cursor = nm_meta.get(1).or(end_off)
+                nm_meta.free()
+                if rc_nm != 0:
+                    return 1
+            elif name_index <= 61:
+                name_len = put_name_from_static(arena, H2_HDR_NAME, name_index)
+            else:
+                mut dl_meta: List<u64> := []
+                _ := http2_hpack.dyn_lookup(arena, H2_DYN_TABLE, dyn_meta, name_index - 61, H2_HDR_NAME, H2_HDR_VAL, dl_meta)
+                name_len = dl_meta.get(0).or(0)
+                dl_meta.free()
+            mut vl_meta: List<u64> := []
+            rc_vl := http2_hpack.decode_string_literal(arena, cursor, end_off, arena, H2_HDR_VAL, 1024, vl_meta)
+            val_len := vl_meta.get(0).or(0)
+            cursor = vl_meta.get(1).or(end_off)
+            vl_meta.free()
+            if rc_vl != 0:
+                return 1
+            _ := apply_header_pair(arena, slot, name_len, val_len)
+            if do_index == 1:
+                _ := http2_hpack.dyn_insert(arena, H2_DYN_TABLE, dyn_meta, H2_HDR_NAME, name_len, H2_HDR_VAL, val_len)
+    return 0
+
+## Serve a full multiplexed HTTP/2 (RFC 9113) connection over an established TLS 1.3 socket.
+pub fn serve_h2_connection(socket_fd: u64, arena: slice<mut u8>) -> u64:
+    mut seq_state: List<u64> := [0, 0] # [client_app_seq, server_app_seq]
+    mut rx_state: List<u64> := [0, 0]  # [read_pos, write_pos] in H2_RX_RING
+    mut dyn_meta: List<u64> := [0, 0, 0, 0]
+    _ := http2_hpack.dyn_init(dyn_meta, http2_hpack.dyn_max_bytes())
+    _ := http2_stream.init_table(arena, H2_STREAM_TABLE)
+
+    # 1. Verify 24-byte HTTP/2 client connection preface
+    if ensure_rx_bytes(socket_fd, arena, 24, seq_state, rx_state) == 0:
+        seq_state.free()
+        rx_state.free()
+        dyn_meta.free()
+        return 1
+    _ := consume_rx_bytes(arena, H2_FRAME_BUF, 24, rx_state)
+    if http2_frame.is_valid_client_preface(arena, H2_FRAME_BUF, 24) != 1:
+        go_len := http2_frame.write_goaway(arena, H2_TX_BUF, 0, http2_frame.err_protocol_error())
+        _ := send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, go_len, seq_state)
+        seq_state.free()
+        rx_state.free()
+        dyn_meta.free()
+        return 2
+
+    # 2. Send initial server SETTINGS frame
+    st_len := http2_frame.write_server_settings(arena, H2_TX_BUF)
+    _ := send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, st_len, seq_state)
+
+    mut last_stream_id: u64 := 0
+    mut loop_active: u64 := 1
+    while loop_active == 1:
+        if ensure_rx_bytes(socket_fd, arena, 9, seq_state, rx_state) == 0:
+            loop_active = 0
+        else:
+            _ := consume_rx_bytes(arena, H2_FRAME_BUF, 9, rx_state)
+            mut fh: List<u64> := []
+            _ := http2_frame.parse_frame_header(arena, H2_FRAME_BUF, 9, fh)
+            frame_len := fh.get(0).or(0)
+            frame_type := fh.get(1).or(0)
+            frame_flags := fh.get(2).or(0)
+            stream_id := fh.get(3).or(0)
+            fh.free()
+            if frame_len > 4096:
+                go_len := http2_frame.write_goaway(arena, H2_TX_BUF, last_stream_id, http2_frame.err_frame_size_error())
+                _ := send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, go_len, seq_state)
+                loop_active = 0
+            elif frame_len > 0 and ensure_rx_bytes(socket_fd, arena, frame_len, seq_state, rx_state) == 0:
+                loop_active = 0
+            else:
+                if frame_len > 0:
+                    _ := consume_rx_bytes(arena, H2_FRAME_BUF, frame_len, rx_state)
+                if frame_type == http2_frame.frame_settings():
+                    if (frame_flags & http2_frame.flag_ack()) == 0:
+                        ack_len := http2_frame.write_settings_ack(arena, H2_TX_BUF)
+                        _ := send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, ack_len, seq_state)
+                elif frame_type == http2_frame.frame_ping():
+                    if (frame_flags & http2_frame.flag_ack()) == 0 and frame_len == 8:
+                        ping_len := http2_frame.write_ping_ack(arena, H2_TX_BUF, arena, H2_FRAME_BUF)
+                        _ := send_tls_h2_bytes(socket_fd, arena, H2_TX_BUF, ping_len, seq_state)
+                elif frame_type == http2_frame.frame_goaway():
+                    loop_active = 0
+                elif frame_type == http2_frame.frame_rst_stream():
+                    rst_slot := http2_stream.find_slot(arena, H2_STREAM_TABLE, stream_id)
+                    if rst_slot < http2_frame.max_concurrent_streams():
+                        _ := http2_stream.set_stream_state(arena, H2_STREAM_TABLE, rst_slot, http2_stream.state_closed())
+                elif frame_type == http2_frame.frame_headers():
+                    mut slot_list: List<u64> := []
+                    open_rc := http2_stream.open_client_stream(arena, H2_STREAM_TABLE, stream_id, last_stream_id, slot_list)
+                    slot := slot_list.get(0).or(0)
+                    slot_list.free()
+                    if open_rc == 0:
+                        last_stream_id = stream_id
+                        mut hdr_off: u64 := H2_FRAME_BUF
+                        mut hdr_len: u64 := frame_len
+                        if (frame_flags & http2_frame.flag_padded()) != 0 and hdr_len > 0:
+                            pad_len := arena[hdr_off] as u64
+                            hdr_off = hdr_off + 1
+                            if pad_len + 1 > hdr_len:
+                                hdr_len = 0
+                            else:
+                                hdr_len = hdr_len - 1 - pad_len
+                        if (frame_flags & http2_frame.flag_priority()) != 0 and hdr_len >= 5:
+                            hdr_off = hdr_off + 5
+                            hdr_len = hdr_len - 5
+                        _ := decode_hpack_headers(arena, hdr_off, hdr_len, slot, dyn_meta)
+                        _ := http2_stream.set_stream_body(arena, H2_STREAM_TABLE, slot, H2_BODY_BUF + slot * 256, 0)
+                        if (frame_flags & http2_frame.flag_end_stream()) != 0:
+                            _ := dispatch_h2_stream(socket_fd, arena, stream_id, slot, seq_state)
+                elif frame_type == http2_frame.frame_data():
+                    data_slot := http2_stream.find_slot(arena, H2_STREAM_TABLE, stream_id)
+                    if data_slot < http2_frame.max_concurrent_streams():
+                        cur_body_len := http2_stream.get_stream_body_length(arena, H2_STREAM_TABLE, data_slot)
+                        body_dst := H2_BODY_BUF + data_slot * 256
+                        mut copy_len: u64 := frame_len
+                        if cur_body_len + copy_len > 255:
+                            copy_len = 255 - cur_body_len
+                        if copy_len > 0:
+                            _ := copy_bytes(arena, H2_FRAME_BUF, body_dst + cur_body_len, copy_len)
+                            _ := http2_stream.set_stream_body(arena, H2_STREAM_TABLE, data_slot, body_dst, cur_body_len + copy_len)
+                        if (frame_flags & http2_frame.flag_end_stream()) != 0:
+                            _ := dispatch_h2_stream(socket_fd, arena, stream_id, data_slot, seq_state)
+
+    # Send encrypted TLS 1.3 close_notify alert cleanly
+    s_seq := seq_state.get(1).or(0)
+    arena[H2_TX_BUF + 0] = 1 as u8
+    arena[H2_TX_BUF + 1] = 0 as u8
+    alert_len := security_tls13_server.encrypt_tls13_record(slice(arena, S_AP_KEY, 32), 0, slice(arena, S_AP_IV, 12), 0, s_seq, RECORD_ALERT, slice(arena, H2_TX_BUF, 2), 0, 2, slice(arena, TX_BUF, 8192), arena, SCRATCH)
+    _ := net.send_bytes(socket_fd, slice(arena, TX_BUF, alert_len))
+    seq_state.free()
+    rx_state.free()
+    dyn_meta.free()
+    return 0
