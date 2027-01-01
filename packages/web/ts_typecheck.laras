@@ -1,0 +1,165 @@
+#! Pure-Laras static TypeScript type-checker (bounded subset).
+#! Checks:
+#!   1. Variable initializer vs declared annotation (`let/const x: T = literal`)
+#!   2. Function declared return type vs `return <expr>` literal/variable type
+#!   3. Union types (`string | number`, `T | null`)
+#!   4. Reports first mismatch line number & returns non-zero (fail-closed)
+#! Note: Covers core static checks in pure Laras; NOT full `tsc` structural inference.
+#! Zero raw `linux.alloc(`.
+
+# Type bitmask flags (allows union types like `string | null` via bitwise OR)
+const TY_UNKNOWN: u64 = 0
+const TY_STRING: u64 = 1
+const TY_NUMBER: u64 = 2
+const TY_BOOLEAN: u64 = 4
+const TY_NULL: u64 = 8
+const TY_VOID: u64 = 16
+const TY_ANY: u64 = 31
+
+fn is_ident(ch: u64) -> u64:
+    if (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95 or ch == 36:
+        return 1
+    return 0
+
+fn is_digit(ch: u64) -> u64:
+    if ch >= 48 and ch <= 57:
+        return 1
+    return 0
+
+fn match_at(arena: slice<u8>, pos: u64, end_pos: u64, literal: string) -> u64:
+    length := str.len(literal)
+    if pos + length > end_pos:
+        return 0
+    mut i: u64 := 0
+    while i < length:
+        if (arena[pos + i] as u64) != (str.at(literal, i) as u64):
+            return 0
+        i = i + 1
+    return 1
+
+fn skip_spaces(arena: slice<u8>, pos: u64, end_pos: u64) -> u64:
+    mut p: u64 := pos
+    while p < end_pos and ((arena[p] as u64) == 32 or (arena[p] as u64) == 9):
+        p = p + 1
+    return p
+
+fn parse_type_mask(arena: slice<u8>, start: u64, end_pos: u64) -> u64:
+    mut mask: u64 := TY_UNKNOWN
+    mut p: u64 := skip_spaces(arena, start, end_pos)
+    mut cont: u64 := 1
+    while cont == 1 and p < end_pos:
+        if match_at(arena, p, end_pos, "string") == 1:
+            mask = mask | TY_STRING
+            p = p + 6
+        elif match_at(arena, p, end_pos, "number") == 1:
+            mask = mask | TY_NUMBER
+            p = p + 6
+        elif match_at(arena, p, end_pos, "boolean") == 1:
+            mask = mask | TY_BOOLEAN
+            p = p + 7
+        elif match_at(arena, p, end_pos, "null") == 1:
+            mask = mask | TY_NULL
+            p = p + 4
+        elif match_at(arena, p, end_pos, "void") == 1:
+            mask = mask | TY_VOID
+            p = p + 4
+        elif match_at(arena, p, end_pos, "any") == 1:
+            return TY_ANY
+        else:
+            break
+        p = skip_spaces(arena, p, end_pos)
+        if p < end_pos and (arena[p] as u64) == 124: # '|'
+            p = skip_spaces(arena, p + 1, end_pos)
+        else:
+            cont = 0
+    return mask
+
+fn infer_literal_type(arena: slice<u8>, start: u64, end_pos: u64) -> u64:
+    p := skip_spaces(arena, start, end_pos)
+    if p >= end_pos:
+        return TY_VOID
+    ch := arena[p] as u64
+    if ch == 34 or ch == 39: # '"' or "'"
+        return TY_STRING
+    if is_digit(ch) == 1:
+        return TY_NUMBER
+    if match_at(arena, p, end_pos, "true") == 1 or match_at(arena, p, end_pos, "false") == 1:
+        return TY_BOOLEAN
+    if match_at(arena, p, end_pos, "null") == 1:
+        return TY_NULL
+    return TY_UNKNOWN
+
+fn types_compatible(declared_mask: u64, actual_mask: u64) -> u64:
+    if declared_mask == TY_UNKNOWN or actual_mask == TY_UNKNOWN or declared_mask == TY_ANY:
+        return 1
+    if (declared_mask & actual_mask) != 0:
+        return 1
+    return 0
+
+## Run static TypeScript checks over `arena[src_off..src_off+src_len)`.
+## Returns 0 if no type errors found; returns positive error count (>0) on mismatch.
+pub fn typecheck_ts(arena: slice<u8>, src_off: u64, src_len: u64) -> u64:
+    end_pos := src_off + src_len
+    mut pos: u64 := src_off
+    mut line: u64 := 1
+    mut errors: u64 := 0
+    mut current_fn_ret: u64 := TY_UNKNOWN
+
+    while pos < end_pos:
+        # Advance to end of line
+        line_start := pos
+        mut line_end: u64 := pos
+        while line_end < end_pos and (arena[line_end] as u64) != 10:
+            line_end = line_end + 1
+
+        mut p: u64 := skip_spaces(arena, line_start, line_end)
+        # 1. Check `const/let <name>: <type> = <expr>`
+        if match_at(arena, p, line_end, "const ") == 1 or match_at(arena, p, line_end, "let ") == 1:
+            mut q: u64 := p + 4
+            if match_at(arena, p, line_end, "const ") == 1:
+                q = p + 6
+            q = skip_spaces(arena, q, line_end)
+            while q < line_end and is_ident(arena[q] as u64) == 1:
+                q = q + 1
+            q = skip_spaces(arena, q, line_end)
+            if q < line_end and (arena[q] as u64) == 58: # ':'
+                declared := parse_type_mask(arena, q + 1, line_end)
+                mut eq_pos: u64 := q + 1
+                while eq_pos < line_end and (arena[eq_pos] as u64) != 61:
+                    eq_pos = eq_pos + 1
+                if eq_pos < line_end:
+                    actual := infer_literal_type(arena, eq_pos + 1, line_end)
+                    if types_compatible(declared, actual) == 0:
+                        println("TS_TYPE_ERR line \(line): variable initializer type mismatch")
+                        errors = errors + 1
+
+        # 2. Check function declared return type `function ...(...): <type>`
+        if match_at(arena, p, line_end, "function ") == 1 or match_at(arena, p, line_end, "export function ") == 1:
+            mut rp: u64 := p
+            while rp < line_end and (arena[rp] as u64) != 41: # ')'
+                rp = rp + 1
+            if rp < line_end:
+                rp = skip_spaces(arena, rp + 1, line_end)
+                if rp < line_end and (arena[rp] as u64) == 58:
+                    current_fn_ret = parse_type_mask(arena, rp + 1, line_end)
+                else:
+                    current_fn_ret = TY_UNKNOWN
+
+        # 3. Check `return <expr>` against current_fn_ret
+        mut rscan: u64 := p
+        while rscan < line_end:
+            if match_at(arena, rscan, line_end, "return ") == 1:
+                actual_ret := infer_literal_type(arena, rscan + 7, line_end)
+                if current_fn_ret != TY_UNKNOWN and types_compatible(current_fn_ret, actual_ret) == 0:
+                    println("TS_TYPE_ERR line \(line): return value type mismatch")
+                    errors = errors + 1
+                break
+            rscan = rscan + 1
+
+        if line_end < end_pos:
+            pos = line_end + 1
+        else:
+            pos = end_pos
+        line = line + 1
+
+    return errors

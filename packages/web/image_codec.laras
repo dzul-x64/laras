@@ -1,0 +1,261 @@
+#! Pure-Laras lossless image codecs (zero C linking, zero external CLI, zero raw `linux.alloc(`):
+#!   1. PNG encoder (RFC 2083): IEEE CRC32 + Adler-32 + zlib stored DEFLATE blocks
+#!   2. WebP lossless VP8L encoder (RFC 9649): canonical flat 8-bit Huffman trees (RGBA8)
+#!   3. PNG dimension reader (`read_png_dimensions`)
+
+fn write_be32(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    arena[offset + 0] = ((value >> 24) & 255) as u8
+    arena[offset + 1] = ((value >> 16) & 255) as u8
+    arena[offset + 2] = ((value >> 8) & 255) as u8
+    arena[offset + 3] = (value & 255) as u8
+    return offset + 4
+
+fn write_le32(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    arena[offset + 0] = (value & 255) as u8
+    arena[offset + 1] = ((value >> 8) & 255) as u8
+    arena[offset + 2] = ((value >> 16) & 255) as u8
+    arena[offset + 3] = ((value >> 24) & 255) as u8
+    return offset + 4
+
+fn write_le16(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    arena[offset + 0] = (value & 255) as u8
+    arena[offset + 1] = ((value >> 8) & 255) as u8
+    return offset + 2
+
+fn read_be32(arena: slice<u8>, offset: u64) -> u64:
+    return ((arena[offset + 0] as u64) << 24) | ((arena[offset + 1] as u64) << 16) | ((arena[offset + 2] as u64) << 8) | (arena[offset + 3] as u64)
+
+## IEEE 802.3 CRC-32 over `arena[start..start+length)` (PNG chunk checksum).
+pub fn crc32(arena: slice<u8>, start: u64, length: u64) -> u64:
+    mut crc: u64 := 4294967295
+    mut i: u64 := 0
+    while i < length:
+        crc = crc ^ (arena[start + i] as u64)
+        mut b: u64 := 0
+        while b < 8:
+            if (crc & 1) == 1:
+                crc = (crc >> 1) ^ 3988292384
+            else:
+                crc = crc >> 1
+            b = b + 1
+        i = i + 1
+    return (crc ^ 4294967295) & 4294967295
+
+## RFC 1950 Adler-32 over `arena[start..start+length)` (zlib trailer).
+pub fn adler32(arena: slice<u8>, start: u64, length: u64) -> u64:
+    mut s1: u64 := 1
+    mut s2: u64 := 0
+    mut i: u64 := 0
+    while i < length:
+        s1 = (s1 + (arena[start + i] as u64)) % 65521
+        s2 = (s2 + s1) % 65521
+        i = i + 1
+    return ((s2 << 16) | s1) & 4294967295
+
+fn write_png_chunk(arena: slice<mut u8>, out_pos: u64, c0: u64, c1: u64, c2: u64, c3: u64, data_off: u64, data_len: u64) -> u64:
+    mut cur: u64 := write_be32(arena, out_pos, data_len)
+    type_start := cur
+    arena[cur + 0] = c0 as u8
+    arena[cur + 1] = c1 as u8
+    arena[cur + 2] = c2 as u8
+    arena[cur + 3] = c3 as u8
+    cur = cur + 4
+    mut i: u64 := 0
+    while i < data_len:
+        arena[cur + i] = arena[data_off + i]
+        i = i + 1
+    cur = cur + data_len
+    checksum := crc32(arena, type_start, 4 + data_len)
+    cur = write_be32(arena, cur, checksum)
+    return cur
+
+## Read width and height from a PNG signature + IHDR chunk.
+## Writes `out_dims[0] = width`, `out_dims[1] = height`; returns 0 on valid PNG, 1 otherwise.
+pub fn read_png_dimensions(arena: slice<u8>, offset: u64, length: u64, mut out_dims: List<u64>) -> u64:
+    if length < 24:
+        return 1
+    if (arena[offset + 0] as u64) != 137 or (arena[offset + 1] as u64) != 80 or (arena[offset + 2] as u64) != 78 or (arena[offset + 3] as u64) != 71:
+        return 1
+    w := read_be32(arena, offset + 16)
+    h := read_be32(arena, offset + 20)
+    out_dims.set(0, w)
+    out_dims.set(1, h)
+    return 0
+
+## Pure-Laras RFC 2083 PNG encoder (RGBA8 -> uncompressed DEFLATE stored IDAT).
+## `scratch_off` must have space for `height * (1 + width * 4) + 64` bytes.
+## Returns total encoded PNG byte length written at `arena[out_off..]`.
+pub fn encode_png_rgba(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, scratch_off: u64, out_off: u64) -> u64:
+    if width == 0 or height == 0:
+        return 0
+    raw_len := height * (1 + width * 4)
+    if raw_len > 65500:
+        return 0
+    # 1. PNG signature
+    arena[out_off + 0] = 137 as u8
+    arena[out_off + 1] = 80 as u8
+    arena[out_off + 2] = 78 as u8
+    arena[out_off + 3] = 71 as u8
+    arena[out_off + 4] = 13 as u8
+    arena[out_off + 5] = 10 as u8
+    arena[out_off + 6] = 26 as u8
+    arena[out_off + 7] = 10 as u8
+    mut cur: u64 := out_off + 8
+
+    # 2. IHDR chunk (13 bytes)
+    _ := write_be32(arena, scratch_off + 0, width)
+    _ := write_be32(arena, scratch_off + 4, height)
+    arena[scratch_off + 8] = 8 as u8  # bit depth 8
+    arena[scratch_off + 9] = 6 as u8  # color type 6 (RGBA)
+    arena[scratch_off + 10] = 0 as u8 # compression deflate
+    arena[scratch_off + 11] = 0 as u8 # filter method 0
+    arena[scratch_off + 12] = 0 as u8 # interlace none
+    cur = write_png_chunk(arena, cur, 73, 72, 68, 82, scratch_off, 13)
+
+    # 3. Build zlib stored DEFLATE stream in scratch_off + 32
+    z_off := scratch_off + 32
+    arena[z_off + 0] = 120 as u8 # CMF = 0x78
+    arena[z_off + 1] = 1 as u8   # FLG = 0x01
+    arena[z_off + 2] = 1 as u8   # BFINAL=1, BTYPE=00 (stored)
+    _ := write_le16(arena, z_off + 3, raw_len)
+    _ := write_le16(arena, z_off + 5, (raw_len ^ 65535) & 65535)
+    raw_start := z_off + 7
+    mut rpos: u64 := raw_start
+    mut y: u64 := 0
+    while y < height:
+        arena[rpos] = 0 as u8 # filter type 0 (None)
+        rpos = rpos + 1
+        row_src := rgba_off + y * width * 4
+        mut x: u64 := 0
+        while x < width * 4:
+            arena[rpos] = arena[row_src + x]
+            rpos = rpos + 1
+            x = x + 1
+        y = y + 1
+    adler := adler32(arena, raw_start, raw_len)
+    _ := write_be32(arena, rpos, adler)
+    z_len := (rpos + 4) - z_off
+    cur = write_png_chunk(arena, cur, 73, 68, 65, 84, z_off, z_len)
+
+    # 4. IEND chunk (0 bytes)
+    cur = write_png_chunk(arena, cur, 73, 69, 78, 68, scratch_off, 0)
+    return cur - out_off
+
+fn rev8(value: u64) -> u64:
+    mut result: u64 := 0
+    mut i: u64 := 0
+    while i < 8:
+        if ((value >> i) & 1) == 1:
+            result = result | (1 << (7 - i))
+        i = i + 1
+    return result
+
+# LSB-first bit writer state stored in `bw`: [0]=byte_cursor, [1]=cur_byte, [2]=nbits
+fn bw_write(arena: slice<mut u8>, mut bw: List<u64>, value: u64, nbits: u64) -> u64:
+    mut cur_pos: u64 := bw.get(0).or(0)
+    mut cur_byte: u64 := bw.get(1).or(0)
+    mut acc_bits: u64 := bw.get(2).or(0)
+    mut i: u64 := 0
+    while i < nbits:
+        bit := (value >> i) & 1
+        cur_byte = cur_byte | (bit << acc_bits)
+        acc_bits = acc_bits + 1
+        if acc_bits == 8:
+            arena[cur_pos] = (cur_byte & 255) as u8
+            cur_pos = cur_pos + 1
+            cur_byte = 0
+            acc_bits = 0
+        i = i + 1
+    bw.set(0, cur_pos)
+    bw.set(1, cur_byte)
+    bw.set(2, acc_bits)
+    return 0
+
+fn write_flat_256_tree(arena: slice<mut u8>, mut bw: List<u64>, alphabet_size: u64) -> u64:
+    _ := bw_write(arena, bw, 0, 1)  # normal prefix code
+    _ := bw_write(arena, bw, 8, 4)  # 12 - 4 = 8 code length codes
+    mut idx: u64 := 0
+    while idx < 12:
+        if idx == 2 or idx == 11:
+            _ := bw_write(arena, bw, 1, 3) # len 1 for sym 0 (idx 2) and sym 8 (idx 11)
+        else:
+            _ := bw_write(arena, bw, 0, 3)
+        idx = idx + 1
+    _ := bw_write(arena, bw, 0, 1)  # use_max_symbol = 0
+    mut s: u64 := 0
+    while s < alphabet_size:
+        if s < 256:
+            _ := bw_write(arena, bw, 1, 1) # len 8
+        else:
+            _ := bw_write(arena, bw, 0, 1) # len 0
+        s = s + 1
+    return 0
+
+## Pure-Laras RFC 9649 WebP Lossless (`VP8L`) encoder (RGBA8).
+## Returns total RIFF WEBP byte length written at `arena[out_off..]`.
+pub fn encode_webp_vp8l_rgba(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, out_off: u64) -> u64:
+    if width == 0 or height == 0:
+        return 0
+    payload_start := out_off + 20
+    mut bw: List<u64> := [payload_start, 0, 0]
+    _ := bw_write(arena, bw, 47, 8) # VP8L signature 0x2f
+    hdr := (width - 1) | ((height - 1) << 14) | (1 << 28)
+    _ := bw_write(arena, bw, hdr, 32)
+    _ := bw_write(arena, bw, 0, 1) # no transform
+    _ := bw_write(arena, bw, 0, 1) # no color cache
+    _ := bw_write(arena, bw, 0, 1) # single meta prefix group
+    _ := write_flat_256_tree(arena, bw, 280) # Green + len + cache
+    _ := write_flat_256_tree(arena, bw, 256) # Red
+    _ := write_flat_256_tree(arena, bw, 256) # Blue
+    _ := write_flat_256_tree(arena, bw, 256) # Alpha
+    # Dist tree (simple 1-symbol = 0)
+    _ := bw_write(arena, bw, 1, 1)
+    _ := bw_write(arena, bw, 0, 1)
+    _ := bw_write(arena, bw, 0, 1)
+    _ := bw_write(arena, bw, 0, 1)
+
+    total_pixels := width * height
+    mut p: u64 := 0
+    while p < total_pixels:
+        base := rgba_off + p * 4
+        r := arena[base + 0] as u64
+        g := arena[base + 1] as u64
+        b := arena[base + 2] as u64
+        a := arena[base + 3] as u64
+        _ := bw_write(arena, bw, rev8(g), 8)
+        _ := bw_write(arena, bw, rev8(r), 8)
+        _ := bw_write(arena, bw, rev8(b), 8)
+        _ := bw_write(arena, bw, rev8(a), 8)
+        p = p + 1
+
+    mut end_pos: u64 := bw.get(0).or(payload_start)
+    rem_byte := bw.get(1).or(0)
+    rem_bits := bw.get(2).or(0)
+    bw.free()
+    if rem_bits > 0:
+        arena[end_pos] = (rem_byte & 255) as u8
+        end_pos = end_pos + 1
+
+    payload_len := end_pos - payload_start
+    mut pad: u64 := 0
+    if (payload_len & 1) == 1:
+        arena[end_pos] = 0 as u8
+        end_pos = end_pos + 1
+        pad = 1
+
+    riff_size := 4 + 8 + payload_len + pad
+    arena[out_off + 0] = 82 as u8 # 'R'
+    arena[out_off + 1] = 73 as u8 # 'I'
+    arena[out_off + 2] = 70 as u8 # 'F'
+    arena[out_off + 3] = 70 as u8 # 'F'
+    _ := write_le32(arena, out_off + 4, riff_size)
+    arena[out_off + 8] = 87 as u8 # 'W'
+    arena[out_off + 9] = 69 as u8 # 'E'
+    arena[out_off + 10] = 66 as u8 # 'B'
+    arena[out_off + 11] = 80 as u8 # 'P'
+    arena[out_off + 12] = 86 as u8 # 'V'
+    arena[out_off + 13] = 80 as u8 # 'P'
+    arena[out_off + 14] = 56 as u8 # '8'
+    arena[out_off + 15] = 76 as u8 # 'L'
+    _ := write_le32(arena, out_off + 16, payload_len)
+    return end_pos - out_off

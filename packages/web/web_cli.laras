@@ -7,8 +7,8 @@
 #!   bundle-js <in_js> <out_js>                   tree-shake unreachable export functions
 #!   hash-asset <in_file> <out_dir> <stem> <ext>  fingerprint static asset via FNV-style 64-bit hash
 #!   watch <dir> <binary> [max_polls]             pure-Laras watcher with graceful restart (SIGTERM+wait4)
-#!   transpile <in.tsx> <out.js>                  strip TS types + transform basic JSX to h()
-#!   optimize-img <in> <out.avif|webp>            build-time AVIF/WebP encode via host CLI (spawn_argv)
+#!   transpile <in.tsx> <out.js>                  type-check TS + strip types + recursive JSX to h()
+#!   gen-image <out.png|out.webp>                 encode pure-Laras 8x8 RGBA test image (no external CLI)
 #!   --help                                       show usage
 #! Zero raw `linux.alloc(`; uses bounded GPMDI region.
 
@@ -24,6 +24,7 @@ use:
     pure_laras_route_scanner
     pure_laras_dev_watcher
     transpiler
+    ts_typecheck
     image_opt
 
 fn string_matches(left: string, right: string) -> bool:
@@ -74,8 +75,8 @@ fn command_help() -> u64:
     println("  bundle-js <in_js> <out_js>                   tree-shake unreachable export functions")
     println("  hash-asset <in> <out_dir> <stem> <ext>       write content-hashed static asset")
     println("  watch <dir> <binary> [max_polls]             watch directory & restart child gracefully")
-    println("  transpile <in.tsx> <out.js>                  strip TS types + transform basic JSX to h()")
-    println("  optimize-img <in> <out.avif|webp>            build-time AVIF/WebP encode via spawn_argv")
+    println("  transpile <in.tsx> <out.js>                  type-check TS + strip types + recursive JSX to h()")
+    println("  gen-image <out.png|out.webp>                 encode pure-Laras lossless PNG/WebP (no CLI)")
     println("  --help                                       show this help")
     return 0
 
@@ -312,6 +313,10 @@ fn command_transpile(arena: slice<mut u8>, input_path: string, output_path: stri
             opened = 0
         err(close_err):
             opened = 0
+    ts_errors := ts_typecheck.typecheck_ts(arena, 4096, total)
+    if ts_errors > 0:
+        println("WEB_CLI_TRANSPILE_FAIL: type_errors=\(ts_errors)")
+        return 1
     stripped_len := transpiler.strip_ts_types(arena, 4096, total, 20480)
     jsx_len := transpiler.transform_jsx(arena, 20480, stripped_len, 36864)
     out_len := schema.put_string(arena, 0, output_path)
@@ -333,17 +338,32 @@ fn ends_with_text(value: string, suffix: string) -> u64:
         i = i + 1
     return 1
 
-fn command_optimize_img(arena: slice<mut u8>, input_path: string, output_path: string) -> u64:
-    mut pid: u64 := 0
-    if ends_with_text(output_path, ".avif") == 1:
-        pid = image_opt.spawn_avif_encode(arena, 4096, input_path, output_path)
+fn command_gen_image(arena: slice<mut u8>, output_path: string) -> u64:
+    # Fill deterministic 8x8 RGBA gradient at arena[0..256]
+    mut y: u64 := 0
+    while y < 8:
+        mut x: u64 := 0
+        while x < 8:
+            base := (y * 8 + x) * 4
+            arena[base + 0] = (x * 32) as u8
+            arena[base + 1] = (y * 32) as u8
+            arena[base + 2] = 160 as u8
+            arena[base + 3] = 255 as u8
+            x = x + 1
+        y = y + 1
+    mut encoded_len: u64 := 0
+    if ends_with_text(output_path, ".webp") == 1:
+        encoded_len = image_opt.encode_webp(arena, 0, 8, 8, 4096)
     else:
-        pid = image_opt.spawn_webp_encode(arena, 4096, input_path, output_path)
-    if pid == 0 or pid > 18446744073709547521:
-        println("WEB_CLI_ERROR: image encoder spawn failed")
+        encoded_len = image_opt.encode_png(arena, 0, 8, 8, 1024, 4096)
+    if encoded_len == 0:
+        println("WEB_CLI_ERROR: pure-Laras image encode failed")
         return 1
-    _ := linux.wait_pid(pid)
-    println("WEB_CLI_OPTIMIZE_IMG_OK: out=\(output_path)")
+    out_path_len := schema.put_string(arena, 2048, output_path)
+    if write_slice_to_file(slice(arena, 2048, out_path_len), slice(arena, 4096, encoded_len), encoded_len) != 0:
+        println("WEB_CLI_ERROR: failed to write image output")
+        return 1
+    println("WEB_CLI_GEN_IMAGE_OK: bytes=\(encoded_len) out=\(output_path)")
     return 0
 
 fn main() -> u64:
@@ -386,8 +406,8 @@ fn main() -> u64:
         result_code = command_watch(arena, linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
     elif string_matches(subcommand, "transpile") and linux.argc() == 4:
         result_code = command_transpile(arena, linux.arg(2), linux.arg(3))
-    elif string_matches(subcommand, "optimize-img") and linux.argc() == 4:
-        result_code = command_optimize_img(arena, linux.arg(2), linux.arg(3))
+    elif string_matches(subcommand, "gen-image") and linux.argc() == 3:
+        result_code = command_gen_image(arena, linux.arg(2))
     else:
         _ := command_help()
         result_code = 1

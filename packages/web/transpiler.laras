@@ -1,5 +1,9 @@
-#! Pure-Laras lightweight TypeScript type-stripping & JSX-to-h() transpiler.
-#! Feeds directly into `packages/web/bundler.laras` + Source Map v3.
+#! Pure-Laras TypeScript type-stripper & recursive JSX-to-h() transpiler.
+#! Supports:
+#!   - TS: `export interface/type`, `interface/type`, optional params `?:`, unions `|`,
+#!         arrays `T[]`, generics `<T>`, `as Type`, primitive & custom `: Type` annotations
+#!   - JSX: nested elements, string & `{expr}` props, self-closing `<img />`,
+#!          expression children `{title}`, fragments `<>...</>` -> `h(Fragment, null, ...)`
 #! Zero raw `linux.alloc(`; zero Node/Babel/esbuild dependency.
 
 fn match_at(arena: slice<u8>, pos: u64, end_pos: u64, literal: string) -> u64:
@@ -18,6 +22,11 @@ fn is_ident(ch: u64) -> u64:
         return 1
     return 0
 
+fn is_ws(ch: u64) -> u64:
+    if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+        return 1
+    return 0
+
 fn write_str(arena: slice<mut u8>, out_pos: u64, text: string) -> u64:
     length := str.len(text)
     mut i: u64 := 0
@@ -26,28 +35,79 @@ fn write_str(arena: slice<mut u8>, out_pos: u64, text: string) -> u64:
         i = i + 1
     return out_pos + length
 
-fn strip_known_type_keyword(arena: slice<u8>, pos: u64, end_pos: u64) -> u64:
-    if match_at(arena, pos, end_pos, "string") == 1:
-        return 6
-    if match_at(arena, pos, end_pos, "number") == 1:
-        return 6
-    if match_at(arena, pos, end_pos, "boolean") == 1:
-        return 7
-    if match_at(arena, pos, end_pos, "any") == 1:
-        return 3
-    if match_at(arena, pos, end_pos, "void") == 1:
-        return 4
-    if match_at(arena, pos, end_pos, "unknown") == 1:
-        return 7
+fn copy_range(arena: slice<mut u8>, src_start: u64, src_end: u64, out_pos: u64) -> u64:
+    mut cur: u64 := out_pos
+    mut p: u64 := src_start
+    while p < src_end:
+        arena[cur] = arena[p]
+        cur = cur + 1
+        p = p + 1
+    return cur
+
+fn skip_type_expr(arena: slice<u8>, start: u64, end_pos: u64) -> u64:
+    mut scan: u64 := start
+    while scan < end_pos and (arena[scan] as u64) == 32:
+        scan = scan + 1
+    mut matched_any: u64 := 0
+    mut cont: u64 := 1
+    while cont == 1 and scan < end_pos:
+        mut id_end: u64 := scan
+        while id_end < end_pos and is_ident(arena[id_end] as u64) == 1:
+            id_end = id_end + 1
+        if id_end == scan:
+            break
+        matched_any = 1
+        scan = id_end
+        # Optional generic args <...>
+        if scan < end_pos and (arena[scan] as u64) == 60:
+            mut gdepth: u64 := 0
+            while scan < end_pos:
+                gc := arena[scan] as u64
+                if gc == 60:
+                    gdepth = gdepth + 1
+                elif gc == 62:
+                    gdepth = gdepth - 1
+                    scan = scan + 1
+                    if gdepth == 0:
+                        break
+                    continue
+                scan = scan + 1
+        # Optional array suffix []
+        while scan + 1 < end_pos and (arena[scan] as u64) == 91 and (arena[scan + 1] as u64) == 93:
+            scan = scan + 2
+        # Check union '|'
+        mut look: u64 := scan
+        while look < end_pos and (arena[look] as u64) == 32:
+            look = look + 1
+        if look < end_pos and (arena[look] as u64) == 124:
+            scan = look + 1
+            while scan < end_pos and (arena[scan] as u64) == 32:
+                scan = scan + 1
+        else:
+            cont = 0
+    if matched_any == 1:
+        return scan
+    return start
+
+fn is_known_type_start(arena: slice<u8>, pos: u64, end_pos: u64) -> u64:
+    if match_at(arena, pos, end_pos, "string") == 1 or match_at(arena, pos, end_pos, "number") == 1 or match_at(arena, pos, end_pos, "boolean") == 1 or match_at(arena, pos, end_pos, "any") == 1 or match_at(arena, pos, end_pos, "void") == 1 or match_at(arena, pos, end_pos, "unknown") == 1 or match_at(arena, pos, end_pos, "null") == 1 or match_at(arena, pos, end_pos, "undefined") == 1 or match_at(arena, pos, end_pos, "Array") == 1:
+        return 1
+    # Uppercase custom interface/type name (e.g. User, Props, T)
+    if pos < end_pos and ((arena[pos] as u64) >= 65 and (arena[pos] as u64) <= 90):
+        return 1
     return 0
 
-## Strip `interface ... { ... }`, `type ... = ...;`, and simple `: <type>` annotations.
+## Strip TS declarations (`[export] interface`, `[export] type`), generics `<T>`,
+## optional `?:`, union/array/custom `: Type`, and `as Type` assertions.
 pub fn strip_ts_types(arena: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64) -> u64:
     end_pos := src_off + src_len
     mut pos: u64 := src_off
     mut out: u64 := out_off
     while pos < end_pos:
-        if match_at(arena, pos, end_pos, "interface ") == 1:
+        mut at_line_start: u64 := 0
+        if pos == src_off or (arena[pos - 1] as u64) == 10:
+            at_line_start = 1
+        if at_line_start == 1 and (match_at(arena, pos, end_pos, "interface ") == 1 or match_at(arena, pos, end_pos, "export interface ") == 1):
             mut depth: u64 := 0
             mut opened: u64 := 0
             while pos < end_pos:
@@ -64,18 +124,51 @@ pub fn strip_ts_types(arena: slice<mut u8>, src_off: u64, src_len: u64, out_off:
                 pos = pos + 1
             if pos < end_pos and (arena[pos] as u64) == 10:
                 pos = pos + 1
-        elif match_at(arena, pos, end_pos, "type ") == 1 and (pos == src_off or (arena[pos - 1] as u64) == 10):
+        elif at_line_start == 1 and (match_at(arena, pos, end_pos, "type ") == 1 or match_at(arena, pos, end_pos, "export type ") == 1):
             while pos < end_pos and (arena[pos] as u64) != 10:
                 pos = pos + 1
             if pos < end_pos:
                 pos = pos + 1
+        elif (arena[pos] as u64) == 63 and pos + 1 < end_pos and (arena[pos + 1] as u64) == 58:
+            # Optional parameter/field marker `?: Type` -> skip `?` so `:` branch strips type
+            pos = pos + 1
         elif (arena[pos] as u64) == 58: # ':'
+            mut look: u64 := pos + 1
+            while look < end_pos and (arena[look] as u64) == 32:
+                look = look + 1
+            if is_known_type_start(arena, look, end_pos) == 1:
+                next_pos := skip_type_expr(arena, look, end_pos)
+                if next_pos > look:
+                    pos = next_pos
+                    continue
+            arena[out] = arena[pos]
+            out = out + 1
+            pos = pos + 1
+        elif match_at(arena, pos, end_pos, " as ") == 1:
+            mut look: u64 := pos + 4
+            while look < end_pos and (arena[look] as u64) == 32:
+                look = look + 1
+            if is_known_type_start(arena, look, end_pos) == 1:
+                pos = skip_type_expr(arena, look, end_pos)
+            else:
+                arena[out] = arena[pos]
+                out = out + 1
+                pos = pos + 1
+        elif (arena[pos] as u64) == 60 and pos > src_off and is_ident(arena[pos - 1] as u64) == 1:
+            # Function generic declaration `fn<T>(`
             mut scan: u64 := pos + 1
-            while scan < end_pos and (arena[scan] as u64) == 32:
+            mut ok_gen: u64 := 0
+            while scan < end_pos:
+                gc := arena[scan] as u64
+                if gc == 62 and scan + 1 < end_pos and (arena[scan + 1] as u64) == 40:
+                    ok_gen = 1
+                    scan = scan + 1
+                    break
+                if is_ident(gc) == 0 and gc != 44 and gc != 32:
+                    break
                 scan = scan + 1
-            kw_len := strip_known_type_keyword(arena, scan, end_pos)
-            if kw_len > 0 and (scan + kw_len >= end_pos or is_ident(arena[scan + kw_len] as u64) == 0):
-                pos = scan + kw_len
+            if ok_gen == 1:
+                pos = scan
             else:
                 arena[out] = arena[pos]
                 out = out + 1
@@ -86,52 +179,192 @@ pub fn strip_ts_types(arena: slice<mut u8>, src_off: u64, src_len: u64, out_off:
             pos = pos + 1
     return out - out_off
 
-## Transform basic JSX `<tag>text</tag>` elements into `h("tag", null, "text")`.
+# Helper state for recursive JSX parser: state[0]=pos, state[1]=out_cursor
+fn parse_jsx_element(arena: slice<mut u8>, end_pos: u64, mut state: List<u64>) -> u64:
+    mut pos: u64 := state.get(0).or(0)
+    mut out: u64 := state.get(1).or(0)
+    if pos >= end_pos or (arena[pos] as u64) != 60:
+        return 0
+    pos = pos + 1 # skip '<'
+
+    # Check fragment `<>...</>`
+    mut is_fragment: u64 := 0
+    mut tag_start: u64 := pos
+    mut tag_end: u64 := pos
+    if pos < end_pos and (arena[pos] as u64) == 62:
+        is_fragment = 1
+        pos = pos + 1
+    else:
+        while tag_end < end_pos and is_ident(arena[tag_end] as u64) == 1:
+            tag_end = tag_end + 1
+        pos = tag_end
+
+    # Emit `h(` + tag
+    out = write_str(arena, out, "h(")
+    if is_fragment == 1:
+        out = write_str(arena, out, "Fragment")
+    else:
+        first_ch := arena[tag_start] as u64
+        if first_ch >= 65 and first_ch <= 90:
+            # Component reference (unquoted)
+            out = copy_range(arena, tag_start, tag_end, out)
+        else:
+            arena[out] = 34 as u8
+            out = copy_range(arena, tag_start, tag_end, out + 1)
+            arena[out] = 34 as u8
+            out = out + 1
+
+    # Parse attributes/props (if not fragment)
+    mut self_closing: u64 := 0
+    mut prop_count: u64 := 0
+    if is_fragment == 0:
+        while pos < end_pos:
+            while pos < end_pos and is_ws(arena[pos] as u64) == 1:
+                pos = pos + 1
+            if pos >= end_pos:
+                break
+            if (arena[pos] as u64) == 47 and pos + 1 < end_pos and (arena[pos + 1] as u64) == 62:
+                self_closing = 1
+                pos = pos + 2
+                break
+            if (arena[pos] as u64) == 62:
+                pos = pos + 1
+                break
+            # Attribute name
+            attr_start := pos
+            while pos < end_pos and (is_ident(arena[pos] as u64) == 1 or (arena[pos] as u64) == 45):
+                pos = pos + 1
+            attr_end := pos
+            if attr_end == attr_start:
+                pos = pos + 1
+                continue
+            if prop_count == 0:
+                out = write_str(arena, out, ", {")
+            else:
+                out = write_str(arena, out, ",")
+            prop_count = prop_count + 1
+            arena[out] = 34 as u8
+            out = copy_range(arena, attr_start, attr_end, out + 1)
+            arena[out] = 34 as u8
+            arena[out + 1] = 58 as u8
+            out = out + 2
+            if pos < end_pos and (arena[pos] as u64) == 61:
+                pos = pos + 1
+                if pos < end_pos and (arena[pos] as u64) == 34:
+                    # Quoted string value
+                    val_start := pos
+                    pos = pos + 1
+                    while pos < end_pos and (arena[pos] as u64) != 34:
+                        pos = pos + 1
+                    if pos < end_pos:
+                        pos = pos + 1
+                    out = copy_range(arena, val_start, pos, out)
+                elif pos < end_pos and (arena[pos] as u64) == 123:
+                    # Expression value `{...}`
+                    pos = pos + 1
+                    expr_start := pos
+                    mut depth: u64 := 1
+                    while pos < end_pos and depth > 0:
+                        ec := arena[pos] as u64
+                        if ec == 123:
+                            depth = depth + 1
+                        elif ec == 125:
+                            depth = depth - 1
+                            if depth == 0:
+                                break
+                        pos = pos + 1
+                    out = copy_range(arena, expr_start, pos, out)
+                    if pos < end_pos:
+                        pos = pos + 1
+                else:
+                    out = write_str(arena, out, "true")
+            else:
+                out = write_str(arena, out, "true")
+    if prop_count == 0:
+        out = write_str(arena, out, ", null")
+    else:
+        out = write_str(arena, out, "}")
+
+    # Parse children if not self-closing
+    if self_closing == 0:
+        while pos < end_pos:
+            if (arena[pos] as u64) == 60 and pos + 1 < end_pos and (arena[pos + 1] as u64) == 47:
+                # Closing tag `</...>` or `</>`
+                while pos < end_pos and (arena[pos] as u64) != 62:
+                    pos = pos + 1
+                if pos < end_pos:
+                    pos = pos + 1
+                break
+            elif (arena[pos] as u64) == 60 and pos + 1 < end_pos and (is_ident(arena[pos + 1] as u64) == 1 or (arena[pos + 1] as u64) == 62):
+                # Nested JSX child
+                out = write_str(arena, out, ", ")
+                state.set(0, pos)
+                state.set(1, out)
+                _ := parse_jsx_element(arena, end_pos, state)
+                pos = state.get(0).or(pos)
+                out = state.get(1).or(out)
+            elif (arena[pos] as u64) == 123:
+                # Child expression `{expr}`
+                pos = pos + 1
+                expr_start := pos
+                mut depth: u64 := 1
+                while pos < end_pos and depth > 0:
+                    ec := arena[pos] as u64
+                    if ec == 123:
+                        depth = depth + 1
+                    elif ec == 125:
+                        depth = depth - 1
+                        if depth == 0:
+                            break
+                    pos = pos + 1
+                out = write_str(arena, out, ", ")
+                out = copy_range(arena, expr_start, pos, out)
+                if pos < end_pos:
+                    pos = pos + 1
+            else:
+                # Text child
+                txt_start := pos
+                while pos < end_pos and (arena[pos] as u64) != 60 and (arena[pos] as u64) != 123:
+                    pos = pos + 1
+                # Trim leading/trailing whitespace
+                mut t0: u64 := txt_start
+                mut t1: u64 := pos
+                while t0 < t1 and is_ws(arena[t0] as u64) == 1:
+                    t0 = t0 + 1
+                while t1 > t0 and is_ws(arena[t1 - 1] as u64) == 1:
+                    t1 = t1 - 1
+                if t1 > t0:
+                    out = write_str(arena, out, ", \"")
+                    out = copy_range(arena, t0, t1, out)
+                    arena[out] = 34 as u8
+                    out = out + 1
+
+    arena[out] = 41 as u8 # ')'
+    out = out + 1
+    state.set(0, pos)
+    state.set(1, out)
+    return 1
+
+## Transform recursive JSX (nested tags, props, `{expr}`, self-closing, fragments) into `h(...)`.
 pub fn transform_jsx(arena: slice<mut u8>, src_off: u64, src_len: u64, out_off: u64) -> u64:
     end_pos := src_off + src_len
     mut pos: u64 := src_off
     mut out: u64 := out_off
     while pos < end_pos:
         ch := arena[pos] as u64
-        if ch == 60 and pos + 1 < end_pos and ((arena[pos + 1] as u64) >= 97 and (arena[pos + 1] as u64) <= 122):
-            tag_start := pos + 1
-            mut tag_end: u64 := tag_start
-            while tag_end < end_pos and is_ident(arena[tag_end] as u64) == 1:
-                tag_end = tag_end + 1
-            if tag_end < end_pos and (arena[tag_end] as u64) == 62:
-                tag_len := tag_end - tag_start
-                text_start := tag_end + 1
-                mut close_pos: u64 := text_start
-                mut found_close: u64 := 0
-                while close_pos + 3 + tag_len <= end_pos:
-                    if (arena[close_pos] as u64) == 60 and (arena[close_pos + 1] as u64) == 47:
-                        mut matched: u64 := 1
-                        mut ti: u64 := 0
-                        while ti < tag_len:
-                            if (arena[close_pos + 2 + ti] as u64) != (arena[tag_start + ti] as u64):
-                                matched = 0
-                                break
-                            ti = ti + 1
-                        if matched == 1 and (arena[close_pos + 2 + tag_len] as u64) == 62:
-                            found_close = 1
-                            break
-                    close_pos = close_pos + 1
-                if found_close == 1:
-                    out = write_str(arena, out, "h(\"")
-                    mut ti: u64 := 0
-                    while ti < tag_len:
-                        arena[out] = arena[tag_start + ti]
-                        out = out + 1
-                        ti = ti + 1
-                    out = write_str(arena, out, "\", null, \"")
-                    mut ci: u64 := text_start
-                    while ci < close_pos:
-                        arena[out] = arena[ci]
-                        out = out + 1
-                        ci = ci + 1
-                    out = write_str(arena, out, "\")")
-                    pos = close_pos + 3 + tag_len
-                    continue
+        if ch == 60 and pos + 1 < end_pos:
+            nxt := arena[pos + 1] as u64
+            # Start JSX on `<>` or `<letter` when preceded by non-ident (avoid `a<b`)
+            mut prev_ok: u64 := 0
+            if pos == src_off or is_ident(arena[pos - 1] as u64) == 0:
+                prev_ok = 1
+            if prev_ok == 1 and (nxt == 62 or (nxt >= 97 and nxt <= 122) or (nxt >= 65 and nxt <= 90)):
+                mut state: List<u64> := [pos, out]
+                _ := parse_jsx_element(arena, end_pos, state)
+                pos = state.get(0).or(pos + 1)
+                out = state.get(1).or(out)
+                state.free()
+                continue
         arena[out] = ch as u8
         out = out + 1
         pos = pos + 1

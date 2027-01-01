@@ -1,34 +1,18 @@
-#! Build-time image optimization helper (`avifenc` / `magick` via `linux.spawn_argv`).
-#! TEMPORARY external CLI bridge approved by owner until pure-Laras AVIF/WebP codec lands.
-#! Zero C linking; zero raw `linux.alloc(`.
+#! Pure-Laras image optimization facade (`packages/web/image_opt.laras`).
+#! Uses `packages/web/image_codec.laras` (RFC 2083 PNG + RFC 9649 WebP VP8L lossless).
+#! Zero external CLI (`avifenc`/`magick` bridge removed); zero C linking; zero raw `linux.alloc(`.
 
 use:
-    linux
     assets
+    image_codec
 
-fn put_cstr(arena: slice<mut u8>, offset: u64, text: string) -> u64:
-    length := str.len(text)
-    mut i: u64 := 0
-    while i < length:
-        arena[offset + i] = str.at(text, i) as u8
-        i = i + 1
-    arena[offset + length] = 0 as u8
-    return offset + length + 1
+## Encode RGBA8 pixel buffer into pure-Laras lossless PNG (RFC 2083).
+pub fn encode_png(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, scratch_off: u64, out_off: u64) -> u64:
+    return image_codec.encode_png_rgba(arena, rgba_off, width, height, scratch_off, out_off)
 
-## Convert PNG/JPEG `input_path` to AVIF `output_path` using `/usr/bin/avifenc`.
-## Returns child PID (0 on spawn error). Caller should wait via `linux.wait_pid(pid)`.
-pub fn spawn_avif_encode(arena: slice<mut u8>, argv_off: u64, input_path: string, output_path: string) -> u64:
-    mut cur: u64 := argv_off
-    cur = put_cstr(arena, cur, input_path)
-    cur = put_cstr(arena, cur, output_path)
-    return linux.spawn_argv("/usr/bin/avifenc", slice(arena, argv_off, cur - argv_off))
-
-## Convert PNG/JPEG `input_path` to WebP `output_path` using `/usr/bin/magick`.
-pub fn spawn_webp_encode(arena: slice<mut u8>, argv_off: u64, input_path: string, output_path: string) -> u64:
-    mut cur: u64 := argv_off
-    cur = put_cstr(arena, cur, input_path)
-    cur = put_cstr(arena, cur, output_path)
-    return linux.spawn_argv("/usr/bin/magick", slice(arena, argv_off, cur - argv_off))
+## Encode RGBA8 pixel buffer into pure-Laras lossless WebP VP8L (RFC 9649).
+pub fn encode_webp(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, out_off: u64) -> u64:
+    return image_codec.encode_webp_vp8l_rgba(arena, rgba_off, width, height, out_off)
 
 ## Emit responsive `<picture>` element for optimized AVIF + WebP + fallback via `assets.laras`.
 pub fn emit_optimized_picture(arena: slice<mut u8>, out_off: u64, avif_src: string, webp_src: string, fallback_src: string, alt_text: string) -> u64:
