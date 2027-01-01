@@ -1,0 +1,143 @@
+#! End-to-end unit/contract verification for Stage 1-3 Web Meta-Framework additions:
+#!   - Raw HTTP CSRF enforcement (`Content-Type: text/plain`, `text/ping`, empty, Origin matching)
+#!   - Extended HTTP method parsing (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`)
+#!   - Keyed cookie integrity tag verification (constant-time)
+#!   - Nested layout shell, slot, ARIA error boundary, and WASM island HTML emission
+#!   - Runnable `route_gen` dispatch codegen + layout binding emission
+#!   - Deterministic FNV-1a static asset content-hash fingerprinting
+#! Zero raw `linux.alloc(`; uses caller-owned GPMDI arena.
+
+use:
+    gpmdi
+    schema
+    middleware
+    server
+    ui
+    route_gen
+    ssg
+
+fn contains_literal(buffer: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    needle_length := str.len(needle)
+    if needle_length == 0 or needle_length > length:
+        return 0
+    limit := length - needle_length
+    mut offset: u64 := 0
+    while offset <= limit:
+        mut matched: u64 := 1
+        mut char_index: u64 := 0
+        while char_index < needle_length:
+            if (buffer[start + offset + char_index] as u64) != str.at(needle, char_index):
+                matched = 0
+                break
+            char_index = char_index + 1
+        if matched == 1:
+            return 1
+        offset = offset + 1
+    return 0
+
+fn write_check(label: string, condition: bool, mut passed: List<u64>, mut total: List<u64>) -> u64:
+    total.set(0, total.get(0).or(0) + 1)
+    if condition:
+        passed.set(0, passed.get(0).or(0) + 1)
+    else:
+        println("FAIL: \(label)")
+    return 0
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        println("METAFRAMEWORK_E2E_VERIFY: STORE_FAIL")
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        println("METAFRAMEWORK_E2E_VERIFY: ARENA_FAIL")
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: List<u64> := [0]
+    mut total: List<u64> := [0]
+
+    # 1. Raw HTTP CSRF enforcement (SvelteKit-grade edge cases).
+    get_request_length := schema.put_string(arena, 0, "GET /items HTTP/1.1\r\nHost: 127.0.0.1:8091\r\n\r\n")
+    write_check("csrf_get_no_origin", middleware.enforce_request_csrf(arena, 0, get_request_length, 1, "http://127.0.0.1:8091", "") == 0, passed, total)
+
+    text_plain_length := schema.put_string(arena, 0, "POST /buy HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n")
+    write_check("csrf_post_text_plain_no_origin", middleware.enforce_request_csrf(arena, 0, text_plain_length, 2, "http://127.0.0.1:8091", "") == 403, passed, total)
+
+    text_ping_length := schema.put_string(arena, 0, "POST /buy HTTP/1.1\r\nContent-Type: text/ping\r\nOrigin: https://evil.example\r\n\r\n")
+    write_check("csrf_post_text_ping_evil_origin", middleware.enforce_request_csrf(arena, 0, text_ping_length, 2, "http://127.0.0.1:8091", "") == 403, passed, total)
+
+    empty_content_type_length := schema.put_string(arena, 0, "POST /buy HTTP/1.1\r\nHost: 127.0.0.1:8091\r\n\r\n")
+    write_check("csrf_post_empty_ct_no_origin", middleware.enforce_request_csrf(arena, 0, empty_content_type_length, 2, "http://127.0.0.1:8091", "") == 403, passed, total)
+
+    form_self_length := schema.put_string(arena, 0, "POST /buy HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://127.0.0.1:8091\r\n\r\n")
+    write_check("csrf_post_form_self_origin", middleware.enforce_request_csrf(arena, 0, form_self_length, 2, "http://127.0.0.1:8091", "") == 0, passed, total)
+
+    delete_trusted_length := schema.put_string(arena, 0, "DELETE /items/1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: https://admin.example\r\n\r\n")
+    write_check("csrf_delete_trusted_origin", middleware.enforce_request_csrf(arena, 0, delete_trusted_length, 5, "http://127.0.0.1:8091", "https://admin.example") == 0, passed, total)
+
+    put_json_length := schema.put_string(arena, 0, "PUT /items/1 HTTP/1.1\r\nContent-Type: application/json\r\n\r\n")
+    write_check("csrf_put_json_preflight_ok", middleware.enforce_request_csrf(arena, 0, put_json_length, 3, "http://127.0.0.1:8091", "") == 0, passed, total)
+
+    # 2. Extended HTTP method parsing (check each method right after writing at offset 0).
+    put_method_length := schema.put_string(arena, 0, "PUT /a HTTP/1.1\r\n")
+    write_check("parse_method_put", server.parse_method(arena, put_method_length) == 3, passed, total)
+    patch_method_length := schema.put_string(arena, 0, "PATCH /a HTTP/1.1\r\n")
+    write_check("parse_method_patch", server.parse_method(arena, patch_method_length) == 4, passed, total)
+    delete_method_length := schema.put_string(arena, 0, "DELETE /a HTTP/1.1\r\n")
+    write_check("parse_method_delete", server.parse_method(arena, delete_method_length) == 5, passed, total)
+
+    # 3. Keyed cookie integrity tag verification.
+    tag := server.compute_cookie_tag(918273645, 42)
+    write_check("cookie_tag_valid", server.verify_cookie_tag(918273645, 42, tag) == 1, passed, total)
+    write_check("cookie_tag_tampered_value", server.verify_cookie_tag(918273645, 43, tag) == 0, passed, total)
+    write_check("cookie_tag_wrong_secret", server.verify_cookie_tag(123456789, 42, tag) == 0, passed, total)
+
+    # 4. Nested layout, slot, error boundary, and WASM island emission.
+    _ := schema.w_begin(arena, 1024)
+    _ := ui.layout_shell_open(arena, "root", 0)
+    _ := ui.slot_open(arena, "main", 1)
+    _ := ui.error_boundary_panel(arena, 404, "not_found", "<script>alert(1)</script>")
+    _ := ui.island_open(arena, "root", 2, "/static/dom_wasm.wasm", "visible", "{\"count\":5}")
+    _ := ui.island_close(arena)
+    _ := ui.slot_close(arena)
+    html_length := ui.layout_shell_close(arena)
+    write_check("ui_layout_depth", contains_literal(arena, 1024, html_length, "data-layout-depth=\"0\"") == 1, passed, total)
+    write_check("ui_error_boundary_escaped", contains_literal(arena, 1024, html_length, "&lt;script&gt;alert(1)&lt;/script&gt;") == 1 and contains_literal(arena, 1024, html_length, "role=\"alert\"") == 1, passed, total)
+    write_check("ui_island_attrs", contains_literal(arena, 1024, html_length, "data-island-id=\"root-2\"") == 1 and contains_literal(arena, 1024, html_length, "data-hydrate=\"visible\"") == 1, passed, total)
+
+    # 5. Runnable route_gen dispatch emission + layout binding.
+    mut code_length: u64 := route_gen.emit_manifest_header(arena, 4096)
+    code_length = code_length + route_gen.emit_layout_binding(arena, 4096 + code_length, "/", "routes/+layout.laras", "routes/+error.laras")
+    code_length = code_length + route_gen.emit_dispatch_open(arena, 4096 + code_length)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 1, "/users/me", 10)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/users/[id]", 20)
+    code_length = code_length + route_gen.emit_dispatch_close(arena, 4096 + code_length)
+    write_check("route_gen_dispatch_code", contains_literal(arena, 4096, code_length, "pub fn dispatch_route_id(") == 1 and contains_literal(arena, 4096, code_length, "if route_matches(route_path, \"/users/me\"):") == 1, passed, total)
+    write_check("route_gen_layout_binding", contains_literal(arena, 4096, code_length, "routes/+layout.laras") == 1, passed, total)
+
+    # 6. SSG content-hash fingerprinting.
+    style_length := schema.put_string(arena, 0, "body{color:#fff;}")
+    hash_one := ssg.compute_content_hash(arena, style_length)
+    hash_repeat := ssg.compute_content_hash(arena, style_length)
+    changed_style_length := schema.put_string(arena, 0, "body{color:#000;}")
+    hash_changed := ssg.compute_content_hash(arena, changed_style_length)
+    hashed_name_length := ssg.emit_hashed_asset_name(arena, 2048, "styles", "css", hash_one)
+    write_check("ssg_hash_deterministic_and_sensitive", hash_one == hash_repeat and hash_one != hash_changed, passed, total)
+    write_check("ssg_hashed_filename_format", hashed_name_length == 27 and contains_literal(arena, 2048, hashed_name_length, "styles.") == 1 and contains_literal(arena, 2048, hashed_name_length, ".css") == 1, passed, total)
+
+    passed_count := passed.get(0).or(0)
+    total_count := total.get(0).or(0)
+    passed.free()
+    total.free()
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    println("METAFRAMEWORK_E2E_VERIFY: \(passed_count)/\(total_count)")
+    if passed_count == total_count:
+        return 0
+    return 1

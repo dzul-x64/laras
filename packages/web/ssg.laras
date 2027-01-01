@@ -5,6 +5,7 @@
 
 use:
     linux
+    schema
 
 const SSG_OK: u64 = 0
 const SSG_SKIPPED_UNCHANGED: u64 = 1
@@ -42,3 +43,38 @@ pub fn prerender_if_changed(output_path: slice<u8>, html_bytes: slice<u8>, html_
         err(open_error):
             write_status = SSG_ERROR_IO
     return write_status
+
+## Compute a deterministic 64-bit content hash for static asset fingerprinting
+## (overflow-trap-free across Native, C, and WASM).
+pub fn compute_content_hash(content_bytes: slice<u8>, content_length: u64) -> u64:
+    mut low: u64 := 2166136261
+    mut high: u64 := 2654435761
+    mut index: u64 := 0
+    while index < content_length:
+        byte_value := content_bytes[index] as u64
+        low = ((low ^ byte_value) * 16777619) & 4294967295
+        high = ((high ^ (byte_value + (index & 255))) * 2246822519) & 4294967295
+        index = index + 1
+    return (high << 32) | low
+
+fn write_hex_u64_fixed(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut position: u64 := 0
+    while position < 16:
+        shift := (15 - position) * 4
+        nibble := (value >> shift) & 15
+        if nibble < 10:
+            buffer[offset + position] = (48 + nibble) as u8
+        else:
+            buffer[offset + position] = (87 + nibble) as u8
+        position = position + 1
+    return 16
+
+## Emit a fingerprinted static asset filename: `<stem>.<16-hex-hash>.<extension>`.
+pub fn emit_hashed_asset_name(out_buffer: slice<mut u8>, offset: u64, stem: string, extension: string, content_hash: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_string(out_buffer, cursor, stem)
+    cursor = cursor + schema.put_string(out_buffer, cursor, ".")
+    cursor = cursor + write_hex_u64_fixed(out_buffer, cursor, content_hash)
+    cursor = cursor + schema.put_string(out_buffer, cursor, ".")
+    cursor = cursor + schema.put_string(out_buffer, cursor, extension)
+    return cursor - offset

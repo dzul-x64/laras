@@ -1,0 +1,187 @@
+#! Standalone pure-Laras CLI for the Web Meta-Framework (`packages/web/`).
+#! Subcommands:
+#!   new <dir>                              scaffold laras.toml, main.laras, and styles.css
+#!   gen-routes <out_file>                  emit precedence-sorted generated_routes.laras
+#!   hash-asset <in_file> <out_dir> <stem> <ext>  fingerprint static asset via FNV-style 64-bit hash
+#!   --help                                 show usage
+#! Zero raw `linux.alloc(`; uses bounded GPMDI region.
+
+use:
+    linux
+    gpmdi
+    schema
+    route_manifest
+    route_gen
+    ssg
+
+fn string_matches(left: string, right: string) -> bool:
+    left_length := str.len(left)
+    if left_length != str.len(right):
+        return false
+    mut index: u64 := 0
+    while index < left_length:
+        if str.at(left, index) != str.at(right, index):
+            return false
+        index = index + 1
+    return true
+
+fn join_path(arena: slice<mut u8>, offset: u64, directory: string, filename: string) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_string(arena, cursor, directory)
+    if str.len(directory) > 0 and str.at(directory, str.len(directory) - 1) != 47:
+        arena[cursor] = 47
+        cursor = cursor + 1
+    cursor = cursor + schema.put_string(arena, cursor, filename)
+    return cursor - offset
+
+fn write_slice_to_file(path_bytes: slice<u8>, content_bytes: slice<u8>, content_length: u64) -> u64:
+    mut status: u64 := 1
+    match linux.create_file(path_bytes):
+        ok(file_descriptor):
+            match linux.write_all(file_descriptor, slice(content_bytes, 0, content_length)):
+                ok(written):
+                    status = 0
+                err(write_error):
+                    status = 1
+            match linux.close(file_descriptor):
+                ok(closed):
+                    status = status
+                err(close_error):
+                    status = 1
+        err(open_error):
+            status = 1
+    return status
+
+fn command_help() -> u64:
+    println("usage: laras run packages/web/web_cli.laras -- <command> [args]")
+    println("commands:")
+    println("  new <dir>                                  scaffold laras.toml, main.laras, styles.css")
+    println("  gen-routes <out_file>                      emit precedence-sorted generated_routes.laras")
+    println("  hash-asset <in> <out_dir> <stem> <ext>     write content-hashed static asset")
+    println("  --help                                     show this help")
+    return 0
+
+fn command_new(arena: slice<mut u8>, target_directory: string) -> u64:
+    manifest_path_length := join_path(arena, 0, target_directory, "laras.toml")
+    manifest_content_length := schema.put_string(arena, 4096, "[package]\nname = \"laras_web_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nweb = \"packages/web\"\n")
+    if write_slice_to_file(slice(arena, 0, manifest_path_length), slice(arena, 4096, manifest_content_length), manifest_content_length) != 0:
+        println("WEB_CLI_ERROR: failed to write laras.toml")
+        return 1
+
+    main_path_length := join_path(arena, 0, target_directory, "main.laras")
+    main_content_length := schema.put_string(arena, 4096, "use:\n    gpmdi\n    schema\n    ui\n\nfn main() -> u64:\n    owner := gpmdi.open_store(budget_bytes: 131072)\n    if owner == 0:\n        return 1\n    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)\n    if ticket == 0:\n        gpmdi.close_store(owner)\n        return 2\n    payload := gpmdi.borrow_region(owner, ticket)\n    mut arena := gpmdi.bytes(payload)\n    _ := schema.w_begin(arena, 0)\n    _ := ui.layout_shell_open(arena, \"root\", 0)\n    _ := ui.slot_open(arena, \"main\", 1)\n    _ := ui.slot_close(arena)\n    _ := ui.layout_shell_close(arena)\n    gpmdi.release_region(owner: owner, ticket: ticket)\n    gpmdi.close_store(owner)\n    println(\"WEB_APP_OK\")\n    return 0\n")
+    if write_slice_to_file(slice(arena, 0, main_path_length), slice(arena, 4096, main_content_length), main_content_length) != 0:
+        println("WEB_CLI_ERROR: failed to write main.laras")
+        return 1
+
+    style_path_length := join_path(arena, 0, target_directory, "styles.css")
+    style_content_length := schema.put_string(arena, 4096, ":root{--surface:#101418;--ink:#f5f7fa;}body{background:var(--surface);color:var(--ink);font-family:sans-serif;}\n")
+    if write_slice_to_file(slice(arena, 0, style_path_length), slice(arena, 4096, style_content_length), style_content_length) != 0:
+        println("WEB_CLI_ERROR: failed to write styles.css")
+        return 1
+
+    println("WEB_CLI_NEW_OK: \(target_directory)")
+    return 0
+
+fn command_gen_routes(arena: slice<mut u8>, output_path: string) -> u64:
+    mut code_length: u64 := route_gen.emit_manifest_header(arena, 4096)
+    code_length = code_length + route_gen.emit_layout_binding(arena, 4096 + code_length, "/", "routes/+layout.laras", "routes/+error.laras")
+    code_length = code_length + route_gen.emit_route_entry(arena, 4096 + code_length, "/", "home_handler", route_manifest.segment_static())
+    code_length = code_length + route_gen.emit_route_entry(arena, 4096 + code_length, "/users/me", "profile_handler", route_manifest.segment_static())
+    code_length = code_length + route_gen.emit_route_entry(arena, 4096 + code_length, "/game-[title]", "game_handler", route_manifest.segment_partial_dynamic())
+    code_length = code_length + route_gen.emit_route_entry(arena, 4096 + code_length, "/users/[id]", "user_handler", route_manifest.segment_dynamic())
+    code_length = code_length + route_gen.emit_route_entry(arena, 4096 + code_length, "/files/[...rest]", "files_handler", route_manifest.segment_rest())
+    code_length = code_length + route_gen.emit_dispatch_open(arena, 4096 + code_length)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 1, "/", 1)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/users/me", 2)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/game-[title]", 3)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/users/[id]", 4)
+    code_length = code_length + route_gen.emit_dispatch_branch(arena, 4096 + code_length, 0, "/files/[...rest]", 5)
+    code_length = code_length + route_gen.emit_dispatch_close(arena, 4096 + code_length)
+    out_path_length := schema.put_string(arena, 0, output_path)
+    if write_slice_to_file(slice(arena, 0, out_path_length), slice(arena, 4096, code_length), code_length) != 0:
+        println("WEB_CLI_ERROR: failed to write generated routes")
+        return 1
+    println("WEB_CLI_GEN_ROUTES_OK: \(output_path)")
+    return 0
+
+fn command_hash_asset(arena: slice<mut u8>, input_path: string, output_directory: string, stem: string, extension: string) -> u64:
+    input_path_length := schema.put_string(arena, 0, input_path)
+    mut opened: u64 := 0
+    mut file_descriptor: u64 := 0
+    match linux.open_path(slice(arena, 0, input_path_length)):
+        ok(fd):
+            opened = 1
+            file_descriptor = fd
+        err(open_error):
+            opened = 0
+    if opened == 0:
+        println("WEB_CLI_ERROR: cannot open input asset")
+        return 1
+    mut total_bytes: u64 := 0
+    mut reading: u64 := 1
+    while reading == 1 and total_bytes < 49152:
+        match linux.read(file_descriptor, slice(arena, 4096 + total_bytes, 49152 - total_bytes)):
+            ok(bytes_read):
+                if bytes_read == 0:
+                    reading = 0
+                else:
+                    total_bytes = total_bytes + bytes_read
+            err(read_error):
+                reading = 0
+    match linux.close(file_descriptor):
+        ok(closed):
+            opened = 0
+        err(close_error):
+            opened = 0
+    content_hash := ssg.compute_content_hash(slice(arena, 4096, total_bytes), total_bytes)
+    hashed_name_length := ssg.emit_hashed_asset_name(arena, 2048, stem, extension, content_hash)
+    mut out_path_length: u64 := schema.put_string(arena, 0, output_directory)
+    if out_path_length > 0 and arena[out_path_length - 1] != 47:
+        arena[out_path_length] = 47
+        out_path_length = out_path_length + 1
+    mut copy_index: u64 := 0
+    while copy_index < hashed_name_length:
+        arena[out_path_length + copy_index] = arena[2048 + copy_index]
+        copy_index = copy_index + 1
+    out_path_length = out_path_length + hashed_name_length
+    if write_slice_to_file(slice(arena, 0, out_path_length), slice(arena, 4096, total_bytes), total_bytes) != 0:
+        println("WEB_CLI_ERROR: failed to write hashed asset")
+        return 1
+    println("WEB_CLI_HASH_ASSET_OK: bytes=\(total_bytes)")
+    return 0
+
+fn main() -> u64:
+    if linux.argc() < 2:
+        return command_help()
+    subcommand := linux.arg(1)
+    if string_matches(subcommand, "--help") or string_matches(subcommand, "-h"):
+        return command_help()
+    owner := gpmdi.open_store(budget_bytes: 131072)
+    if owner == 0:
+        println("WEB_CLI_ERROR: store open failed")
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 65536, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        println("WEB_CLI_ERROR: arena acquire failed")
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    mut arena := gpmdi.bytes(payload_handle)
+    mut result_code: u64 := 1
+    if string_matches(subcommand, "new") and linux.argc() == 3:
+        result_code = command_new(arena, linux.arg(2))
+    elif string_matches(subcommand, "gen-routes") and linux.argc() == 3:
+        result_code = command_gen_routes(arena, linux.arg(2))
+    elif string_matches(subcommand, "hash-asset") and linux.argc() == 6:
+        result_code = command_hash_asset(arena, linux.arg(2), linux.arg(3), linux.arg(4), linux.arg(5))
+    else:
+        _ := command_help()
+        result_code = 1
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+    return result_code
