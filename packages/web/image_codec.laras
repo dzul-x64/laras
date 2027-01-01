@@ -806,8 +806,202 @@ fn encode_dct_block(arena: slice<mut u8>, mut jb: List<u64>, sample_mag: List<u6
     q_neg.free()
     return 0
 
+# Standard ITU-T T.81 Annex K.1 Luminance Quantization Table (natural 8x8 order)
+fn std_luma_qt(idx: u64) -> u64:
+    mut tbl: List<u64> := [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]
+    v := tbl.get(idx).or(16)
+    tbl.free()
+    return v
+
+# Standard ITU-T T.81 Annex K.1 Chrominance Quantization Table (natural 8x8 order)
+fn std_chroma_qt(idx: u64) -> u64:
+    mut tbl: List<u64> := [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99]
+    v := tbl.get(idx).or(17)
+    tbl.free()
+    return v
+
+fn scaled_qt_val(base_val: u64, quality: u64) -> u64:
+    # Standard IJG libjpeg quality scaling formula
+    mut scale: u64 := 0
+    if quality < 50:
+        scale = 5000 / quality
+    else:
+        scale = 200 - quality * 2
+    mut qv: u64 := (base_val * scale + 50) / 100
+    if qv < 1:
+        qv = 1
+    if qv > 255:
+        qv = 255
+    return qv
+
+# Standard ITU-T T.81 Annex K.3.3.2 DC Chrominance Huffman codes
+fn dc_chroma_code(cat: u64) -> u64:
+    if cat == 0:
+        return 0
+    if cat == 1:
+        return 1
+    if cat == 2:
+        return 2
+    if cat == 3:
+        return 6
+    if cat == 4:
+        return 14
+    if cat == 5:
+        return 30
+    if cat == 6:
+        return 62
+    if cat == 7:
+        return 126
+    if cat == 8:
+        return 254
+    return 510
+
+fn dc_chroma_len(cat: u64) -> u64:
+    if cat <= 2:
+        return 2
+    return cat
+
+fn encode_dc_diff_chroma(arena: slice<mut u8>, mut jb: List<u64>, mag: u64, is_neg: u64) -> u64:
+    if mag == 0:
+        return jb_write_bits(arena, jb, dc_chroma_code(0), dc_chroma_len(0))
+    mut cat: u64 := 0
+    mut tmp: u64 := mag
+    while tmp > 0:
+        cat = cat + 1
+        tmp = tmp >> 1
+    if cat > 9:
+        cat = 9
+    _ := jb_write_bits(arena, jb, dc_chroma_code(cat), dc_chroma_len(cat))
+    if is_neg == 1:
+        bits := ((1 << cat) - 1) - mag
+        return jb_write_bits(arena, jb, bits, cat)
+    return jb_write_bits(arena, jb, mag, cat)
+
+# Compute forward 2D 8x8 DCT on centered signed samples (mag[64], neg[64]),
+# quantize by `qstep` using Annex K.1 table (`is_chroma=0` luma, `1` chroma),
+# and entropy-encode DC diff (Annex K.3.3.1/K.3.3.2) + AC zigzag into `jb`.
+fn encode_dct_block_ex(arena: slice<mut u8>, mut jb: List<u64>, sample_mag: List<u64>, sample_neg: List<u64>, quality: u64, is_chroma: u64, prev_dc_mag: u64, prev_dc_neg: u64, mut out_dc: List<u64>) -> u64:
+    mut tmp_mag: List<u64> := []
+    mut tmp_neg: List<u64> := []
+    mut r: u64 := 0
+    while r < 8:
+        mut u: u64 := 0
+        while u < 8:
+            mut pos_s: u64 := 0
+            mut neg_s: u64 := 0
+            mut x: u64 := 0
+            while x < 8:
+                sm := sample_mag.get(r * 8 + x).or(0)
+                sn := sample_neg.get(r * 8 + x).or(0)
+                cm := dct_cos_mag(u, x)
+                cn := dct_cos_neg(u, x)
+                term := sm * cm
+                if sn == cn:
+                    pos_s = pos_s + term
+                else:
+                    neg_s = neg_s + term
+                x = x + 1
+            if u == 0:
+                pos_s = (pos_s * 724) / 1024
+                neg_s = (neg_s * 724) / 1024
+            if pos_s >= neg_s:
+                tmp_mag.add((pos_s - neg_s) / 1024)
+                tmp_neg.add(0)
+            else:
+                tmp_mag.add((neg_s - pos_s) / 1024)
+                tmp_neg.add(1)
+            u = u + 1
+        r = r + 1
+
+    mut q_mag: List<u64> := []
+    mut q_neg: List<u64> := []
+    mut v: u64 := 0
+    while v < 8:
+        mut u2: u64 := 0
+        while u2 < 8:
+            mut pos_s: u64 := 0
+            mut neg_s: u64 := 0
+            mut y: u64 := 0
+            while y < 8:
+                tm := tmp_mag.get(y * 8 + u2).or(0)
+                tn := tmp_neg.get(y * 8 + u2).or(0)
+                cm := dct_cos_mag(v, y)
+                cn := dct_cos_neg(v, y)
+                term := tm * cm
+                if tn == cn:
+                    pos_s = pos_s + term
+                else:
+                    neg_s = neg_s + term
+                y = y + 1
+            if v == 0:
+                pos_s = (pos_s * 724) / 1024
+                neg_s = (neg_s * 724) / 1024
+            mut base_q: u64 := std_luma_qt(v * 8 + u2)
+            if is_chroma == 1:
+                base_q = std_chroma_qt(v * 8 + u2)
+            qv := scaled_qt_val(base_q, quality)
+            mut coeff: u64 := 0
+            mut cneg: u64 := 0
+            if pos_s >= neg_s:
+                coeff = (pos_s - neg_s) / (4096 * qv)
+                cneg = 0
+            else:
+                coeff = (neg_s - pos_s) / (4096 * qv)
+                cneg = 1
+            q_mag.add(coeff)
+            q_neg.add(cneg)
+            u2 = u2 + 1
+        v = v + 1
+    tmp_mag.free()
+    tmp_neg.free()
+
+    dc_m := q_mag.get(0).or(0)
+    dc_n := q_neg.get(0).or(0)
+    mut diff_m: u64 := 0
+    mut diff_n: u64 := 0
+    if dc_n == prev_dc_neg:
+        if dc_m >= prev_dc_mag:
+            diff_m = dc_m - prev_dc_mag
+            diff_n = dc_n
+        else:
+            diff_m = prev_dc_mag - dc_m
+            diff_n = 1 - dc_n
+    else:
+        diff_m = dc_m + prev_dc_mag
+        diff_n = dc_n
+    out_dc.set(0, dc_m)
+    out_dc.set(1, dc_n)
+    if is_chroma == 1:
+        _ := encode_dc_diff_chroma(arena, jb, diff_m, diff_n)
+    else:
+        _ := encode_dc_diff(arena, jb, diff_m, diff_n)
+
+    mut zero_run: u64 := 0
+    mut zi: u64 := 1
+    while zi < 64:
+        zp := zigzag_pos(zi)
+        am := q_mag.get(zp).or(0)
+        an := q_neg.get(zp).or(0)
+        if am == 0:
+            zero_run = zero_run + 1
+        else:
+            while zero_run >= 16:
+                _ := jb_write_bits(arena, jb, 1, 8)
+                zero_run = zero_run - 16
+            cat := val_category(am)
+            _ := encode_ac_sym(arena, jb, zero_run, cat)
+            _ := encode_signed_val_bits(arena, jb, am, an, cat)
+            zero_run = 0
+        zi = zi + 1
+    if zero_run > 0:
+        _ := jb_write_bits(arena, jb, 0, 8)
+    q_mag.free()
+    q_neg.free()
+    return 0
+
 ## Pure-Laras color YCbCr 4:2:0 Baseline JPEG encoder (ITU-T T.81 JFIF) with
-## real integer 2D 8x8 DCT, zigzag quantization, and 162-symbol AC Huffman table.
+## real integer 2D 8x8 DCT, Annex K.1 QT0/QT1 quantization tables (IJG quality scaling),
+## Annex K.3.3.1/K.3.3.2 DC Huffman tables, and 162-symbol AC Huffman table.
 ## Returns total JPEG byte length written at `arena[out_off..]`.
 pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, height: u64, quality: u64, out_off: u64) -> u64:
     if width == 0 or height == 0:
@@ -817,11 +1011,6 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
         q = 1
     if q > 100:
         q = 100
-    mut qstep: u64 := (101 - q) / 2
-    if qstep < 1:
-        qstep = 1
-    if qstep > 255:
-        qstep = 255
 
     mut cur: u64 := out_off
     # SOI (FFD8)
@@ -850,7 +1039,7 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
     arena[cur + 17] = 0 as u8
     cur = cur + 18
 
-    # DQT table 0 (shared Y/Cb/Cr, len 67)
+    # DQT table 0 (Annex K.1 Luminance, zigzag order)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 219 as u8
     arena[cur + 2] = 0 as u8
@@ -858,11 +1047,25 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
     arena[cur + 4] = 0 as u8
     mut qi: u64 := 0
     while qi < 64:
-        arena[cur + 5 + qi] = qstep as u8
+        zp := zigzag_pos(qi)
+        arena[cur + 5 + qi] = scaled_qt_val(std_luma_qt(zp), q) as u8
         qi = qi + 1
     cur = cur + 69
 
-    # SOF0 Baseline DCT (FFC0, len 17, 3 components YCbCr 4:2:0)
+    # DQT table 1 (Annex K.1 Chrominance, zigzag order)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 219 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 67 as u8
+    arena[cur + 4] = 1 as u8
+    mut qi2: u64 := 0
+    while qi2 < 64:
+        zp := zigzag_pos(qi2)
+        arena[cur + 5 + qi2] = scaled_qt_val(std_chroma_qt(zp), q) as u8
+        qi2 = qi2 + 1
+    cur = cur + 69
+
+    # SOF0 Baseline DCT (FFC0, len 17, 3 components YCbCr 4:2:0, QT0 for Y, QT1 for Cb/Cr)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 192 as u8
     arena[cur + 2] = 0 as u8
@@ -872,24 +1075,24 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
     arena[cur + 6] = (height & 255) as u8
     arena[cur + 7] = ((width >> 8) & 255) as u8
     arena[cur + 8] = (width & 255) as u8
-    arena[cur + 9] = 3 as u8  # 3 components
-    arena[cur + 10] = 1 as u8 # Y
-    arena[cur + 11] = 34 as u8 # 2x2 sampling (0x22)
-    arena[cur + 12] = 0 as u8 # QT 0
-    arena[cur + 13] = 2 as u8 # Cb
-    arena[cur + 14] = 17 as u8 # 1x1 sampling (0x11)
-    arena[cur + 15] = 0 as u8 # QT 0
-    arena[cur + 16] = 3 as u8 # Cr
-    arena[cur + 17] = 17 as u8 # 1x1 sampling (0x11)
-    arena[cur + 18] = 0 as u8 # QT 0
+    arena[cur + 9] = 3 as u8
+    arena[cur + 10] = 1 as u8  # Y
+    arena[cur + 11] = 34 as u8 # 2x2
+    arena[cur + 12] = 0 as u8  # QT 0
+    arena[cur + 13] = 2 as u8  # Cb
+    arena[cur + 14] = 17 as u8 # 1x1
+    arena[cur + 15] = 1 as u8  # QT 1
+    arena[cur + 16] = 3 as u8  # Cr
+    arena[cur + 17] = 17 as u8 # 1x1
+    arena[cur + 18] = 1 as u8  # QT 1
     cur = cur + 19
 
-    # DHT DC table 0 (Annex K.3.3.1, len 31)
+    # DHT DC table 0 (Annex K.3.3.1 Luminance, len 31)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 196 as u8
     arena[cur + 2] = 0 as u8
     arena[cur + 3] = 31 as u8
-    arena[cur + 4] = 0 as u8 # class=0 DC, id=0
+    arena[cur + 4] = 0 as u8
     mut dc_bits: List<u64> := [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
     mut bi: u64 := 0
     while bi < 16:
@@ -902,21 +1105,39 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
         vi = vi + 1
     cur = cur + 33
 
-    # DHT AC table 0 (162 flat 8-bit symbols: EOB=0x00, ZRL=0xF0, run=0..15 x cat=1..10)
+    # DHT DC table 1 (Annex K.3.3.2 Chrominance, len 31)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 196 as u8
     arena[cur + 2] = 0 as u8
-    arena[cur + 3] = 181 as u8 # 2 + 1 + 16 + 162
-    arena[cur + 4] = 16 as u8 # class=1 AC, id=0
+    arena[cur + 3] = 31 as u8
+    arena[cur + 4] = 1 as u8
+    mut dc_cbits: List<u64> := [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+    mut bi2: u64 := 0
+    while bi2 < 16:
+        arena[cur + 5 + bi2] = dc_cbits.get(bi2).or(0) as u8
+        bi2 = bi2 + 1
+    dc_cbits.free()
+    mut vi2: u64 := 0
+    while vi2 < 12:
+        arena[cur + 21 + vi2] = vi2 as u8
+        vi2 = vi2 + 1
+    cur = cur + 33
+
+    # DHT AC table 0 (162 flat 8-bit symbols)
+    arena[cur + 0] = 255 as u8
+    arena[cur + 1] = 196 as u8
+    arena[cur + 2] = 0 as u8
+    arena[cur + 3] = 181 as u8
+    arena[cur + 4] = 16 as u8
     mut ai: u64 := 0
     while ai < 16:
         if ai == 7:
-            arena[cur + 5 + ai] = 162 as u8 # 162 codes of length 8
+            arena[cur + 5 + ai] = 162 as u8
         else:
             arena[cur + 5 + ai] = 0 as u8
         ai = ai + 1
-    arena[cur + 21] = 0 as u8   # idx 0: EOB
-    arena[cur + 22] = 240 as u8 # idx 1: ZRL (0xF0)
+    arena[cur + 21] = 0 as u8
+    arena[cur + 22] = 240 as u8
     mut sidx: u64 := 23
     mut rr: u64 := 0
     while rr < 16:
@@ -928,24 +1149,23 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
         rr = rr + 1
     cur = cur + 183
 
-    # SOS (FFDA, len 12, 3 components)
+    # SOS (FFDA, len 12, Y=DC0/AC0, Cb=DC1/AC0, Cr=DC1/AC0)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 218 as u8
     arena[cur + 2] = 0 as u8
     arena[cur + 3] = 12 as u8
     arena[cur + 4] = 3 as u8
-    arena[cur + 5] = 1 as u8 # Y
-    arena[cur + 6] = 0 as u8 # DC0/AC0
-    arena[cur + 7] = 2 as u8 # Cb
-    arena[cur + 8] = 0 as u8 # DC0/AC0
-    arena[cur + 9] = 3 as u8 # Cr
-    arena[cur + 10] = 0 as u8 # DC0/AC0
-    arena[cur + 11] = 0 as u8 # Ss
-    arena[cur + 12] = 63 as u8 # Se
-    arena[cur + 13] = 0 as u8 # Ah/Al
+    arena[cur + 5] = 1 as u8
+    arena[cur + 6] = 0 as u8  # Y: DC0/AC0
+    arena[cur + 7] = 2 as u8
+    arena[cur + 8] = 16 as u8 # Cb: DC1/AC0
+    arena[cur + 9] = 3 as u8
+    arena[cur + 10] = 16 as u8 # Cr: DC1/AC0
+    arena[cur + 11] = 0 as u8
+    arena[cur + 12] = 63 as u8
+    arena[cur + 13] = 0 as u8
     cur = cur + 14
 
-    # Entropy-coded 16x16 MCUs (4x Y + 1x Cb + 1x Cr)
     mcus_x := (width + 15) / 16
     mcus_y := (height + 15) / 16
     mut jb: List<u64> := [cur, 0, 0]
@@ -965,7 +1185,6 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
     while my < mcus_y:
         mut mx: u64 := 0
         while mx < mcus_x:
-            # 4 Y 8x8 blocks (row-major within 16x16 MCU)
             mut by: u64 := 0
             while by < 2:
                 mut bx: u64 := 0
@@ -993,13 +1212,12 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
                                 sneg.set(py * 8 + px, 1)
                             px = px + 1
                         py = py + 1
-                    _ := encode_dct_block(arena, jb, smag, sneg, qstep, dc_y.get(0).or(0), dc_y.get(1).or(0), out_dc)
+                    _ := encode_dct_block_ex(arena, jb, smag, sneg, q, 0, dc_y.get(0).or(0), dc_y.get(1).or(0), out_dc)
                     dc_y.set(0, out_dc.get(0).or(0))
                     dc_y.set(1, out_dc.get(1).or(0))
                     bx = bx + 1
                 by = by + 1
 
-            # 1 Cb 8x8 block (2x2 subsampled from 16x16)
             mut cy: u64 := 0
             while cy < 8:
                 mut sy: u64 := my * 16 + cy * 2
@@ -1014,7 +1232,6 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
                     r := arena[off + 0] as u64
                     g := arena[off + 1] as u64
                     b := arena[off + 2] as u64
-                    # Cb - 128 = (-1687*r - 3313*g + 5000*b) / 10000
                     pos_c := 5000 * b
                     neg_c := 1687 * r + 3313 * g
                     if pos_c >= neg_c:
@@ -1025,11 +1242,10 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
                         sneg.set(cy * 8 + cx, 1)
                     cx = cx + 1
                 cy = cy + 1
-            _ := encode_dct_block(arena, jb, smag, sneg, qstep, dc_cb.get(0).or(0), dc_cb.get(1).or(0), out_dc)
+            _ := encode_dct_block_ex(arena, jb, smag, sneg, q, 1, dc_cb.get(0).or(0), dc_cb.get(1).or(0), out_dc)
             dc_cb.set(0, out_dc.get(0).or(0))
             dc_cb.set(1, out_dc.get(1).or(0))
 
-            # 1 Cr 8x8 block (2x2 subsampled from 16x16)
             mut ry: u64 := 0
             while ry < 8:
                 mut sy: u64 := my * 16 + ry * 2
@@ -1044,7 +1260,6 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
                     r := arena[off + 0] as u64
                     g := arena[off + 1] as u64
                     b := arena[off + 2] as u64
-                    # Cr - 128 = (5000*r - 4187*g - 813*b) / 10000
                     pos_r := 5000 * r
                     neg_r := 4187 * g + 813 * b
                     if pos_r >= neg_r:
@@ -1055,7 +1270,7 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
                         sneg.set(ry * 8 + rx, 1)
                     rx = rx + 1
                 ry = ry + 1
-            _ := encode_dct_block(arena, jb, smag, sneg, qstep, dc_cr.get(0).or(0), dc_cr.get(1).or(0), out_dc)
+            _ := encode_dct_block_ex(arena, jb, smag, sneg, q, 1, dc_cr.get(0).or(0), dc_cr.get(1).or(0), out_dc)
             dc_cr.set(0, out_dc.get(0).or(0))
             dc_cr.set(1, out_dc.get(1).or(0))
 
@@ -1072,7 +1287,6 @@ pub fn encode_jpeg_ycbcr420(arena: slice<mut u8>, rgba_off: u64, width: u64, hei
     cur = jb.get(0).or(cur)
     jb.free()
 
-    # EOI (FFD9)
     arena[cur + 0] = 255 as u8
     arena[cur + 1] = 217 as u8
     cur = cur + 2
