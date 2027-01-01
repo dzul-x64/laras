@@ -1,0 +1,95 @@
+#! Deterministic route priority & manifest rules for Laras Hybrid Routing (M2).
+#! Implements the 5-rule route precedence specification audited from
+#! `.refs/astro/packages/astro/src/core/routing/priority.ts`:
+#!   1. Static segment beats dynamic segment (`/users/me` > `/users/[id]`)
+#!   2. Partial dynamic segment beats pure dynamic (`/game-[title]` > `/[title]`)
+#!   3. Single dynamic segment beats rest/spread (`/[id]` > `/[...rest]`)
+#!   4. Shorter static route beats longer rest route of length diff 1 (`/foo` > `/foo/[...bar]`)
+#!   5. Longer route beats shorter route when neither ends in rest
+
+const SEGMENT_STATIC: u64 = 0
+const SEGMENT_PARTIAL_DYNAMIC: u64 = 1
+const SEGMENT_DYNAMIC: u64 = 2
+const SEGMENT_REST: u64 = 3
+
+const ORDER_A_FIRST: u64 = 1
+const ORDER_B_FIRST: u64 = 2
+const ORDER_EQUAL: u64 = 0
+
+pub fn segment_static() -> u64:
+    return SEGMENT_STATIC
+
+pub fn segment_partial_dynamic() -> u64:
+    return SEGMENT_PARTIAL_DYNAMIC
+
+pub fn segment_dynamic() -> u64:
+    return SEGMENT_DYNAMIC
+
+pub fn segment_rest() -> u64:
+    return SEGMENT_REST
+
+pub fn order_a_first() -> u64:
+    return ORDER_A_FIRST
+
+pub fn order_b_first() -> u64:
+    return ORDER_B_FIRST
+
+pub fn order_equal() -> u64:
+    return ORDER_EQUAL
+
+## Classify a single route segment literal (without leading/trailing `/`).
+pub fn classify_segment(segment_text: string) -> u64:
+    length := str.len(segment_text)
+    if length == 0:
+        return SEGMENT_STATIC
+    mut has_open: u64 := 0
+    mut has_rest: u64 := 0
+    mut starts_with_open: u64 := 0
+    mut ends_with_close: u64 := 0
+    if str.at(segment_text, 0) == 91:
+        starts_with_open = 1
+    if str.at(segment_text, length - 1) == 93:
+        ends_with_close = 1
+    mut index: u64 := 0
+    while index < length:
+        character := str.at(segment_text, index)
+        if character == 91:
+            has_open = 1
+        if index + 2 < length and character == 46 and str.at(segment_text, index + 1) == 46 and str.at(segment_text, index + 2) == 46:
+            has_rest = 1
+        index = index + 1
+    if has_open == 0:
+        return SEGMENT_STATIC
+    if has_rest == 1:
+        return SEGMENT_REST
+    if starts_with_open == 1 and ends_with_close == 1:
+        return SEGMENT_DYNAMIC
+    return SEGMENT_PARTIAL_DYNAMIC
+
+## Compare two single segments by Astro's deterministic precedence.
+pub fn compare_segment_priority(kind_a: u64, kind_b: u64) -> u64:
+    if kind_a < kind_b:
+        return ORDER_A_FIRST
+    if kind_b < kind_a:
+        return ORDER_B_FIRST
+    return ORDER_EQUAL
+
+## Compare two full routes described by segment counts and trailing segment kinds.
+## Pass `first_diff_kind_a`/`first_diff_kind_b` for the first segment where kinds differ
+## (or equal kinds if all shared segments have identical kind).
+pub fn compare_route_priority(length_a: u64, first_diff_kind_a: u64, last_kind_a: u64, length_b: u64, first_diff_kind_b: u64, last_kind_b: u64) -> u64:
+    segment_order := compare_segment_priority(first_diff_kind_a, first_diff_kind_b)
+    if segment_order != ORDER_EQUAL:
+        return segment_order
+    if length_a != length_b:
+        a_is_rest := last_kind_a == SEGMENT_REST
+        b_is_rest := last_kind_b == SEGMENT_REST
+        if a_is_rest != b_is_rest:
+            if length_a == length_b + 1 and a_is_rest:
+                return ORDER_B_FIRST
+            if length_b == length_a + 1 and b_is_rest:
+                return ORDER_A_FIRST
+        if length_a > length_b:
+            return ORDER_A_FIRST
+        return ORDER_B_FIRST
+    return ORDER_EQUAL

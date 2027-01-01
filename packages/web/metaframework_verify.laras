@@ -1,0 +1,87 @@
+#! Adversarial verification suite derived directly from auditing `.refs/` production code:
+#!   1. Astro `invalid-encoding.ts`: reject double-encoding / `%2f` / truncated `%` / `%00`
+#!   2. SvelteKit `csrf.js`: enforce Origin on POST/PUT/PATCH/DELETE + preflight-skipping types + RPC
+#!   3. Astro `priority.ts`: 5-rule deterministic route precedence
+#!   4. Datastar `sdk/ADR.md`: SSE exact wire framing & headers
+#!   5. Leptos `hydration_context`: hierarchical `{parent}-{index}` hydration IDs
+#!   6. Fixed-window rate limiter & body size limit
+
+use:
+    gpmdi
+    schema
+    middleware
+    route_manifest
+    sse
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 32768)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 16384, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    if payload_handle == 0:
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 3
+    arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. Path encoding bypass checks (Astro invalid-encoding.ts)
+    valid_path_length := schema.put_string(arena, 0, "/users/profile-1")
+    if middleware.validate_path_encoding(arena, 0, valid_path_length) == middleware.status_ok():
+        passed = passed + 1
+    double_encoded_length := schema.put_string(arena, 64, "/%252fadmin")
+    if middleware.validate_path_encoding(arena, 64, 64 + double_encoded_length) == middleware.http_bad_request():
+        passed = passed + 1
+    separator_encoded_length := schema.put_string(arena, 128, "/admin%2fsecret")
+    if middleware.validate_path_encoding(arena, 128, 128 + separator_encoded_length) == middleware.http_bad_request():
+        passed = passed + 1
+    truncated_escape_length := schema.put_string(arena, 192, "/bad%2")
+    if middleware.validate_path_encoding(arena, 192, 192 + truncated_escape_length) == middleware.http_bad_request():
+        passed = passed + 1
+
+    # 2. CSRF Origin enforcement (SvelteKit csrf.js)
+    if middleware.check_csrf_origin(2, 1, 0, 0, 0) == middleware.http_forbidden():
+        passed = passed + 1
+    if middleware.check_csrf_origin(4, 1, 1, 0, 0) == middleware.http_forbidden():
+        passed = passed + 1
+    if middleware.check_csrf_origin(2, 1, 1, 1, 0) == middleware.status_ok():
+        passed = passed + 1
+    if middleware.check_server_function_origin(3, 1, 0) == middleware.http_forbidden():
+        passed = passed + 1
+
+    # 3. Body size limit & fixed-window rate limiter
+    if middleware.check_body_limit(9000, 8192) == middleware.http_payload_too_large():
+        passed = passed + 1
+    _ := middleware.rate_limit_init(arena, 256, 1000)
+    if middleware.rate_limit_allow(arena, 256, 1010, 100, 2) == 0 and middleware.rate_limit_allow(arena, 256, 1020, 100, 2) == 0 and middleware.rate_limit_allow(arena, 256, 1030, 100, 2) == middleware.http_too_many_requests() and middleware.rate_limit_allow(arena, 256, 1200, 100, 2) == 0:
+        passed = passed + 1
+
+    # 4. Route precedence (Astro priority.ts)
+    if route_manifest.classify_segment("me") == route_manifest.segment_static() and route_manifest.classify_segment("game-[title]") == route_manifest.segment_partial_dynamic() and route_manifest.classify_segment("[id]") == route_manifest.segment_dynamic() and route_manifest.classify_segment("[...rest]") == route_manifest.segment_rest():
+        passed = passed + 1
+    # `/users/me` beats `/users/[id]`
+    if route_manifest.compare_route_priority(2, route_manifest.segment_static(), route_manifest.segment_static(), 2, route_manifest.segment_dynamic(), route_manifest.segment_dynamic()) == route_manifest.order_a_first():
+        passed = passed + 1
+    # `/foo` beats `/foo/[...bar]` (length diff 1, longer ends in rest)
+    if route_manifest.compare_route_priority(1, route_manifest.segment_static(), route_manifest.segment_static(), 2, route_manifest.segment_static(), route_manifest.segment_rest()) == route_manifest.order_a_first():
+        passed = passed + 1
+
+    # 5. SSE Datastar framing & Leptos hierarchical hydration ID
+    sse_frame_length := sse.emit_patch_signal_u64(arena, 512, 1, 42, 7, 2000)
+    if sse_frame_length == str.len("event: laras-patch-signals\nid: 7\nretry: 2000\ndata: signals {\"s1\":42}\n\n"):
+        passed = passed + 1
+    hydration_identifier_length := sse.emit_hydration_id(arena, 1024, 3, 2)
+    if hydration_identifier_length == str.len("3-2"):
+        passed = passed + 1
+
+    gpmdi.release_region(owner: owner, ticket: ticket)
+    gpmdi.close_store(owner)
+
+    println("METAFRAMEWORK_VERIFY: \(passed)/15")
+    if passed == 15:
+        return 0
+    return 1

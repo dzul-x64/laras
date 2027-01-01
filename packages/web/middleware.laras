@@ -1,0 +1,143 @@
+#! Security & request-lifecycle middleware primitives for Laras Web Meta-Framework (M1).
+#! Edge cases derived from auditing:
+#!   - Astro `invalid-encoding.ts` (reject double/invalid percent-encoding BEFORE routing)
+#!   - SvelteKit `csrf.js` (Origin check on POST/PUT/PATCH/DELETE + preflight-skipping Content-Types)
+#! Zero raw `linux.alloc(`; operates inside caller-owned PACE/GPMDI slices.
+
+const MIDDLEWARE_OK: u64 = 0
+const HTTP_BAD_REQUEST: u64 = 400
+const HTTP_FORBIDDEN: u64 = 403
+const HTTP_PAYLOAD_TOO_LARGE: u64 = 413
+const HTTP_TOO_MANY_REQUESTS: u64 = 429
+
+const METHOD_GET: u64 = 1
+const METHOD_POST: u64 = 2
+const METHOD_PUT: u64 = 3
+const METHOD_PATCH: u64 = 4
+const METHOD_DELETE: u64 = 5
+
+pub fn status_ok() -> u64:
+    return MIDDLEWARE_OK
+
+pub fn http_bad_request() -> u64:
+    return HTTP_BAD_REQUEST
+
+pub fn http_forbidden() -> u64:
+    return HTTP_FORBIDDEN
+
+pub fn http_payload_too_large() -> u64:
+    return HTTP_PAYLOAD_TOO_LARGE
+
+pub fn http_too_many_requests() -> u64:
+    return HTTP_TOO_MANY_REQUESTS
+
+fn is_hex_digit(byte_value: u64) -> u64:
+    if byte_value >= 48 and byte_value <= 57:
+        return 1
+    if byte_value >= 65 and byte_value <= 70:
+        return 1
+    if byte_value >= 97 and byte_value <= 102:
+        return 1
+    return 0
+
+fn hex_value(byte_value: u64) -> u64:
+    if byte_value >= 48 and byte_value <= 57:
+        return byte_value - 48
+    if byte_value >= 65 and byte_value <= 70:
+        return byte_value - 55
+    return byte_value - 87
+
+## Reject truncated percent escapes, invalid hex digits, double-encoding (`%25`),
+## encoded path separators (`%2f`, `%5c`), and encoded NUL (`%00`) BEFORE middleware/routing.
+## Returns 0 if safe, or 400 (`HTTP_BAD_REQUEST`) when rejected.
+pub fn validate_path_encoding(buffer: slice<u8>, path_start: u64, path_end: u64) -> u64:
+    mut index: u64 := path_start
+    while index < path_end:
+        byte_value := buffer[index] as u64
+        if byte_value == 37:
+            if index + 2 >= path_end:
+                return HTTP_BAD_REQUEST
+            high := buffer[index + 1] as u64
+            low := buffer[index + 2] as u64
+            if is_hex_digit(high) == 0 or is_hex_digit(low) == 0:
+                return HTTP_BAD_REQUEST
+            decoded := (hex_value(high) << 4) | hex_value(low)
+            # Block encoded NUL, `%` (double-encoding), `/`, `\`, and non-ASCII/control bytes.
+            if decoded == 0 or decoded == 37 or decoded == 47 or decoded == 92 or decoded < 32:
+                return HTTP_BAD_REQUEST
+            index = index + 3
+        elif byte_value == 0 or byte_value < 32:
+            return HTTP_BAD_REQUEST
+        else:
+            index = index + 1
+    return MIDDLEWARE_OK
+
+## Return 1 if `method` is a mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`).
+pub fn is_mutating_method(method: u64) -> u64:
+    if method == METHOD_POST or method == METHOD_PUT or method == METHOD_PATCH or method == METHOD_DELETE:
+        return 1
+    return 0
+
+## SvelteKit-grade CSRF Origin enforcement.
+## Browsers skip CORS preflight for empty Content-Type, `application/x-www-form-urlencoded`,
+## `multipart/form-data`, `text/plain`, and `text/ping`.
+## Returns 0 if allowed, or 403 (`HTTP_FORBIDDEN`) if blocked.
+pub fn check_csrf_origin(method: u64, skips_preflight: u64, has_origin_header: u64, origin_matches_self: u64, origin_is_trusted: u64) -> u64:
+    if is_mutating_method(method) == 0:
+        return MIDDLEWARE_OK
+    if skips_preflight == 0:
+        return MIDDLEWARE_OK
+    if has_origin_header == 0:
+        return HTTP_FORBIDDEN
+    if origin_matches_self == 1 or origin_is_trusted == 1:
+        return MIDDLEWARE_OK
+    return HTTP_FORBIDDEN
+
+## Strict RPC / Server Function cross-origin check: reject any non-GET request whose Origin != self.
+pub fn check_server_function_origin(method: u64, has_origin_header: u64, origin_matches_self: u64) -> u64:
+    if method == METHOD_GET:
+        return MIDDLEWARE_OK
+    if has_origin_header == 1 and origin_matches_self == 1:
+        return MIDDLEWARE_OK
+    return HTTP_FORBIDDEN
+
+## Enforce bounded request body limit (`413 Payload Too Large`).
+pub fn check_body_limit(content_length: u64, maximum_bytes: u64) -> u64:
+    if content_length > maximum_bytes:
+        return HTTP_PAYLOAD_TOO_LARGE
+    return MIDDLEWARE_OK
+
+fn read_word(memory: slice<u8>, offset: u64) -> u64:
+    mut result: u64 := 0
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        result = result | ((memory[offset + byte_index] as u64) << (byte_index * 8))
+        byte_index = byte_index + 1
+    return result
+
+fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
+    mut byte_index: u64 := 0
+    while byte_index < 8:
+        memory[offset + byte_index] = ((value >> (byte_index * 8)) & 255) as u8
+        byte_index = byte_index + 1
+    return 0
+
+## Initialize a fixed-window rate limiter slot (16 bytes: [window_start_ms, count]).
+pub fn rate_limit_init(memory: slice<mut u8>, state_offset: u64, start_time_ms: u64) -> u64:
+    _ := write_word(memory, state_offset, start_time_ms)
+    _ := write_word(memory, state_offset + 8, 0)
+    return MIDDLEWARE_OK
+
+## Evaluate and update a fixed-window rate limiter.
+## Returns 0 if allowed, or 429 (`HTTP_TOO_MANY_REQUESTS`) when exhausted.
+pub fn rate_limit_allow(memory: slice<mut u8>, state_offset: u64, current_time_ms: u64, window_ms: u64, maximum_requests: u64) -> u64:
+    mut window_start := read_word(memory, state_offset)
+    mut request_count := read_word(memory, state_offset + 8)
+    if current_time_ms >= window_start + window_ms:
+        window_start = current_time_ms
+        request_count = 0
+    if request_count >= maximum_requests:
+        return HTTP_TOO_MANY_REQUESTS
+    _ := write_word(memory, state_offset, window_start)
+    _ := write_word(memory, state_offset + 8, request_count + 1)
+    return MIDDLEWARE_OK

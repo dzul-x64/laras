@@ -1,0 +1,68 @@
+#! Server-Sent Events (SSE) patch protocol & hierarchical hydration IDs (M3).
+#! Wire specification audited from:
+#!   - Datastar `sdk/ADR.md` (`event:` -> `id:` -> `retry:` -> `data:` -> `\n`, no buffering)
+#!   - Leptos `hydration_context/src/lib.rs` (`SerializedDataId` hierarchical `{parent}-{index}`)
+#! Zero raw `linux.alloc(`; operates inside caller-owned PACE/GPMDI slices.
+
+use:
+    schema
+
+const DEFAULT_RETRY_MS: u64 = 1000
+
+## Emit mandatory SSE HTTP/1.1 response headers with immediate-flush semantics.
+pub fn emit_sse_headers(buffer: slice<mut u8>, offset: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_string(buffer, cursor, "HTTP/1.1 200 OK\r\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "Content-Type: text/event-stream; charset=utf-8\r\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "Cache-Control: no-cache\r\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "Connection: keep-alive\r\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "X-Accel-Buffering: no\r\n\r\n")
+    return cursor - offset
+
+## Emit a `laras-patch-elements` SSE event in exact Datastar wire order.
+pub fn emit_patch_elements(buffer: slice<mut u8>, offset: u64, selector: string, html_fragment: string, event_id: u64, retry_ms: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_string(buffer, cursor, "event: laras-patch-elements\n")
+    if event_id > 0:
+        cursor = cursor + schema.put_string(buffer, cursor, "id: ")
+        cursor = cursor + schema.put_u64(buffer, cursor, event_id)
+        cursor = cursor + schema.put_string(buffer, cursor, "\n")
+    if retry_ms > 0 and retry_ms != DEFAULT_RETRY_MS:
+        cursor = cursor + schema.put_string(buffer, cursor, "retry: ")
+        cursor = cursor + schema.put_u64(buffer, cursor, retry_ms)
+        cursor = cursor + schema.put_string(buffer, cursor, "\n")
+    if str.len(selector) > 0:
+        cursor = cursor + schema.put_string(buffer, cursor, "data: selector ")
+        cursor = cursor + schema.put_string(buffer, cursor, selector)
+        cursor = cursor + schema.put_string(buffer, cursor, "\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "data: elements ")
+    cursor = cursor + schema.put_string(buffer, cursor, html_fragment)
+    cursor = cursor + schema.put_string(buffer, cursor, "\n\n")
+    return cursor - offset
+
+## Emit a `laras-patch-signals` SSE event updating a numeric D22 signal ID.
+pub fn emit_patch_signal_u64(buffer: slice<mut u8>, offset: u64, signal_id: u64, value: u64, event_id: u64, retry_ms: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_string(buffer, cursor, "event: laras-patch-signals\n")
+    if event_id > 0:
+        cursor = cursor + schema.put_string(buffer, cursor, "id: ")
+        cursor = cursor + schema.put_u64(buffer, cursor, event_id)
+        cursor = cursor + schema.put_string(buffer, cursor, "\n")
+    if retry_ms > 0 and retry_ms != DEFAULT_RETRY_MS:
+        cursor = cursor + schema.put_string(buffer, cursor, "retry: ")
+        cursor = cursor + schema.put_u64(buffer, cursor, retry_ms)
+        cursor = cursor + schema.put_string(buffer, cursor, "\n")
+    cursor = cursor + schema.put_string(buffer, cursor, "data: signals {\"s")
+    cursor = cursor + schema.put_u64(buffer, cursor, signal_id)
+    cursor = cursor + schema.put_string(buffer, cursor, "\":")
+    cursor = cursor + schema.put_u64(buffer, cursor, value)
+    cursor = cursor + schema.put_string(buffer, cursor, "}\n\n")
+    return cursor - offset
+
+## Format a Leptos-style hierarchical hydration identifier `{parent_id}-{child_index}`.
+pub fn emit_hydration_id(buffer: slice<mut u8>, offset: u64, parent_id: u64, child_index: u64) -> u64:
+    mut cursor: u64 := offset
+    cursor = cursor + schema.put_u64(buffer, cursor, parent_id)
+    cursor = cursor + schema.put_string(buffer, cursor, "-")
+    cursor = cursor + schema.put_u64(buffer, cursor, child_index)
+    return cursor - offset
