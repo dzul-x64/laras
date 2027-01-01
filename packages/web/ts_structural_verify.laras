@@ -114,9 +114,35 @@ fn main() -> u64:
     else:
         println("FAIL: fn_call_checking")
 
+    # 10. Readonly property mutation check (TS2540) on `readonly` field and `Readonly<T>`
+    ro_ok_len := schema.put_string(arena, 20480, "interface Cfg { readonly host: string; port: number; }\nconst c: Cfg = { host: \"a\", port: 80 };\nc.port = 443;\n")
+    ro_bad_len := schema.put_string(arena, 24576, "interface Cfg { readonly host: string; port: number; }\nconst c: Cfg = { host: \"a\", port: 80 };\nc.host = \"b\";\n")
+    ro_util_bad_len := schema.put_string(arena, 28672, "interface User { name: string; }\nconst u: Readonly<User> = { name: \"a\" };\nu.name = \"b\";\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, ro_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, ro_bad_len, 40960) == 1 and ts_typecheck.typecheck_ts_structural(arena, 28672, ro_util_bad_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: readonly_mutation")
+
+    # 11. `typeof x === "number"` and `typeof x === "boolean"` narrowing
+    tn_ok_len := schema.put_string(arena, 20480, "const x: string | number = 42;\nif (typeof x === \"number\") {\n  const n: number = x;\n}\n")
+    tb_ok_len := schema.put_string(arena, 24576, "const x: string | boolean = true;\nif (typeof x === \"boolean\") {\n  const b: boolean = x;\n}\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, tn_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, tb_ok_len, 40960) == 0:
+        passed = passed + 1
+    else:
+        println("FAIL: typeof_narrowing")
+
+    # 12. Non-generic function call initializer: return type & argument checking
+    fi_ok_len := schema.put_string(arena, 20480, "function greet(name: string): string { return name; }\nconst r: string = greet(\"ok\");\n")
+    fi_bad_ret_len := schema.put_string(arena, 24576, "function greet(name: string): string { return name; }\nconst r: number = greet(\"ok\");\n")
+    fi_bad_arg_len := schema.put_string(arena, 28672, "function greet(name: string): string { return name; }\nconst r: string = greet(123);\n")
+    if ts_typecheck.typecheck_ts_structural(arena, 20480, fi_ok_len, 40960) == 0 and ts_typecheck.typecheck_ts_structural(arena, 24576, fi_bad_ret_len, 40960) == 1 and ts_typecheck.typecheck_ts_structural(arena, 28672, fi_bad_arg_len, 40960) == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: fn_init_checking")
+
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
-    println("TS_STRUCTURAL_VERIFY: \(passed)/9")
-    if passed == 9:
+    println("TS_STRUCTURAL_VERIFY: \(passed)/12")
+    if passed == 12:
         return 0
     return 1
