@@ -1,0 +1,87 @@
+#! Verification suite for advanced meta-framework modules:
+#!   1. Streaming SSR (RFC 9112 chunk framing + Suspense fallback & <template> swap)
+#!   2. Typed RPC / Server Actions codegen (`action_*` / `loader_*` -> Laras + JS stubs)
+#!   3. Cross-file ES module bundler + Source Map v3 (Base64-VLQ mappings + cross-file tree-shaking)
+#! Zero raw `linux.alloc(`.
+
+use:
+    gpmdi
+    schema
+    streaming_ssr
+    rpc_codegen
+    bundler
+
+fn has_sub(arena: slice<u8>, start: u64, length: u64, needle: string) -> u64:
+    nlen := str.len(needle)
+    if nlen == 0 or nlen > length:
+        return 0
+    mut off: u64 := 0
+    while off + nlen <= length:
+        mut ok: u64 := 1
+        mut i: u64 := 0
+        while i < nlen:
+            if (arena[start + off + i] as u64) != (str.at(needle, i) as u64):
+                ok = 0
+                break
+            i = i + 1
+        if ok == 1:
+            return 1
+        off = off + 1
+    return 0
+
+fn main() -> u64:
+    owner := gpmdi.open_store(budget_bytes: 65536)
+    if owner == 0:
+        return 1
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 32768, alignment: 8)
+    if ticket == 0:
+        gpmdi.close_store(owner)
+        return 2
+    payload_handle := gpmdi.borrow_region(owner, ticket)
+    mut arena := gpmdi.bytes(payload_handle)
+    mut passed: u64 := 0
+
+    # 1. Streaming SSR headers + Suspense fallback chunk + resolve chunk + final chunk
+    hdr_len := streaming_ssr.emit_stream_headers(arena, 0)
+    fb_len := streaming_ssr.emit_suspense_fallback(arena, 512, 1, "Loading...")
+    chunk1_len := streaming_ssr.emit_chunk(arena, 1024, 512, fb_len)
+    res_len := streaming_ssr.emit_suspense_resolve(arena, 2048, 1, "<p>Stock: 5</p>")
+    chunk2_len := streaming_ssr.emit_chunk(arena, 3072, 2048, res_len)
+    fin_len := streaming_ssr.emit_final_chunk(arena, 3072 + chunk2_len)
+    if has_sub(arena, 0, hdr_len, "Transfer-Encoding: chunked") == 1 and has_sub(arena, 1024, chunk1_len, "data-suspense=\"pending\"") == 1 and has_sub(arena, 3072, chunk2_len, "<template id=\"laras-t-1\">") == 1 and has_sub(arena, 3072 + chunk2_len, fin_len, "0\r\n\r\n") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: streaming_ssr")
+
+    # 2. RPC / Server Actions codegen from route source
+    src_len := schema.put_string(arena, 4096, "pub fn action_buy_item(q: u64) -> u64:\n    return q\npub fn loader_get_stock() -> u64:\n    return 5\n")
+    mut out_lens: List<u64> := [0, 0]
+    rpc_count := rpc_codegen.generate_rpc_from_source(arena, 4096, src_len, 5120, 8192, out_lens)
+    laras_len := out_lens.get(0).or(0)
+    js_len := out_lens.get(1).or(0)
+    out_lens.free()
+    if rpc_count == 2 and has_sub(arena, 5120, laras_len, "/_rpc/buy_item") == 1 and has_sub(arena, 5120, laras_len, "loader_get_stock()") == 1 and has_sub(arena, 8192, js_len, "export async function buy_item(payload)") == 1 and has_sub(arena, 8192, js_len, "X-Laras-RPC") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: rpc_codegen count=\(rpc_count)")
+
+    # 3. Cross-file bundler + Source Map v3
+    dep_len := schema.put_string(arena, 10240, "export function deadHelper() { return 9; }\nexport function liveHelper() { return 42; }")
+    entry_len := schema.put_string(arena, 11264, "import { liveHelper } from \"./dep.js\";\nconsole.log(liveHelper());")
+    mut meta: List<u64> := [0, 0]
+    bundled_len := bundler.bundle_two_modules(arena, 10240, dep_len, 11264, entry_len, 12288, 16384, meta)
+    dep_lines := meta.get(0).or(0)
+    entry_lines := meta.get(1).or(0)
+    meta.free()
+    map_len := bundler.emit_sourcemap_v3(arena, 20480, "app.bundle.js", "dep.js", "entry.js", dep_lines, entry_lines)
+    if has_sub(arena, 16384, bundled_len, "deadHelper") == 0 and has_sub(arena, 16384, bundled_len, "liveHelper") == 1 and has_sub(arena, 16384, bundled_len, "import ") == 0 and has_sub(arena, 20480, map_len, "\"version\":3") == 1 and has_sub(arena, 20480, map_len, "\"sources\":[\"dep.js\",\"entry.js\"]") == 1 and has_sub(arena, 20480, map_len, "ACAA") == 1:
+        passed = passed + 1
+    else:
+        println("FAIL: bundler_crossfile_sourcemap bundled=\(bundled_len) map=\(map_len)")
+
+    gpmdi.release_region(owner, ticket)
+    gpmdi.close_store(owner)
+    println("METAFRAMEWORK_ADV_VERIFY: \(passed)/3")
+    if passed == 3:
+        return 0
+    return 1

@@ -1018,6 +1018,65 @@ fn listen_local(mut code: List<u64>) -> u64:
     emit(code, "4889f8")  # mov    rax,rdi
     return 0
 
+## Bind a listening socket to 127.0.0.1 with SO_REUSEADDR + SO_REUSEPORT (backlog 64)
+## so multiple worker processes can accept connections concurrently on the same port.
+fn listen_local_reuseport(mut code: List<u64>) -> u64:
+    emit(code, "488d78ff")  # lea    rdi,[rax-0x1]
+    emit(code, "4881fffeff0000")  # cmp    rdi,0xfffe
+    emit(code, "48c7c7eaffffff")  # mov    rdi,0xffffffffffffffea
+    emit(code, "0f87a8000000")  # ja     invalid
+    emit(code, "66c1c808")  # ror    ax,0x8
+    emit(code, "c1e010")  # shl    eax,0x10
+    emit(code, "83c802")  # or     eax,0x2
+    emit(code, "6a00")  # push   0x0
+    emit(code, "50")  # push   rax
+    emit(code, "c74424047f000001")  # mov    DWORD PTR [rsp+0x4],0x100007f
+    emit(code, "bf02000000")  # mov    edi,0x2
+    emit(code, "be01000800")  # mov    esi,0x80001
+    emit(code, "31d2")  # xor    edx,edx
+    emit(code, "b829000000")  # mov    eax,0x29
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7875")  # js     done
+    emit(code, "4889c7")  # mov    rdi,rax
+    emit(code, "6a01")  # push   0x1
+    emit(code, "be01000000")  # mov    esi,0x1 (SOL_SOCKET)
+    emit(code, "ba02000000")  # mov    edx,0x2 (SO_REUSEADDR)
+    emit(code, "4989e2")  # mov    r10,rsp
+    emit(code, "41b804000000")  # mov    r8d,0x4
+    emit(code, "b836000000")  # mov    eax,0x36 (SYS_setsockopt)
+    emit(code, "0f05")  # syscall
+    emit(code, "be01000000")  # mov    esi,0x1 (SOL_SOCKET)
+    emit(code, "ba0f000000")  # mov    edx,0xf (SO_REUSEPORT)
+    emit(code, "4989e2")  # mov    r10,rsp
+    emit(code, "41b804000000")  # mov    r8d,0x4
+    emit(code, "b836000000")  # mov    eax,0x36 (SYS_setsockopt)
+    emit(code, "0f05")  # syscall
+    emit(code, "4883c408")  # add    rsp,0x8
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "782a")  # js     failed
+    emit(code, "4889e6")  # mov    rsi,rsp
+    emit(code, "ba10000000")  # mov    edx,0x10
+    emit(code, "b831000000")  # mov    eax,0x31 (SYS_bind)
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7816")  # js     failed
+    emit(code, "be40000000")  # mov    esi,0x40 (backlog=64)
+    emit(code, "b832000000")  # mov    eax,0x32 (SYS_listen)
+    emit(code, "0f05")  # syscall
+    emit(code, "4885c0")  # test   rax,rax
+    emit(code, "7805")  # js     failed
+    emit(code, "4889f8")  # mov    rax,rdi
+    emit(code, "eb09")  # jmp    done
+    emit(code, "50")  # push   rax
+    emit(code, "b803000000")  # mov    eax,0x3 (SYS_close)
+    emit(code, "0f05")  # syscall
+    emit(code, "58")  # pop    rax
+    emit(code, "4883c410")  # add    rsp,0x10
+    emit(code, "eb03")  # jmp    end
+    emit(code, "4889f8")  # mov    rax,rdi
+    return 0
+
 fn accept_local(mut code: List<u64>) -> u64:
     emit(code, "4889c7")  # mov    rdi,rax
     emit(code, "31f6")  # xor    esi,esi
@@ -1172,6 +1231,8 @@ pub fn dispatch(mut code: List<u64>, service: u64) -> u64:
         return send_local(code)
     if service == 427:
         return connect_local(code)
+    if service == 428:
+        return listen_local_reuseport(code)
     if service == 421:
         return is_executable(code)
     if service == 422:

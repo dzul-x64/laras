@@ -1,0 +1,100 @@
+#! Pure-Laras Streaming SSR (RFC 9112 chunked transfer encoding) & Suspense boundaries.
+#! Streams an immediate HTML shell with `<div data-suspense="pending">` fallback slots,
+#! followed by out-of-order `<template>` resolution chunks + tiny inline DOM swap scripts.
+#! Zero raw `linux.alloc(`; caller owns the GPMDI/PACE arena.
+
+use:
+    schema
+
+fn append_hex_u64(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        arena[offset] = 48 as u8 # '0'
+        return offset + 1
+    mut digits: List<u64> := []
+    mut remaining: u64 := value
+    while remaining > 0:
+        nibble := remaining & 15
+        if nibble < 10:
+            digits.add(48 + nibble)
+        else:
+            digits.add(87 + nibble) # 'a'..'f'
+        remaining = remaining >> 4
+    mut cursor: u64 := offset
+    mut count: u64 := digits.len()
+    while count > 0:
+        count = count - 1
+        arena[cursor] = digits.get(count).or(48) as u8
+        cursor = cursor + 1
+    digits.free()
+    return cursor
+
+fn append_u64_dec(arena: slice<mut u8>, offset: u64, value: u64) -> u64:
+    if value == 0:
+        arena[offset] = 48 as u8
+        return offset + 1
+    mut digits: List<u64> := []
+    mut remaining: u64 := value
+    while remaining > 0:
+        digits.add(48 + (remaining % 10))
+        remaining = remaining / 10
+    mut cursor: u64 := offset
+    mut count: u64 := digits.len()
+    while count > 0:
+        count = count - 1
+        arena[cursor] = digits.get(count).or(48) as u8
+        cursor = cursor + 1
+    digits.free()
+    return cursor
+
+fn copy_bytes(arena: slice<mut u8>, src_offset: u64, dst_offset: u64, count: u64) -> u64:
+    mut index: u64 := 0
+    while index < count:
+        arena[dst_offset + index] = arena[src_offset + index]
+        index = index + 1
+    return count
+
+## Emit HTTP/1.1 streaming response headers using `Transfer-Encoding: chunked`.
+pub fn emit_stream_headers(arena: slice<mut u8>, out_offset: u64) -> u64:
+    return schema.put_string(arena, out_offset, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\r\n")
+
+## Wrap `payload_offset[0..payload_length)` in an RFC 9112 chunk frame: `<hex>\r\n<data>\r\n`.
+pub fn emit_chunk(arena: slice<mut u8>, out_offset: u64, payload_offset: u64, payload_length: u64) -> u64:
+    if payload_length == 0:
+        return 0
+    mut cursor: u64 := append_hex_u64(arena, out_offset, payload_length)
+    arena[cursor] = 13 as u8
+    arena[cursor + 1] = 10 as u8
+    cursor = cursor + 2
+    cursor = cursor + copy_bytes(arena, payload_offset, cursor, payload_length)
+    arena[cursor] = 13 as u8
+    arena[cursor + 1] = 10 as u8
+    cursor = cursor + 2
+    return cursor - out_offset
+
+## Emit the terminating zero-length chunk (`0\r\n\r\n`).
+pub fn emit_final_chunk(arena: slice<mut u8>, out_offset: u64) -> u64:
+    return schema.put_string(arena, out_offset, "0\r\n\r\n")
+
+## Emit a Suspense fallback placeholder element with a deterministic slot ID.
+pub fn emit_suspense_fallback(arena: slice<mut u8>, out_offset: u64, slot_id: u64, fallback_html: string) -> u64:
+    mut cursor: u64 := out_offset
+    cursor = cursor + schema.put_string(arena, cursor, "<div id=\"laras-s-")
+    cursor = append_u64_dec(arena, cursor, slot_id)
+    cursor = cursor + schema.put_string(arena, cursor, "\" data-suspense=\"pending\">")
+    cursor = cursor + schema.put_string(arena, cursor, fallback_html)
+    cursor = cursor + schema.put_string(arena, cursor, "</div>")
+    return cursor - out_offset
+
+## Emit an out-of-order Suspense resolution `<template>` and inline swap script.
+pub fn emit_suspense_resolve(arena: slice<mut u8>, out_offset: u64, slot_id: u64, resolved_html: string) -> u64:
+    mut cursor: u64 := out_offset
+    cursor = cursor + schema.put_string(arena, cursor, "<template id=\"laras-t-")
+    cursor = append_u64_dec(arena, cursor, slot_id)
+    cursor = cursor + schema.put_string(arena, cursor, "\">")
+    cursor = cursor + schema.put_string(arena, cursor, resolved_html)
+    cursor = cursor + schema.put_string(arena, cursor, "</template><script>(function(){var t=document.getElementById(\"laras-t-")
+    cursor = append_u64_dec(arena, cursor, slot_id)
+    cursor = cursor + schema.put_string(arena, cursor, "\"),s=document.getElementById(\"laras-s-")
+    cursor = append_u64_dec(arena, cursor, slot_id)
+    cursor = cursor + schema.put_string(arena, cursor, "\");if(t&&s){s.replaceWith(t.content);t.remove();}})();</script>")
+    return cursor - out_offset

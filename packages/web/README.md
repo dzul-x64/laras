@@ -70,7 +70,14 @@ Endpoints (default `http://127.0.0.1:8090`):
   - **Opt-in SPA client router & pure-Laras bundler (`SPA_BUNDLER_VERIFY: 3/3`):**
     - `packages/web/router_client.js`: opt-in soft navigation (`a[data-laras-nav]`), LRU-16 prefetch cache, `document.startViewTransition` fallback, and `popstate` support (default SSR remains 0 KB JS; syntax-verified with `node --check`).
     - `packages/web/bundler.laras`: CSS comment-stripping/minification, overflow-safe 32-bit bundle hashing, and ES module export reachability tree-shaking.
-  - **Linux-first `epoll` + `O_NONBLOCK` syscalls (`G2 == G3`, `04199b05...`, `LARAS_70` on `windows-x64`):**
-    - `linux.epoll_create()`, `linux.epoll_ctl_add(epfd, fd)`, `linux.epoll_wait(epfd, events_slice)`, `linux.set_nonblock(fd)` wired into `server_tls_main.laras`.
-    - Live `epoll` oracle verification: `curl --http2` (`200 /health`, `403` no CSRF, `303` valid buy, `{"stock":1,"sales":1,"revenue_idr":60000}`), `curl --http1.1` (`200 OK`), `h2load -n 64 -c 4 -m 8`: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`4.85s`, `13.20 req/s`).
-- **Remaining limits:** `server_tls_main.laras` uses a single-process `epoll` (`epoll_create1`, `O_NONBLOCK`, `epoll_ctl_add`, `epoll_wait`) accept loop over TLS 1.3 + HTTP/2 (multi-worker `SO_REUSEPORT` or full per-connection non-blocking multiplexing is optional future scaling). Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.
+  - **Linux-first `epoll` + `O_NONBLOCK` + multi-worker `SO_REUSEPORT` (`G2 == G3`, `73f7c910...`, `LARAS_70` on `windows-x64`):**
+    - `linux.epoll_create()`, `linux.epoll_ctl_add(epfd, fd)`, `linux.epoll_wait(epfd, events_slice)`, `linux.set_nonblock(fd)`, and `net.listen_localhost_reuseport(port)` (host service `428`, `SO_REUSEADDR` + `SO_REUSEPORT`, backlog `64`) wired into `server_tls_main.laras`.
+    - Single-worker consistency: `curl --http2` (`200 /health`, `403` no CSRF, `303` valid buy, `{"stock":1,"sales":1,"revenue_idr":60000}`), `curl --http1.1` (`200 OK`).
+    - Multi-worker `--workers 4` (`spawned=4 mode=so_reuseport_epoll`): `h2load -n 64 -c 8 -m 8`: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`4.75s`, `13.49 req/s`).
+  - **Streaming SSR, typed RPC codegen, cross-file bundler & Source Map v3 (`METAFRAMEWORK_ADV_VERIFY: 3/3`):**
+    - `packages/web/streaming_ssr.laras`: RFC 9112 chunked transfer encoding (`<hex>\r\n<data>\r\n`, `0\r\n\r\n`), `<div data-suspense="pending">` fallback slots, and out-of-order `<template>` DOM swap script.
+    - `packages/web/rpc_codegen.laras`: scans `pub fn action_*` / `pub fn loader_*` declarations and emits Laras `dispatch_rpc` + JS `fetch` stubs (`X-Laras-RPC: 1`).
+    - `packages/web/bundler.laras`: `bundle_two_modules` (cross-file `import` stripping + tree-shaking) and `emit_sourcemap_v3` (Base64-VLQ Source Map v3 JSON).
+  - **Real headless Chromium E2E for `packages/web/router_client.js` (`agent-browser`, `SPA_ROUTER_E2E_DONE`):**
+    - Verified `pointerenter` prefetch (single `GET /about.html`), soft navigation without reload (`alive: true`), View Transitions API invocation (`vt: 1`), DOM/URL swap (`/about.html`), and `popstate` (`history.back()` -> `/index.html`, `alive: true`).
+- **Remaining limits:** `--workers N` uses independent per-process in-memory stores (`SO_REUSEPORT` scales stateless/read/TLS handshakes across cores; use single-worker mode for consistent in-memory `POST /buy` stock). Windows x64 native (`B11`/`B12`), Zed UI (`B11`), physical Android (`PHYSICAL_APK`), and `D36 CVN` remain unverified from Linux.

@@ -134,3 +134,129 @@ pub fn tree_shake_js(arena: slice<mut u8>, src_offset: u64, src_length: u64, out
 ## Return 32-bit overflow-safe bundle content hash for cache-busting filenames.
 pub fn bundle_hash(arena: slice<u8>, offset: u64, length: u64) -> u64:
     return assets.content_hash32(slice(arena, offset, length), length)
+
+fn count_lines(arena: slice<u8>, offset: u64, length: u64) -> u64:
+    if length == 0:
+        return 0
+    mut lines: u64 := 1
+    mut index: u64 := 0
+    while index < length:
+        if (arena[offset + index] as u64) == 10:
+            lines = lines + 1
+        index = index + 1
+    return lines
+
+fn put_str(arena: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index: u64 := 0
+    while index < length:
+        arena[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return offset + length
+
+## Encode a non-negative integer as Base64-VLQ (Source Map v3 spec).
+pub fn encode_vlq_unsigned(arena: slice<mut u8>, out_offset: u64, value: u64) -> u64:
+    b64 := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    mut vlq: u64 := value << 1
+    mut cursor: u64 := out_offset
+    mut more: u64 := 1
+    while more == 1:
+        mut digit: u64 := vlq & 31
+        vlq = vlq >> 5
+        if vlq > 0:
+            digit = digit | 32
+        else:
+            more = 0
+        arena[cursor] = str.at(b64, digit) as u8
+        cursor = cursor + 1
+    return cursor - out_offset
+
+## Cross-file ES module bundler: strips `import ... from ...;` lines in `entry`,
+## tree-shakes unreachable `export function` blocks across `dep` + `entry`,
+## and writes concatenated bundle into `out_offset`.
+## Sets `meta[0]` = dep lines emitted, `meta[1]` = entry lines emitted.
+pub fn bundle_two_modules(
+    arena: slice<mut u8>,
+    dep_offset: u64,
+    dep_len: u64,
+    entry_offset: u64,
+    entry_len: u64,
+    scratch_offset: u64,
+    out_offset: u64,
+    mut meta: List<u64>
+) -> u64:
+    # 1. Copy dep + entry (stripping `import ...;` lines) into scratch
+    mut scur: u64 := scratch_offset
+    mut i: u64 := 0
+    while i < dep_len:
+        arena[scur] = arena[dep_offset + i]
+        scur = scur + 1
+        i = i + 1
+    arena[scur] = 10 as u8
+    scur = scur + 1
+    dep_end_in_scratch := scur
+
+    mut epos: u64 := entry_offset
+    eend := entry_offset + entry_len
+    while epos < eend:
+        if match_literal(arena, epos, eend, "import ") == 1:
+            while epos < eend and (arena[epos] as u64) != 10:
+                epos = epos + 1
+            if epos < eend:
+                epos = epos + 1
+        else:
+            arena[scur] = arena[epos]
+            scur = scur + 1
+            epos = epos + 1
+    total_scratch := scur - scratch_offset
+    dep_lines := count_lines(arena, scratch_offset, dep_end_in_scratch - scratch_offset)
+    entry_lines := count_lines(arena, dep_end_in_scratch, scur - dep_end_in_scratch)
+    meta.set(0, dep_lines)
+    meta.set(1, entry_lines)
+    return tree_shake_js(arena, scratch_offset, total_scratch, out_offset)
+
+## Emit a Source Map v3 JSON document with valid Base64-VLQ line mappings.
+pub fn emit_sourcemap_v3(
+    arena: slice<mut u8>,
+    out_offset: u64,
+    out_file: string,
+    dep_file: string,
+    entry_file: string,
+    dep_lines: u64,
+    entry_lines: u64
+) -> u64:
+    mut cur: u64 := out_offset
+    cur = put_str(arena, cur, "{\"version\":3,\"file\":\"")
+    cur = put_str(arena, cur, out_file)
+    cur = put_str(arena, cur, "\",\"sources\":[\"")
+    cur = put_str(arena, cur, dep_file)
+    cur = put_str(arena, cur, "\",\"")
+    cur = put_str(arena, cur, entry_file)
+    cur = put_str(arena, cur, "\"],\"names\":[],\"mappings\":\"")
+    # First line of dep: AAAA (col 0, source 0, line 0, col 0)
+    mut emitted: u64 := 0
+    mut line_idx: u64 := 0
+    while line_idx < dep_lines:
+        if emitted > 0:
+            arena[cur] = 59 as u8 # ';'
+            cur = cur + 1
+        if line_idx == 0:
+            cur = put_str(arena, cur, "AAAA")
+        else:
+            cur = put_str(arena, cur, "AACA")
+        emitted = emitted + 1
+        line_idx = line_idx + 1
+    # Entry lines: switch source delta 0->1 ("AC") on first entry line
+    mut e_idx: u64 := 0
+    while e_idx < entry_lines:
+        if emitted > 0:
+            arena[cur] = 59 as u8 # ';'
+            cur = cur + 1
+        if e_idx == 0:
+            cur = put_str(arena, cur, "ACAA")
+        else:
+            cur = put_str(arena, cur, "AACA")
+        emitted = emitted + 1
+        e_idx = e_idx + 1
+    cur = put_str(arena, cur, "\"}")
+    return cur - out_offset

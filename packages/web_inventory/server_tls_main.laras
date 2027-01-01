@@ -93,6 +93,7 @@ const CERT_TMP: u64 = 114688       # 4096 (hot reload staging)
 const SEED_TMP: u64 = 118784       # 32   (hot reload staging)
 const SNI_HOST: u64 = 118816       # 256  (parsed ClientHello SNI)
 const EPOLL_EVENTS: u64 = 119296   # 1024 (64 * 16-byte epoll_event scratch)
+const WORKER_ARGV: u64 = 120320    # 256  (argv buffer for spawn_argv)
 
 fn write_be_u16(buffer: slice<mut u8>, offset: u64, value: u64) -> u64:
     buffer[offset] = ((value >> 8) & 255) as u8
@@ -485,7 +486,37 @@ fn fingerprint_credentials(arena: slice<u8>, seed_offset: u64, cert_offset: u64,
         cert_index = cert_index + 1
     return hash_value
 
+fn str_eq(left: string, right: string) -> u64:
+    left_len := str.len(left)
+    if left_len != str.len(right):
+        return 0
+    mut index: u64 := 0
+    while index < left_len:
+        if str.at(left, index) != str.at(right, index):
+            return 0
+        index = index + 1
+    return 1
+
+fn parse_u64_arg(text: string) -> u64:
+    mut value: u64 := 0
+    mut index: u64 := 0
+    while index < str.len(text):
+        ch := str.at(text, index) as u64
+        if ch >= 48 and ch <= 57:
+            value = value * 10 + (ch - 48)
+        index = index + 1
+    return value
+
 pub fn main() -> u64:
+    mut is_worker: u64 := 0
+    mut worker_count: u64 := 1
+    if linux.argc() >= 2 and str_eq(linux.arg(1), "--worker") == 1:
+        is_worker = 1
+    if linux.argc() >= 3 and str_eq(linux.arg(1), "--workers") == 1:
+        parsed := parse_u64_arg(linux.arg(2))
+        if parsed >= 2 and parsed <= 16:
+            worker_count = parsed
+
     owner := gpmdi.open_store(budget_bytes: 524288)
     if owner == 0:
         return 1
@@ -499,6 +530,34 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 3
     mut arena := gpmdi.bytes(payload_handle)
+
+    if worker_count >= 2 and is_worker == 0:
+        # Build argv buffer: "<self> --worker\0\0" (NUL-separated, double-NUL terminated)
+        # Note: linux.spawn_argv takes argv bytes where each arg is NUL-terminated.
+        self_path := linux.arg(0)
+        mut argc_cursor: u64 := WORKER_ARGV
+        argc_cursor = append_text(arena, argc_cursor, "--worker")
+        arena[argc_cursor] = 0 as u8
+        argc_cursor = argc_cursor + 1
+        arena[argc_cursor] = 0 as u8
+        argc_cursor = argc_cursor + 1
+        mut pids: List<u64> := []
+        mut wi: u64 := 0
+        while wi < worker_count:
+            pid := linux.spawn_argv(self_path, slice(arena, WORKER_ARGV, argc_cursor - WORKER_ARGV))
+            if pid > 0 and pid < 18446744073709547521:
+                pids.add(pid)
+            wi = wi + 1
+        println("WEB_INVENTORY_HTTPS_WORKERS: spawned=\(pids.len()) port=8443 mode=so_reuseport_epoll")
+        # Wait for all workers (terminated by parent signal on shutdown)
+        mut wait_idx: u64 := 0
+        while wait_idx < pids.len():
+            _ := linux.wait_pid(pids.get(wait_idx).or(0))
+            wait_idx = wait_idx + 1
+        pids.free()
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 0
 
     seed_length := load_file_bytes("/tmp/laras_tls_seed.bin", arena, ED_SEED, 32)
     certificate_length := load_file_bytes("/tmp/laras_tls_cert.der", arena, CERT_DER, 4096)
@@ -518,7 +577,7 @@ pub fn main() -> u64:
     _ := cms_model.cms_publish(arena, CMS_OFFSET, 1, cms_model.locale_id())
     _ := cms_model.cms_update_draft(arena, CMS_OFFSET, 1, cms_model.locale_id(), 1002)
 
-    listen_fd := net.listen_localhost(TLS_PORT)
+    listen_fd := net.listen_localhost_reuseport(TLS_PORT)
     if net.net_error(listen_fd) != 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
