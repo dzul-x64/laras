@@ -366,8 +366,11 @@ pub fn emit_binop_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List
     return rules.code_ok()
 
 pub fn emit_copy_checked(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, destination: u64, source: u64, destination_type_kind: u64, source_type_kind: u64, is_const: u64, const_value: u64) -> u64:
-    # Copying a list header would leave two independent owners of one payload.
+    # Copying a list header or an enum boxed handle would leave two independent
+    # owners of one payload. Enums must be deep-copied at the call site.
     if source_type_kind == rules.type_list() or source_type_kind == rules.type_mut_list():
+        return rules.error_type_mismatch()
+    if destination_type_kind == rules.type_enum() or source_type_kind == rules.type_enum():
         return rules.error_type_mismatch()
     rc := rules.ir_check_assign(destination_type_kind, source_type_kind, is_const, const_value)
     if rc != rules.code_ok():
@@ -590,7 +593,7 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                             else:
                                 defs.add(kdst)
                         elif error_code == 0 and is_unary_use_a1(kop) == 1:
-                            if list_has(defs, ka1) == 0:
+                            if kop != op_alloc() and list_has(defs, ka1) == 0:
                                 error_code = verify_undef_vreg()
                             else:
                                 if (kop >= op_open_path() and kop <= op_make_dir()) or kop == op_stdin_ready() or kop == op_sleep_ms() or kop == op_wait_pid() or kop == op_spawn_path() or kop == op_getrandom() or kop == op_set_nonblock() or kop == op_alloc() or kop == op_release() or kop == op_bytes() or kop == op_narrow_u8() or kop == op_arg() or kop == op_copy() or kop == op_list_length() or kop == op_list_sum() or kop == op_string_length() or kop == op_fs_read():
@@ -603,13 +606,13 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                             else:
                                 defs.add(kdst)
                         elif error_code == 0 and (kop == op_list_set() or kop == op_byte_set() or kop == op_word_set()):
-                            if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                            if list_has(defs, kdst) == 0 or (kop == op_list_set() and list_has(defs, ka1) == 0) or (kop != op_list_set() and list_has(defs, ka2) == 0):
                                 error_code = verify_undef_vreg()
                         elif error_code == 0 and kop == op_list_add():
                             if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
                                 error_code = verify_undef_vreg()
                         elif error_code == 0 and ((kop >= op_tail_view() and kop <= op_rename_noreplace()) or kop == op_stat_path() or kop == op_word_get() or kop == op_word_tail() or kop == op_byte_get() or kop == op_list_get() or kop == op_string_at() or kop == op_write_exec() or kop == op_fs_write() or kop == op_string_mod_path()):
-                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                            if list_has(defs, ka1) == 0 or (kop != op_word_get() and kop != op_byte_get() and kop != op_string_at() and list_has(defs, ka2) == 0):
                                 error_code = verify_undef_vreg()
                             else:
                                 defs.add(kdst)
