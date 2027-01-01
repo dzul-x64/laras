@@ -147,9 +147,41 @@ fn main() -> u64:
     else:
         println("FAIL: rfc9001_a1_keys csec=\(ok_csec) ssec=\(ok_ssec) key=\(ok_ckey) iv=\(ok_civ) hp=\(ok_chp)")
 
+    # 6. QPACK encoder stream dynamic insert + relative & post-base dynamic decode + POST method
+    _ := http3_qpack.qpack_dyn_init(arena, 24576)
+    mut enc_cur: u64 := 33000
+    enc_cur = enc_cur + http3_qpack.encode_dyn_insert_instr(arena, enc_cur, ":path", "/buy")
+    enc_cur = enc_cur + http3_qpack.encode_dyn_insert_instr(arena, enc_cur, ":method", "POST")
+    n_applied := http3_qpack.qpack_decode_encoder_stream(arena, 33000, enc_cur - 33000, 24576, 34000)
+    # Field section: RIC=2, S=0 DeltaBase=0 -> base=2
+    # Relative dyn idx 1 = abs 0 (":path: /buy"), Relative dyn idx 0 = abs 1 (":method: POST")
+    mut fsec: u64 := 33200
+    fsec = fsec + http3_qpack.encode_prefix(arena, fsec, 2, 2)
+    fsec = fsec + http3_qpack.encode_indexed(arena, fsec, 0, 1) # T=0, rel 1 -> :path /buy
+    fsec = fsec + http3_qpack.encode_indexed(arena, fsec, 0, 0) # T=0, rel 0 -> :method POST
+    mut m_out: List<u64> := [0]
+    dp_len := http3_qpack.decode_request_headers(arena, 33200, fsec - 33200, 24576, 34500, 64, m_out, 34000)
+    dp_method := m_out.get(0).or(0)
+    # Post-base check: RIC=2, S=1 DeltaBase=1 -> base=0; pb_idx 0 = abs 0 (":path: /buy"), pb_idx 1 = abs 1 (":method: POST")
+    mut fsec2: u64 := 33300
+    fsec2 = fsec2 + http3_qpack.encode_prefix(arena, fsec2, 2, 0)
+    arena[fsec2] = 16 as u8 # 00010000 (pb_idx=0)
+    fsec2 = fsec2 + 1
+    arena[fsec2] = 17 as u8 # 00010001 (pb_idx=1)
+    fsec2 = fsec2 + 1
+    dp_len2 := http3_qpack.decode_request_headers(arena, 33300, fsec2 - 33300, 24576, 34600, 64, m_out, 34000)
+    dp_method2 := m_out.get(0).or(0)
+    m_out.free()
+    ok_buy := (dp_len == 4 and (arena[34500] as u64) == 47 and (arena[34501] as u64) == 98 and (arena[34502] as u64) == 117 and (arena[34503] as u64) == 121)
+    ok_buy2 := (dp_len2 == 4 and (arena[34600] as u64) == 47 and (arena[34601] as u64) == 98)
+    if n_applied == 2 and ok_buy and dp_method == 2 and ok_buy2 and dp_method2 == 2:
+        passed = passed + 1
+    else:
+        println("FAIL: qpack_dyn_decode applied=\(n_applied) plen=\(dp_len) m=\(dp_method) plen2=\(dp_len2) m2=\(dp_method2)")
+
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
-    println("HTTP3_VERIFY: \(passed)/5")
-    if passed == 5:
+    println("HTTP3_VERIFY: \(passed)/6")
+    if passed == 6:
         return 0
     return 1

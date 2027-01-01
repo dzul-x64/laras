@@ -33,6 +33,10 @@ use:
 const H3_PORT: u64 = 8444
 const MAX_CONNS: u64 = 8
 const CONN_STRIDE: u64 = 8192
+const QPACK_STRIDE: u64 = 8256
+const MAX_STREAMS_PER_CONN: u64 = 4
+const STREAM_BUF_CAP: u64 = 2048
+const STREAM_STRIDE: u64 = 2112 # 64B meta + 2048B buffer
 
 fn shared_lock_path() -> string:
     return "/tmp/laras_inventory_shared.lock"
@@ -85,6 +89,56 @@ const PATH_BUF: u64 = 68224            # 128
 const QPACK_SC: u64 = 68352            # 512
 const EPOLL_EVENTS: u64 = 69632        # 1024
 const CONNS_BASE: u64 = 73728          # 8 * 8192 = 65536 (ends at 139264)
+const WORKER_ARGV: u64 = 139264        # 256 (argv buffer for spawn_argv)
+const QPACK_BASE: u64 = 139520         # 8 * 8256 = 66048 (ends at 205568)
+const STREAMS_BASE: u64 = 205568       # 8 * 4 * 2112 = 67584 (ends at 273152)
+const POST_BODY_BUF: u64 = 273408      # 2048 (ends at 275456)
+
+# Per-stream slot meta (relative to `st_base`):
+const ST_ACTIVE: u64 = 0
+const ST_ID: u64 = 8
+const ST_LEN: u64 = 16
+const ST_FIN: u64 = 24
+const ST_ENC_INIT: u64 = 32
+const ST_DATA: u64 = 64
+
+fn qpack_base(conn_idx: u64) -> u64:
+    return QPACK_BASE + conn_idx * QPACK_STRIDE
+
+fn stream_slot_base(conn_idx: u64, s_idx: u64) -> u64:
+    return STREAMS_BASE + (conn_idx * MAX_STREAMS_PER_CONN + s_idx) * STREAM_STRIDE
+
+fn find_or_alloc_stream(arena: slice<mut u8>, conn_idx: u64, sid: u64) -> u64:
+    mut free_idx: u64 := MAX_STREAMS_PER_CONN
+    mut i: u64 := 0
+    while i < MAX_STREAMS_PER_CONN:
+        stb := stream_slot_base(conn_idx, i)
+        if rd64(arena, stb + ST_ACTIVE) == 1 and rd64(arena, stb + ST_ID) == sid:
+            return stb
+        if rd64(arena, stb + ST_ACTIVE) == 0 and free_idx == MAX_STREAMS_PER_CONN:
+            free_idx = i
+        i = i + 1
+    if free_idx == MAX_STREAMS_PER_CONN:
+        return 0
+    stb := stream_slot_base(conn_idx, free_idx)
+    _ := wr64(arena, stb + ST_ACTIVE, 1)
+    _ := wr64(arena, stb + ST_ID, sid)
+    _ := wr64(arena, stb + ST_LEN, 0)
+    _ := wr64(arena, stb + ST_FIN, 0)
+    _ := wr64(arena, stb + ST_ENC_INIT, 0)
+    return stb
+
+fn reset_conn_streams(arena: slice<mut u8>, conn_idx: u64) -> u64:
+    _ := http3_qpack.qpack_dyn_init(arena, qpack_base(conn_idx))
+    mut i: u64 := 0
+    while i < MAX_STREAMS_PER_CONN:
+        stb := stream_slot_base(conn_idx, i)
+        _ := wr64(arena, stb + ST_ACTIVE, 0)
+        _ := wr64(arena, stb + ST_LEN, 0)
+        _ := wr64(arena, stb + ST_FIN, 0)
+        _ := wr64(arena, stb + ST_ENC_INIT, 0)
+        i = i + 1
+    return 0
 
 # Per-connection slot layout (relative to `slot_base = CONNS_BASE + idx * CONN_STRIDE`):
 const C_STATE: u64 = 0        # u64: 0=free, 1=collecting CH, 2=awaiting Finished, 3=1-RTT open
@@ -504,19 +558,45 @@ fn extract_crypto_frames(arena: slice<mut u8>, off: u64, len: u64, out_off: u64)
     v.free()
     return max_end
 
-fn build_h3_response(arena: slice<mut u8>, req_off: u64, req_len: u64) -> u64:
+fn build_h3_response(arena: slice<mut u8>, conn_idx: u64, req_off: u64, req_len: u64) -> u64:
     mut path_len: u64 := 0
+    mut method_code: u64 := 0
+    mut post_len: u64 := 0
+    mut cur: u64 := req_off
+    req_end := req_off + req_len
     mut fmeta: List<u64> := [0, 0, 0]
-    if http3_frame.read_frame_header(arena, req_off, req_off + req_len, fmeta) == 0:
-        ftype := fmeta.get(0).or(99)
-        flen := fmeta.get(1).or(0)
-        foff := fmeta.get(2).or(0)
-        if ftype == http3_frame.frame_headers() and flen > 0:
-            path_len = http3_qpack.decode_request_path(arena, foff, flen, PATH_BUF, 128, QPACK_SC)
+    mut m_out: List<u64> := [0]
+    while cur < req_end:
+        if http3_frame.read_frame_header(arena, cur, req_end, fmeta) != 0:
+            cur = req_end
+        else:
+            ftype := fmeta.get(0).or(99)
+            flen := fmeta.get(1).or(0)
+            foff := fmeta.get(2).or(0)
+            if foff + flen > req_end:
+                cur = req_end
+            else:
+                if ftype == http3_frame.frame_headers() and flen > 0:
+                    path_len = http3_qpack.decode_request_headers(arena, foff, flen, qpack_base(conn_idx), PATH_BUF, 128, m_out, QPACK_SC)
+                    method_code = m_out.get(0).or(0)
+                elif ftype == http3_frame.frame_data() and flen > 0:
+                    mut copy_n: u64 := flen
+                    if post_len + copy_n > 2048:
+                        copy_n = 2048 - post_len
+                    _ := copy_bytes(arena, foff, POST_BODY_BUF + post_len, copy_n)
+                    post_len = post_len + copy_n
+                cur = foff + flen
     fmeta.free()
+    m_out.free()
 
     mut body_len: u64 := 0
-    if path_len >= 6 and contains_ascii(arena, PATH_BUF, path_len, "/stock") == 1:
+    if method_code == 2:
+        mut bc: u64 := BODY_BUF
+        bc = append_text(arena, bc, "{\"ok\":true,\"proto\":\"h3\",\"method\":\"POST\",\"body_len\":")
+        bc = append_u64_decimal(arena, bc, post_len)
+        bc = append_text(arena, bc, "}")
+        body_len = bc - BODY_BUF
+    elif path_len >= 6 and contains_ascii(arena, PATH_BUF, path_len, "/stock") == 1:
         _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
         j := controller_ssr.render_stock_json(arena, STORE_OFFSET)
         body_len = schema.put_string(arena, BODY_BUF, j)
@@ -705,6 +785,7 @@ fn process_datagram(udp_fd: u64, arena: slice<mut u8>, got: u64, cert_len: u64) 
                     _ := copy_bytes(arena, dcid_off, sb + C_DCID, dcid_len)
                     _ := copy_bytes(arena, scid_off, sb + C_SCID, scid_len)
                     _ := copy_bytes(arena, RX_DGRAM, sb + C_ACT_PEER, 16)
+                    _ := reset_conn_streams(arena, idx)
                     _ := quic_recovery.init(arena, sb + C_RECOV, 25000)
                     _ := quic_tls.derive_initial_secrets(arena, sb + C_DCID, dcid_len, C_IN_SEC, S_IN_SEC, SCRATCH)
                     _ := quic_tls.derive_packet_keys(arena, C_IN_SEC, 16, sb + C_IN_K, sb + C_IN_IV, sb + C_IN_HP, SCRATCH)
@@ -929,8 +1010,10 @@ fn process_datagram(udp_fd: u64, arena: slice<mut u8>, got: u64, cert_len: u64) 
                     else:
                         sid := v.get(0).or(0)
                         fc = fc + v.get(1).or(0)
+                        mut s_off: u64 := 0
                         if (ft & 4) != 0:
                             _ := quic_varint.decode_varint(arena, fc, f_end, v)
+                            s_off = v.get(0).or(0)
                             fc = fc + v.get(1).or(0)
                         mut slen: u64 := f_end - fc
                         if (ft & 2) != 0:
@@ -939,22 +1022,47 @@ fn process_datagram(udp_fd: u64, arena: slice<mut u8>, got: u64, cert_len: u64) 
                             fc = fc + v.get(1).or(0)
                         if fc + slen > f_end:
                             slen = f_end - fc
-                        if (sid % 4) == 0 and slen > 0:
-                            resp_len := build_h3_response(arena, fc, slen)
-                            mut rp_cur: u64 := PKT_PAYLOAD
-                            rp_cur = rp_cur + quic_packet.write_ack_frame(arena, rp_cur, c_ap_pn, 0)
-                            rp_cur = rp_cur + quic_packet.write_stream_frame_fin(arena, rp_cur, sid, H3_BUF, resp_len)
-                            rp_pay_len := rp_cur - PKT_PAYLOAD
-                            if rp_pay_len <= 2048:
-                                _ := copy_bytes(arena, PKT_PAYLOAD, sb + C_LAST_TX, rp_pay_len)
-                                _ := wr64(arena, sb + C_LAST_TX_LEN, rp_pay_len)
-                                _ := wr64(arena, sb + C_LAST_TX_US, cur_us)
-                            s_ap_pn := rd64(arena, sb + C_S_AP_PN)
-                            rp_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, rp_pay_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
-                            _ := quic_recovery.on_packet_sent(arena, sb + C_RECOV, s_ap_pn, rp_pkt, cur_us)
-                            _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
-                            _ := send_udp_dgram(udp_fd, arena, rp_pkt)
-                            need_ack = 0
+                        s_fin := ft & 1
+                        if (sid % 4) == 2 and slen > 0:
+                            # Client unidirectional QPACK encoder stream (type 0x02)
+                            mut e_start: u64 := fc
+                            mut e_len: u64 := slen
+                            if s_off == 0 and (arena[fc] as u64) == 2:
+                                e_start = fc + 1
+                                e_len = slen - 1
+                            if e_len > 0:
+                                _ := http3_qpack.qpack_decode_encoder_stream(arena, e_start, e_len, qpack_base(idx), QPACK_SC)
+                        elif (sid % 4) == 0:
+                            stb := find_or_alloc_stream(arena, idx, sid)
+                            if stb > 0:
+                                if slen > 0 and s_off < STREAM_BUF_CAP:
+                                    mut copy_n: u64 := slen
+                                    if s_off + copy_n > STREAM_BUF_CAP:
+                                        copy_n = STREAM_BUF_CAP - s_off
+                                    _ := copy_bytes(arena, fc, stb + ST_DATA + s_off, copy_n)
+                                    prev_len := rd64(arena, stb + ST_LEN)
+                                    if s_off + copy_n > prev_len:
+                                        _ := wr64(arena, stb + ST_LEN, s_off + copy_n)
+                                if s_fin != 0:
+                                    _ := wr64(arena, stb + ST_FIN, 1)
+                                total_len := rd64(arena, stb + ST_LEN)
+                                if rd64(arena, stb + ST_FIN) == 1 and total_len > 0:
+                                    resp_len := build_h3_response(arena, idx, stb + ST_DATA, total_len)
+                                    _ := wr64(arena, stb + ST_ACTIVE, 0)
+                                    mut rp_cur: u64 := PKT_PAYLOAD
+                                    rp_cur = rp_cur + quic_packet.write_ack_frame(arena, rp_cur, c_ap_pn, 0)
+                                    rp_cur = rp_cur + quic_packet.write_stream_frame_fin(arena, rp_cur, sid, H3_BUF, resp_len)
+                                    rp_pay_len := rp_cur - PKT_PAYLOAD
+                                    if rp_pay_len <= 2048:
+                                        _ := copy_bytes(arena, PKT_PAYLOAD, sb + C_LAST_TX, rp_pay_len)
+                                        _ := wr64(arena, sb + C_LAST_TX_LEN, rp_pay_len)
+                                        _ := wr64(arena, sb + C_LAST_TX_US, cur_us)
+                                    s_ap_pn := rd64(arena, sb + C_S_AP_PN)
+                                    rp_pkt := quic_packet.build_protected_short(arena, TX_DGRAM + 16, sb + C_SCID, c_scid_len, s_ap_pn, PKT_PAYLOAD, rp_pay_len, sb + C_S_AP_K, sb + C_S_AP_IV, sb + C_S_AP_HP, SCRATCH)
+                                    _ := quic_recovery.on_packet_sent(arena, sb + C_RECOV, s_ap_pn, rp_pkt, cur_us)
+                                    _ := wr64(arena, sb + C_S_AP_PN, s_ap_pn + 1)
+                                    _ := send_udp_dgram(udp_fd, arena, rp_pkt)
+                                    need_ack = 0
                         fc = fc + slen
                 else:
                     fc = f_end
@@ -990,11 +1098,41 @@ fn sweep_pto_timers(udp_fd: u64, arena: slice<mut u8>) -> u64:
         i = i + 1
     return 0
 
+fn str_eq(left: string, right: string) -> u64:
+    left_len := str.len(left)
+    if left_len != str.len(right):
+        return 0
+    mut i: u64 := 0
+    while i < left_len:
+        if str.at(left, i) != str.at(right, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn parse_u64_arg(text: string) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < str.len(text):
+        ch := str.at(text, i) as u64
+        if ch >= 48 and ch <= 57:
+            v = v * 10 + (ch - 48)
+        i = i + 1
+    return v
+
 pub fn main() -> u64:
+    mut is_worker: u64 := 0
+    mut worker_count: u64 := 1
+    if linux.argc() >= 2 and str_eq(linux.arg(1), "--worker") == 1:
+        is_worker = 1
+    if linux.argc() >= 3 and str_eq(linux.arg(1), "--workers") == 1:
+        parsed := parse_u64_arg(linux.arg(2))
+        if parsed >= 2 and parsed <= 16:
+            worker_count = parsed
+
     owner := gpmdi.open_store(budget_bytes: 524288)
     if owner == 0:
         return 1
-    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 262144, alignment: 8)
+    ticket := gpmdi.acquire_region(owner: owner, size_bytes: 294912, alignment: 8)
     if ticket == 0:
         gpmdi.close_store(owner)
         return 2
@@ -1004,6 +1142,33 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 3
     mut arena := gpmdi.bytes(handle)
+
+    if worker_count >= 2 and is_worker == 0:
+        _ := shared_store.shared_init(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), 5, 15000)
+        self_path := linux.arg(0)
+        mut argc_cursor: u64 := WORKER_ARGV
+        argc_cursor = append_text(arena, argc_cursor, "--worker")
+        arena[argc_cursor] = 0 as u8
+        argc_cursor = argc_cursor + 1
+        arena[argc_cursor] = 0 as u8
+        argc_cursor = argc_cursor + 1
+        mut pids: List<u64> := []
+        mut wi: u64 := 0
+        while wi < worker_count:
+            pid := linux.spawn_argv(self_path, slice(arena, WORKER_ARGV, argc_cursor - WORKER_ARGV))
+            if pid > 0 and pid < 18446744073709547521:
+                pids.add(pid)
+            wi = wi + 1
+        n_spawned := pids.len()
+        println("WEB_INVENTORY_H3_WORKERS: spawned=\(n_spawned) port=8444 mode=so_reuseport_epoll_udp")
+        mut wait_idx: u64 := 0
+        while wait_idx < n_spawned:
+            _ := linux.wait_pid(pids.get(wait_idx).or(0))
+            wait_idx = wait_idx + 1
+        pids.free()
+        gpmdi.release_region(owner, ticket)
+        gpmdi.close_store(owner)
+        return 0
 
     mut si: u64 := 0
     while si < MAX_CONNS:

@@ -60,6 +60,8 @@ fn parse_single_type(arena: slice<mut u8>, pool: u64, start: u64, end_pos: u64) 
         return ts_types.id_void()
     if match_at(arena, p, end_pos, "any") == 1:
         return ts_types.id_any()
+    if match_at(arena, p, end_pos, "unknown") == 1:
+        return ts_types.id_unknown()
     if match_at(arena, p, end_pos, "never") == 1:
         return ts_types.id_never()
     # Utility types: Partial<T>, Required<T>, Readonly<T>, Pick<T, "k">, Omit<T, "k">
@@ -249,6 +251,7 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
     mut errors: u64 := 0
     mut current_fn_ret: u64 := ts_types.id_unknown()
     mut gen_fns: List<u64> := []
+    mut const_vars: List<u64> := []
     # Non-generic typed function signatures (parallel lists, up to 2 params + return type)
     mut fn_sig_hash: List<u64> := []
     mut fn_sig_arity: List<u64> := []
@@ -417,13 +420,17 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
 
         # Variable declaration: `const/let name: Type = expr`
         if match_at(arena, p, line_end, "const ") == 1 or match_at(arena, p, line_end, "let ") == 1:
+            mut is_const_decl: u64 := 0
             mut q: u64 := p + 4
             if match_at(arena, p, line_end, "const ") == 1:
                 q = p + 6
+                is_const_decl = 1
             q = skip_ws(arena, q, line_end)
             v_start := q
             v_end := read_ident_end(arena, v_start, line_end)
             v_hash := ts_types.hash_span(arena, v_start, v_end - v_start)
+            if is_const_decl == 1:
+                const_vars.add(v_hash)
             q = skip_ws(arena, v_end, line_end)
             mut declared: u64 := ts_types.id_unknown()
             if q < line_end and (arena[q] as u64) == 58:
@@ -543,6 +550,32 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
                 else:
                     _ := ts_types.sym_bind(arena, pool_base, v_hash, actual)
 
+        # Reassignment checks: `const` reassignment (TS2588) and `let` type mismatch (TS2322)
+        if match_at(arena, p, line_end, "const ") == 0 and match_at(arena, p, line_end, "let ") == 0 and match_at(arena, p, line_end, "function ") == 0 and match_at(arena, p, line_end, "export ") == 0 and match_at(arena, p, line_end, "type ") == 0 and match_at(arena, p, line_end, "interface ") == 0 and match_at(arena, p, line_end, "if ") == 0 and match_at(arena, p, line_end, "if(") == 0:
+            ae := read_ident_end(arena, p, line_end)
+            if ae > p:
+                after_ae := skip_ws(arena, ae, line_end)
+                if after_ae < line_end and (arena[after_ae] as u64) == 61 and (after_ae + 1 >= line_end or (arena[after_ae + 1] as u64) != 61):
+                    ah := ts_types.hash_span(arena, p, ae - p)
+                    mut ci_var: u64 := 0
+                    mut is_const_var: u64 := 0
+                    while ci_var < const_vars.len():
+                        if const_vars.get(ci_var).or(0) == ah:
+                            is_const_var = 1
+                            ci_var = const_vars.len()
+                        else:
+                            ci_var = ci_var + 1
+                    if is_const_var == 1:
+                        println("TS_TYPE_ERR line \(line): cannot assign to const variable (TS2588)")
+                        errors = errors + 1
+                    else:
+                        lhs_ty := ts_types.sym_lookup(arena, pool_base, ah)
+                        if lhs_ty != ts_types.id_unknown():
+                            rhs_ty := infer_expr_type(arena, pool_base, after_ae + 1, line_end, gen_fns)
+                            if ts_types.is_assignable(arena, pool_base, rhs_ty, lhs_ty, 0) == 0:
+                                println("TS_TYPE_ERR line \(line): reassignment type mismatch (TS2322)")
+                                errors = errors + 1
+
         # Readonly property mutation check: `obj.prop = value` (TS2540)
         if match_at(arena, p, line_end, "const ") == 0 and match_at(arena, p, line_end, "let ") == 0 and match_at(arena, p, line_end, "function ") == 0:
             oe := read_ident_end(arena, p, line_end)
@@ -636,6 +669,7 @@ pub fn typecheck_ts_structural(arena: slice<mut u8>, src_off: u64, src_len: u64,
         line = line + 1
 
     gen_fns.free()
+    const_vars.free()
     fn_sig_hash.free()
     fn_sig_arity.free()
     fn_sig_p0.free()

@@ -66,6 +66,47 @@ pub fn qpack_dyn_bytes(arena: slice<u8>, dyn_base: u64) -> u64:
 pub fn qpack_dyn_insert_count(arena: slice<u8>, dyn_base: u64) -> u64:
     return rd64(arena, dyn_base + 24)
 
+## Insert `(name, value)` byte slices from `arena` into the bounded 4096-byte QPACK dynamic table.
+## Returns absolute entry index (>= 0) on success.
+pub fn qpack_dyn_insert_bytes(arena: slice<mut u8>, dyn_base: u64, name_off: u64, name_len_in: u64, val_off: u64, val_len_in: u64) -> u64:
+    mut nlen: u64 := name_len_in
+    mut vlen: u64 := val_len_in
+    if nlen > 64:
+        nlen = 64
+    if vlen > 60:
+        vlen = 60
+    entry_size := nlen + vlen + 32
+    mut used: u64 := rd64(arena, dyn_base + 16)
+    mut cnt: u64 := rd64(arena, dyn_base + 8)
+    mut head: u64 := rd64(arena, dyn_base + 0)
+    while (used + entry_size > QPACK_MAX_DYNAMIC_BYTES or cnt >= QPACK_MAX_DYN_ENTRIES) and cnt > 0:
+        oldest_slot := (head + QPACK_MAX_DYN_ENTRIES - cnt) % QPACK_MAX_DYN_ENTRIES
+        ooff := dyn_base + 32 + oldest_slot * QPACK_ENTRY_STRIDE
+        osize := rd16(arena, ooff) + rd16(arena, ooff + 2) + 32
+        if used >= osize:
+            used = used - osize
+        else:
+            used = 0
+        cnt = cnt - 1
+    slot := head % QPACK_MAX_DYN_ENTRIES
+    eoff := dyn_base + 32 + slot * QPACK_ENTRY_STRIDE
+    _ := wr16(arena, eoff + 0, nlen)
+    _ := wr16(arena, eoff + 2, vlen)
+    mut ni: u64 := 0
+    while ni < nlen:
+        arena[eoff + 4 + ni] = arena[name_off + ni]
+        ni = ni + 1
+    mut vi: u64 := 0
+    while vi < vlen:
+        arena[eoff + 68 + vi] = arena[val_off + vi]
+        vi = vi + 1
+    total_ins := rd64(arena, dyn_base + 24)
+    _ := wr64(arena, dyn_base + 0, head + 1)
+    _ := wr64(arena, dyn_base + 8, cnt + 1)
+    _ := wr64(arena, dyn_base + 16, used + entry_size)
+    _ := wr64(arena, dyn_base + 24, total_ins + 1)
+    return total_ins
+
 ## Insert `(name, value)` into the bounded 4096-byte QPACK dynamic table with FIFO eviction.
 ## Returns absolute entry index (>= 0) on success.
 pub fn qpack_dyn_insert(arena: slice<mut u8>, dyn_base: u64, name: string, value: string) -> u64:
@@ -235,28 +276,215 @@ pub fn qpack_dyn_get_rel(arena: slice<u8>, dyn_base: u64, rel_idx: u64, mut out_
     out_meta.set(3, rd16(arena, eoff + 2))
     return 0
 
-## Decode the `:path` pseudo-header from a QPACK-encoded HTTP/3 HEADERS payload (plain or Huffman).
-## Writes decoded path bytes to `arena[out_off .. out_off + path_len]`.
+## Look up dynamic entry by absolute index (0 = first ever inserted).
+## Writes `out_meta[0] = name_off`, `out_meta[1] = name_len`, `out_meta[2] = val_off`, `out_meta[3] = val_len`.
+## Returns 0 if found, 1 if evicted or out of range.
+pub fn qpack_dyn_get_abs(arena: slice<u8>, dyn_base: u64, abs_idx: u64, mut out_meta: List<u64>) -> u64:
+    total_ins := rd64(arena, dyn_base + 24)
+    cnt := rd64(arena, dyn_base + 8)
+    if abs_idx >= total_ins:
+        return 1
+    rel_idx := total_ins - 1 - abs_idx
+    if rel_idx >= cnt:
+        return 1
+    return qpack_dyn_get_rel(arena, dyn_base, rel_idx, out_meta)
+
+fn is_path_name(arena: slice<u8>, off: u64, len: u64) -> u64:
+    if len == 5 and (arena[off] as u64) == 58 and (arena[off + 1] as u64) == 112 and (arena[off + 2] as u64) == 97 and (arena[off + 3] as u64) == 116 and (arena[off + 4] as u64) == 104:
+        return 1
+    return 0
+
+fn is_method_name(arena: slice<u8>, off: u64, len: u64) -> u64:
+    if len == 7 and (arena[off] as u64) == 58 and (arena[off + 1] as u64) == 109 and (arena[off + 2] as u64) == 101 and (arena[off + 3] as u64) == 116 and (arena[off + 4] as u64) == 104 and (arena[off + 5] as u64) == 111 and (arena[off + 6] as u64) == 100:
+        return 1
+    return 0
+
+fn classify_method_bytes(arena: slice<u8>, off: u64, len: u64) -> u64:
+    if len == 3 and (arena[off] as u64) == 71 and (arena[off + 1] as u64) == 69 and (arena[off + 2] as u64) == 84:
+        return 1
+    if len == 4 and (arena[off] as u64) == 80 and (arena[off + 1] as u64) == 79 and (arena[off + 2] as u64) == 83 and (arena[off + 3] as u64) == 84:
+        return 2
+    return 0
+
+fn decode_qpack_string(arena: slice<mut u8>, off: u64, end_off: u64, prefix_bits: u64, huff_bit_mask: u64, out_off: u64, out_cap: u64, mut out_meta: List<u64>) -> u64:
+    if off >= end_off:
+        return 1
+    is_huff := (arena[off] as u64) & huff_bit_mask
+    mut im: List<u64> := []
+    rc := http2_hpack.decode_hpack_int(arena, off, end_off, prefix_bits, im)
+    slen := im.get(0).or(0)
+    sstart := im.get(1).or(end_off)
+    im.free()
+    if rc != 0 or sstart + slen > end_off:
+        return 1
+    mut dlen: u64 := slen
+    if is_huff != 0:
+        mut hm: List<u64> := []
+        hrc := http2_hpack.huffman_decode(arena, sstart, slen, arena, out_off, out_cap, hm)
+        dlen = hm.get(0).or(0)
+        hm.free()
+        if hrc != 0:
+            return 1
+    else:
+        if dlen > out_cap:
+            dlen = out_cap
+        mut ci: u64 := 0
+        while ci < dlen:
+            arena[out_off + ci] = arena[sstart + ci]
+            ci = ci + 1
+    out_meta.set(0, dlen)
+    out_meta.set(1, sstart + slen)
+    return 0
+
+## Decode RFC 9204 §4.3 QPACK encoder stream instructions into `dyn_base`.
 ## Uses `arena[sc_off .. sc_off + 256]` as temporary decode scratch.
-## Returns decoded path length (>= 1), or 0 if not found.
-pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out_off: u64, out_cap: u64, sc_off: u64) -> u64:
+## Returns number of instructions applied.
+pub fn qpack_decode_encoder_stream(arena: slice<mut u8>, data_off: u64, data_len: u64, dyn_base: u64, sc_off: u64) -> u64:
+    mut cur: u64 := data_off
+    end_off := data_off + data_len
+    mut applied: u64 := 0
+    while cur < end_off:
+        b := arena[cur] as u64
+        if (b & 128) != 0:
+            # 1THxxxxx: Insert With Name Reference
+            is_static := (b >> 6) & 1
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 6, m)
+            idx := m.get(0).or(0)
+            voff := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return applied
+            mut vm: List<u64> := [0, 0]
+            vrc := decode_qpack_string(arena, voff, end_off, 7, 128, sc_off + 128, 128, vm)
+            vlen := vm.get(0).or(0)
+            nxt := vm.get(1).or(end_off)
+            vm.free()
+            if vrc != 0:
+                return applied
+            if is_static == 1:
+                if idx == 1:
+                    arena[sc_off + 0] = 58 as u8
+                    arena[sc_off + 1] = 112 as u8
+                    arena[sc_off + 2] = 97 as u8
+                    arena[sc_off + 3] = 116 as u8
+                    arena[sc_off + 4] = 104 as u8
+                    _ := qpack_dyn_insert_bytes(arena, dyn_base, sc_off, 5, sc_off + 128, vlen)
+                    applied = applied + 1
+                elif idx >= 15 and idx <= 21:
+                    arena[sc_off + 0] = 58 as u8
+                    arena[sc_off + 1] = 109 as u8
+                    arena[sc_off + 2] = 101 as u8
+                    arena[sc_off + 3] = 116 as u8
+                    arena[sc_off + 4] = 104 as u8
+                    arena[sc_off + 5] = 111 as u8
+                    arena[sc_off + 6] = 100 as u8
+                    _ := qpack_dyn_insert_bytes(arena, dyn_base, sc_off, 7, sc_off + 128, vlen)
+                    applied = applied + 1
+                else:
+                    arena[sc_off + 0] = 120 as u8 # "x"
+                    _ := qpack_dyn_insert_bytes(arena, dyn_base, sc_off, 1, sc_off + 128, vlen)
+                    applied = applied + 1
+            else:
+                mut dm: List<u64> := [0, 0, 0, 0]
+                if qpack_dyn_get_rel(arena, dyn_base, idx, dm) == 0:
+                    _ := qpack_dyn_insert_bytes(arena, dyn_base, dm.get(0).or(0), dm.get(1).or(0), sc_off + 128, vlen)
+                    applied = applied + 1
+                dm.free()
+            cur = nxt
+        elif (b & 192) == 64:
+            # 01Hxxxxx: Insert With Literal Name
+            mut nm: List<u64> := [0, 0]
+            nrc := decode_qpack_string(arena, cur, end_off, 5, 32, sc_off, 128, nm)
+            nlen := nm.get(0).or(0)
+            voff := nm.get(1).or(end_off)
+            nm.free()
+            if nrc != 0:
+                return applied
+            mut vm: List<u64> := [0, 0]
+            vrc := decode_qpack_string(arena, voff, end_off, 7, 128, sc_off + 128, 128, vm)
+            vlen := vm.get(0).or(0)
+            nxt := vm.get(1).or(end_off)
+            vm.free()
+            if vrc != 0:
+                return applied
+            _ := qpack_dyn_insert_bytes(arena, dyn_base, sc_off, nlen, sc_off + 128, vlen)
+            applied = applied + 1
+            cur = nxt
+        elif (b & 224) == 32:
+            # 001xxxxx: Set Dynamic Table Capacity
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 5, m)
+            nxt := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return applied
+            cur = nxt
+        else:
+            # 000xxxxx: Duplicate
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 5, m)
+            idx := m.get(0).or(0)
+            nxt := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return applied
+            mut dm: List<u64> := [0, 0, 0, 0]
+            if qpack_dyn_get_rel(arena, dyn_base, idx, dm) == 0:
+                _ := qpack_dyn_insert_bytes(arena, dyn_base, dm.get(0).or(0), dm.get(1).or(0), dm.get(2).or(0), dm.get(3).or(0))
+                applied = applied + 1
+            dm.free()
+            cur = nxt
+    return applied
+
+## Decode `:path` and `:method` from a QPACK-encoded HTTP/3 HEADERS payload
+## with full static + dynamic table (relative & post-base) and Huffman support.
+## If `dyn_base > 0`, resolves dynamic references against `arena[dyn_base..]`.
+## Writes `method_out[0] = 1` (GET), `2` (POST), or `0` (other).
+## Returns decoded `:path` length, or 0 if not found.
+pub fn decode_request_headers(arena: slice<mut u8>, blk_off: u64, blk_len: u64, dyn_base: u64, out_off: u64, out_cap: u64, mut method_out: List<u64>, sc_off: u64) -> u64:
     end_off := blk_off + blk_len
-    if blk_len < 3:
+    method_out.set(0, 0)
+    if blk_len < 2:
         return 0
-    # 1) Skip Required Insert Count (8-bit prefix) and Delta Base (7-bit prefix)
+    # 1) Decode Required Insert Count (8-bit prefix) and Delta Base (S + 7-bit prefix)
     mut im: List<u64> := []
     if http2_hpack.decode_hpack_int(arena, blk_off, end_off, 8, im) != 0:
         im.free()
         return 0
+    enc_ric := im.get(0).or(0)
     mut cur: u64 := im.get(1).or(end_off)
     im.free()
+    if cur >= end_off:
+        return 0
+    s_bit := (arena[cur] as u64) & 128
     mut im2: List<u64> := []
     if http2_hpack.decode_hpack_int(arena, cur, end_off, 7, im2) != 0:
         im2.free()
         return 0
+    delta_base := im2.get(0).or(0)
     cur = im2.get(1).or(end_off)
     im2.free()
 
+    mut req_ic: u64 := 0
+    if enc_ric != 0 and dyn_base > 0:
+        total_ins := rd64(arena, dyn_base + 24)
+        max_entries := QPACK_MAX_DYNAMIC_BYTES / 32
+        full_range := 2 * max_entries
+        max_val := total_ins + max_entries
+        max_wrapped := (max_val / full_range) * full_range
+        req_ic = max_wrapped + enc_ric - 1
+        if req_ic > max_val and req_ic >= full_range:
+            req_ic = req_ic - full_range
+    mut base: u64 := req_ic
+    if s_bit == 0:
+        base = req_ic + delta_base
+    elif req_ic > delta_base:
+        base = req_ic - delta_base - 1
+    else:
+        base = 0
+
+    mut path_len: u64 := 0
     # 2) Scan QPACK field lines (RFC 9204 §4.5)
     while cur < end_off:
         b := arena[cur] as u64
@@ -269,11 +497,34 @@ pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out
             nxt := m.get(1).or(end_off)
             m.free()
             if rc != 0:
-                return 0
-            if is_static == 1 and idx == 1:
-                if out_cap >= 1:
+                return path_len
+            if is_static == 1:
+                if idx == 1 and out_cap >= 1:
                     arena[out_off] = 47 as u8 # "/"
-                    return 1
+                    path_len = 1
+                elif idx == 17:
+                    method_out.set(0, 1) # GET
+                elif idx == 20:
+                    method_out.set(0, 2) # POST
+            elif dyn_base > 0 and base > idx:
+                mut dm: List<u64> := [0, 0, 0, 0]
+                if qpack_dyn_get_abs(arena, dyn_base, base - 1 - idx, dm) == 0:
+                    d_noff := dm.get(0).or(0)
+                    d_nlen := dm.get(1).or(0)
+                    d_voff := dm.get(2).or(0)
+                    d_vlen := dm.get(3).or(0)
+                    if is_path_name(arena, d_noff, d_nlen) == 1:
+                        mut cl := d_vlen
+                        if cl > out_cap:
+                            cl = out_cap
+                        mut ci: u64 := 0
+                        while ci < cl:
+                            arena[out_off + ci] = arena[d_voff + ci]
+                            ci = ci + 1
+                        path_len = cl
+                    elif is_method_name(arena, d_noff, d_nlen) == 1:
+                        method_out.set(0, classify_method_bytes(arena, d_voff, d_vlen))
+                dm.free()
             cur = nxt
         elif (b & 192) == 64:
             # Literal Field Line with Name Reference (01NTxxxx): N=never-index, T=static
@@ -284,55 +535,61 @@ pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out
             val_off := m.get(1).or(end_off)
             m.free()
             if rc != 0:
-                return 0
+                return path_len
             mut sm: List<u64> := []
             src_rc := http2_hpack.decode_string_literal(arena, val_off, end_off, arena, sc_off, 256, sm)
             dlen := sm.get(0).or(0)
             nxt := sm.get(1).or(end_off)
             sm.free()
             if src_rc != 0:
-                return 0
-            if is_static == 1 and idx == 1:
-                mut copy_len: u64 := dlen
-                if copy_len > out_cap:
-                    copy_len = out_cap
-                mut ci: u64 := 0
-                while ci < copy_len:
-                    arena[out_off + ci] = arena[sc_off + ci]
-                    ci = ci + 1
-                return copy_len
+                return path_len
+            if is_static == 1:
+                if idx == 1:
+                    mut copy_len: u64 := dlen
+                    if copy_len > out_cap:
+                        copy_len = out_cap
+                    mut ci: u64 := 0
+                    while ci < copy_len:
+                        arena[out_off + ci] = arena[sc_off + ci]
+                        ci = ci + 1
+                    path_len = copy_len
+                elif idx >= 15 and idx <= 21:
+                    method_out.set(0, classify_method_bytes(arena, sc_off, dlen))
+            elif dyn_base > 0 and base > idx:
+                mut dm: List<u64> := [0, 0, 0, 0]
+                if qpack_dyn_get_abs(arena, dyn_base, base - 1 - idx, dm) == 0:
+                    d_noff := dm.get(0).or(0)
+                    d_nlen := dm.get(1).or(0)
+                    if is_path_name(arena, d_noff, d_nlen) == 1:
+                        mut copy_len: u64 := dlen
+                        if copy_len > out_cap:
+                            copy_len = out_cap
+                        mut ci: u64 := 0
+                        while ci < copy_len:
+                            arena[out_off + ci] = arena[sc_off + ci]
+                            ci = ci + 1
+                        path_len = copy_len
+                    elif is_method_name(arena, d_noff, d_nlen) == 1:
+                        method_out.set(0, classify_method_bytes(arena, sc_off, dlen))
+                dm.free()
             cur = nxt
         elif (b & 224) == 32:
             # Literal Field Line with Literal Name (001NHxxx)
-            is_huff := (b >> 3) & 1
-            mut m: List<u64> := []
-            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 3, m)
-            nlen := m.get(0).or(0)
-            nstart := m.get(1).or(end_off)
-            m.free()
-            if rc != 0 or nstart + nlen > end_off:
-                return 0
-            mut name_len: u64 := nlen
-            if is_huff == 1:
-                mut hm: List<u64> := []
-                hrc := http2_hpack.huffman_decode(arena, nstart, nlen, arena, sc_off, 128, hm)
-                name_len = hm.get(0).or(0)
-                hm.free()
-                if hrc != 0:
-                    return 0
-            else:
-                mut ni: u64 := 0
-                while ni < nlen and ni < 128:
-                    arena[sc_off + ni] = arena[nstart + ni]
-                    ni = ni + 1
+            mut nm: List<u64> := [0, 0]
+            nrc := decode_qpack_string(arena, cur, end_off, 3, 8, sc_off, 128, nm)
+            name_len := nm.get(0).or(0)
+            voff := nm.get(1).or(end_off)
+            nm.free()
+            if nrc != 0:
+                return path_len
             mut sm: List<u64> := []
-            vrc := http2_hpack.decode_string_literal(arena, nstart + nlen, end_off, arena, sc_off + 128, 128, sm)
+            vrc := http2_hpack.decode_string_literal(arena, voff, end_off, arena, sc_off + 128, 128, sm)
             vlen := sm.get(0).or(0)
             nxt := sm.get(1).or(end_off)
             sm.free()
             if vrc != 0:
-                return 0
-            if name_len == 5 and (arena[sc_off] as u64) == 58 and (arena[sc_off + 1] as u64) == 112 and (arena[sc_off + 2] as u64) == 97 and (arena[sc_off + 3] as u64) == 116 and (arena[sc_off + 4] as u64) == 104:
+                return path_len
+            if is_path_name(arena, sc_off, name_len) == 1:
                 mut copy_len: u64 := vlen
                 if copy_len > out_cap:
                     copy_len = out_cap
@@ -340,9 +597,81 @@ pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out
                 while ci < copy_len:
                     arena[out_off + ci] = arena[sc_off + 128 + ci]
                     ci = ci + 1
-                return copy_len
+                path_len = copy_len
+            elif is_method_name(arena, sc_off, name_len) == 1:
+                method_out.set(0, classify_method_bytes(arena, sc_off + 128, vlen))
+            cur = nxt
+        elif (b & 240) == 16:
+            # Indexed Field Line with Post-Base Index (0001xxxx)
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 4, m)
+            pb_idx := m.get(0).or(0)
+            nxt := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return path_len
+            if dyn_base > 0:
+                mut dm: List<u64> := [0, 0, 0, 0]
+                if qpack_dyn_get_abs(arena, dyn_base, base + pb_idx, dm) == 0:
+                    d_noff := dm.get(0).or(0)
+                    d_nlen := dm.get(1).or(0)
+                    d_voff := dm.get(2).or(0)
+                    d_vlen := dm.get(3).or(0)
+                    if is_path_name(arena, d_noff, d_nlen) == 1:
+                        mut cl := d_vlen
+                        if cl > out_cap:
+                            cl = out_cap
+                        mut ci: u64 := 0
+                        while ci < cl:
+                            arena[out_off + ci] = arena[d_voff + ci]
+                            ci = ci + 1
+                        path_len = cl
+                    elif is_method_name(arena, d_noff, d_nlen) == 1:
+                        method_out.set(0, classify_method_bytes(arena, d_voff, d_vlen))
+                dm.free()
             cur = nxt
         else:
-            # Post-base indexed / literal (unsupported for initial GET requests)
-            return 0
-    return 0
+            # Literal Field Line with Post-Base Name Reference (0000Nxxx)
+            mut m: List<u64> := []
+            rc := http2_hpack.decode_hpack_int(arena, cur, end_off, 3, m)
+            pb_idx := m.get(0).or(0)
+            val_off := m.get(1).or(end_off)
+            m.free()
+            if rc != 0:
+                return path_len
+            mut sm: List<u64> := []
+            src_rc := http2_hpack.decode_string_literal(arena, val_off, end_off, arena, sc_off, 256, sm)
+            dlen := sm.get(0).or(0)
+            nxt := sm.get(1).or(end_off)
+            sm.free()
+            if src_rc != 0:
+                return path_len
+            if dyn_base > 0:
+                mut dm: List<u64> := [0, 0, 0, 0]
+                if qpack_dyn_get_abs(arena, dyn_base, base + pb_idx, dm) == 0:
+                    d_noff := dm.get(0).or(0)
+                    d_nlen := dm.get(1).or(0)
+                    if is_path_name(arena, d_noff, d_nlen) == 1:
+                        mut copy_len: u64 := dlen
+                        if copy_len > out_cap:
+                            copy_len = out_cap
+                        mut ci: u64 := 0
+                        while ci < copy_len:
+                            arena[out_off + ci] = arena[sc_off + ci]
+                            ci = ci + 1
+                        path_len = copy_len
+                    elif is_method_name(arena, d_noff, d_nlen) == 1:
+                        method_out.set(0, classify_method_bytes(arena, sc_off, dlen))
+                dm.free()
+            cur = nxt
+    return path_len
+
+## Decode the `:path` pseudo-header from a QPACK-encoded HTTP/3 HEADERS payload (plain or Huffman).
+## Writes decoded path bytes to `arena[out_off .. out_off + path_len]`.
+## Uses `arena[sc_off .. sc_off + 256]` as temporary decode scratch.
+## Returns decoded path length (>= 1), or 0 if not found.
+pub fn decode_request_path(arena: slice<mut u8>, blk_off: u64, blk_len: u64, out_off: u64, out_cap: u64, sc_off: u64) -> u64:
+    mut m_out: List<u64> := [0]
+    plen := decode_request_headers(arena, blk_off, blk_len, 0, out_off, out_cap, m_out, sc_off)
+    m_out.free()
+    return plen
