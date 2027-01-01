@@ -117,12 +117,43 @@ pub fn fe_mul(left: List<u64>, right: List<u64>, mut output: List<u64>) -> u64:
     output.set(15, product.get(15).or(0))
     fe_carry(output)
     fe_carry(output)
+    return X25519_OK
+
+## Fast `output = (source * 121665) mod (2^255 - 19)` (a24 = 56129 + 1 * 2^16).
+fn fe_mul_a24(source: List<u64>, mut output: List<u64>) -> u64:
+    mut hi_carry: u64 := source.get(15).or(0) * 38
+    output.set(0, (source.get(0).or(0) * 56129) + hi_carry)
+    mut i: u64 := 1
+    while i < 16:
+        output.set(i, (source.get(i).or(0) * 56129) + source.get(i - 1).or(0))
+        i = i + 1
+    fe_carry(output)
     fe_carry(output)
     return X25519_OK
 
-## `output = (source^2) mod (2^255 - 19)`.
+## `output = (source^2) mod (2^255 - 19)` using symmetric upper-triangle multiplication (136 muls vs 256).
 pub fn fe_square(source: List<u64>, mut output: List<u64>) -> u64:
-    return fe_mul(source, source, output)
+    mut product := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut i: u64 := 0
+    while i < 16:
+        si := source.get(i).or(0)
+        diag := i + i
+        product.set(diag, product.get(diag).or(0) + (si * si))
+        si2 := si + si
+        mut j: u64 := i + 1
+        while j < 16:
+            slot := i + j
+            product.set(slot, product.get(slot).or(0) + (si2 * source.get(j).or(0)))
+            j = j + 1
+        i = i + 1
+    mut fold_index: u64 := 0
+    while fold_index < 15:
+        output.set(fold_index, product.get(fold_index).or(0) + (38 * product.get(fold_index + 16).or(0)))
+        fold_index = fold_index + 1
+    output.set(15, product.get(15).or(0))
+    fe_carry(output)
+    fe_carry(output)
+    return X25519_OK
 
 ## Branchless constant-time swap when `swap_bit` is 0 or 1.
 pub fn fe_cswap(mut left: List<u64>, mut right: List<u64>, swap_bit: u64) -> u64:
@@ -137,22 +168,52 @@ pub fn fe_cswap(mut left: List<u64>, mut right: List<u64>, swap_bit: u64) -> u64
         index = index + 1
     return X25519_OK
 
-## Modular inversion `output = source^(p - 2) mod p`.
+## Helper: square `x` `n` times in place using `tmp`.
+fn fe_sq_n(mut x: List<u64>, mut tmp: List<u64>, count: u64) -> u64:
+    mut i: u64 := 0
+    while i < count:
+        fe_square(x, tmp)
+        copy_limb_list(tmp, x)
+        i = i + 1
+    return X25519_OK
+
+## Modular inversion `output = source^(p - 2) mod p` using Curve25519 addition chain
+## (254 squares + 11 multiplies instead of 253 squares + 251 multiplies).
 pub fn fe_invert(source: List<u64>, mut output: List<u64>) -> u64:
-    mut temp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    copy_limb_list(source, output)
-    mut bit_index: u64 := 253
-    mut done: u64 := 0
-    while done == 0:
-        fe_square(output, temp)
-        copy_limb_list(temp, output)
-        if bit_index != 2 and bit_index != 4:
-            fe_mul(output, source, temp)
-            copy_limb_list(temp, output)
-        if bit_index == 0:
-            done = 1
-        else:
-            bit_index = bit_index - 1
+    mut t0 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut t1 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut t2 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut t3 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tmp := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    fe_square(source, t0)         # 2
+    fe_square(t0, t1)             # 4
+    fe_square(t1, t1)             # 8
+    fe_mul(source, t1, t1)        # 9
+    fe_mul(t0, t1, t0)            # 11
+    fe_square(t0, t2)             # 22
+    fe_mul(t1, t2, t1)            # 2^5 - 1
+    fe_square(t1, t2)
+    fe_sq_n(t2, tmp, 4)
+    fe_mul(t2, t1, t1)            # 2^10 - 1
+    copy_limb_list(t1, t2)
+    fe_sq_n(t2, tmp, 10)
+    fe_mul(t2, t1, t2)            # 2^20 - 1
+    copy_limb_list(t2, t3)
+    fe_sq_n(t3, tmp, 20)
+    fe_mul(t3, t2, t2)            # 2^40 - 1
+    fe_sq_n(t2, tmp, 10)
+    fe_mul(t2, t1, t1)            # 2^50 - 1
+    copy_limb_list(t1, t2)
+    fe_sq_n(t2, tmp, 50)
+    fe_mul(t2, t1, t2)            # 2^100 - 1
+    copy_limb_list(t2, t3)
+    fe_sq_n(t3, tmp, 100)
+    fe_mul(t3, t2, t2)            # 2^200 - 1
+    fe_sq_n(t2, tmp, 50)
+    fe_mul(t2, t1, t1)            # 2^250 - 1
+    fe_sq_n(t1, tmp, 5)           # 2^255 - 32
+    fe_mul(t1, t0, output)        # 2^255 - 21 = p - 2
     return X25519_OK
 
 ## Constant-time RFC 7748 Section 5 X25519 scalar multiplication:
@@ -225,7 +286,7 @@ pub fn x25519_scalarmult(
 
         fe_mul(aa_val, bb_val, x_two)
 
-        fe_mul(a24, e_val, tmp_sum)
+        fe_mul_a24(e_val, tmp_sum)
         fe_add(aa_val, tmp_sum, tmp_diff)
         fe_mul(e_val, tmp_diff, z_two)
 
