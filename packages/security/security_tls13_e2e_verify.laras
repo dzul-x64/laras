@@ -15,7 +15,7 @@
 
 use:
     gpmdi
-    pace
+    gpmdi
     tcp
     security_hmac
     security_x25519
@@ -213,14 +213,14 @@ fn seal_tls13_record(
 
 ## Exercise handshake authentication including certificate name and signature checks.
 pub fn main() -> u64:
-    pace_owner := pace.pace_open(40960)
+    pace_owner := gpmdi.open_store(40960)
     if pace_owner == 0:
         return 1
-    ticket := pace.pace_acquire(pace_owner, 36864, 8)
+    ticket := gpmdi.acquire_region(pace_owner, 36864, 8)
     if ticket == 0:
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.close_store(pace_owner)
         return 1
-    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    arena := linux.bytes(gpmdi.borrow_region(pace_owner, ticket))
 
     # Memory map inside single 36 KB PACE arena:
     # [0..32]=client_priv, [32..64]=basepoint, [64..96]=client_pub,
@@ -260,15 +260,15 @@ pub fn main() -> u64:
     connection := tcp.tcp_connect(TLS_PORT)
     if connection == 1:
         println("TLS13_HTTPS_VERIFY: FAIL (connect)")
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     if tcp.tcp_send(connection, slice(arena, 3072, hello_length)) != 0:
         println("TLS13_HTTPS_VERIFY: FAIL (send ClientHello)")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     # Read entire server first flight (may arrive across multiple TCP segments)
@@ -301,8 +301,8 @@ pub fn main() -> u64:
     if server_hello_record_length > receive_total or parse_server_hello(slice(arena, 4608, server_hello_record_length), server_hello_record_length, arena, 96) != 1:
         println("TLS13_HTTPS_VERIFY: FAIL (ServerHello)")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
     transcript_length = transcript_length + copy_bytes(arena, 4608 + 5, arena, 12800 + transcript_length, server_hello_record_length - 5)
     mut record_cursor: u64 := server_hello_record_length
@@ -422,8 +422,8 @@ pub fn main() -> u64:
     if aead_ok != 1 or cert_ok != 1 or ca_chain_ok != 1 or hostname_ok != 1 or negative_ca_ok != 1 or cert_verify_ok != 1 or server_finished_ok != 1:
         println("TLS13_HTTPS_VERIFY: FAIL (handshake aead=\(aead_ok) cert=\(cert_ok) ca=\(ca_chain_ok) host=\(hostname_ok) neg_ca=\(negative_ca_ok) cv=\(cert_verify_ok) sfin=\(server_finished_ok))")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     # Compute transcript_sf (includes server Finished) and derive application traffic keys
@@ -447,8 +447,8 @@ pub fn main() -> u64:
     if tcp.tcp_send(connection, slice(arena, 4096, client_finished_record_length)) != 0:
         println("TLS13_HTTPS_VERIFY: FAIL (send client Finished)")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     # Send encrypted HTTP/1.1 GET / (c_ap_key, c_ap_iv, seq=0)
@@ -457,8 +457,8 @@ pub fn main() -> u64:
     if tcp.tcp_send(connection, slice(arena, 4096, http_record_length)) != 0:
         println("TLS13_HTTPS_VERIFY: FAIL (send HTTPS GET)")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     # Read & decrypt OpenSSL's encrypted application response (skipping NewSessionTicket)
@@ -497,8 +497,8 @@ pub fn main() -> u64:
             app_cursor = app_cursor + 5 + app_body_length
 
     http_ok := contains_ascii(arena, 29184, http_length, "HTTP/1.0 200 ok")
-    _ := pace.pace_drop(pace_owner, ticket)
-    _ := pace.pace_close(pace_owner)
+    _ := gpmdi.release_region(pace_owner, ticket)
+    _ := gpmdi.close_store(pace_owner)
 
     println("TLS13_HTTPS_STAGES: aead=1 ca_chain=\(ca_chain_ok) hostname=\(hostname_ok) neg_ca=\(negative_ca_ok) cert_verify=\(cert_verify_ok) sfin=\(server_finished_ok) http_200=\(http_ok) http_bytes=\(http_length)")
     if http_ok == 1:

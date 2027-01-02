@@ -6,7 +6,7 @@
 
 use:
     gpmdi
-    pace
+    gpmdi
     tcp
     security_x25519
     security_tls13
@@ -153,14 +153,14 @@ fn parse_server_hello(response: slice<u8>, response_length: u64, out_server_publ
 
 ## Exchange handshake bytes over TCP and exercise key extraction.
 pub fn main() -> u64:
-    pace_owner := pace.pace_open(8192)
+    pace_owner := gpmdi.open_store(8192)
     if pace_owner == 0:
         return 1
-    ticket := pace.pace_acquire(pace_owner, 4096, 8)
+    ticket := gpmdi.acquire_region(pace_owner, 4096, 8)
     if ticket == 0:
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.close_store(pace_owner)
         return 1
-    arena := linux.bytes(pace.pace_borrow(pace_owner, ticket))
+    arena := linux.bytes(gpmdi.borrow_region(pace_owner, ticket))
 
     # Layout:
     # [0..32]=client_private, [32..64]=basepoint_u9, [64..96]=client_public,
@@ -182,16 +182,16 @@ pub fn main() -> u64:
     connection := tcp.tcp_connect(TLS_PORT)
     if connection == 1:
         println("TLS13_SOCKET_VERIFY: FAIL (connect refused)")
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     mut send_status := tcp.tcp_send(connection, slice(arena, 768, hello_length))
     if send_status != 0:
         println("TLS13_SOCKET_VERIFY: FAIL (send)")
         _ := tcp.tcp_close(connection)
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     bytes_received := tcp.tcp_receive(connection, slice(arena, 1280, 2560))
@@ -199,8 +199,8 @@ pub fn main() -> u64:
 
     if parse_server_hello(slice(arena, 1280, 2560), bytes_received, arena, 96) != 1:
         println("TLS13_SOCKET_VERIFY: FAIL (invalid ServerHello, bytes=\(bytes_received))")
-        _ := pace.pace_drop(pace_owner, ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 1
 
     handshake_state = security_tls13.tls13_advance_state(handshake_state, 2)
@@ -214,8 +214,8 @@ pub fn main() -> u64:
         nonzero_shared = nonzero_shared | (arena[128 + check_index] as u64)
         check_index = check_index + 1
 
-    _ := pace.pace_drop(pace_owner, ticket)
-    _ := pace.pace_close(pace_owner)
+    _ := gpmdi.release_region(pace_owner, ticket)
+    _ := gpmdi.close_store(pace_owner)
 
     if handshake_state == 2 and nonzero_shared != 0:
         println("TLS13_SOCKET_VERIFY: PASS (openssl_bytes=\(bytes_received), version=0x0304, group=x25519)")
