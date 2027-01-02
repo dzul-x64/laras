@@ -52,3 +52,15 @@ Migrate strictly bottom-up so no circular bootstrap dependency or recursive meta
 - Verify `G2 == G3` byte identity after touching any `compiler/` module.
 - Run affected `*_verify.laras` tests and `syntax_matrix_verify.laras` (`-O0`–`-O3`) + `syntax_matrix_negative_verify.laras`.
 - Do not modify `bootstrap/C/pair_pin.txt`, `bootstrap/C/pair_verify.c`, `bootstrap/C/snapshot.c`, or `bootstrap/E1/`.
+
+## 5. G4/G5 Executed Migration Status (`c209fea..HEAD`)
+
+- **All 33 non-exempt consumer files calling `pace.` migrated to `gpmdi`:**
+  - Wave 1 (`library/`): `library/alloc/owned.laras` (`c209fea`, via new `gpmdi.grow_region`).
+  - Wave 2 (`compiler/`): `compiler/driver/native_cc.laras`, `compiler/driver/laras.laras`, `compiler/laras_native/mod_shard_verify.laras` (`74fef6e`, `G2 == G3 PASS 1,813,984 B`).
+  - Wave 3 (`tools/`): 15 files (`329dfc7`; `laras_check.laras`, `lsp/main.laras`, `mcp/main.laras` compile verified).
+  - Wave 4 (`packages/`, `examples/`): 14 files (`92adb92`; `gpmdi_pace/main.laras`, `inventory/main.laras`, `aethelgard_sstable_verify.laras` verified).
+  - Wave 5 (internal tests): `compiler/std/pace_verify.laras` and `compiler/std/owned_verify.laras` retain direct `pace.` solely for internal `U + C + R + A = L` ledger invariant assertions (no private PACE ledger internals re-exported through `gpmdi`).
+- **Remaining `\bpace\.` references across all 621 `.laras` files:** ONLY `library/alloc/gpmdi.laras`, `compiler/std/pace_verify.laras`, `compiler/std/owned_verify.laras`, string literal filename `"pace.laras"` in `tools/bootstrap/laras_bootstrap.laras`, comment in `library/std/mem.laras`, and text scanners `policy_check.laras` / `lsp_alloc.laras`. **Zero consumer `pace.` bypasses remain.**
+- **Still open for future dedicated migration:** 104 direct `linux.alloc(` files (primarily `packages/web/` and `compiler/std/*_verify.laras`) and 1,970 `_* :=` discard lines tied to future G1 `?` / H9 automatic cleanup.
+- **G5 Verification Suite (11/11 PASS):** `verify_status_verify`, `naming_parity_verify`, `argument_binding_verify`, `project_value_verify`, `source_location_verify`, `short_circuit_opt_verify`, `syntax_matrix_verify`, `syntax_matrix_negative_verify`, `lrt3_fn_cache_verify`, `mod_shard_verify`, `owned_verify`.
