@@ -193,7 +193,7 @@ fn stage_one(memory: slice<mut u8>, compiler_directory: string, work_directory: 
     target := join_c_path(memory, PATH_SECOND_OFFSET, work_directory, output_name)
     return copy_file_streaming(memory, source, target, 0)
 
-## Mirror `bootstrap/native/stage-compiler.sh`: copy the exact 16-module closure.
+## Mirror the full 18-module native compiler closure.
 pub fn command_stage(memory: slice<mut u8>, compiler_directory: string, work_directory: string) -> u64:
     _ := make_directory_bytes(work_directory)
     if stage_one(memory, compiler_directory, work_directory, "frontend/tokens.laras", "tokens.laras") != 0:
@@ -220,6 +220,10 @@ pub fn command_stage(memory: slice<mut u8>, compiler_directory: string, work_dir
         return 1
     if stage_one(memory, compiler_directory, work_directory, "ir/laras_to_tac.laras", "laras_to_tac.laras") != 0:
         return 1
+    if stage_one(memory, compiler_directory, work_directory, "backend/fn_cache.laras", "fn_cache.laras") != 0:
+        return 1
+    if stage_one(memory, compiler_directory, work_directory, "backend/pgo_profile.laras", "pgo_profile.laras") != 0:
+        return 1
     if stage_one(memory, compiler_directory, work_directory, "backend/host_x64.laras", "host_x64.laras") != 0:
         return 1
     if stage_one(memory, compiler_directory, work_directory, "backend/tac_x64.laras", "tac_x64.laras") != 0:
@@ -243,13 +247,13 @@ fn stage_compiler_into_suffix(memory: slice<mut u8>, output_path: string, suffix
     cursor = append_bytes(memory, cursor, "mkdir -p -- '")
     cursor = append_bytes(memory, cursor, output_path)
     cursor = append_bytes(memory, cursor, suffix)
-    cursor = append_bytes(memory, cursor, "' && cp -- compiler/frontend/tokens.laras compiler/diagnostics/diag.laras compiler/frontend/consts.laras compiler/frontend/lexer.laras compiler/semantic/rules.laras compiler/diagnostics/diagnostics.laras compiler/semantic/source_graph.laras compiler/ir/tac.laras compiler/ir/tac_state.laras compiler/ir/tac_collections.laras library/alloc/pace.laras compiler/ir/laras_to_tac.laras compiler/backend/host_x64.laras compiler/backend/tac_x64.laras compiler/backend/native_image.laras compiler/driver/native_cc.laras '")
+    cursor = append_bytes(memory, cursor, "' && cp -- compiler/frontend/tokens.laras compiler/diagnostics/diag.laras compiler/frontend/consts.laras compiler/frontend/lexer.laras compiler/semantic/rules.laras compiler/diagnostics/diagnostics.laras compiler/semantic/source_graph.laras compiler/ir/tac.laras compiler/ir/tac_state.laras compiler/ir/tac_collections.laras library/alloc/pace.laras compiler/ir/laras_to_tac.laras compiler/backend/fn_cache.laras compiler/backend/pgo_profile.laras compiler/backend/host_x64.laras compiler/backend/tac_x64.laras compiler/backend/native_image.laras compiler/driver/native_cc.laras '")
     cursor = append_bytes(memory, cursor, output_path)
     cursor = append_bytes(memory, cursor, suffix)
     cursor = append_bytes(memory, cursor, "/'")
     return run_shell_finish(memory, cursor)
 
-## Regenerate compiler binary (`--fast` builds G1 only; full mode verifies G2 == G3).
+## Regenerate compiler binary (default builds G1 only; --verify checks G2 == G3).
 pub fn command_regenerate(memory: slice<mut u8>, fast_mode: u64, seed_path: string, output_path: string) -> u64:
     if path_exists_bytes(seed_path) == 0:
         write_line("BOOTSTRAP_ERROR: seed binary not found")
@@ -323,7 +327,8 @@ pub fn command_regenerate(memory: slice<mut u8>, fast_mode: u64, seed_path: stri
     return copy_status
 
 ## Install regenerated Linux x64 toolchain atomically into a fresh directory.
-pub fn command_install(memory: slice<mut u8>, seed_path: string, destination: string) -> u64:
+## Default builds G1 only; verify_mode == 1 runs G1 -> G2 -> G3 and checks G2 == G3.
+pub fn command_install(memory: slice<mut u8>, verify_mode: u64, seed_path: string, destination: string) -> u64:
     if path_exists_bytes(destination) == 1:
         write_line("BOOTSTRAP_ERROR: destination already exists")
         return 2
@@ -359,7 +364,10 @@ pub fn command_install(memory: slice<mut u8>, seed_path: string, destination: st
     cursor = append_bytes(memory, cursor, destination)
     cursor = append_bytes(memory, cursor, ".laras-install-staging/regen' && PATH=/nonexistent '")
     cursor = append_bytes(memory, cursor, seed_path)
-    cursor = append_bytes(memory, cursor, "' native_cc.laras linux-x64 g1 && PATH=/nonexistent ./g1 native_cc.laras linux-x64 g2 && PATH=/nonexistent ./g2 native_cc.laras linux-x64 g3 && cmp -s g2 g3 && cp -- g3 '../bin/laras-native' && chmod +x -- '../bin/laras-native'")
+    if verify_mode == 1:
+        cursor = append_bytes(memory, cursor, "' native_cc.laras linux-x64 g1 && PATH=/nonexistent ./g1 native_cc.laras linux-x64 g2 && PATH=/nonexistent ./g2 native_cc.laras linux-x64 g3 && cmp -s g2 g3 && cp -- g3 '../bin/laras-native' && chmod +x -- '../bin/laras-native'")
+    else:
+        cursor = append_bytes(memory, cursor, "' native_cc.laras linux-x64 g1 && cp -- g1 '../bin/laras-native' && chmod +x -- '../bin/laras-native'")
     if run_shell_finish(memory, cursor) != 0:
         write_line("BOOTSTRAP_ERROR: G1/G2/G3 regeneration or parity check failed")
         _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
@@ -397,7 +405,10 @@ pub fn command_install(memory: slice<mut u8>, seed_path: string, destination: st
         return 1
 
     _ := remove_tree_suffix(memory, destination, ".laras-install-staging")
-    write_line("BOOTSTRAP_INSTALL: PASS (G2 == G3 byte-identical)")
+    if verify_mode == 1:
+        write_line("BOOTSTRAP_INSTALL: PASS (G2 == G3 byte-identical)")
+    else:
+        write_line("BOOTSTRAP_INSTALL: PASS (fast G1)")
     return 0
 
 ## Cold recovery via the single minimal C launcher (`bootstrap/C/bootstrap.sh`).
@@ -420,7 +431,7 @@ pub fn command_recover(memory: slice<mut u8>, destination: string) -> u64:
 ## Dispatch installation and recovery using the bootstrap command arguments.
 pub fn main() -> u64:
     if linux.argc() < 2:
-        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [args...]")
+        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [--verify|--fast] [args...]")
         return 2
 
     pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
@@ -439,17 +450,21 @@ pub fn main() -> u64:
             result_code = command_stage(memory, linux.arg(2), linux.arg(3))
     elif strings_equal(subcommand, "regenerate") == 1:
         if linux.argc() == 4:
-            result_code = command_regenerate(memory, 0, linux.arg(2), linux.arg(3))
+            result_code = command_regenerate(memory, 1, linux.arg(2), linux.arg(3))
         elif linux.argc() == 5 and strings_equal(linux.arg(2), "--fast") == 1:
             result_code = command_regenerate(memory, 1, linux.arg(3), linux.arg(4))
+        elif linux.argc() == 5 and strings_equal(linux.arg(2), "--verify") == 1:
+            result_code = command_regenerate(memory, 0, linux.arg(3), linux.arg(4))
     elif strings_equal(subcommand, "install") == 1:
         if linux.argc() == 4:
-            result_code = command_install(memory, linux.arg(2), linux.arg(3))
+            result_code = command_install(memory, 0, linux.arg(2), linux.arg(3))
+        elif linux.argc() == 5 and strings_equal(linux.arg(2), "--verify") == 1:
+            result_code = command_install(memory, 1, linux.arg(3), linux.arg(4))
     elif strings_equal(subcommand, "recover") == 1:
         if linux.argc() == 3:
             result_code = command_recover(memory, linux.arg(2))
     else:
-        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [args...]")
+        write_line("usage: laras_bootstrap <stage|regenerate|install|recover> [--verify|--fast] [args...]")
 
     _ := pace.pace_drop(pace_owner, ticket)
     _ := pace.pace_close(pace_owner)
