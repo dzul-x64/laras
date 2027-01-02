@@ -139,6 +139,383 @@ fn run_shard_worker(in_path: string, out_path: string, mod_id: u64) -> u64:
     lens.free()
     return wrc
 
+## Worker entrypoint: lex a byte range [offset .. offset+length) of in_path into a verified shard.
+fn run_shard_slice_worker(in_path: string, offset: u64, length: u64, out_path: string, mod_id: u64) -> u64:
+    total_read := offset + length
+    if length == 0 or total_read > 67108864:
+        return 1
+    mut rc := 2
+    owner := pace.pace_open(total_read)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, total_read, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            buf := linux.bytes(payload)
+            match linux.open_path(in_path):
+                ok(rf):
+                    mut pos := 0
+                    mut rstat := 0
+                    while rstat == 0 and pos < total_read:
+                        match linux.read(rf, slice(buf, pos, total_read - pos)):
+                            ok(n):
+                                if n == 0:
+                                    rstat = 3
+                                else:
+                                    pos = pos + n
+                            err(re):
+                                rstat = 4
+                    match linux.close(rf):
+                        ok(closed):
+                            mut c_ok := 0
+                        err(ce):
+                            rstat = 5
+                    if rstat == 0 and pos >= total_read:
+                        sb.reset()
+                        mut bi := 0
+                        while bi < length:
+                            sb.byte((buf[offset + bi] as u64) & 255)
+                            bi = bi + 1
+                        mut kinds: List<u64> := []
+                        mut vals: List<u64> := []
+                        mut sts: List<u64> := []
+                        mut lens: List<u64> := []
+                        mut indent: List<u64> := []
+                        lex_rc := lexer.tokenize_lines(sb.as_str(), kinds, vals, sts, lens, indent, 0)
+                        indent.free()
+                        if lex_rc == 0:
+                            stotal := mod_shard.encoded_size(kinds.len())
+                            sowner := pace.pace_open(stotal)
+                            if sowner != 0:
+                                sticket := pace.pace_acquire(sowner, stotal, 1)
+                                spayload := pace.pace_borrow(sowner, sticket)
+                                if spayload != 0:
+                                    sbuf := linux.bytes(spayload)
+                                    rc = mod_shard.write_shard_file(out_path, mod_id, kinds, vals, sts, lens, sbuf)
+                                    if pace.pace_drop(sowner, sticket) != 0:
+                                        rc = 6
+                                if pace.pace_close(sowner) != 0:
+                                    rc = 7
+                        else:
+                            rc = 90
+                        kinds.free()
+                        vals.free()
+                        sts.free()
+                        lens.free()
+                    else:
+                        rc = rstat
+                err(oe):
+                    rc = 2
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 8
+        if pace.pace_close(owner) != 0:
+            rc = 9
+    return rc
+
+fn append_bytes_str(mut out: slice<mut u8>, pos: u64, text: string) -> u64:
+    mut p := pos
+    mut i := 0
+    while i < str.len(text):
+        out[p] = (str.at(text, i) & 255) as u8
+        p = p + 1
+        i = i + 1
+    return p
+
+fn append_u64_dec(mut out: slice<mut u8>, pos: u64, value: u64) -> u64:
+    if value == 0:
+        out[pos] = 48
+        return pos + 1
+    mut digits: [u8; 20] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut v := value
+    mut dlen := 0
+    while v > 0:
+        digits[dlen] = (48 + (v % 10)) as u8
+        v = v / 10
+        dlen = dlen + 1
+    mut p := pos
+    while dlen > 0:
+        dlen = dlen - 1
+        out[p] = digits[dlen]
+        p = p + 1
+    return p
+
+fn format_plex_src_path(pid: u64, mut out: slice<mut u8>) -> u64:
+    mut p := append_bytes_str(out, 0, "/tmp/laras-plex-")
+    p = append_u64_dec(out, p, pid)
+    p = append_bytes_str(out, p, ".src")
+    return p
+
+fn format_plex_shard_path(pid: u64, idx: u64, mut out: slice<mut u8>) -> u64:
+    mut p := append_bytes_str(out, 0, "/tmp/laras-plex-")
+    p = append_u64_dec(out, p, pid)
+    p = append_bytes_str(out, p, "-")
+    p = append_u64_dec(out, p, idx)
+    p = append_bytes_str(out, p, ".shard")
+    return p
+
+fn build_unique_module_starts(modules: List<u64>, slen: u64, mut starts: List<u64>):
+    starts.add(0)
+    mut i := 4
+    while i + 2 < modules.len():
+        off := modules.get(i + 2).or(0)
+        if off > 0 and off < slen:
+            mut seen := 0
+            mut j := 0
+            while j < starts.len():
+                if starts.get(j).or(0) == off:
+                    seen = 1
+                    break
+                j = j + 1
+            if seen == 0:
+                starts.add(off)
+        i = i + 4
+    # Insertion sort ascending
+    mut a := 1
+    while a < starts.len():
+        key := starts.get(a).or(0)
+        mut b := a
+        while b > 0 and starts.get(b - 1).or(0) > key:
+            starts.set(b, starts.get(b - 1).or(0))
+            b = b - 1
+        starts.set(b, key)
+        a = a + 1
+
+## Spawn up to req_jobs (max 8) workers to lex module-aligned slices of source in parallel.
+## Merges verified token shards in strict canonical order 0..W-1, stripping intermediate EOF tokens.
+## Always reaps all spawned PIDs and removes all temp files before returning.
+fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut out_kinds: List<u64>, mut out_vals: List<u64>, mut out_sts: List<u64>, mut out_lens: List<u64>) -> u64:
+    slen := str.len(source)
+    if slen < 1024 or modules.len() < 16 or req_jobs < 2:
+        return 1
+    mut max_w := req_jobs
+    if max_w > 8:
+        max_w = 8
+    mut mstarts: List<u64> := []
+    build_unique_module_starts(modules, slen, mstarts)
+    mcount := mstarts.len()
+    if mcount < 2:
+        mstarts.free()
+        return 1
+    mut w := max_w
+    if w > mcount:
+        w = mcount
+    mut cstarts: List<u64> := []
+    mut cends: List<u64> := []
+    mut ci := 0
+    while ci < w:
+        target_off := (slen * ci) / w
+        mut chosen := mstarts.get(0).or(0)
+        if ci > 0:
+            prev := cstarts.get(ci - 1).or(0)
+            mut found := 0
+            mut mi := 0
+            while mi < mcount:
+                cand := mstarts.get(mi).or(0)
+                if cand > prev and cand >= target_off:
+                    chosen = cand
+                    found = 1
+                    break
+                mi = mi + 1
+            if found == 0:
+                break
+        cstarts.add(chosen)
+        ci = ci + 1
+    mstarts.free()
+    w = cstarts.len()
+    if w < 2:
+        cstarts.free()
+        cends.free()
+        return 1
+    ci = 0
+    while ci < w:
+        if ci + 1 < w:
+            cends.add(cstarts.get(ci + 1).or(0))
+        else:
+            cends.add(slen)
+        ci = ci + 1
+
+    pid := native_image.clock_ns() & 16777215
+    mut src_pbuf: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    src_plen := format_plex_src_path(pid, slice(src_pbuf, 0, 64))
+    src_path := slice(src_pbuf, 0, src_plen)
+
+    # Write concatenated source once to temp file
+    mut src_rc := 2
+    s_owner := pace.pace_open(slen)
+    if s_owner != 0:
+        s_ticket := pace.pace_acquire(s_owner, slen, 1)
+        s_payload := pace.pace_borrow(s_owner, s_ticket)
+        if s_payload != 0:
+            s_buf := linux.bytes(s_payload)
+            mut si := 0
+            while si < slen:
+                s_buf[si] = (str.at(source, si) & 255) as u8
+                si = si + 1
+            match linux.unlink_at(src_path):
+                ok(u):
+                    mut u_ok := 0
+                err(ue):
+                    mut u_err := 0
+            match linux.create_file(src_path):
+                ok(wf):
+                    match linux.write_all(wf, slice(s_buf, 0, slen)):
+                        ok(nw):
+                            if nw == slen:
+                                src_rc = 0
+                            else:
+                                src_rc = 5
+                        err(we):
+                            src_rc = 5
+                    match linux.close(wf):
+                        ok(closed):
+                            mut c_ok := 0
+                        err(ce):
+                            src_rc = 6
+                err(oe):
+                    src_rc = 2
+            if pace.pace_drop(s_owner, s_ticket) != 0:
+                src_rc = 3
+        if pace.pace_close(s_owner) != 0:
+            src_rc = 4
+    mut spawned_any := 0
+    mut pids: List<u64> := []
+    mut spawn_err := src_rc
+    mut sh_owner := 0
+    mut sh_ticket := 0
+    mut sh_payload := 0
+    mut wi := 0
+    if src_rc == 0:
+        sh_owner = pace.pace_open(1024)
+        if sh_owner == 0:
+            spawn_err = 5
+        if spawn_err == 0:
+            sh_ticket = pace.pace_acquire(sh_owner, 1024, 1)
+            sh_payload = pace.pace_borrow(sh_owner, sh_ticket)
+            if sh_payload == 0:
+                spawn_err = 5
+    while wi < w and spawn_err == 0:
+        sh_mem := linux.bytes(sh_payload)
+        sh_pbuf := slice(sh_mem, 0, 64)
+        argv_buf := slice(sh_mem, 64, 512)
+        sh_len := format_plex_shard_path(pid, wi, sh_pbuf)
+        c_off := cstarts.get(wi).or(0)
+        c_len := cends.get(wi).or(0) - c_off
+        mut ap := 0
+        ap = append_bytes_str(argv_buf, ap, "--shard-slice")
+        argv_buf[ap] = 0
+        ap = ap + 1
+        mut k := 0
+        while k < src_plen:
+            argv_buf[ap] = src_pbuf[k]
+            ap = ap + 1
+            k = k + 1
+        argv_buf[ap] = 0
+        ap = ap + 1
+        ap = append_u64_dec(argv_buf, ap, c_off)
+        argv_buf[ap] = 0
+        ap = ap + 1
+        ap = append_u64_dec(argv_buf, ap, c_len)
+        argv_buf[ap] = 0
+        ap = ap + 1
+        k = 0
+        while k < sh_len:
+            argv_buf[ap] = sh_pbuf[k]
+            ap = ap + 1
+            k = k + 1
+        argv_buf[ap] = 0
+        ap = ap + 1
+        ap = append_u64_dec(argv_buf, ap, wi)
+        argv_buf[ap] = 0
+        ap = ap + 1
+        cpid := linux.spawn_argv(linux.arg(0), slice(argv_buf, 0, ap))
+        if cpid == 0 or cpid >= 18446744073709547520:
+            spawn_err = 5
+            break
+        pids.add(cpid)
+        wi = wi + 1
+
+    # Always reap EVERY spawned PID
+    mut wait_err := 0
+    mut pi := 0
+    while pi < pids.len():
+        expected_pid := pids.get(pi).or(0)
+        wstatus := linux.wait_pid(expected_pid)
+        if wstatus != expected_pid:
+            wait_err = 6
+        pi = pi + 1
+    pids.free()
+
+    # Always remove source temp file
+    match linux.unlink_at(src_path):
+        ok(u):
+            mut u_ok := 0
+        err(ue):
+            mut u_err := 0
+
+    # Read & merge shards in strict canonical order 0..W-1
+    mut merge_err := 0
+    if spawn_err != 0 or wait_err != 0:
+        merge_err = 7
+    mut rd_cap := 16777216
+    mut rd_owner := 0
+    mut rd_ticket := 0
+    mut rd_payload := 0
+    if merge_err == 0:
+        rd_owner = pace.pace_open(rd_cap)
+        if rd_owner == 0:
+            merge_err = 8
+        else:
+            rd_ticket = pace.pace_acquire(rd_owner, rd_cap, 1)
+            rd_payload = pace.pace_borrow(rd_owner, rd_ticket)
+            if rd_payload == 0:
+                merge_err = 9
+    wi = 0
+    while wi < w and sh_payload != 0:
+        sh_mem := linux.bytes(sh_payload)
+        sh_pbuf := slice(sh_mem, 0, 64)
+        sh_len := format_plex_shard_path(pid, wi, sh_pbuf)
+        sh_path := slice(sh_pbuf, 0, sh_len)
+        if merge_err == 0:
+            c_off := cstarts.get(wi).or(0)
+            mut sk: List<u64> := []
+            mut sv: List<u64> := []
+            mut ss: List<u64> := []
+            mut sl: List<u64> := []
+            rd_buf := linux.bytes(rd_payload)
+            if mod_shard.read_shard_file_slice(sh_path, wi, c_off, sk, sv, ss, sl, rd_buf) != 0:
+                merge_err = 10
+            else:
+                mut tn := sk.len()
+                if wi + 1 < w and tn > 0 and sk.get(tn - 1).or(0) == 99:
+                    tn = tn - 1
+                mut ti := 0
+                while ti < tn:
+                    out_kinds.add(sk.get(ti).or(0))
+                    out_vals.add(sv.get(ti).or(0))
+                    out_sts.add(ss.get(ti).or(0))
+                    out_lens.add(sl.get(ti).or(0))
+                    ti = ti + 1
+            sk.free()
+            sv.free()
+            ss.free()
+            sl.free()
+        match linux.unlink_at(sh_path):
+            ok(u):
+                mut u_ok := 0
+            err(ue):
+                mut u_err := 0
+        wi = wi + 1
+    if sh_owner != 0:
+        if sh_ticket != 0:
+            _sd := pace.pace_drop(sh_owner, sh_ticket)
+        _sc := pace.pace_close(sh_owner)
+    if rd_owner != 0:
+        if rd_ticket != 0:
+            _d := pace.pace_drop(rd_owner, rd_ticket)
+        _c := pace.pace_close(rd_owner)
+    cstarts.free()
+    cends.free()
+    return merge_err
+
 fn compiler_fingerprint() -> u64:
     exe := linux.arg(0)
     mut h := 9001
@@ -270,7 +647,7 @@ fn try_write_default_cache(path: slice<mut u8>, tmp_path: slice<mut u8>, key: u6
             rc = 4
     return rc
 
-fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_count: u64, artifact_bytes: u64, read_ns: u64, write_ns: u64, total_ns: u64, cache_hit: u64, timings: List<u64>):
+fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_count: u64, artifact_bytes: u64, read_ns: u64, write_ns: u64, total_ns: u64, cache_hit: u64, plex_status: u64, timings: List<u64>):
     sb.reset()
     sb.str("TIMING target=")
     sb.str(target)
@@ -304,11 +681,13 @@ fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_co
     sb.u64(write_ns)
     sb.str(" cache_hit=")
     sb.u64(cache_hit)
+    sb.str(" plex=")
+    sb.u64(plex_status)
     sb.str(" total_ns=")
     sb.u64(total_ns)
     println(sb.as_str())
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, read_ns: u64, t_total0: u64) -> u64:
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, read_ns: u64, t_total0: u64) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -326,6 +705,7 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
     mut timings: List<u64> := []
     mut built := 0
     mut cache_hit := 0
+    mut plex_status := 0
     mut use_default_cache := 0
     mut default_key := 0
     mut cache_bin_buf: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -367,7 +747,26 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
             built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
         elif emit_timing == 1:
             mut empty_profile: List<u64> := []
-            built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+            if is_linux == 1 and jobs > 1 and modules.len() >= 16:
+                mut pk: List<u64> := []
+                mut pv: List<u64> := []
+                mut ps: List<u64> := []
+                mut pl: List<u64> := []
+                t_lex0 := native_image.clock_ns()
+                plex_rc := parallel_lex_source(source, modules, jobs, pk, pv, ps, pl)
+                lex_ns := native_image.clock_ns() - t_lex0
+                plex_status = 100 + plex_rc
+                if plex_rc == 0:
+                    plex_status = 1
+                    built = native_image.build_measured_timed_prelexed(is_linux, source, modules, pk, pv, ps, pl, bin, structured, opt_level, timings, empty_profile, lex_ns)
+                else:
+                    built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                pk.free()
+                pv.free()
+                ps.free()
+                pl.free()
+            else:
+                built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
             empty_profile.free()
         else:
             built = native_image.build_image_opt(is_linux, source, modules, bin, structured, opt_level)
@@ -387,7 +786,7 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
         write_ns = native_image.clock_ns() - t_wr0
     if emit_timing == 1 and result == 0 and timings.len() >= 8:
         total_ns := native_image.clock_ns() - t_total0
-        emit_timing_line(target, opt_level, source_bytes, module_count, artifact_bytes, read_ns, write_ns, total_ns, cache_hit, timings)
+        emit_timing_line(target, opt_level, source_bytes, module_count, artifact_bytes, read_ns, write_ns, total_ns, cache_hit, plex_status, timings)
     cached_wns.free()
     cached_len.free()
     timings.free()
@@ -436,6 +835,8 @@ fn parse_opt_flag(argument: string) -> u64:
 pub fn main() -> u64:
     if linux.argc() == 5 and eq_argument(linux.arg(1), "--shard-module") == 1:
         return run_shard_worker(linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
+    if linux.argc() == 7 and eq_argument(linux.arg(1), "--shard-slice") == 1:
+        return run_shard_slice_worker(linux.arg(2), parse_u64_decimal(linux.arg(3)), parse_u64_decimal(linux.arg(4)), linux.arg(5), parse_u64_decimal(linux.arg(6)))
     if linux.argc() < 3 or linux.argc() > 14:
         println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>] [--jobs <N>] [--no-cache] [--timing]")
         return 1
@@ -489,7 +890,7 @@ pub fn main() -> u64:
         elif eff_argc >= 4 and eff_argc < 5:
             status = 2
         if status == 0:
-            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, read_ns, t_total0)
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, read_ns, t_total0)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
     modules.free()

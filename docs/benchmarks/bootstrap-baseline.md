@@ -345,3 +345,37 @@ Plan: [docs/superpowers/plans/2027-01-02-task7-horizon-plan.md](../superpowers/p
 - `laras doctor`: **42** (`LSP_VERIFY: PASS (13/13, frames=6)`)
 - `BOOT_FAST_MS` (`install`): **2.711,4 ms** (`BOOTSTRAP_INSTALL: PASS (fast G1 -O0)`)
 - `BOOT_VERIFY_MS` (`install --verify`): **5.054,2 ms** (`BOOTSTRAP_INSTALL: PASS (G2 == G3 byte-identical)`)
+
+---
+
+## 12. Hasil Pekerjaan Lanjutan (`e3a689a` + Parallel Lexing Coordinator `plex=1`)
+
+### Perubahan
+- **`e3a689a` (`laras_to_tac.laras`):** Menghapus 8 panggilan `binding_index(sym_h, nh)` redundan tepat sesudah `sym_h.add(nh)` (diganti `sym_h.len() - 1`), meng-*hoist* `bi_asg` / `bi_cmp` di assignment & compound assignment, dan menambah `register_type_from_def` untuk menghindari scan ganda `last_def_index` + `register_type`.
+  - Cold `-O0` (`perf stat`): **`1.168,0 ms → 1.039,4 ms` (−128,6 ms / −11,0%)**, `1,92 B` cycles, `2,30` IPC.
+  - Cold `-O2` (`TIMING` / `perf stat`): **`1.643,0 ms → 1.501,5 ms`** (`lower_ns=786,6 ms`, `perf=1.549,7 ms`, `2,87 B` cycles, `2,31` IPC).
+- **Parallel Lexing Coordinator (`lower_unit_prelexed`, `build_measured_timed_prelexed`, `--shard-slice`, `parallel_lex_source`):**
+  - `compiler/ir/laras_to_tac.laras`: mengekstrak `lower_from_tokens` dan mengekspor `lower_unit_prelexed`.
+  - `compiler/ir/mod_shard.laras`: menambah `read_shard_file_slice`.
+  - `compiler/backend/native_image.laras`: menambah `build_measured_timed_prelexed` dan helper bersama `finish_measured_timed`.
+  - `compiler/driver/native_cc.laras`: mengintegrasikan worker `--shard-slice <src> <off> <len> <shard> <id>` dan koordinator `parallel_lex_source` dengan `linux.spawn_argv` + `linux.wait_pid` (termasuk perbaikan trailing NUL ganda di `argv_buf` dan pemeriksaan `wait_pid == expected_pid`). Seluruh worker di-*reap* dan seluruh file sementara di-*unlink* sebelum kembali.
+
+### Pengukuran Akhir (1.047.618 B, 204 module edges, 125.571 TAC ops)
+
+| Mode | `plex` | `cache_hit` | `lower_ns` | `total_ns` | Keterangan |
+|---|---:|---:|---:|---:|---|
+| **Cold `-O0` (`--no-cache --jobs 1`)** | 0 | 0 | 821,5 ms | **1.114,8 ms** | `e3a689a` `perf`: **1.039,4 ms** |
+| **Warm `-O0` (cache hit)** | 0 | 1 | 0,0 ms | **71,3 ms** | `write=1,02 ms`, `WARM_O0_PARITY: PASS` |
+| **Cold `-O2` (`--no-cache --jobs 1`)** | 0 | 0 | 785,8–795,4 ms | **1.489,9–1.507,3 ms** | default single-threaded |
+| **Cold `-O2` (`--no-cache --jobs 2`)** | **1** | 0 | 1.149,2 ms | 1.879,9 ms | byte-identical dgn `--jobs 1` |
+| **Cold `-O2` (`--no-cache --jobs 4`)** | **1** | 0 | 1.081,2 ms | 1.797,2 ms | `user=1,881s > elapsed=1,803s`, byte-identical |
+| **Warm `-O2` (cache hit)** | 0 | 1 | 0,0 ms | **62,4 ms** | `write=0,95 ms`, **289× vs 18.046 ms** |
+
+### Verifikasi
+- `G3 == G4` byte-identical (`--no-cache`): **PASS** (`1.639.498 B`)
+- `PARALLEL_LEX_BYTE_IDENTICAL` (`--jobs 1 == 2 == 4`, `plex=1`): **PASS**; `NO_LEAKED_TEMP_FILES`: **PASS**
+- `WARM_O0_PARITY` (**71,3 ms**) & `WARM_O2_PARITY` (**62,4 ms**): **PASS**
+- `lto_verify` (`-O0` & `-O2`): **PASS**
+- `laras verify std`: **PASS**
+- `laras doctor`: **42** (`LSP_VERIFY: PASS (13/13, frames=6)`)
+- Keputusan jujur: `--jobs 1` dipertahankan sebagai default karena serialisasi/I/O shard (`~286 ms` tambahan pada `--jobs 4`) melebihi waktu *lexing* in-memory tunggal (`~215 ms`). Parallel `--jobs` baru akan menang secara bersih ketika fase *lowering* juga di-*shard* per modul atau shard di-*cache* lintas build.

@@ -145,6 +145,45 @@ pub fn write_shard_file(out_path: string, mod_id: u64, kinds: List<u64>, vals: L
             status = 10
     return status
 
+## Read and verify a shard file from a byte-slice path into scratch, then decode with base_offset.
+pub fn read_shard_file_slice(path: slice<mut u8>, expected_mod_id: u64, base_offset: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 40:
+        return 1
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            mut pos := 0
+            status = 0
+            while status == 0:
+                if pos >= cap:
+                    mut probe: [u8; 1] := [0]
+                    match linux.read(rf, slice(probe, 0, 1)):
+                        ok(pn):
+                            if pn == 0:
+                                break
+                            status = 3
+                        err(pre):
+                            status = 4
+                else:
+                    match linux.read(rf, slice(scratch, pos, cap - pos)):
+                        ok(n):
+                            if n == 0:
+                                break
+                            pos = pos + n
+                        err(re):
+                            status = 4
+            match linux.close(rf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+            if status == 0:
+                status = decode_shard(scratch, pos, expected_mod_id, base_offset, kinds, vals, sts, lens)
+        err(oe):
+            status = 2
+    return status
+
 ## Read and verify a shard file from path into scratch, then decode with base_offset.
 pub fn read_shard_file(path: string, expected_mod_id: u64, base_offset: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut scratch: slice<mut u8>) -> u64:
     cap := linux.len(scratch)
