@@ -222,3 +222,100 @@ pub fn read_shard_file(path: string, expected_mod_id: u64, base_offset: u64, mut
         err(oe):
             status = 2
     return status
+
+## Distinct magic/version for lowered-TAC module shards v2 ("LRT2").
+pub fn tac_shard_magic() -> u64:
+    return 1279353394
+
+pub fn tac_shard_version() -> u64:
+    return 2
+
+pub fn tac_shard_encoded_size(op_count: u64, text_len: u64) -> u64:
+    return 48 + op_count * 40 + text_len
+
+fn tac_shard_checksum(key: u64, op_count: u64, text_len: u64, buf: slice<mut u8>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, key)
+    h = fn_cache.mix_u64(h, op_count)
+    h = fn_cache.mix_u64(h, text_len)
+    payload_len := op_count * 40 + text_len
+    mut i := 0
+    while i + 8 <= payload_len:
+        h = fn_cache.mix_u64(h, get_u64_le(buf, 48 + i))
+        i = i + 8
+    while i < payload_len:
+        h = fn_cache.mix_u64(h, (buf[48 + i] as u64) & 255)
+        i = i + 1
+    return h
+
+## Encode lowered per-module TAC ops + local text bytes into a v2 shard buffer.
+pub fn encode_tac_shard(content_key: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, mut out: slice<mut u8>) -> u64:
+    op_count := ops.len()
+    if dsts.len() != op_count or a1s.len() != op_count or a2s.len() != op_count or tys.len() != op_count:
+        return 1
+    text_len := text_bytes.len()
+    total := tac_shard_encoded_size(op_count, text_len)
+    if linux.len(out) < total:
+        return 2
+    mut pos := 48
+    mut i := 0
+    while i < op_count:
+        put_u64_le(out, pos, ops.get(i).or(0))
+        put_u64_le(out, pos + 8, dsts.get(i).or(0))
+        put_u64_le(out, pos + 16, a1s.get(i).or(0))
+        put_u64_le(out, pos + 24, a2s.get(i).or(0))
+        put_u64_le(out, pos + 32, tys.get(i).or(0))
+        pos = pos + 40
+        i = i + 1
+    mut ti := 0
+    while ti < text_len:
+        out[pos + ti] = (text_bytes.get(ti).or(0) & 255) as u8
+        ti = ti + 1
+    chk := tac_shard_checksum(content_key, op_count, text_len, out)
+    put_u64_le(out, 0, tac_shard_magic())
+    put_u64_le(out, 8, tac_shard_version())
+    put_u64_le(out, 16, content_key)
+    put_u64_le(out, 24, op_count)
+    put_u64_le(out, 32, text_len)
+    put_u64_le(out, 40, chk)
+    return 0
+
+## Decode and validate a v2 lowered-TAC shard, relocating fn_begin dst by fid_base
+## and string_lit a1 by text_base. Returns 0 on verified decode, nonzero otherwise.
+pub fn decode_tac_shard(buf: slice<mut u8>, buf_len: u64, expected_key: u64, fid_base: u64, text_base: u64, op_fn_begin_code: u64, op_string_lit_code: u64, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>, mut out_text_bytes: List<u64>) -> u64:
+    if buf_len < 48 or linux.len(buf) < buf_len:
+        return 1
+    if get_u64_le(buf, 0) != tac_shard_magic() or get_u64_le(buf, 8) != tac_shard_version():
+        return 2
+    if get_u64_le(buf, 16) != expected_key:
+        return 3
+    op_count := get_u64_le(buf, 24)
+    text_len := get_u64_le(buf, 32)
+    if buf_len != tac_shard_encoded_size(op_count, text_len):
+        return 4
+    if tac_shard_checksum(expected_key, op_count, text_len, buf) != get_u64_le(buf, 40):
+        return 5
+    mut pos := 48
+    mut i := 0
+    while i < op_count:
+        op := get_u64_le(buf, pos)
+        mut d := get_u64_le(buf, pos + 8)
+        mut a1 := get_u64_le(buf, pos + 16)
+        a2 := get_u64_le(buf, pos + 24)
+        ty := get_u64_le(buf, pos + 32)
+        if op == op_fn_begin_code:
+            d = d + fid_base
+        elif op == op_string_lit_code:
+            a1 = a1 + text_base
+        out_ops.add(op)
+        out_dsts.add(d)
+        out_a1s.add(a1)
+        out_a2s.add(a2)
+        out_tys.add(ty)
+        pos = pos + 40
+        i = i + 1
+    mut ti := 0
+    while ti < text_len:
+        out_text_bytes.add((buf[pos + ti] as u64) & 255)
+        ti = ti + 1
+    return 0
