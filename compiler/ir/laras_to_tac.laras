@@ -4231,6 +4231,34 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac_state.st_set(st_buffer, 3, crc3)
                     return 0
                 continue
+        if tk == 10 or tk == 11 or tk == 12 or tk == 13 or tk == 17 or tk == 20 or tk == 60:
+            saved_cursor := tac_state.st_get(st_buffer, 0)
+            mut tail_v := parse_expr(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, 1, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+            if tac_state.st_get(st_buffer, 3) != 0:
+                return 0
+            mut after_tail := tac_state.st_get(st_buffer, 0)
+            while tac_state.tk_at(kinds, after_tail) == 90:
+                after_tail = after_tail + 1
+            after_tail_tk := tac_state.tk_at(kinds, after_tail)
+            if after_tail_tk == 92 or after_tail_tk == 99:
+                result_type_kind := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
+                result_error := check_value(st_buffer, ops, dsts, a1s, tys, tail_v, result_type_kind)
+                if result_error != 0:
+                    tac_state.st_set(st_buffer, 0, saved_cursor)
+                    tac_state.st_set(st_buffer, 3, result_error)
+                    return 0
+                if (result_type_kind == rules.type_bytes() or result_type_kind == rules.type_mut_bytes() or rules.word_view(result_type_kind) == 1) and is_stack_slice_escape(ops, dsts, a1s, tail_v) == 1:
+                    tac_state.st_set(st_buffer, 0, saved_cursor)
+                    tac_state.st_set(st_buffer, 3, 93)
+                    return 0
+                if result_type_kind == rules.type_enum():
+                    tail_v = own_enum(sym_v, st_buffer, ops, dsts, a1s, a2s, tys, tail_v)
+                emit_with_frees(st_buffer, ops, dsts, a1s, a2s, tys, 0, 0)
+                emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, tail_v, 0, result_type_kind)
+                tac_state.st_set(st_buffer, 0, after_tail)
+                continue
+            tac_state.st_set(st_buffer, 0, saved_cursor)
         tac_state.st_set(st_buffer, 3, 87)
         return 0
     return 0
