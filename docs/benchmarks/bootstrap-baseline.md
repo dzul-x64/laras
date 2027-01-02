@@ -475,3 +475,11 @@ Diuji pada Linux x64 (`main`, binary `/tmp/laras-v3-dir/laras-native` = **`1.793
 - `MOD_SHARD_VERIFY`: **PASS (15/15 checks)**
 - `STREAM_LEXER_VERIFY`: **PASS (6/6 samples)**
 - Ukuran cache `.laras-cache/lrt3-fns.bin`: **`5,5 MB`** (mencakup semua fungsi termasuk literal string; penulisan dilewati saat `misses == 0`).
+
+### 16.1 Catatan Status Verifikasi (T01)
+- Baris `TIMING` sekarang mencetak `ver_pre=<status>` dan `ver_post=<status>` sesuai kontrak A08 (`verified`, `reused`, `skipped`, `failed`, `unavailable`) sehingga tidak lagi disimpulkan dari `verify_ns=0`:
+  - Cold `-O0`: `ver_pre=verified ver_post=skipped` (tidak ada `optimize_tac`).
+  - Cold / fill `-O2`: `ver_pre=verified ver_post=verified`.
+  - Warm image hit (`cache_hit=1`): `ver_pre=reused ver_post=reused` (tidak membentuk TAC baru).
+- Usage CLI `laras-native` disinkronkan dengan parser (`[--stream-fe] [--lrt3-cache]`).
+- Diuji dengan [verify_status_verify.laras](file:///home/da578/Documents/Projects/laras/compiler/laras_native/verify_status_verify.laras) (**`PASS (2/2 IR checks, result=21)`**, `cold == fill == hit` SHA256 `7de25b6976948609ceec576efe2d4f5fc6789af8c345b02024cb3eb7b2ee317b`) dan `G2 == G3 PASS (1.797.250 B)`.
