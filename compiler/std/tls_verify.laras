@@ -1,7 +1,7 @@
 #! Verify tls.laras record framing validation and downgrade/truncation rejection.
 
 use:
-    linux
+    gpmdi
     tls
 
 fn run_tests(memory: slice<mut u8>) -> u64:
@@ -43,16 +43,24 @@ fn run_tests(memory: slice<mut u8>) -> u64:
 
 ## Parse record headers and distinguish invalid inputs before processing payloads.
 pub fn main() -> u64:
-    match linux.alloc(64):
-        ok(h):
-            memory := linux.bytes(h)
-            passed := run_tests(memory)
-            match linux.free(h):
-                ok(z):
-                    if passed == 6:
-                        return 0
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
+    store := gpmdi.open_store(64)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 64, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    passed := run_tests(memory)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    if passed == 6:
+        return 0
+    return 1

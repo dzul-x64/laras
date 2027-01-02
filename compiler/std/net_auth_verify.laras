@@ -1,6 +1,6 @@
 #! Verification harness for compiler/std/net_auth.laras (D06 / D04).
 use:
-    linux
+    gpmdi
     net_auth
 
 fn text_eq(left_operand: string, byte_item: string) -> u64:
@@ -62,14 +62,22 @@ fn run_auth(header: slice<mut u8>) -> u64:
 
 ## Check request authentication diagnostics and TLS header validation.
 pub fn main() -> u64:
-    match linux.alloc(8):
-        ok(hb):
-            header := linux.bytes(hb)
-            rc := run_auth(header)
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(8)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 8, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    header := gpmdi.bytes(handle)
+    rc := run_auth(header)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

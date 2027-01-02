@@ -1,7 +1,7 @@
 #! Verification suite for H15 / M6 L02 cross-target module selection model.
 
 use:
-    linux
+    gpmdi
     target_select
 
 fn run_ts(byte_item: slice<mut u8>, out: slice<mut u8>) -> u64:
@@ -29,28 +29,43 @@ fn run_ts(byte_item: slice<mut u8>, out: slice<mut u8>) -> u64:
 
 ## Compare registered target candidates against selection constraints.
 pub fn main() -> u64:
-    match linux.alloc(256):
-        ok(h):
-            byte_item := linux.bytes(h)
-            match linux.alloc(64):
-                ok(ho):
-                    out := linux.bytes(ho)
-                    cursor := run_ts(byte_item, out)
-                    match linux.free(ho):
-                        ok(z1):
-                            match linux.free(h):
-                                ok(z2):
-                                    if cursor == 4:
-                                        println(4)
-                                        return 0
-                                    println(cursor)
-                                    return 1
-                                err(e):
-                                    return 2
-                        err(e):
-                            return 3
-                err(e):
-                    return 4
-        err(e):
-            return 5
-    return 6
+    st_b := gpmdi.open_store(256)
+    st_o := gpmdi.open_store(64)
+    if st_b == 0 or st_o == 0:
+        if st_o != 0:
+            gpmdi.close_store(st_o)
+        if st_b != 0:
+            gpmdi.close_store(st_b)
+        return 5
+    r_b := gpmdi.acquire_region(st_b, 256, 1)
+    r_o := gpmdi.acquire_region(st_o, 64, 1)
+    if r_b == 0 or r_o == 0:
+        if r_o != 0:
+            gpmdi.release_region(st_o, r_o)
+        if r_b != 0:
+            gpmdi.release_region(st_b, r_b)
+        gpmdi.close_store(st_o)
+        gpmdi.close_store(st_b)
+        return 4
+    h_b := gpmdi.borrow_region(st_b, r_b)
+    h_o := gpmdi.borrow_region(st_o, r_o)
+    if h_b == 0 or h_o == 0:
+        gpmdi.release_region(st_o, r_o)
+        gpmdi.release_region(st_b, r_b)
+        gpmdi.close_store(st_o)
+        gpmdi.close_store(st_b)
+        return 4
+    byte_item := gpmdi.bytes(h_b)
+    out := gpmdi.bytes(h_o)
+    cursor := run_ts(byte_item, out)
+    ro := gpmdi.release_region(st_o, r_o)
+    rb := gpmdi.release_region(st_b, r_b)
+    co := gpmdi.close_store(st_o)
+    cb := gpmdi.close_store(st_b)
+    if ro != 0 or rb != 0 or co != 0 or cb != 0:
+        return 2
+    if cursor == 4:
+        println(4)
+        return 0
+    println(cursor)
+    return 1

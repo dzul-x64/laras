@@ -3,7 +3,7 @@
 #! preservation, and map/filter/sum over [1,2,3,4] (even -> double -> sum == 12).
 
 use:
-    linux
+    gpmdi
     collections
 
 fn run_column(lbuf: slice<mut u8>, sbuf: slice<mut u8>, mbuf: slice<mut u8>) -> u64:
@@ -106,37 +106,56 @@ fn run_column(lbuf: slice<mut u8>, sbuf: slice<mut u8>, mbuf: slice<mut u8>) -> 
 
 ## Exercise list, set and map operations on independently allocated storage.
 pub fn main() -> u64:
-    match linux.alloc(128):
-        ok(hl):
-            lbuf := linux.bytes(hl)
-            match linux.alloc(256):
-                ok(hs):
-                    sbuf := linux.bytes(hs)
-                    match linux.alloc(384):
-                        ok(hm):
-                            mbuf := linux.bytes(hm)
-                            cursor := run_column(lbuf, sbuf, mbuf)
-                            match linux.free(hm):
-                                ok(z0):
-                                    match linux.free(hs):
-                                        ok(z1):
-                                            match linux.free(hl):
-                                                ok(z2):
-                                                    if cursor == 7:
-                                                        println(7)
-                                                        return 0
-                                                    println(cursor)
-                                                    return 1
-                                                err(e):
-                                                    return 2
-                                        err(e):
-                                            return 3
-                                err(e):
-                                    return 4
-                        err(e):
-                            return 5
-                err(e):
-                    return 6
-        err(e):
-            return 7
-    return 8
+    st_l := gpmdi.open_store(128)
+    st_s := gpmdi.open_store(256)
+    st_m := gpmdi.open_store(384)
+    if st_l == 0 or st_s == 0 or st_m == 0:
+        if st_m != 0:
+            gpmdi.close_store(st_m)
+        if st_s != 0:
+            gpmdi.close_store(st_s)
+        if st_l != 0:
+            gpmdi.close_store(st_l)
+        return 7
+    r_l := gpmdi.acquire_region(st_l, 128, 1)
+    r_s := gpmdi.acquire_region(st_s, 256, 1)
+    r_m := gpmdi.acquire_region(st_m, 384, 1)
+    if r_l == 0 or r_s == 0 or r_m == 0:
+        if r_m != 0:
+            gpmdi.release_region(st_m, r_m)
+        if r_s != 0:
+            gpmdi.release_region(st_s, r_s)
+        if r_l != 0:
+            gpmdi.release_region(st_l, r_l)
+        gpmdi.close_store(st_m)
+        gpmdi.close_store(st_s)
+        gpmdi.close_store(st_l)
+        return 6
+    h_l := gpmdi.borrow_region(st_l, r_l)
+    h_s := gpmdi.borrow_region(st_s, r_s)
+    h_m := gpmdi.borrow_region(st_m, r_m)
+    if h_l == 0 or h_s == 0 or h_m == 0:
+        gpmdi.release_region(st_m, r_m)
+        gpmdi.release_region(st_s, r_s)
+        gpmdi.release_region(st_l, r_l)
+        gpmdi.close_store(st_m)
+        gpmdi.close_store(st_s)
+        gpmdi.close_store(st_l)
+        return 5
+    lbuf := gpmdi.bytes(h_l)
+    sbuf := gpmdi.bytes(h_s)
+    mbuf := gpmdi.bytes(h_m)
+    cursor := run_column(lbuf, sbuf, mbuf)
+    rm := gpmdi.release_region(st_m, r_m)
+    rs := gpmdi.release_region(st_s, r_s)
+    rl := gpmdi.release_region(st_l, r_l)
+    cm := gpmdi.close_store(st_m)
+    cs := gpmdi.close_store(st_s)
+    cl := gpmdi.close_store(st_l)
+    if rm != 0 or rs != 0 or rl != 0 or cm != 0 or cs != 0 or cl != 0:
+        return 2
+    if cursor == 7:
+        println(7)
+        return 0
+    println(cursor)
+    return 1

@@ -1,6 +1,7 @@
 #! Disk & cross-process lock verification harness for compiler/std/btree_store.laras.
 use:
     linux
+    gpmdi
     btree_store
 
 fn fill_lock(byte_item: slice<mut u8>) -> u64:
@@ -103,14 +104,22 @@ fn run_bt(buffer: slice<mut u8>, rbuf: slice<mut u8>, lk: slice<mut u8>, scratch
 
 ## Exercise lock contention and release around tree operations.
 pub fn main() -> u64:
-    match linux.alloc(307):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_bt(slice(mem, 0, 128), slice(mem, 128, 128), slice(mem, 256, 17), slice(mem, 273, 17), slice(mem, 290, 17))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(307)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 307, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_bt(slice(mem, 0, 128), slice(mem, 128, 128), slice(mem, 256, 17), slice(mem, 273, 17), slice(mem, 290, 17))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

@@ -1,6 +1,6 @@
 #! Verification harness for compiler/std/media_gfx_engine.laras (D07 / D08 / GFX / UI / D28).
 use:
-    linux
+    gpmdi
     media_gfx_engine
 
 fn run_mg(fb: slice<mut u8>, ppm: slice<mut u8>) -> u64:
@@ -47,14 +47,22 @@ fn run_mg(fb: slice<mut u8>, ppm: slice<mut u8>) -> u64:
 
 ## Exercise rectangle rendering, PPM output and replay validation.
 pub fn main() -> u64:
-    match linux.alloc(112):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_mg(slice(mem, 0, 64), slice(mem, 64, 48))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(112)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 112, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_mg(slice(mem, 0, 64), slice(mem, 64, 48))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

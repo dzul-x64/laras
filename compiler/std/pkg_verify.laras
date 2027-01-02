@@ -3,7 +3,7 @@
 #! Pure Laras: caller-owned buffers, deterministic `linux.free` cleanup.
 
 use:
-    linux
+    gpmdi
     pkg
 
 fn pkg_get_local(memory: slice<u8>, index: u64) -> u64:
@@ -77,35 +77,55 @@ fn run_pkg(memory: slice<mut u8>, adj: slice<mut u8>, sc: slice<mut u8>) -> u64:
     return cursor
 
 fn main() -> u64:
-    match linux.alloc(80):
-        ok(hm):
-            memory := linux.bytes(hm)
-            match linux.alloc(16):
-                ok(ha):
-                    adj := linux.bytes(ha)
-                    match linux.alloc(16):
-                        ok(hs):
-                            sc := linux.bytes(hs)
-                            passed := run_pkg(memory, adj, sc)
-                            match linux.free(hs):
-                                ok(z0):
-                                    match linux.free(ha):
-                                        ok(z1):
-                                            match linux.free(hm):
-                                                ok(z2):
-                                                    println(passed)
-                                                    if passed == 10:
-                                                        return 0
-                                                    return 1
-                                                err(e):
-                                                    return 2
-                                        err(e):
-                                            return 3
-                                err(e):
-                                    return 4
-                        err(e):
-                            return 5
-                err(e):
-                    return 6
-        err(e):
-            return 7
+    st_m := gpmdi.open_store(80)
+    st_a := gpmdi.open_store(16)
+    st_s := gpmdi.open_store(16)
+    if st_m == 0 or st_a == 0 or st_s == 0:
+        if st_s != 0:
+            gpmdi.close_store(st_s)
+        if st_a != 0:
+            gpmdi.close_store(st_a)
+        if st_m != 0:
+            gpmdi.close_store(st_m)
+        return 7
+    r_m := gpmdi.acquire_region(st_m, 80, 1)
+    r_a := gpmdi.acquire_region(st_a, 16, 1)
+    r_s := gpmdi.acquire_region(st_s, 16, 1)
+    if r_m == 0 or r_a == 0 or r_s == 0:
+        if r_s != 0:
+            gpmdi.release_region(st_s, r_s)
+        if r_a != 0:
+            gpmdi.release_region(st_a, r_a)
+        if r_m != 0:
+            gpmdi.release_region(st_m, r_m)
+        gpmdi.close_store(st_s)
+        gpmdi.close_store(st_a)
+        gpmdi.close_store(st_m)
+        return 6
+    h_m := gpmdi.borrow_region(st_m, r_m)
+    h_a := gpmdi.borrow_region(st_a, r_a)
+    h_s := gpmdi.borrow_region(st_s, r_s)
+    if h_m == 0 or h_a == 0 or h_s == 0:
+        gpmdi.release_region(st_s, r_s)
+        gpmdi.release_region(st_a, r_a)
+        gpmdi.release_region(st_m, r_m)
+        gpmdi.close_store(st_s)
+        gpmdi.close_store(st_a)
+        gpmdi.close_store(st_m)
+        return 5
+    memory := gpmdi.bytes(h_m)
+    adj := gpmdi.bytes(h_a)
+    sc := gpmdi.bytes(h_s)
+    passed := run_pkg(memory, adj, sc)
+    rs := gpmdi.release_region(st_s, r_s)
+    ra := gpmdi.release_region(st_a, r_a)
+    rm := gpmdi.release_region(st_m, r_m)
+    cs := gpmdi.close_store(st_s)
+    ca := gpmdi.close_store(st_a)
+    cm := gpmdi.close_store(st_m)
+    if rs != 0 or ra != 0 or rm != 0 or cs != 0 or ca != 0 or cm != 0:
+        return 2
+    println(passed)
+    if passed == 10:
+        return 0
+    return 1

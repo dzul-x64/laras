@@ -1,7 +1,7 @@
 #! Verify thread.laras cooperative lifecycle state machine.
 
 use:
-    linux
+    gpmdi
     thread
 
 fn run_tests(memory: slice<mut u8>) -> u64:
@@ -29,16 +29,24 @@ fn run_tests(memory: slice<mut u8>) -> u64:
 
 ## Check worker state transitions through initialization and join.
 pub fn main() -> u64:
-    match linux.alloc(32):
-        ok(h):
-            memory := linux.bytes(h)
-            passed := run_tests(memory)
-            match linux.free(h):
-                ok(z):
-                    if passed == 7:
-                        return 0
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
+    store := gpmdi.open_store(32)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 32, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    passed := run_tests(memory)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    if passed == 7:
+        return 0
+    return 1

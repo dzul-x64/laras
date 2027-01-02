@@ -1,6 +1,7 @@
 #! Live disk verification harness for compiler/std/wal.laras.
 use:
     linux
+    gpmdi
     wal
 
 fn set_bytes_scratch(byte_item: slice<mut u8>) -> u64:
@@ -119,14 +120,22 @@ fn run_wal(buffer: slice<mut u8>, read_buffer: slice<mut u8>, cbuf: slice<mut u8
 
 ## Encode log records and verify the stored representation.
 pub fn main() -> u64:
-    match linux.alloc(818):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_wal(slice(mem, 0, 256), slice(mem, 256, 256), slice(mem, 512, 256), slice(mem, 768, 25), slice(mem, 793, 25))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(818)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 818, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_wal(slice(mem, 0, 256), slice(mem, 256, 256), slice(mem, 512, 256), slice(mem, 768, 25), slice(mem, 793, 25))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

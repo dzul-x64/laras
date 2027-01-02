@@ -3,7 +3,7 @@
 #! exclusion, busy-lease free rejection, generation bump, and atomic pair rollback.
 
 use:
-    linux
+    gpmdi
     pace_coord
 
 fn run_pc(byte_item: slice<mut u8>) -> u64:
@@ -63,23 +63,30 @@ fn run_pc(byte_item: slice<mut u8>) -> u64:
 
 ## Exercise coordination between separately initialized PACE slots.
 pub fn main() -> u64:
-    match linux.alloc(128):
-        ok(h):
-            byte_item := linux.bytes(h)
-            mut index: u64 := 0
-            while index < 80:
-                byte_item[index] = 0 as u8
-                index = index + 1
-            cursor := run_pc(byte_item)
-            match linux.free(h):
-                ok(z):
-                    if cursor == 14:
-                        println(14)
-                        return 0
-                    println(cursor)
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
-    return 4
+    store := gpmdi.open_store(128)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 128, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    byte_item := gpmdi.bytes(handle)
+    mut index: u64 := 0
+    while index < 80:
+        byte_item[index] = 0 as u8
+        index = index + 1
+    cursor := run_pc(byte_item)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    if cursor == 14:
+        println(14)
+        return 0
+    println(cursor)
+    return 1

@@ -1,6 +1,6 @@
 #! Live TCP loopback handshake verification for compiler/std/tls_handshake.laras.
 use:
-    linux
+    gpmdi
     tcp
     tls_handshake
 
@@ -77,14 +77,22 @@ fn run_tls_hs(tx: slice<mut u8>, rx: slice<mut u8>) -> u64:
 
 ## Exercise a TLS handshake over a local TCP connection.
 pub fn main() -> u64:
-    match linux.alloc(64):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_tls_hs(slice(mem, 0, 32), slice(mem, 32, 32))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(64)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 64, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_tls_hs(slice(mem, 0, 32), slice(mem, 32, 32))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

@@ -3,7 +3,7 @@
 #! Pure Laras: caller-owned buffers, deterministic `linux.free` cleanup.
 
 use:
-    linux
+    gpmdi
     money
     numeric
 
@@ -63,26 +63,42 @@ fn run_mn(out: slice<mut u8>, buffer: slice<mut u8>) -> u64:
     return cursor
 
 fn main() -> u64:
-    match linux.alloc(16):
-        ok(ho):
-            out := linux.bytes(ho)
-            match linux.alloc(64):
-                ok(hb):
-                    buffer := linux.bytes(hb)
-                    passed := run_mn(out, buffer)
-                    match linux.free(hb):
-                        ok(z0):
-                            match linux.free(ho):
-                                ok(z1):
-                                    println(passed)
-                                    if passed == 8:
-                                        return 0
-                                    return 1
-                                err(e):
-                                    return 2
-                        err(e):
-                            return 3
-                err(e):
-                    return 4
-        err(e):
-            return 5
+    st_o := gpmdi.open_store(16)
+    st_b := gpmdi.open_store(64)
+    if st_o == 0 or st_b == 0:
+        if st_b != 0:
+            gpmdi.close_store(st_b)
+        if st_o != 0:
+            gpmdi.close_store(st_o)
+        return 5
+    r_o := gpmdi.acquire_region(st_o, 16, 1)
+    r_b := gpmdi.acquire_region(st_b, 64, 1)
+    if r_o == 0 or r_b == 0:
+        if r_b != 0:
+            gpmdi.release_region(st_b, r_b)
+        if r_o != 0:
+            gpmdi.release_region(st_o, r_o)
+        gpmdi.close_store(st_b)
+        gpmdi.close_store(st_o)
+        return 4
+    h_o := gpmdi.borrow_region(st_o, r_o)
+    h_b := gpmdi.borrow_region(st_b, r_b)
+    if h_o == 0 or h_b == 0:
+        gpmdi.release_region(st_b, r_b)
+        gpmdi.release_region(st_o, r_o)
+        gpmdi.close_store(st_b)
+        gpmdi.close_store(st_o)
+        return 4
+    out := gpmdi.bytes(h_o)
+    buffer := gpmdi.bytes(h_b)
+    passed := run_mn(out, buffer)
+    rb := gpmdi.release_region(st_b, r_b)
+    ro := gpmdi.release_region(st_o, r_o)
+    cb := gpmdi.close_store(st_b)
+    co := gpmdi.close_store(st_o)
+    if rb != 0 or ro != 0 or cb != 0 or co != 0:
+        return 2
+    println(passed)
+    if passed == 8:
+        return 0
+    return 1

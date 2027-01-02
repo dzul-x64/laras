@@ -1,6 +1,6 @@
 #! Live TCP loopback verification harness for compiler/std/net_engine.laras.
 use:
-    linux
+    gpmdi
     tcp
     security
     net_engine
@@ -90,14 +90,22 @@ fn run_net(tx: slice<mut u8>, rx: slice<mut u8>) -> u64:
 
 ## Exercise network processing and compare diagnostic labels for failures.
 pub fn main() -> u64:
-    match linux.alloc(32):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_net(slice(mem, 0, 16), slice(mem, 16, 16))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(32)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 32, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_net(slice(mem, 0, 16), slice(mem, 16, 16))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

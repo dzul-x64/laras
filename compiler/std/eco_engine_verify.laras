@@ -1,6 +1,6 @@
 #! Verification harness for compiler/std/eco_engine.laras (D32 / D27 / D31 / D20).
 use:
-    linux
+    gpmdi
     eco_engine
 
 fn run_eco(buffer: slice<mut u8>) -> u64:
@@ -53,14 +53,22 @@ fn run_eco(buffer: slice<mut u8>) -> u64:
 
 ## Check version evolution, plural selection and dependency locks.
 pub fn main() -> u64:
-    match linux.alloc(32):
-        ok(hb):
-            buffer := linux.bytes(hb)
-            rc := run_eco(buffer)
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(32)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 32, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    buffer := gpmdi.bytes(handle)
+    rc := run_eco(buffer)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

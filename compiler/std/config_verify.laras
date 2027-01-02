@@ -3,7 +3,7 @@
 #! duplicate section.key rejection, unclosed quote, malformed headers, and missing '='.
 
 use:
-    linux
+    gpmdi
     config
 
 fn u64_get(memory: slice<u8>, offset: u64) -> u64:
@@ -75,18 +75,25 @@ fn run_config(source: slice<mut u8>, ent: slice<mut u8>, vsp: slice<mut u8>, out
 
 ## Parse configuration text and look up keys in the resulting view.
 pub fn main() -> u64:
-    match linux.alloc(1024):
-        ok(h):
-            memory := linux.bytes(h)
-            cursor := run_config(slice(memory, 0, 256), slice(memory, 256, 256), slice(memory, 512, 128), slice(memory, 640, 32), slice(memory, 672, 64), slice(memory, 736, 64))
-            match linux.free(h):
-                ok(z):
-                    println(cursor)
-                    if cursor == 10:
-                        return 0
-                    return 1
-                err(fe):
-                    return 2
-        err(ae):
-            return 3
-    return 4
+    store := gpmdi.open_store(1024)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 1024, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    cursor := run_config(slice(memory, 0, 256), slice(memory, 256, 256), slice(memory, 512, 128), slice(memory, 640, 32), slice(memory, 672, 64), slice(memory, 736, 64))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    println(cursor)
+    if cursor == 10:
+        return 0
+    return 1

@@ -1,7 +1,7 @@
 #! Verify serde.laras tagged binary serialization roundtrip and error guards.
 
 use:
-    linux
+    gpmdi
     serde
 
 fn get_u64(memory: slice<u8>, offset: u64) -> u64:
@@ -40,16 +40,24 @@ fn run_tests(memory: slice<mut u8>) -> u64:
 
 ## Encode and recover integers, Booleans and byte ranges in one buffer.
 pub fn main() -> u64:
-    match linux.alloc(128):
-        ok(h):
-            memory := linux.bytes(h)
-            passed := run_tests(memory)
-            match linux.free(h):
-                ok(z):
-                    if passed == 8:
-                        return 0
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
+    store := gpmdi.open_store(128)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 128, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    passed := run_tests(memory)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    if passed == 8:
+        return 0
+    return 1

@@ -3,7 +3,7 @@
 #! and strict rejections (odd hex, bad alphabet, bad padding, non-zero pad bits).
 
 use:
-    linux
+    gpmdi
     encoding
 
 fn u64_get(memory: slice<u8>, offset: u64) -> u64:
@@ -92,18 +92,25 @@ fn run_enc(source: slice<mut u8>, destination: slice<mut u8>, rt: slice<mut u8>,
 
 ## Round-trip Base64 data through caller-provided buffers.
 pub fn main() -> u64:
-    match linux.alloc(512):
-        ok(h):
-            memory := linux.bytes(h)
-            cursor := run_enc(slice(memory, 0, 128), slice(memory, 128, 128), slice(memory, 256, 128), slice(memory, 384, 16))
-            match linux.free(h):
-                ok(z):
-                    println(cursor)
-                    if cursor == 15:
-                        return 0
-                    return 1
-                err(fe):
-                    return 2
-        err(ae):
-            return 3
-    return 4
+    store := gpmdi.open_store(512)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 512, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    cursor := run_enc(slice(memory, 0, 128), slice(memory, 128, 128), slice(memory, 256, 128), slice(memory, 384, 16))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    println(cursor)
+    if cursor == 15:
+        return 0
+    return 1

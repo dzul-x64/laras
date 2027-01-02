@@ -1,6 +1,7 @@
 #! Live OS engine verification harness for compiler/std/os_engine.laras.
 use:
     linux
+    gpmdi
     tcp
     os_engine
 
@@ -98,14 +99,22 @@ fn run_os_engine(st: slice<mut u8>, ok_path: slice<mut u8>, bad_path: slice<mut 
 
 ## Exercise file metadata, hardware acquisition and elapsed-time limits.
 pub fn main() -> u64:
-    match linux.alloc(173):
-        ok(hb):
-            mem := linux.bytes(hb)
-            rc := run_os_engine(slice(mem, 0, 144), slice(mem, 144, 16), slice(mem, 160, 13))
-            match linux.free(hb):
-                ok(_):
-                    return rc
-                err(_):
-                    return 20
-        err(_):
-            return 21
+    store := gpmdi.open_store(173)
+    if store == 0:
+        return 21
+    region := gpmdi.acquire_region(store, 173, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 21
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 21
+    mem := gpmdi.bytes(handle)
+    rc := run_os_engine(slice(mem, 0, 144), slice(mem, 144, 16), slice(mem, 160, 13))
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 20
+    return rc

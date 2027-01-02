@@ -3,7 +3,7 @@
 #! Pure Laras: caller-owned buffers, deterministic `linux.free` cleanup.
 
 use:
-    linux
+    gpmdi
     ml
     wasm
 
@@ -58,26 +58,42 @@ fn run_mw(mb: slice<mut u8>, wb: slice<mut u8>) -> u64:
     return cursor
 
 fn main() -> u64:
-    match linux.alloc(80):
-        ok(hm):
-            mb := linux.bytes(hm)
-            match linux.alloc(32):
-                ok(hw):
-                    wb := linux.bytes(hw)
-                    passed := run_mw(mb, wb)
-                    match linux.free(hw):
-                        ok(z0):
-                            match linux.free(hm):
-                                ok(z1):
-                                    println(passed)
-                                    if passed == 8:
-                                        return 0
-                                    return 1
-                                err(e):
-                                    return 2
-                        err(e):
-                            return 3
-                err(e):
-                    return 4
-        err(e):
-            return 5
+    st_m := gpmdi.open_store(80)
+    st_w := gpmdi.open_store(32)
+    if st_m == 0 or st_w == 0:
+        if st_w != 0:
+            gpmdi.close_store(st_w)
+        if st_m != 0:
+            gpmdi.close_store(st_m)
+        return 5
+    r_m := gpmdi.acquire_region(st_m, 80, 1)
+    r_w := gpmdi.acquire_region(st_w, 32, 1)
+    if r_m == 0 or r_w == 0:
+        if r_w != 0:
+            gpmdi.release_region(st_w, r_w)
+        if r_m != 0:
+            gpmdi.release_region(st_m, r_m)
+        gpmdi.close_store(st_w)
+        gpmdi.close_store(st_m)
+        return 4
+    h_m := gpmdi.borrow_region(st_m, r_m)
+    h_w := gpmdi.borrow_region(st_w, r_w)
+    if h_m == 0 or h_w == 0:
+        gpmdi.release_region(st_w, r_w)
+        gpmdi.release_region(st_m, r_m)
+        gpmdi.close_store(st_w)
+        gpmdi.close_store(st_m)
+        return 4
+    mb := gpmdi.bytes(h_m)
+    wb := gpmdi.bytes(h_w)
+    passed := run_mw(mb, wb)
+    rw := gpmdi.release_region(st_w, r_w)
+    rm := gpmdi.release_region(st_m, r_m)
+    cw := gpmdi.close_store(st_w)
+    cm := gpmdi.close_store(st_m)
+    if rw != 0 or rm != 0 or cw != 0 or cm != 0:
+        return 2
+    println(passed)
+    if passed == 8:
+        return 0
+    return 1

@@ -2,7 +2,7 @@
 #! Pure Laras: caller-owned buffer, deterministic `linux.free` cleanup.
 
 use:
-    linux
+    gpmdi
     sql
 
 fn run_sql(memory: slice<mut u8>) -> u64:
@@ -71,17 +71,25 @@ fn run_sql(memory: slice<mut u8>) -> u64:
     return cursor
 
 fn main() -> u64:
-    match linux.alloc(64):
-        ok(hb):
-            memory := linux.bytes(hb)
-            passed := run_sql(memory)
-            match linux.free(hb):
-                ok(z0):
-                    println(passed)
-                    if passed == 9:
-                        return 0
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
+    store := gpmdi.open_store(64)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 64, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    memory := gpmdi.bytes(handle)
+    passed := run_sql(memory)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    println(passed)
+    if passed == 9:
+        return 0
+    return 1
