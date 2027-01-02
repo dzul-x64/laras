@@ -26,36 +26,47 @@ const PROMISE_STATE_REJECTED: u64 = 2
 
 const MAXIMUM_UINT64: u64 = 18446744073709551615
 
+## The interaction completed within the configured limits.
 pub fn status_ok() -> u64:
     return INTERACTION_STATUS_OK
 
+## Delivery is suspended while producers may still fill the remaining buffer.
 pub fn status_paused() -> u64:
     return INTERACTION_STATUS_PAUSED
 
+## The bounded buffer cannot accept another item.
 pub fn status_full() -> u64:
     return INTERACTION_STATUS_FULL
 
+## No buffered item is available for delivery.
 pub fn status_empty() -> u64:
     return INTERACTION_STATUS_EMPTY
 
+## The stream has been terminated and cannot accept more data.
 pub fn status_cancelled() -> u64:
     return INTERACTION_STATUS_CANCELLED
 
+## The promise already has a final outcome.
 pub fn status_already_settled() -> u64:
     return INTERACTION_STATUS_ALREADY_SETTLED
 
+## The provided dimensions cannot describe the requested operation.
 pub fn status_invalid_shape() -> u64:
     return INTERACTION_STATUS_INVALID_SHAPE
 
+## A required member is absent from the supplied record.
 pub fn status_missing_field() -> u64:
     return INTERACTION_STATUS_MISSING_FIELD
 
+## No registered handler matches the argument types.
 pub fn status_dispatch_not_found() -> u64:
     return INTERACTION_STATUS_DISPATCH_NOT_FOUND
 
+## Multiple handlers match without a unique selection.
 pub fn status_dispatch_ambiguous() -> u64:
     return INTERACTION_STATUS_DISPATCH_AMBIGUOUS
 
+## The calculation exceeds the numeric range of its result.
 pub fn status_overflow() -> u64:
     return INTERACTION_STATUS_OVERFLOW
 
@@ -82,6 +93,7 @@ fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
 #   [24..31] stream_state (0=active, 1=paused, 2=cancelled)
 #   [32..]   u64 buffered items
 
+## Start active with the given item capacity and an empty circular buffer.
 pub fn stream_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u64:
     _ := write_word(memory, base_offset, capacity)
     _ := write_word(memory, base_offset + 8, 0)
@@ -89,24 +101,28 @@ pub fn stream_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u6
     _ := write_word(memory, base_offset + 24, STREAM_STATE_ACTIVE)
     return INTERACTION_STATUS_OK
 
+## Suspend polling without discarding buffered items or preventing pushes.
 pub fn stream_pause(memory: slice<mut u8>, base_offset: u64) -> u64:
     if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
         return INTERACTION_STATUS_CANCELLED
     _ := write_word(memory, base_offset + 24, STREAM_STATE_PAUSED)
     return INTERACTION_STATUS_OK
 
+## Reenable polling unless cancellation has permanently closed the stream.
 pub fn stream_resume(memory: slice<mut u8>, base_offset: u64) -> u64:
     if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
         return INTERACTION_STATUS_CANCELLED
     _ := write_word(memory, base_offset + 24, STREAM_STATE_ACTIVE)
     return INTERACTION_STATUS_OK
 
+## Discard all buffered items and prevent subsequent pushes or resumption.
 pub fn stream_cancel(memory: slice<mut u8>, base_offset: u64) -> u64:
     _ := write_word(memory, base_offset + 24, STREAM_STATE_CANCELLED)
     _ := write_word(memory, base_offset + 8, 0)
     _ := write_word(memory, base_offset + 16, 0)
     return INTERACTION_STATUS_OK
 
+## Append to the circular buffer even while paused, rejecting full or cancelled streams.
 pub fn stream_push(memory: slice<mut u8>, base_offset: u64, item_value: u64) -> u64:
     if read_word(memory, base_offset + 24) == STREAM_STATE_CANCELLED:
         return INTERACTION_STATUS_CANCELLED
@@ -138,6 +154,7 @@ pub fn stream_poll(memory: slice<mut u8>, base_offset: u64, out_offset: u64) -> 
     _ := write_word(memory, base_offset + 16, count - 1)
     return INTERACTION_STATUS_OK
 
+## Count items waiting for delivery independently of available capacity.
 pub fn stream_buffered_count(memory: slice<u8>, base_offset: u64) -> u64:
     return read_word(memory, base_offset + 16)
 
@@ -146,11 +163,13 @@ pub fn stream_buffered_count(memory: slice<u8>, base_offset: u64) -> u64:
 #   [0..7]  promise_state (0=pending, 1=fulfilled, 2=rejected)
 #   [8..15] settled_value_or_error
 
+## Reset the promise to pending before recording either outcome.
 pub fn promise_init(memory: slice<mut u8>, base_offset: u64) -> u64:
     _ := write_word(memory, base_offset, PROMISE_STATE_PENDING)
     _ := write_word(memory, base_offset + 8, 0)
     return INTERACTION_STATUS_OK
 
+## Store the result only if the promise has not already been fulfilled or rejected.
 pub fn promise_fulfill(memory: slice<mut u8>, base_offset: u64, value: u64) -> u64:
     if read_word(memory, base_offset) != PROMISE_STATE_PENDING:
         return INTERACTION_STATUS_ALREADY_SETTLED
@@ -158,6 +177,7 @@ pub fn promise_fulfill(memory: slice<mut u8>, base_offset: u64, value: u64) -> u
     _ := write_word(memory, base_offset + 8, value)
     return INTERACTION_STATUS_OK
 
+## Store the error only if no previous outcome has settled the promise.
 pub fn promise_reject(memory: slice<mut u8>, base_offset: u64, error_code: u64) -> u64:
     if read_word(memory, base_offset) != PROMISE_STATE_PENDING:
         return INTERACTION_STATUS_ALREADY_SETTLED
@@ -165,6 +185,7 @@ pub fn promise_reject(memory: slice<mut u8>, base_offset: u64, error_code: u64) 
     _ := write_word(memory, base_offset + 8, error_code)
     return INTERACTION_STATUS_OK
 
+## Distinguish pending work from fulfillment and rejection.
 pub fn promise_state(memory: slice<u8>, base_offset: u64) -> u64:
     return read_word(memory, base_offset)
 
@@ -183,6 +204,7 @@ pub fn validate_record_shape(required_mask: u64, present_mask: u64, numeric_valu
 #   [16..23] second_type_mask
 #   [24..31] specificity_rank (higher = more specific)
 
+## Store a method ID, two argument type masks and a specificity rank at the chosen entry.
 pub fn dispatch_register(memory: slice<mut u8>, base_offset: u64, entry_index: u64, method_identifier: u64, first_type_mask: u64, second_type_mask: u64, specificity_rank: u64) -> u64:
     entry_offset := base_offset + entry_index * 32
     _ := write_word(memory, entry_offset, method_identifier)

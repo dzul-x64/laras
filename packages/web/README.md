@@ -11,8 +11,7 @@ packages/web/
 ├── server.laras   # Native HTTP/1.1 helpers, traversal guard, bounded bodies -> schema
 ├── bridge.js      # Minimal thin JS host bridge (~1 KB, no Virtual DOM)
 ├── wasm_host.js   # Explicit WASM-to-DOM host import loader (bounded 64 KB linear memory)
-├── dom_wasm.laras # Minimal WASM-target reactive counter module
-└── app_demo.laras # Declarative end-to-end demo serving UI, CSS, API, OpenAPI 3.1, and Scalar docs
+└── dom_wasm.laras # Minimal WASM-target reactive counter module
 ```
 
 ## Run Locally
@@ -20,7 +19,7 @@ packages/web/
 From the repository root:
 
 ```bash
-laras run packages/web/app_demo.laras
+laras run examples/web/demo/app_demo.laras
 ```
 
 Endpoints (default `http://127.0.0.1:8090`):
@@ -40,7 +39,7 @@ Endpoints (default `http://127.0.0.1:8090`):
   - Stages 1–4 (`65918c1`): `middleware.laras` (path-encoding guard `400`, SvelteKit-grade raw HTTP CSRF `403`), `server.laras` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`, cookie flags + overflow-free integrity tag, `Transfer-Encoding: chunked`), `ui.laras` (nested layouts, slots, ARIA `role="alert"` error boundary, `<laras-island>`), `route_gen.laras` (runnable `dispatch_route_id`), `ssg.laras` (epoch-gated SSG + 64-bit content-hash asset fingerprinting), `wasm_host.js` (5 hydration schedules + `nextIslandId` + `parseIslandState`), and `web_cli.laras` (`new`, `gen-routes`, `hash-asset`).
   - **Real headless Chromium E2E (`agent-browser 0.45.1` + Chrome for Testing `159.0.8154.112`):**
     - `dom_wasm.wasm` (133 bytes) + `wasm_host.js`: **`BROWSER_E2E_PASS:5/5`** (`load`, `only`, `idle`, `visible`/`IntersectionObserver`, `media`/`matchMedia`).
-    - Live `packages/web_inventory/server_main.laras` (427 KB native static binary): initial SSR (`Stok 5`, `Penjualan 0`, `Pendapatan 0`), real browser form fill/click PRG `303` (`Stok 1`, `Penjualan 1`, `Pendapatan 60000`), SSE `/events` (`{"s1":1}`), second buy conflict (`409`), raw `POST /buy` without CSRF (`403`), `/%252fadmin` (`400`), and public `/cms/preview` (`403`).
+    - Live `examples/web/inventory/server_main.laras` (427 KB native static binary): initial SSR (`Stok 5`, `Penjualan 0`, `Pendapatan 0`), real browser form fill/click PRG `303` (`Stok 1`, `Penjualan 1`, `Pendapatan 60000`), SSE `/events` (`{"s1":1}`), second buy conflict (`409`), raw `POST /buy` without CSRF (`403`), `/%252fadmin` (`400`), and public `/cms/preview` (`403`).
   - **Production-hardening evidence (Linux x64):**
     - `dev_runner.py scan-routes --openapi`: recursive `routes/` scan + Astro 5-rule precedence + dynamic `[id]` / `game-[title]` / `[...rest]` param extraction (`ROUTE_SCAN_AND_PARAMS_OK: 9/9`) + automatic OpenAPI 3.1.0 JSON (`OPENAPI_3_1_VERIFY: 5/5`).
     - `dev_runner.py dev`: auto-rebuild + graceful restart (`os.killpg`) + build-failure isolation + `0` orphan processes.
@@ -50,9 +49,9 @@ Endpoints (default `http://127.0.0.1:8090`):
     - 7 Linux-first syscalls added (`linux.sleep_ms`, `linux.terminate`, `linux.wait_pid`, `linux.list_dir`, `linux.spawn_path`, `linux.getrandom`, `linux.spawn_argv`), rejecting non-Linux targets with `LARAS_70`.
     - `packages/web/pure_laras_dev_core.laras` (`PURE_LARAS_DEV_CORE_OK: entries=26`), `packages/web/pure_laras_dev_watcher.laras` (`PURE_LARAS_DEV_WATCHER_OK: files=28`), and `packages/web/pure_laras_route_scanner.laras` (`PURE_LARAS_ROUTE_SCANNER_OK: routes=1 openapi_bytes=142`, recursive `SYS_getdents64` + OpenAPI 3.1.0 emitter).
     - `packages/security/security_tls13_https_server.laras` (`aa07ad1`): live RFC 8446 TLS 1.3 HTTPS server using `linux.getrandom` per connection (`CSPRNG_RANDOMNESS_VERIFIED: ServerHello differs across runs`).
-    - `packages/web_inventory/server_tls_main.laras`: live multi-connection TLS 1.3 HTTPS server wrapping real `packages/web_inventory/` + `packages/cms/` + `packages/web/` routes with **SNI**, **ALPN `h2` priority** (`http/1.1` fallback), and **fail-safe hot certificate/seed reload** (`TLS_CERT_RELOADED`, keeps old cert on corrupt/empty file).
+    - `examples/web/inventory/server_tls_main.laras`: live multi-connection TLS 1.3 HTTPS server wrapping real `examples/web/inventory/` + `packages/cms/` + `packages/web/` routes with **SNI**, **ALPN `h2` priority** (`http/1.1` fallback), and **fail-safe hot certificate/seed reload** (`TLS_CERT_RELOADED`, keeps old cert on corrupt/empty file).
   - **Pure-Laras HTTP/2 (RFC 9113) + HPACK (RFC 7541) over TLS 1.3 ALPN `h2` (0 raw `linux.alloc(`):**
-    - `packages/web/http2_frame.laras`, `packages/web/http2_stream.laras` (16 bounded streams), `packages/web/http2_hpack.laras` (61-entry static table, **bounded 4096 B dynamic table** with FIFO eviction, canonical Huffman trie with Kraft sum == `2^30`), `packages/web_inventory/server_h2_handler.laras`.
+    - `packages/web/http2_frame.laras`, `packages/web/http2_stream.laras` (16 bounded streams), `packages/web/http2_hpack.laras` (61-entry static table, **bounded 4096 B dynamic table** with FIFO eviction, canonical Huffman trie with Kraft sum == `2^30`), `examples/web/inventory/server_h2_handler.laras`.
     - `HTTP2_VERIFY: 7/7` (RFC 7541 Appendix C vectors `www.example.com` & `no-cache`, integer coding, dynamic eviction, stream guards).
     - Real independent oracle verification against `curl 8.24.0` (`nghttp2/1.70.0`), `nghttp`, and `h2load`:
       - `curl --http2`: `HTTP/2 200 /health`, `HTTP/2 200 /` (`Secure` CSRF cookie), `POST /buy` no-CSRF `403`, valid `POST /buy` `303`, `GET /stock` `{"stock":1,"sales":1,"revenue_idr":60000}`.
@@ -81,7 +80,7 @@ Endpoints (default `http://127.0.0.1:8090`):
   - **Real headless Chromium E2E for `packages/web/router_client.js` (`agent-browser`, `SPA_ROUTER_E2E_DONE`):**
     - Verified `pointerenter` prefetch (single `GET /about.html`), soft navigation without reload (`alive: true`), View Transitions API invocation (`vt: 1`), DOM/URL swap (`/about.html`), and `popstate` (`history.back()` -> `/index.html`, `alive: true`).
   - **Cross-worker shared atomic state (`SYS_flock`, `G2 == G3`, `cc9af405...`, `LARAS_70` on `windows-x64`):**
-    - `packages/web_inventory/shared_store.laras` synchronizes the 1024-byte `storage_adapter` snapshot via a persistent lockfile (`/tmp/laras_inventory_shared.lock`) + `linux.flock(fd, LOCK_EX/LOCK_UN)` + `unlink_at`/`create_file` across both HTTP/1.1 (`server_tls_main.laras`) and HTTP/2 (`server_h2_handler.laras`), failing closed on write error.
+    - `examples/web/inventory/shared_store.laras` synchronizes the 1024-byte `storage_adapter` snapshot via a persistent lockfile (`/tmp/laras_inventory_shared.lock`) + `linux.flock(fd, LOCK_EX/LOCK_UN)` + `unlink_at`/`create_file` across both HTTP/1.1 (`server_tls_main.laras`) and HTTP/2 (`server_h2_handler.laras`), failing closed on write error.
     - **20-request concurrent `POST /buy` race across `--workers 4`** (`stock=5`, `qty=4`, TLS 1.3 + HTTP/2): **`RACE_BUY_20_4WORKERS: 303=1 409=19 other=0`**, and all 4 subsequent `/stock` reads returned **`{"stock":1,"sales":1,"revenue_idr":60000}`** (`RACE_AND_CONSISTENCY_PASS`).
   - **DX pipeline: HMR SSE, TS/JSX transpiler & image optimization (`DX_PIPELINE_VERIFY: 3/3`):**
     - `packages/web/hmr_events.laras` + `packages/web/hmr_client.js`: SSE `/__laras_hmr` CSS hot-swap verified in headless Chromium (`agent-browser`: `alive: true`, `href: "/styles.css?v=42"` without page reload).
@@ -95,7 +94,7 @@ Endpoints (default `http://127.0.0.1:8090`):
   - **Reactive component runtime, scoped CSS & production TLS 1.3 HTTP/2 meta-routes (Linux x64, 0 raw `linux.alloc(`):**
     - `packages/web/runtime.js`: opt-in zero-dependency browser runtime with fine-grained `signal`, `computed`, `effect`, `batch`, `onCleanup`, and **keyed DOM list reconciliation (`renderList`)**. Verified in real headless Chromium (`agent-browser`): `countText: "5:10"`, `sameNode: true` (DOM identity preserved across reorder), `cleaned: 1` (`onCleanup` fired on unmount), `remaining: 1`.
     - `packages/web/bundler.laras`: added `scope_css(...)` (Svelte/Vue-style `.cls[data-l-<tag>]` selector scoping with zero runtime overhead).
-    - `packages/web_inventory/server_h2_handler.laras` + `server_tls_main.laras`: wired **W3C `traceparent` header** (per-response OS `getrandom`), **`alt-svc: h3=":8444"; ma=86400`**, `/id/meta`, `/en/meta`, and `POST /__rpc/ping` directly into live **TLS 1.3 + HTTP/2 + HPACK + `epoll` + `SO_REUSEPORT --workers 4`**. Verified with **`curl --http2`** (`4/4` pass + `H2_ALT_SVC_H3_PASS`) and **`h2load -n 64 -c 8 -m 8`**: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`5.80s`, `11.04 req/s`).
+    - `examples/web/inventory/server_h2_handler.laras` + `server_tls_main.laras`: wired **W3C `traceparent` header** (per-response OS `getrandom`), **`alt-svc: h3=":8444"; ma=86400`**, `/id/meta`, `/en/meta`, and `POST /__rpc/ping` directly into live **TLS 1.3 + HTTP/2 + HPACK + `epoll` + `SO_REUSEPORT --workers 4`**. Verified with **`curl --http2`** (`4/4` pass + `H2_ALT_SVC_H3_PASS`) and **`h2load -n 64 -c 8 -m 8`**: **`64 succeeded, 0 failed, 0 errored, 0 timeout`** (`5.80s`, `11.04 req/s`).
   - **Pure-Laras QUIC v1 (RFC 9000/9001) + HTTP/3 (RFC 9114) + QPACK (RFC 9204) foundation (Linux x64, `G2 == G3` `e6791f80...`, 0 raw `linux.alloc(`):**
     - Real Linux x64 UDP `SOCK_DGRAM` host ops `431..433` (`net.udp_bind_localhost`, `net.udp_recvfrom`, `net.udp_sendto`), rejecting `windows-x64` with `LARAS_70`. Verified live with Python `socket.SOCK_DGRAM` client (`UDP_REAL_ECHO_PASS`: `b'hello-laras-quic-udp-431'`).
     - `packages/security/security_aes128_gcm.laras` + `security_aes128_gcm_verify.laras`: pure-Laras FIPS-197 AES-128 + NIST SP 800-38D GCM AEAD (constant-time tag check). Verified: **`AES128_GCM_VERIFY: 3/3`** (FIPS-197 Appendix B KAT + NIST SP 800-38D TC1 + AAD roundtrip/tamper).

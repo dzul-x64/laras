@@ -1,6 +1,6 @@
 # Dokumentasi Lapisan Enterprise Laras (`L1–L5`)
 
-Folder ini memecah 37 domain (`D01–D35` + flagship `D36 CVN`, `D37 TERSE`) ke dalam **5 lapisan sistem** yang masing-masing mewakili 1 software enterprise utuh, sambil tetap menjaga setiap file atomik di `examples/*_dxx/` sebagai spesifikasi kebutuhan.
+Folder ini memecah 37 domain (`D01–D35` + flagship `D36 CVN`, `D37 TERSE`) ke dalam **5 lapisan sistem** yang masing-masing mewakili 1 software enterprise utuh, sambil tetap menjaga setiap file atomik di `examples/l*/` sebagai spesifikasi kebutuhan.
 
 - Pelacak progres global: [ENTERPRISE_DOMAINS_PROGRESS.md](ENTERPRISE_DOMAINS_PROGRESS.md)
 - Harness orkestrasi (pure Laras): [`tools/harness/run_layers.laras`](../../tools/harness/run_layers.laras)

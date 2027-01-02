@@ -11,7 +11,7 @@ The goal is to move Laras from a verified core + toolchain toward an extensible 
 
 ## Decisions already made by the owner
 
-1. Configuration uses **native Laras** (`config.laras`), not `laras.toml`. `web_cli new` stops writing `laras.toml`, `main.laras` and `styles.css`; it writes only `config.laras`. `laras.toml` remains the frozen compiler project manifest (`Laras_Philosophy.md:368`); there is no overlap of responsibility.
+1. The CLI and web scaffold use native Laras configuration in `config.laras`. The current project loader reads literal getters. A config-only web scaffold with typed hooks remains a separate design target.
 2. Configuration uses **Bentuk 2**: closed sets are `enum` types with exhaustive `match`, not string discriminants. Compiler support for `enum` in struct fields, function return types, `List<T>` and struct/string payloads is fixed first.
 3. Extension points target **C (build-time modules)**, approached **from A (static hook table) first**.
 4. Deploy expands to **systemd** and **runit** (Void Linux semantics), generated deterministically. Platform-specific targets are held.

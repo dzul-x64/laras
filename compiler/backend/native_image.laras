@@ -1,4 +1,5 @@
 use:
+    linux
     alloc.list
     tokens
     diag
@@ -66,36 +67,81 @@ pub fn emit_diagnostic(code: u64, base: u64, line: u64, column: u64, structured:
 pub fn build_image(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64) -> u64:
     return build_image_opt(is_linux, source, modules, bin, structured, 0)
 
-fn dedup_strings(mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
-    # Phase 4b: Merge identical string literals by redirecting duplicate offsets.
+# Share literal bytes across all modules. Hash collisions require an exact byte comparison.
+# Preserve literal IDs and the NUL terminator used by native path consumers.
+fn same_bytes(data: List<u64>, start: u64, packed: List<u64>, offset: u64, length: u64) -> u64:
+    mut i := 0
+    while i < length:
+        if data.get(start + i).or(0) != packed.get(offset + i).or(0):
+            return 0
+        i = i + 1
+    return 1
+
+fn clear_pool(mut data: List<u64>):
+    data.free()
+
+fn dedup_strings(mut text_bytes: List<u64>, mut text_offs: List<u64>, text_lens: List<u64>) -> u64:
     if text_lens.len() < 2:
         return 0
-    mut dedup := 0
+    mut packed: List<u64> := []
+    mut slots: List<u64> := []
+    while slots.len() < text_lens.len() * 2:
+        slots.add(0)
     mut index := 0
+    mut shared := 0
     while index < text_lens.len():
-        li := text_lens.get(index).or(0)
-        oi := text_offs.get(index).or(0)
-        mut inner_index := 0
-        while inner_index < index:
-            lj := text_lens.get(inner_index).or(0)
-            if lj == li:
-                oj := text_offs.get(inner_index).or(0)
-                mut eq := 1
-                mut key_item := 0
-                while key_item < li:
-                    if text_bytes.get(oi + key_item).or(0) != text_bytes.get(oj + key_item).or(0):
-                        eq = 0
-                        break
-                    key_item = key_item + 1
-                if eq == 1:
-                    text_offs.set(index, oj)
-                    dedup = dedup + 1
-                    break
-            inner_index = inner_index + 1
+        length := text_lens.get(index).or(0)
+        start := text_offs.get(index).or(0)
+        mut hash := 5381
+        mut i := 0
+        while i < length:
+            hash = (hash & 4294967295) * 33 + text_bytes.get(start + i).or(0)
+            i = i + 1
+        mut slot := hash % slots.len()
+        mut found := 0
+        while slots.get(slot).or(0) != 0:
+            prior := slots.get(slot).or(0) - 1
+            offset := text_offs.get(prior).or(0)
+            if text_lens.get(prior).or(0) == length and same_bytes(text_bytes, start, packed, offset, length) == 1:
+                text_offs.set(index, offset)
+                shared = shared + 1
+                found = 1
+                break
+            slot = (slot + 1) % slots.len()
+        if found == 0:
+            slots.set(slot, index + 1)
+            text_offs.set(index, packed.len())
+            i = 0
+            while i < length:
+                packed.add(text_bytes.get(start + i).or(0))
+                i = i + 1
+            packed.add(0)
         index = index + 1
-    return dedup
+    slots.free()
+    clear_pool(text_bytes)
+    mut cursor := 0
+    while cursor < packed.len():
+        text_bytes.add(packed.get(cursor).or(0))
+        cursor = cursor + 1
+    packed.free()
+    return shared
 
+## Package lowered code and data for the selected target and optimization level.
 pub fn build_image_opt(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64) -> u64:
+    mut samples: List<u64> := []
+    mut profile: List<u64> := []
+    status := build_measured(is_linux, source, modules, bin, structured, opt_level, samples, profile)
+    samples.free()
+    return status
+
+const CLOCK_NS: u64 = 419
+
+fn clock() -> u64:
+    return linux.host_op(CLOCK_NS, 0, 0, 0)
+
+## Seed samples with one word to record input/output instruction counts and phase times in ns.
+## Empty samples disable instrumentation on ordinary builds.
+pub fn build_measured(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64, mut samples: List<u64>, profile: List<u64>) -> u64:
     mut entry: List<u64> := []
     mut ops: List<u64> := []
     mut dsts: List<u64> := []
@@ -105,17 +151,56 @@ pub fn build_image_opt(is_linux: u64, source: string, modules: List<u64>, mut bi
     mut text_bytes: List<u64> := []
     mut text_offs: List<u64> := []
     mut text_lens: List<u64> := []
+    mut status := prepare_program(source, modules, structured, opt_level, samples, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    if status == 0:
+        status = emit_program(is_linux, bin, structured, opt_level, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens)
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    text_bytes.free()
+    text_offs.free()
+    text_lens.free()
+    return status
+
+## Keep the optimized module graph in memory when only backend profile data changes.
+## The caller owns all buffers, including on diagnostic paths.
+pub fn prepare_program(source: string, modules: List<u64>, structured: u64, opt_level: u64, mut samples: List<u64>, mut entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
     rc := laras_to_tac.compile_modules(source, modules, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
     if rc != 0:
         if entry.len() == 1:
             return report_cursor(source, modules, entry.get(0).or(0), rc, structured)
         return emit_diagnostic(rc, 0, 0, 0, structured)
 
+    mut started := 0
+    if samples.len() != 0:
+        samples.add(ops.len())
+        started = clock()
     if opt_level > 0:
-        _opt_changes := tac.optimize_tac(ops, dsts, a1s, a2s, opt_level)
+        _opt_changes := tac.optimize_tac(ops, dsts, a1s, a2s, tys, opt_level)
+    if opt_level >= 3:
+        retained := tac.retain_program(ops, dsts, a1s, a2s, tys, entry.get(0).or(0))
+        if retained != 0:
+            return emit_diagnostic(retained, 0, 0, 0, structured)
+    if samples.len() != 0:
+        stopped := clock()
+        samples.add(ops.len())
+        if opt_level == 0:
+            samples.add(0)
+        else:
+            samples.add(stopped - started)
+        started = clock()
+    if opt_level > 0 or samples.len() != 0:
+        verdict := tac.tac_verify(ops, dsts, a1s, a2s, tys)
+        if verdict != 0:
+            return emit_diagnostic(verdict, 0, 0, 0, structured)
+    if samples.len() != 0:
+        samples.add(clock() - started)
     if opt_level >= 3:
         _dd := dedup_strings(text_bytes, text_offs, text_lens)
 
+    return 0
+
+## Emit from a prepared graph without repeating lowering or changing the verified instructions.
+pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>, entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
     mut need_io := text_lens.len()
     mut oi := 0
     while oi < ops.len():
@@ -129,10 +214,9 @@ pub fn build_image_opt(is_linux: u64, source: string, modules: List<u64>, mut bi
     if is_linux == 2 and (need_io > 0 or text_lens.len() > 0):
         crc = 70
     else:
-        crc = tac_x64.compile_tac_to_x64_string_opt(ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, entry.get(0).or(0), is_linux, opt_level, code)
-    tac.clear_ir(ops, dsts, a1s, a2s, tys)
-    entry.free()
+        crc = tac_x64.compile_tac_to_x64_string_opt(ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, entry.get(0).or(0), is_linux, opt_level, code, profile)
     if crc != 0:
+        code.free()
         return emit_diagnostic(crc, 0, 0, 0, structured)
 
     if is_linux == 1:
@@ -151,8 +235,40 @@ pub fn build_image_opt(is_linux: u64, source: string, modules: List<u64>, mut bi
         else:
             tac_x64.pack_pe32plus(code, bin)
     code.free()
-    text_bytes.free()
-    text_offs.free()
-    text_lens.free()
 
     return 0
+
+## Grant execution only to a completely written ELF image. Never reopen by name.
+pub fn write_raw_file(path: string, memory: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023:
+        return 2
+    mut status := 3
+    match linux.create_file(path):
+        ok(wf):
+            match linux.write_all(wf, slice(memory, 0, nbytes)):
+                ok(w):
+                    if w == nbytes:
+                        status = 0
+                        if is_linux == 1:
+                            match linux.make_executable(wf):
+                                ok(done):
+                                    status = 0
+                                err(perm_error):
+                                    status = 5
+                err(write_error):
+                    status = 3
+            match linux.close(wf):
+                ok(closed):
+                    if status == 0:
+                        return 0
+                err(close_error):
+                    status = 4
+            # Only remove a path after exclusive creation by this invocation.
+            match linux.unlink_at(path):
+                ok(removed):
+                    return status
+                err(cleanup_error):
+                    return 4
+        err(open_error):
+            return 2
+    return 2

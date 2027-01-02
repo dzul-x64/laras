@@ -12,7 +12,7 @@
 | [css.laras](../../packages/web/css.laras) | Declarative CSS tokens, typed `px`/`rem`, `var(--token)`, `@media`, `raw_decl` | Missing pseudo-classes (`:hover`, `:focus-visible`), `@keyframes`, CSS nesting/scope hashing |
 | [server.laras](../../packages/web/server.laras) | HTTP/1.1 GET/POST, traversal guard, bounded bodies, static file serving | Single-threaded blocking accept loop, no `PUT`/`DELETE`/`PATCH`/`OPTIONS`, no dynamic path params (`/users/:id`), no middleware chain, no query parser |
 | [wasm_host.js](../../packages/web/wasm_host.js) & [dom_wasm.laras](../../packages/web/dom_wasm.laras) | Explicit `env` WASM-to-DOM host imports, bounded 64 KB linear memory | `laras build --target wasm` is wired in [laras.laras](../../compiler/driver/laras.laras) (`command_build_wasm`) and verified end-to-end with Node.js |
-| [app_demo.laras](../../packages/web/app_demo.laras) | Declarative full-stack demo on `gpmdi` → `pace` (zero `linux.alloc`) | Still imports `linux` solely for `linux.bytes(payload)` due to compiler `LARAS_93` (`-> slice<mut u8>` return) |
+| [app_demo.laras](../../examples/web/demo/app_demo.laras) | Declarative full-stack demo on `gpmdi` → `pace` (zero `linux.alloc`) | Still imports `linux` solely for `linux.bytes(payload)` due to compiler `LARAS_93` (`-> slice<mut u8>` return) |
 
 ---
 

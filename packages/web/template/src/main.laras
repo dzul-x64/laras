@@ -14,13 +14,9 @@ use:
     sse
 
 const HTTP_METHOD_GET: u64 = 1
-const HEADER_OFFSET: u64 = 16384
-const REQUEST_OFFSET: u64 = 0
-const REQUEST_CAPACITY: u64 = 16384
-const BODY_OFFSET: u64 = 32768
 
 fn render_home(arena: slice<mut u8>) -> u64:
-    _ := ui.begin(arena, BODY_OFFSET)
+    _ := server.begin_response(arena)
     _ := ui.document(arena, "Laras Web App", "/styles.css")
     _ := ui.open_tag(arena, "main", "card")
     _ := ui.heading(arena, "title", "Halo dari Laras Native Web!")
@@ -30,7 +26,7 @@ fn render_home(arena: slice<mut u8>) -> u64:
     return ui.finish(arena)
 
 fn handle_request(client_fd: u64, arena: slice<mut u8>) -> u64:
-    received := server.receive_request(client_fd, arena, REQUEST_OFFSET, REQUEST_CAPACITY)
+    received := server.read_request(client_fd, arena)
     if received < 5:
         return 0
     method := router.parse_method(arena, received)
@@ -43,14 +39,16 @@ fn handle_request(client_fd: u64, arena: slice<mut u8>) -> u64:
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/") == 1:
         return server.ok_html(client_fd, arena, render_home(arena))
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/events") == 1:
-        header_length := sse.emit_sse_headers(arena, HEADER_OFFSET)
-        _ := net.send_bytes(client_fd, slice(arena, HEADER_OFFSET, header_length))
-        event_length := sse.emit_patch_signal_u64(arena, BODY_OFFSET, 1, 200, 1, 1000)
-        return net.send_bytes(client_fd, slice(arena, BODY_OFFSET, event_length))
+        # Routing is complete. Reuse the request buffer for each synchronous write.
+        header_length := sse.emit_sse_headers(arena, 0)
+        _ := net.send_bytes(client_fd, slice(arena, 0, header_length))
+        event_length := sse.emit_patch_signal_u64(arena, 0, 1, 200, 1, 1000)
+        return net.send_bytes(client_fd, slice(arena, 0, event_length))
     if method == HTTP_METHOD_GET and server.eq_string(arena, path_start, path_length, "/health") == 1:
-        return server.ok_json(client_fd, arena, schema.put_string(arena, BODY_OFFSET, "{\"ok\":true}"))
+        return server.ok_json(client_fd, arena, server.write_body(arena, "{\"ok\":true}"))
     return server.send_error(client_fd, arena, 404, "404 Not Found", "not_found", "route not found")
 
+## Serve the generated application over a local TCP listener.
 pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: 262144)
     if owner == 0:

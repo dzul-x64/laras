@@ -1,8 +1,6 @@
 # Rencana Optimasi Compiler Laras & Metodologi Benchmark
 
-> **Status:** **SELESAI (Phase 0–4 terimplementasi & terverifikasi)** — item *Hold / Deferred* tetap dipertahankan sesuai kebijakan proyek.  
-> **Tanggal:** 2026-12-30  
-> **Baseline:** `main` @ `23671d92b4253b759b51111066e64a15c0a93f8f`  
+> **Status** — Cakupan aktif dijelaskan di bagian 2. Daftar teknik berikutnya juga memuat kandidat dan pekerjaan yang ditunda.
 > **Pipeline target:** [native_cc.laras](../../compiler/driver/native_cc.laras) → [laras_to_tac.laras](../../compiler/ir/laras_to_tac.laras) → [tac.laras](../../compiler/ir/tac.laras) → [tac_x64.laras](../../compiler/backend/tac_x64.laras) → [native_image.laras](../../compiler/backend/native_image.laras)
 
 ---
@@ -20,15 +18,15 @@ Sebelum mengadopsi optimasi apa pun dari GCC, LLVM/Clang, atau compiler lain, se
 
 ---
 
-## 2. Observasi Pipeline Native Saat Ini
+## 2. Cakupan aktif
 
-Dari inspeksi langsung kode saat ini:
-- [tac.laras](../../compiler/ir/tac.laras): IR tiga-alamat (*three-address code*) linear dengan opcode eksplisit (`op_iconst`, `op_copy`, `op_add`..`op_shr`, `op_cmp_*`, `op_jmp`, `op_br_false`, `op_param`, `op_call`, `op_ret`, `op_list_*`, `op_str_*`, dll.).
-- [tac_x64.laras](../../compiler/backend/tac_x64.laras):
-  - **All-stack-slot model**: virtual register disimpan di stack slot (`[rbp - offset]`) dan dimuat ke scratch register (`emit_mov_rax_slot`, `emit_mov_rcx_slot`) lalu ditulis kembali (`emit_mov_slot_rax`).
-  - **Frame size**: mengalokasikan `(((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16` byte tanpa *slot reuse* atau *register allocation*.
-  - **Belum ada pass optimasi klasik aktif** (register allocation, peephole, CSE/GVN, LICM, DCE, inlining).
-- Catatan historis [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md) (era HOVA/Rust+Lean yang sudah *retired*): `fold_const` dan `prop_copy` pernah diuji opt-in, sementara **DCE**, **SCCP/range check removal**, dan **coalescing/spill reduction** di-defer.
+- O2 memakai propagasi konstanta pada jalur yang dapat dicapai dan penomoran nilai lintas blok untuk fungsi skalar hingga 256 register dan 65.536 slot analisis. Fakta yang berbeda di titik temu dibuang. Akses memori dapat dipakai ulang selama alamat dan nilai tetap valid.
+- SROA memecah satu array lokal hingga 32 word bila indeks diketahui, elemen sudah diinisialisasi, dan referensinya tidak keluar. Kasus lain tetap memakai memori.
+- O3 bekerja atas graf modul yang diturunkan bersama. Setelah inlining fungsi kecil, kompiler membuang fungsi yang tidak terjangkau dari titik masuk melalui panggilan langsung. Jalur ini tidak menautkan objek asing.
+- Backend x64 memakai register callee-saved untuk nilai yang sering dipakai. Loop word berlangkah satu dengan XOR, AND, atau OR konstan bisa memakai SSE2. Iterasi terakhir tetap skalar agar nilai keluar dan urutan trap terjaga.
+- [Harness native](../../tools/harness/README.md#profile-and-incremental-measurements) menjelaskan pelatihan O3 Linux x64, penghitung perangkat keras, dan batas pengukuran inkremental.
+
+- Catatan historis `M19_BENCHMARKS.md` (arsip lama, tidak tersedia di checkout ini) (era HOVA/Rust+Lean yang sudah *retired*): `fold_const` dan `prop_copy` pernah diuji opt-in, sementara **DCE**, **SCCP/range check removal**, dan **coalescing/spill reduction** di-defer.
 
 ---
 
@@ -164,8 +162,8 @@ Karena saat ini *setiap* vreg tinggal di stack, ini kemungkinan besar memberi lo
 2. **SROA & Escape Analysis ringan** untuk `List`/struct lokal yang tidak keluar dari fungsi.
 3. **E-graph mini / aturan rewrite deklaratif** ala Cranelift ISLE untuk menghindari *phase-ordering problem*.
 4. **Identical Code Folding (ICF)** & merging literal string duplikat di `native_image.laras`.
-5. **SIMD / SLP vectorization** — menunggu kualifikasi SSE2/AVX/AVX2 & keputusan kebijakan target.
-6. **LTO & PGO/BOLT** — evaluasi setelah compiler native & workload besar stabil.
+5. **SLP dan AVX/AVX2** — perlu kualifikasi target di luar jalur SSE2.
+6. **LTO objek terpisah dan BOLT** — di luar graf modul native.
 
 ### Eksplisit Di-HOLD / DEFERRED
 - **DCE pada operasi ber-trap/flag** sebelum analisis purity & trap-freedom lengkap.
@@ -338,4 +336,4 @@ Di atas `laras-opt6`, diterapkan serangkaian optimasi lanjutan bebas-regresi & a
 - LLVM Project — *New PassManager*, `SROA`, `SimplifyCFG`, `InstCombine`, `GVN`, `LICM`, `DCE`/`ADCE`, `IPSCCP`, `BOLT`.
 - Cranelift / Bytecode Alliance — *Acyclic E-Graphs (`Ægraphs`)*, *ISLE*, dan *`regalloc2`*.
 - Rust (`MIR` + LLVM/Cranelift), Go (`cmd/compile` SSA), V8 (`TurboFan`), GraalVM (`Truffle`/partial evaluation), Swift (`SIL` ARC/COW), Zig (`comptime`).
-- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../spec/Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md), [M19_BENCHMARKS.md](../archive/M19_BENCHMARKS.md).
+- Dokumen internal terkait: [Laras_Compiler_Architecture.md](../spec/Laras_Compiler_Architecture.md), [DEFERRED_FEATURES_DESIGN.md](../design/DEFERRED_FEATURES_DESIGN.md), `M19_BENCHMARKS.md` (arsip lama, tidak tersedia di checkout ini).

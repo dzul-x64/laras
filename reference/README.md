@@ -32,6 +32,6 @@ This directory contains readable, caller-first Laras source modules expressing t
 
 ## Related Documents
 
-- [Laras_Language_Specification.md](../Laras_Language_Specification.md)
-- [Laras_API_Guidelines.md](../Laras_API_Guidelines.md)
-- [Laras_Compiler_Architecture.md](../Laras_Compiler_Architecture.md)
+- [Laras_Language_Specification.md](../docs/spec/Laras_Language_Specification.md)
+- [Laras_API_Guidelines.md](../docs/spec/Laras_API_Guidelines.md)
+- [Laras_Compiler_Architecture.md](../docs/spec/Laras_Compiler_Architecture.md)

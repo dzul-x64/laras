@@ -1,0 +1,323 @@
+#! Bounded native trials. Only successful programs with stable output are comparable.
+use:
+    alloc.list
+    linux
+    source_graph
+    native_image
+    architecture
+
+const CLOCK_NS: u64 = 419
+const WINDOWS: u64 = 407
+const RUN_CAPTURE: u64 = 429
+const READ_CAPTURE: u64 = 418
+const LIMIT: u64 = 4096
+
+fn native_target() -> u64:
+    if linux.host_op(WINDOWS, 0, 0, 0) == 1:
+        return 0
+    return 1
+
+fn now() -> u64:
+    return linux.host_op(CLOCK_NS, 0, 0, 0)
+
+fn insert(mut times: List<u64>, elapsed: u64):
+    mut index := times.len()
+    times.add(elapsed)
+    while index > 0 and times.get(index - 1).or(0) > elapsed:
+        times.set(index, times.get(index - 1).or(0))
+        index = index - 1
+    times.set(index, elapsed)
+
+# Reference bytes live in their own region through all four optimization levels.
+fn matches(memory: slice<mut u8>, mut reference: List<u64>) -> u64:
+    count := linux.host_op(READ_CAPTURE, linux.buf_addr(slice(memory, LIMIT, LIMIT)), LIMIT, 0)
+    if count >= LIMIT:
+        return 0
+    mut index := 0
+    if reference.len() == 0:
+        reference.add(count)
+        while index < count:
+            memory[index] = memory[LIMIT + index]
+            index = index + 1
+        return 1
+    if count != reference.get(0).or(0):
+        return 0
+    while index < count:
+        if memory[index] != memory[LIMIT + index]:
+            return 0
+        index = index + 1
+    return 1
+
+fn sample(memory: slice<mut u8>, path: string, mut reference: List<u64>, mut times: List<u64>) -> u64:
+    if str.len(path) == 0 or str.len(path) >= LIMIT:
+        return 2
+    mut i := 0
+    while i < str.len(path):
+        ch := str.at(path, i)
+        if ch <= 32 or ch == 34 or ch == 92:
+            return 2
+        memory[2 * LIMIT + i] = str.at(path, i) as u8
+        i = i + 1
+    memory[2 * LIMIT + i] = 0
+    memory[3 * LIMIT] = 0
+    mut peak := 0
+    mut faults := 0
+    mut trial := 0
+    while trial < 8:
+        start := now()
+        usage := linux.host_op(RUN_CAPTURE, linux.buf_addr(slice(memory, 2 * LIMIT, i + 1)), linux.buf_addr(slice(memory, 3 * LIMIT, 1)), 0)
+        stop := now()
+        result := usage & 255
+        if result == 124:
+            println("BENCH timeout_or_exit_124")
+            return 124
+        if result != 0 or start == 0 or stop <= start:
+            println("BENCH_FAIL run=\(trial) exit=\(result)")
+            return 1
+        if matches(memory, reference) == 0:
+            println("BENCH INCONCLUSIVE unstable output, divergence or capture limit")
+            return 2
+        if trial > 0:
+            rss := (usage >> 8) & 4294967295
+            if rss > peak:
+                peak = rss
+            faults = faults + (usage >> 40)
+            insert(times, stop - start)
+        trial = trial + 1
+    times.add(peak)
+    times.add(faults)
+    return 0
+
+fn write_image(memory: slice<mut u8>, path: string, bin: List<u64>, target: u64) -> u64:
+    if bin.len() == 0 or bin.len() > linux.len(memory) - 4 * LIMIT:
+        return 2
+    mut i := 0
+    while i < bin.len():
+        memory[4 * LIMIT + i] = (bin.get(i).or(0) & 255) as u8
+        i = i + 1
+    return native_image.write_raw_file(path, slice(memory, 4 * LIMIT, bin.len()), bin.len(), target)
+
+fn execute(memory: slice<mut u8>, bin: List<u64>, target: u64, mut reference: List<u64>, mut times: List<u64>) -> u64:
+    path := "./.laras-bench.exe"
+    status := write_image(memory, path, bin, target)
+    if status != 0:
+        return status
+    result := sample(memory, path, reference, times)
+    match linux.unlink_at(path):
+        ok(removed):
+            return result
+        err(e):
+            return 3
+    return 3
+
+fn decode_profile(memory: slice<mut u8>, reference: List<u64>, mut profile: List<u64>) -> u64:
+    size := reference.get(0).or(0)
+    count := linux.host_op(READ_CAPTURE, linux.buf_addr(slice(memory, LIMIT, LIMIT + 512)), LIMIT + 512, 0)
+    if count != size + 512:
+        return 2
+    mut i := 0
+    while i < size:
+        if memory[i] != memory[LIMIT + i]:
+            return 2
+        i = i + 1
+    while i < count:
+        mut word := 0
+        mut shift := 0
+        while shift < 64:
+            byte_value := memory[LIMIT + i] as u64
+            word = word | (byte_value << shift)
+            i = i + 1
+            shift = shift + 8
+        profile.add(word)
+    mut total := 0
+    mut taken := 0
+    i = 1
+    while i < 63:
+        visits := profile.get(i).or(0)
+        fall := profile.get(i + 1).or(0)
+        if fall > visits:
+            return 2
+        total = total + visits
+        taken = taken + (visits - fall)
+        i = i + 2
+    println("PGO branches=\(total) taken=\(taken)")
+    cycles := profile.get(63).or(0)
+    instructions := profile.get(64).or(0)
+    if cycles >> 63 != 0 or instructions >> 63 != 0:
+        println("PERF unavailable")
+    else:
+        println("PERF training_cycles=\(cycles) training_instructions=\(instructions)")
+    return 0
+
+fn train(memory: slice<mut u8>, bin: List<u64>, reference: List<u64>, mut profile: List<u64>) -> u64:
+    path := "./.laras-bench.exe"
+    status := write_image(memory, path, bin, 1)
+    if status != 0:
+        return status
+    mut i := 0
+    while i < str.len(path):
+        memory[2 * LIMIT + i] = str.at(path, i) as u8
+        i = i + 1
+    memory[2 * LIMIT + i] = 0
+    memory[3 * LIMIT] = 0
+    result := linux.host_op(RUN_CAPTURE, linux.buf_addr(slice(memory, 2 * LIMIT, i + 1)), linux.buf_addr(slice(memory, 3 * LIMIT, 1)), 0)
+    match linux.unlink_at(path):
+        ok(removed):
+            if (result & 255) == 0:
+                return decode_profile(memory, reference, profile)
+            return result & 255
+        err(e):
+            return 3
+    return 3
+
+# Profile updates invalidate machine code only. Keep the exact TAC that produced the counters.
+fn guided_build(memory: slice<mut u8>, modules: List<u64>, reference: List<u64>, mut stats: List<u64>, mut bin: List<u64>) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut text_bytes: List<u64> := []
+    mut text_offs: List<u64> := []
+    mut text_lens: List<u64> := []
+    mut profile := [1]
+    mut training: List<u64> := []
+    mut status := native_image.prepare_program(sb.as_str(), modules, 0, 3, stats, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    if status == 0:
+        status = native_image.emit_program(1, training, 0, 3, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens)
+    if status == 0:
+        started := now()
+        status = train(memory, training, reference, profile)
+        finished := now()
+        if status == 0:
+            status = native_image.emit_program(1, bin, 0, 3, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens)
+            elapsed := now() - finished
+            println("BENCH incremental_codegen_ns=\(elapsed) change=profile")
+            stats.add(finished - started)
+    training.free()
+    profile.free()
+    entry.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+    text_bytes.free()
+    text_offs.free()
+    text_lens.free()
+    return status
+
+fn trial(memory: slice<mut u8>, path: string, level: u64, target: u64, mut reference: List<u64>, mut times: List<u64>, mut bin: List<u64>) -> u64:
+    mut modules: List<u64> := []
+    mut stats := [1]
+    mut profile: List<u64> := []
+    start := now()
+    mut status := source_graph.read_modules(path, modules)
+    if status == 0:
+        if level == 3 and target == 1:
+            status = guided_build(memory, modules, reference, stats, bin)
+        else:
+            status = native_image.build_measured(target, sb.as_str(), modules, bin, 0, level, stats, profile)
+    stop := now()
+    profile.free()
+    modules.free()
+    if status == 0 and start != 0 and stop > start and stats.len() >= 5:
+        status = execute(memory, bin, target, reference, times)
+        if status == 0:
+            peak := times.get(7).or(0)
+            faults := times.get(8).or(0)
+            if target == 1:
+                println("MEMORY O\(level) peak_rss_kib=\(peak) minor_faults_total=\(faults)")
+            before := stats.get(1).or(0)
+            after := stats.get(2).or(0)
+            opt := stats.get(3).or(0)
+            verify := stats.get(4).or(0)
+            size := bin.len()
+            elapsed := stop - start - stats.get(5).or(0)
+            payload := after * 40
+            median := times.get(3).or(0)
+            low := times.get(1).or(0)
+            high := times.get(5).or(0)
+            println("BENCH O\(level) compile_ns=\(elapsed) optimizer_ns=\(opt) verify_ns=\(verify) tac_in=\(before) tac_out=\(after) ir_payload_bytes=\(payload) artifact_bytes=\(size) runtime_ns=\(median) q1_ns=\(low) q3_ns=\(high)")
+    else:
+        status = 1
+    stats.free()
+    return status
+
+fn discard(mut bytes: List<u64>):
+    bytes.free()
+
+## Compare O0 through O3 on a deterministic entry. Publish only an explicitly requested winner.
+pub fn run(memory: slice<mut u8>, path: string, output: string, baseline: string) -> u64:
+    target := native_target()
+    mut metrics: List<u64> := []
+    started := now()
+    mut status := architecture.scan(path, metrics)
+    finished := now()
+    metrics.free()
+    if status != 0 or started == 0 or finished <= started:
+        return 1
+    tooling := finished - started
+    println("BENCH tooling_ns=\(tooling) warmup=1 runs=7")
+    mut reference: List<u64> := []
+    mut history: List<u64> := []
+    if str.len(baseline) != 0:
+        status = sample(memory, baseline, reference, history)
+        if status == 0:
+            previous := history.get(3).or(0)
+            println("BASELINE median_ns=\(previous)")
+    mut winner: List<u64> := []
+    mut lows: List<u64> := []
+    mut high := 0
+    mut best := 0
+    mut chosen := 0
+    mut level := 0
+    while level < 4 and status == 0:
+        mut times: List<u64> := []
+        mut bin: List<u64> := []
+        status = trial(memory, path, level, target, reference, times, bin)
+        if status == 0:
+            median := times.get(3).or(0)
+            lows.add(times.get(1).or(0))
+            if level == 0 or median < best:
+                high = times.get(5).or(0)
+                chosen = level
+                best = median
+                if str.len(output) != 0:
+                    discard(winner)
+                    mut i := 0
+                    while i < bin.len():
+                        winner.add(bin.get(i).or(0))
+                        i = i + 1
+        bin.free()
+        times.free()
+        level = level + 1
+    reference.free()
+    if status == 0:
+        mut rival := 0
+        mut overlap := 0
+        while rival < lows.len():
+            if rival != chosen and high >= lows.get(rival).or(0):
+                overlap = 1
+            rival = rival + 1
+        if overlap == 1:
+            println("BENCH INCONCLUSIVE overlapping quartiles")
+            if str.len(output) != 0:
+                status = 2
+        else:
+            println("BENCH fastest=O\(chosen) median_ns=\(best)")
+            if str.len(output) != 0:
+                status = write_image(memory, output, winner, target)
+    if status == 0 and history.len() > 0:
+        if lows.get(chosen).or(0) > history.get(5).or(0):
+            println("BENCH REGRESSION")
+            status = 1
+        elif high < history.get(1).or(0):
+            println("BENCH IMPROVED")
+        else:
+            println("BENCH history=INCONCLUSIVE")
+    history.free()
+    lows.free()
+    winner.free()
+    return status

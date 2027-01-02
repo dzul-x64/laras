@@ -22,18 +22,23 @@ const STREAM_OK: u64 = 0
 const STREAM_ERR_PROTOCOL: u64 = 1
 const STREAM_ERR_FULL: u64 = 7
 
+## Reserve enough arena bytes for all per-stream slots.
 pub fn table_bytes() -> u64:
     return MAX_STREAMS * SLOT_BYTES
 
+## No request has opened this stream yet.
 pub fn state_idle() -> u64:
     return STATE_IDLE
 
+## Both peers may still transfer stream data.
 pub fn state_open() -> u64:
     return STATE_OPEN
 
+## The peer has finished sending while local output may continue.
 pub fn state_half_closed_remote() -> u64:
     return STATE_HALF_CLOSED_REMOTE
 
+## The slot no longer participates in active stream lookup.
 pub fn state_closed() -> u64:
     return STATE_CLOSED
 
@@ -52,6 +57,7 @@ fn read_u64_le(buffer: slice<u8>, offset: u64) -> u64:
         index = index + 1
     return value
 
+## Prepare stream slots before receiving connection frames.
 pub fn init_table(arena: slice<mut u8>, table_offset: u64) -> u64:
     mut index: u64 := 0
     while index < MAX_STREAMS * SLOT_BYTES:
@@ -59,6 +65,7 @@ pub fn init_table(arena: slice<mut u8>, table_offset: u64) -> u64:
         index = index + 1
     return MAX_STREAMS
 
+## Find an active stream by ID or return MAX_STREAMS on a miss.
 pub fn find_slot(arena: slice<u8>, table_offset: u64, stream_id: u64) -> u64:
     mut slot: u64 := 0
     while slot < MAX_STREAMS:
@@ -90,41 +97,51 @@ pub fn open_client_stream(arena: slice<mut u8>, table_offset: u64, stream_id: u6
         slot = slot + 1
     return STREAM_ERR_FULL
 
+## Record a lifecycle transition for the supplied slot index.
 pub fn set_stream_state(arena: slice<mut u8>, table_offset: u64, slot: u64, new_state: u64) -> u64:
     base := table_offset + slot * SLOT_BYTES
     _ := write_u64_le(arena, base + 8, new_state)
     return STREAM_OK
 
+## Read the current lifecycle state using a slot index rather than a stream ID.
 pub fn get_stream_state(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 8)
 
+## Cache the decoded request method for later dispatch.
 pub fn set_stream_method(arena: slice<mut u8>, table_offset: u64, slot: u64, method_code: u64) -> u64:
     _ := write_u64_le(arena, table_offset + slot * SLOT_BYTES + 16, method_code)
     return STREAM_OK
 
+## Recover the cached method without decoding the header block again.
 pub fn get_stream_method(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 16)
 
+## Record the path byte range without copying its contents.
 pub fn set_stream_path(arena: slice<mut u8>, table_offset: u64, slot: u64, path_offset: u64, path_length: u64) -> u64:
     base := table_offset + slot * SLOT_BYTES
     _ := write_u64_le(arena, base + 24, path_offset)
     _ := write_u64_le(arena, base + 32, path_length)
     return STREAM_OK
 
+## Locate the first path byte in the backing arena.
 pub fn get_stream_path_offset(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 24)
 
+## Measure only the path portion of the saved request in bytes.
 pub fn get_stream_path_length(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 32)
 
+## Retain a body offset and length without copying payload bytes.
 pub fn set_stream_body(arena: slice<mut u8>, table_offset: u64, slot: u64, body_offset: u64, body_length: u64) -> u64:
     base := table_offset + slot * SLOT_BYTES
     _ := write_u64_le(arena, base + 40, body_offset)
     _ := write_u64_le(arena, base + 48, body_length)
     return STREAM_OK
 
+## Locate the saved payload relative to the arena base.
 pub fn get_stream_body_offset(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 40)
 
+## Read the saved payload length in bytes, excluding frame headers.
 pub fn get_stream_body_length(arena: slice<u8>, table_offset: u64, slot: u64) -> u64:
     return read_u64_le(arena, table_offset + slot * SLOT_BYTES + 48)

@@ -1,5 +1,6 @@
 #! Target C11 runtime preamble emitter for E2.
 
+## Write the declarations shared by translated C functions before their definitions.
 pub fn emit_preamble() -> u64:
     sb.str("#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n")
     sb.str("#ifndef _WIN32\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n#include <stdint.h>\n#include <errno.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n#ifdef _WIN32\n#include <windows.h>\nstatic WCHAR* l_wpath(const char* p){if(!p)return NULL;int n=MultiByteToWideChar(CP_UTF8,0,p,-1,NULL,0);if(n<=0)return NULL;WCHAR* w=(WCHAR*)malloc((size_t)n*sizeof(WCHAR));if(!w)return NULL;if(MultiByteToWideChar(CP_UTF8,0,p,-1,w,n)<=0){free(w);return NULL;}return w;}\nstatic char* l_u8dup(const WCHAR* ws,int wlen){int n=WideCharToMultiByte(CP_UTF8,0,ws,wlen,NULL,0,NULL,NULL);char* s=(char*)malloc((size_t)n+1);if(!s)return NULL;WideCharToMultiByte(CP_UTF8,0,ws,wlen,s,n,NULL,NULL);s[n]=0;return s;}\nstatic void l_win_init_argv(int* pargc,char*** pargv){const WCHAR* cl=GetCommandLineW();if(!cl)return;int cap=16,ac=0;char** av=(char**)malloc((size_t)cap*sizeof(char*));WCHAR buf[4096];if(!av)return;const WCHAR* p=cl;while(*p){while(*p==L' '||*p==L'\\t')p++;if(!*p)break;int bl=0,q=0;while(*p){if(*p==L'\"'){q=!q;p++;continue;}if(!q&&(*p==L' '||*p==L'\\t'))break;if(*p==L'\\\\'&&p[1]==L'\"'){if(bl<4095)buf[bl++]=L'\"';p+=2;continue;}if(bl<4095)buf[bl++]=*p;p++;}if(ac>=cap){cap*=2;char** na=(char**)realloc(av,(size_t)cap*sizeof(char*));if(!na)return;av=na;}av[ac++]=l_u8dup(buf,bl);}if(ac>0){*pargc=ac;*pargv=av;}}\n#else\n#include <sys/stat.h>\n#endif\n")
@@ -127,6 +128,7 @@ pub fn emit_preamble() -> u64:
     sb.str("static uint64_t l_linux_len(const void* p){for(uint64_t i=0;i<64&&i<l_si;i++){uint64_t k=(l_si-1-i)&63;if(l_sp[k]==p)return l_sn[k];}for(l_region* r=l_regions;r;r=r->next){if(r->data==p)return r->size;}return p?(uint64_t)strlen((const char*)p):0;}\n")
     return 0
 
+## Supply Linux host operations used by the translated program.
 pub fn emit_linux_rt() -> u64:
     sb.str("#ifndef LARAS_HOST_API\n#define LARAS_HOST_API\n")
     sb.str("#include <fcntl.h>\n#include <sys/stat.h>\n#ifdef _WIN32\n#include <io.h>\n#include <direct.h>\n#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n#else\n#include <unistd.h>\n#include <sys/wait.h>\n#endif\n")
@@ -220,6 +222,7 @@ pub fn emit_linux_rt() -> u64:
     sb.str("#endif\n")
     return 0
 
+## Connect the C process entry to the translated Laras entry function.
 pub fn emit_main_stub() -> u64:
     sb.str("#ifdef LARAS_E2_LIB\nint laras_e2_check_buf(const char* src,size_t len,const char* mod_dir,char* diag_out,size_t diag_cap){l_mem_mode=1;l_cli_check=1;l_cli_in=\"input.laras\";l_nmod_dirs=0;if(mod_dir&&mod_dir[0]){l_mod_dirs[0]=mod_dir;l_nmod_dirs=1;}l_mem_src=src;l_mem_len=len;l_diag_out=diag_out;l_diag_cap=diag_cap;l_diag_n=0;if(diag_out&&diag_cap>0)diag_out[0]=0;uint64_t rc=fn_main();l_mem_mode=0;l_cli_check=0;l_nmod_dirs=0;l_mem_src=NULL;l_mem_len=0;l_diag_out=NULL;l_diag_cap=0;return (int)rc;}\n#else\nint main(int argc,char** argv){\n#ifdef _WIN32\nl_win_init_argv(&argc,&argv);\n#endif\nl_argc=argc;l_argv=argv;int ai=argc;if(argc>=3&&strcmp(argv[1],\"check\")==0){l_cli_in=argv[2];l_cli_check=1;ai=3;}else if(argc>=4&&strcmp(argv[1],\"emit-c\")==0){if(l_same_file_path(argv[2],argv[3])){fprintf(stderr,\"E2_ERR 96 0:0\\n\");return 4;}l_cli_in=argv[2];l_cli_out=argv[3];ai=4;}else if(argc>=2){l_cli_in=argv[1];}while(ai+1<argc&&strcmp(argv[ai],\"--mod-dir\")==0&&l_nmod_dirs<4){l_mod_dirs[l_nmod_dirs++]=argv[ai+1];ai+=2;}return (int)fn_main();}\n#endif\n")
     return 0

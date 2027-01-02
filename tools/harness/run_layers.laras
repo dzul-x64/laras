@@ -7,119 +7,61 @@
 use:
     linux
     pace
+    architecture
+    benchmark
+    source_graph
+    lexer
 
+const OP_MONOTONIC: u64 = 419
+const OP_GETENV: u64 = 404
+const OP_WINDOWS: u64 = 407
 const OP_RUN_STDIN_CAPTURE: u64 = 417
 const OP_READ_CAPTURE: u64 = 418
 const OP_IS_EXECUTABLE: u64 = 421
-const CACHE_BUFFER_OFFSET: u64 = 73728
-const CACHE_BUFFER_SIZE: u64 = 16384
+const CACHE_BUFFER_OFFSET: u64 = 148608
+const CACHE_BUFFER_SIZE: u64 = 131072
 const HASH_READ_OFFSET: u64 = 90112
 const HASH_READ_SIZE: u64 = 16384
 const MANIFEST_OFFSET: u64 = 106496
 const MANIFEST_CAPACITY: u64 = 16384
-const CACHE_OUT_OFFSET: u64 = 122880
-const CACHE_OUT_CAPACITY: u64 = 8192
+const CACHE_OUT_OFFSET: u64 = 279680
+const CACHE_OUT_CAPACITY: u64 = 131072
 const SCRATCH_PATH_OFFSET: u64 = 69632
 const LARAS_BIN_OFFSET: u64 = 131072
 const LARAS_BIN_CAPACITY: u64 = 1024
 const ENVIRON_OFFSET: u64 = 132096
 const ENVIRON_CAPACITY: u64 = 16384
 const CACHE_PATH_OFFSET: u64 = 148480
-const CACHE_PATH_CAPACITY: u64 = 128
-const TOTAL_ARENA_BYTES: u64 = 148608
-const CACHE_MAGIC_LENGTH: u64 = 11
+const TOTAL_ARENA_BYTES: u64 = 410752
 
 fn cache_magic() -> string:
-    return "LH_CACHE_V3"
+    return "LH_CACHE_V4"
 
-fn build_workspace_cache_path(memory: slice<mut u8>, environ_length: u64) -> u64:
-    mut hash_state := [5381, 2166136261, 0]
-    mut cursor: u64 := 0
-    while cursor + 4 < environ_length:
-        if (memory[ENVIRON_OFFSET + cursor] as u64) == 80 and (memory[ENVIRON_OFFSET + cursor + 1] as u64) == 87 and (memory[ENVIRON_OFFSET + cursor + 2] as u64) == 68 and (memory[ENVIRON_OFFSET + cursor + 3] as u64) == 61:
-            entry_end := find_byte(memory, ENVIRON_OFFSET + cursor + 4, ENVIRON_OFFSET + environ_length, 0)
-            hash_bytes_into(memory, ENVIRON_OFFSET + cursor + 4, entry_end - (ENVIRON_OFFSET + cursor + 4), hash_state)
-            break
-        next_zero := find_byte(memory, ENVIRON_OFFSET + cursor, ENVIRON_OFFSET + environ_length, 0)
-        if next_zero >= ENVIRON_OFFSET + environ_length:
-            break
-        cursor = (next_zero - ENVIRON_OFFSET) + 1
-    workspace_hash := ((hash_state.get(0).or(0) & 4294967295) << 32) | ((hash_state.get(1).or(0) + hash_state.get(2).or(0)) & 4294967295)
-    mut path_cursor := put_text(memory, CACHE_PATH_OFFSET, "/tmp/laras_lh_")
-    path_cursor = put_decimal(memory, path_cursor, workspace_hash)
-    path_cursor = put_text(memory, path_cursor, ".tsv")
-    return path_cursor - CACHE_PATH_OFFSET
-
-fn load_environ(memory: slice<mut u8>) -> u64:
-    match linux.open_path("/proc/self/environ"):
-        ok(file_handle):
-            mut total: u64 := 0
-            mut reading: u64 := 1
-            while reading == 1 and total < ENVIRON_CAPACITY:
-                match linux.read(file_handle, slice(memory, ENVIRON_OFFSET + total, ENVIRON_CAPACITY - total)):
-                    ok(bytes_read):
-                        if bytes_read == 0:
-                            reading = 0
-                        else:
-                            total = total + bytes_read
-                    err(read_error):
-                        reading = 0
-            match linux.close(file_handle):
-                ok(closed):
-                    return total
-                err(close_error):
-                    return total
-        err(open_error):
-            return 0
-
-fn resolve_laras_binary(memory: slice<mut u8>) -> u64:
-    match linux.open_path("/proc/self/environ"):
-        ok(file_handle):
-            mut total: u64 := 0
-            mut reading: u64 := 1
-            while reading == 1 and total < ENVIRON_CAPACITY:
-                match linux.read(file_handle, slice(memory, ENVIRON_OFFSET + total, ENVIRON_CAPACITY - total)):
-                    ok(bytes_read):
-                        if bytes_read == 0:
-                            reading = 0
-                        else:
-                            total = total + bytes_read
-                    err(read_error):
-                        reading = 0
-            match linux.close(file_handle):
-                ok(closed):
-                    _ := closed
-                err(close_error):
-                    _ := close_error
-            mut cursor: u64 := 0
-            while cursor + 5 < total:
-                if (memory[ENVIRON_OFFSET + cursor] as u64) == 80 and (memory[ENVIRON_OFFSET + cursor + 1] as u64) == 65 and (memory[ENVIRON_OFFSET + cursor + 2] as u64) == 84 and (memory[ENVIRON_OFFSET + cursor + 3] as u64) == 72 and (memory[ENVIRON_OFFSET + cursor + 4] as u64) == 61:
-                    entry_end := find_byte(memory, ENVIRON_OFFSET + cursor + 5, ENVIRON_OFFSET + total, 0)
-                    mut path_cursor := ENVIRON_OFFSET + cursor + 5
-                    while path_cursor < entry_end:
-                        segment_end := find_byte(memory, path_cursor, entry_end, 58)
-                        segment_length := segment_end - path_cursor
-                        if segment_length > 0 and segment_length + 8 < LARAS_BIN_CAPACITY:
-                            mut write_cursor := copy_range(memory, LARAS_BIN_OFFSET, path_cursor, segment_end)
-                            if (memory[write_cursor - 1] as u64) != 47:
-                                memory[write_cursor] = 47 as u8
-                                write_cursor = write_cursor + 1
-                            write_cursor = put_text(memory, write_cursor, "laras")
-                            memory[write_cursor] = 0 as u8
-                            candidate_length := write_cursor - LARAS_BIN_OFFSET
-                            if linux.host_op(OP_IS_EXECUTABLE, linux.buf_addr(slice(memory, LARAS_BIN_OFFSET, candidate_length + 1)), 0, 0) == 1:
-                                return candidate_length
-                        if segment_end >= entry_end:
-                            break
-                        path_cursor = segment_end + 1
-                    break
-                next_zero := find_byte(memory, ENVIRON_OFFSET + cursor, ENVIRON_OFFSET + total, 0)
-                if next_zero >= ENVIRON_OFFSET + total:
-                    break
-                cursor = (next_zero - ENVIRON_OFFSET) + 1
-            return 0
-        err(open_error):
-            return 0
+fn resolve_program(memory: slice<mut u8>, program: string) -> u64:
+    key_end := put_text(memory, 0, "PATH")
+    memory[key_end] = 0 as u8
+    length := linux.host_op(OP_GETENV, linux.buf_addr(slice(memory, 0, key_end + 1)), linux.buf_addr(slice(memory, ENVIRON_OFFSET, ENVIRON_CAPACITY)), ENVIRON_CAPACITY)
+    if length == 0 or length >= ENVIRON_CAPACITY:
+        return 0
+    windows := linux.host_op(OP_WINDOWS, 0, 0, 0)
+    mut separator := 58
+    if windows == 1:
+        separator = 59
+    mut start := ENVIRON_OFFSET
+    while start < ENVIRON_OFFSET + length:
+        end := find_byte(memory, start, ENVIRON_OFFSET + length, separator)
+        if end > start and end - start + str.len(program) + 6 <= LARAS_BIN_CAPACITY:
+            mut cursor := copy_range(memory, LARAS_BIN_OFFSET, start, end)
+            cursor = put_text(memory, cursor, "/")
+            cursor = put_text(memory, cursor, program)
+            if windows == 1:
+                cursor = put_text(memory, cursor, ".exe")
+            memory[cursor] = 0 as u8
+            size := cursor - LARAS_BIN_OFFSET
+            if linux.host_op(OP_IS_EXECUTABLE, linux.buf_addr(slice(memory, LARAS_BIN_OFFSET, size + 1)), 0, 0) == 1:
+                return size
+        start = end + 1
+    return 0
 
 fn manifest_file_path() -> string:
     return "tools/harness/layers_manifest.tsv"
@@ -194,6 +136,7 @@ fn hash_bytes_into(memory: slice<u8>, start: u64, length: u64, mut hash_state: L
 fn hash_file_into(memory: slice<mut u8>, path: slice<u8>, mut hash_state: List<u64>) -> u64:
     match linux.open_path(path):
         ok(file_handle):
+            mut complete := 1
             mut reading: u64 := 1
             while reading == 1:
                 match linux.read(file_handle, slice(memory, HASH_READ_OFFSET, HASH_READ_SIZE)):
@@ -203,23 +146,95 @@ fn hash_file_into(memory: slice<mut u8>, path: slice<u8>, mut hash_state: List<u
                         else:
                             hash_bytes_into(memory, HASH_READ_OFFSET, bytes_read, hash_state)
                     err(read_error):
+                        complete = 0
                         reading = 0
             match linux.close(file_handle):
                 ok(closed):
-                    return 1
+                    return complete
                 err(close_error):
-                    return 1
+                    return 0
         err(open_error):
             return 0
 
+# mod_path interprets dots as module separators. For dotted paths,
+# only authorize reuse after checking that there are no imports.
+fn hash_standalone(memory: slice<mut u8>, start: u64, end: u64, mut state: List<u64>) -> u64:
+    match linux.open_path(slice(memory, start, end - start)):
+        ok(file):
+            mut size := 0
+            mut valid := 0
+            while size < HASH_READ_SIZE:
+                match linux.read(file, slice(memory, HASH_READ_OFFSET + size, HASH_READ_SIZE - size)):
+                    ok(count):
+                        if count == 0:
+                            valid = 1
+                            break
+                        size = size + count
+                    err(e):
+                        break
+            match linux.close(file):
+                ok(z):
+                    if valid == 0:
+                        return 0
+                err(e):
+                    return 0
+            sb.reset()
+            mut i := 0
+            while i < size:
+                sb.byte(memory[HASH_READ_OFFSET + i] as u64)
+                i = i + 1
+            mut names: List<u64> := []
+            mut lengths: List<u64> := []
+            _ := lexer.scan_imports(sb.as_str(), names, lengths)
+            imports := names.len()
+            names.free()
+            lengths.free()
+            if imports != 0:
+                return 0
+            hash_bytes_into(memory, HASH_READ_OFFSET, size, state)
+            return 1
+        err(e):
+            return 0
+    return 0
+
+# Resolve imports afresh, including siblings and transitive dependencies.
+# An unknown closure must never authorize a cache hit.
+fn hash_closure(memory: slice<mut u8>, start: u64, end: u64, mut state: List<u64>) -> u64:
+    if end <= start + 6 or end - start > 500:
+        return 0
+    sb.reset()
+    mut dotted := 0
+    mut i := start
+    while i < end:
+        if i < end - 6 and memory[i] == 46:
+            dotted = 1
+        sb.byte(memory[i] as u64)
+        i = i + 1
+    if dotted == 1:
+        return hash_standalone(memory, start, end, state)
+    path := str.mod_path(sb.as_str(), 0, end - start - 6)
+    mut modules: List<u64> := []
+    status := source_graph.read_modules(path, modules)
+    modules.free()
+    if status != 0:
+        return 0
+    source := sb.as_str()
+    mut offset := 0
+    while offset < str.len(source):
+        mut count := 0
+        while count < HASH_READ_SIZE and offset + count < str.len(source):
+            memory[HASH_READ_OFFSET + count] = str.at(source, offset + count) as u8
+            count = count + 1
+        hash_bytes_into(memory, HASH_READ_OFFSET, count, state)
+        offset = offset + count
+    return 1
+
 fn compute_transitive_hash(memory: slice<mut u8>, path_start: u64, path_end: u64, dep_start: u64, dep_end: u64, manifest_hash: u64) -> u64:
     mut hash_state := [5381, 2166136261, 0]
-    _ := copy_range(memory, SCRATCH_PATH_OFFSET, path_start, path_end)
-    if hash_file_into(memory, slice(memory, SCRATCH_PATH_OFFSET, path_end - path_start), hash_state) == 0:
+    if hash_closure(memory, path_start, path_end, hash_state) == 0:
         return 0
-    if dep_end > dep_start and (memory[dep_start] as u64) != 45:
-        _ := copy_range(memory, SCRATCH_PATH_OFFSET, dep_start, dep_end)
-        if hash_file_into(memory, slice(memory, SCRATCH_PATH_OFFSET, dep_end - dep_start), hash_state) == 0:
+    if dep_end > dep_start and memory[dep_start] != 45:
+        if hash_closure(memory, dep_start, dep_end, hash_state) == 0:
             return 0
     high_part := (hash_state.get(0).or(0) ^ (manifest_hash >> 32)) & 4294967295
     low_part := (hash_state.get(1).or(0) + hash_state.get(2).or(0) + (manifest_hash & 4294967295)) & 4294967295
@@ -238,12 +253,15 @@ fn load_manifest(memory: slice<mut u8>) -> u64:
                         else:
                             total = total + bytes_read
                     err(read_error):
+                        total = 0
                         reading = 0
             match linux.close(file_handle):
                 ok(closed):
+                    if total == MANIFEST_CAPACITY:
+                        return 0
                     return total
                 err(close_error):
-                    return total
+                    return 0
         err(open_error):
             return 0
 
@@ -259,14 +277,14 @@ fn load_cache(memory: slice<mut u8>, cache_path: slice<u8>) -> u64:
                     total_read = 0
             match linux.close(file_handle):
                 ok(closed):
-                    if total_read < CACHE_MAGIC_LENGTH + 1:
+                    if total_read < str.len(cache_magic()) + 1:
                         return 0
                     mut index: u64 := 0
-                    while index < CACHE_MAGIC_LENGTH:
+                    while index < str.len(cache_magic()):
                         if (memory[CACHE_BUFFER_OFFSET + index] as u64) != str.at(magic_text, index):
                             return 0
                         index = index + 1
-                    if (memory[CACHE_BUFFER_OFFSET + CACHE_MAGIC_LENGTH] as u64) != 10:
+                    if (memory[CACHE_BUFFER_OFFSET + str.len(cache_magic())] as u64) != 10:
                         return 0
                     return total_read
                 err(close_error):
@@ -278,7 +296,7 @@ fn cache_has_entry_range(memory: slice<u8>, cache_length: u64, id_start: u64, id
     if cache_length == 0 or expected_hash == 0:
         return 0
     id_length := id_end - id_start
-    mut cursor: u64 := CACHE_MAGIC_LENGTH + 1
+    mut cursor: u64 := str.len(cache_magic()) + 1
     while cursor < cache_length:
         line_end := find_byte(memory, CACHE_BUFFER_OFFSET + cursor, CACHE_BUFFER_OFFSET + cache_length, 10) - CACHE_BUFFER_OFFSET
         if line_end - cursor > id_length + 1:
@@ -360,29 +378,153 @@ fn range_contains_slice(memory: slice<u8>, start: u64, limit: u64, pattern_start
         index = index + 1
     return 0
 
-pub fn main() -> u64:
-    mut strict_mode: u64 := 0
-    mut incremental_mode: u64 := 0
-    mut reset_cache_mode: u64 := 0
-    mut impact_mode: u64 := 0
-    mut impact_token := ""
-    mut argument_index: u64 := 1
-    while argument_index < linux.argc():
-        argument_value := linux.arg(argument_index)
-        argument_length := str.len(argument_value)
-        if argument_length == 8 and str.at(argument_value, 2) == 115:
-            strict_mode = 1
-        elif argument_length == 13 and str.at(argument_value, 2) == 105:
-            incremental_mode = 1
-        elif argument_length == 13 and str.at(argument_value, 2) == 114:
-            reset_cache_mode = 1
-        elif argument_length == 8 and str.at(argument_value, 2) == 105:
-            impact_mode = 1
-            if argument_index + 1 < linux.argc():
-                impact_token = linux.arg(argument_index + 1)
-                argument_index = argument_index + 1
-        argument_index = argument_index + 1
+fn strings_equal(first: string, second: string) -> u64:
+    first_length := str.len(first)
+    if first_length != str.len(second):
+        return 0
+    mut index: u64 := 0
+    while index < first_length:
+        if str.at(first, index) != str.at(second, index):
+            return 0
+        index = index + 1
+    return 1
 
+# Git supplies paths only. Never interpolate file names in the command.
+# During enumeration the unused cache output holds one directory page per level.
+# Keep one path prefix in scratch. The child may overwrite only its suffix.
+fn walk_directory(memory: slice<mut u8>, depth: u64, prefix: u64, output: u64) -> u64:
+    if depth >= CACHE_OUT_CAPACITY / 4096:
+        return 0
+    mut fd := 0
+    match linux.open_path(slice(memory, SCRATCH_PATH_OFFSET, prefix)):
+        ok(handle):
+            fd = handle
+        err(e):
+            return 0
+    page := CACHE_OUT_OFFSET + depth * 4096
+    mut cursor := output
+    while cursor != 0:
+        count := linux.list_dir(fd, slice(memory, page, 4096))
+        if count == 0:
+            break
+        if count > 4096:
+            cursor = 0
+            break
+        cursor = collect_entries(memory, page, page + count, depth, prefix, cursor)
+    match linux.close(fd):
+        ok(closed):
+            return cursor
+        err(e):
+            return 0
+    return 0
+
+fn collect_entries(memory: slice<mut u8>, page: u64, limit: u64, depth: u64, prefix: u64, output: u64) -> u64:
+    mut pos := page
+    mut cursor := output
+    while pos < limit:
+        if pos + 20 > limit:
+            return 0
+        width := (memory[pos + 16] as u64) | ((memory[pos + 17] as u64) << 8)
+        if width < 20 or pos + width > limit:
+            return 0
+        kind := memory[pos + 18] as u64
+        name := pos + 19
+        pos = pos + width
+        end := find_byte(memory, name, pos, 0)
+        if end == pos or end == name or kind == 0:
+            return 0
+        size := end - name
+        if memory[name] == 46:
+            if size == 1 or (size == 2 and memory[name + 1] == 46) or (size == 4 and range_contains_pattern(memory, name, end, ".git") == 1):
+                continue
+        mut base := SCRATCH_PATH_OFFSET
+        if depth > 0:
+            base = put_text(memory, base + prefix, "/")
+        if base + size >= SCRATCH_PATH_OFFSET + 512:
+            return 0
+        path_end := copy_range(memory, base, name, end)
+        if kind == 4:
+            cursor = walk_directory(memory, depth + 1, path_end - SCRATCH_PATH_OFFSET, cursor)
+            if cursor == 0:
+                return 0
+        elif kind == 8 and size > 6 and range_contains_pattern(memory, end - 6, end, ".laras") == 1:
+            if cursor + path_end - SCRATCH_PATH_OFFSET >= SCRATCH_PATH_OFFSET:
+                return 0
+            cursor = copy_range(memory, cursor, SCRATCH_PATH_OFFSET, path_end)
+            memory[cursor] = 0 as u8
+            cursor = cursor + 1
+    return cursor
+
+fn workspace_paths(memory: slice<mut u8>) -> u64:
+    memory[SCRATCH_PATH_OFFSET] = 46 as u8
+    end := walk_directory(memory, 0, 1, 8192)
+    if end <= 8192:
+        return 0
+    return end - 8192
+
+fn show_path(memory: slice<u8>, start: u64, end: u64):
+    sb.reset()
+    mut cursor := start
+    while cursor < end:
+        sb.byte(memory[cursor] as u64)
+        cursor = cursor + 1
+    println(sb.as_str())
+
+fn affected_sources(memory: slice<mut u8>, cache_path: slice<u8>) -> u64:
+    length := workspace_paths(memory)
+    if length == 0:
+        println("BLOCKED: cannot enumerate workspace")
+        return 2
+    previous := load_cache(memory, cache_path)
+    mut cursor := put_text(memory, CACHE_OUT_OFFSET, cache_magic())
+    cursor = put_text(memory, cursor, "\n")
+    mut start := 8192
+    mut checked := 0
+    mut affected := 0
+    mut unknown := 0
+    while start < 8192 + length:
+        end := find_byte(memory, start, 8192 + length, 0)
+        if end > start + 6 and range_contains_pattern(memory, end - 6, end, ".laras") == 1:
+            if cursor + (end - start) + 24 >= CACHE_OUT_OFFSET + CACHE_OUT_CAPACITY or find_byte(memory, start, end, 9) < end or find_byte(memory, start, end, 10) < end:
+                return 2
+            checked = checked + 1
+            digest := compute_transitive_hash(memory, start, end, end, end, 0)
+            if digest == 0:
+                unknown = unknown + 1
+            if cache_has_entry_range(memory, previous, start, end, digest) == 0:
+                show_path(memory, start, end)
+                affected = affected + 1
+            cursor = copy_range(memory, cursor, start, end)
+            cursor = put_text(memory, cursor, "\t")
+            cursor = put_decimal(memory, cursor, digest)
+            cursor = put_text(memory, cursor, "\n")
+        start = end + 1
+    # A removed or renamed path may no longer appear in the workspace inventory.
+    mut old := CACHE_BUFFER_OFFSET + str.len(cache_magic()) + 1
+    mut removed := 0
+    while old < CACHE_BUFFER_OFFSET + previous:
+        limit := find_byte(memory, old, CACHE_BUFFER_OFFSET + previous, 10)
+        name_end := find_byte(memory, old, limit, 9)
+        if name_end < limit:
+            mut pos := 8192
+            mut found := 0
+            while pos < 8192 + length:
+                stop := find_byte(memory, pos, 8192 + length, 0)
+                if stop - pos == name_end - old and range_contains_slice(memory, pos, stop, old, name_end) == 1:
+                    found = 1
+                    break
+                pos = stop + 1
+            if found == 0:
+                show_path(memory, old, name_end)
+                removed = removed + 1
+        old = limit + 1
+    println("REMOVED=\(removed)")
+    if checked == 0 or save_cache(memory, cache_path, cursor - CACHE_OUT_OFFSET) == 0:
+        return 2
+    println("SOURCE_IMPACT checked=\(checked) affected=\(affected) unresolved=\(unknown)")
+    return 0
+
+fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, impact_mode: u64, impact_token: string) -> u64:
     pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
     if pace_owner == 0:
         println("HARNESS_ERR: pace open failed")
@@ -400,10 +542,33 @@ pub fn main() -> u64:
         return 1
     memory := linux.bytes(memory_handle)
 
-    environ_length := load_environ(memory)
-    cache_path_length := build_workspace_cache_path(memory, environ_length)
+    cache_path_length := put_text(memory, CACHE_PATH_OFFSET, ".laras-cache.layers") - CACHE_PATH_OFFSET
     cache_path_slice := slice(memory, CACHE_PATH_OFFSET, cache_path_length)
 
+    if reset_cache_mode == 3:
+        mut result := 1
+        if linux.argc() == 2:
+            result = benchmark.run(memory, "tools/harness/benchmark_workload.laras", "", "")
+        elif linux.argc() == 3:
+            result = benchmark.run(memory, linux.arg(2), "", "")
+        elif linux.argc() == 4:
+            result = benchmark.run(memory, linux.arg(2), linux.arg(3), "")
+        elif linux.argc() == 5 and strings_equal(linux.arg(3), "--compare") == 1:
+            result = benchmark.run(memory, linux.arg(2), "", linux.arg(4))
+        _ := pace.pace_drop(pace_owner, pace_ticket)
+        _ := pace.pace_close(pace_owner)
+        return result
+    if reset_cache_mode == 2:
+        path_end := put_text(memory, CACHE_PATH_OFFSET + cache_path_length, ".sources")
+        start := linux.host_op(OP_MONOTONIC, 0, 0, 0)
+        result := affected_sources(memory, slice(memory, CACHE_PATH_OFFSET, path_end - CACHE_PATH_OFFSET))
+        stop := linux.host_op(OP_MONOTONIC, 0, 0, 0)
+        if start > 0 and stop > start:
+            elapsed := stop - start
+            println("BENCH incremental_scan_ns=\(elapsed)")
+        _ := pace.pace_drop(pace_owner, pace_ticket)
+        _ := pace.pace_close(pace_owner)
+        return result
     if reset_cache_mode == 1:
         match linux.unlink_at(cache_path_slice):
             ok(removed):
@@ -414,7 +579,7 @@ pub fn main() -> u64:
         _ := pace.pace_close(pace_owner)
         return 0
 
-    laras_binary_length := resolve_laras_binary(memory)
+    laras_binary_length := resolve_program(memory, "laras")
     if laras_binary_length == 0:
         _ := pace.pace_drop(pace_owner, pace_ticket)
         _ := pace.pace_close(pace_owner)
@@ -446,6 +611,9 @@ pub fn main() -> u64:
     memory[write_cursor] = 10 as u8
     write_cursor = write_cursor + 1
 
+    mut incremental_start := 0
+    if incremental_mode == 1 and impact_mode == 0:
+        incremental_start = linux.host_op(OP_MONOTONIC, 0, 0, 0)
     mut passed_count: u64 := 0
     mut simulated_count: u64 := 0
     mut failed_count: u64 := 0
@@ -466,6 +634,14 @@ pub fn main() -> u64:
                 tab4 := find_byte(memory, tab3 + 1, row_end, 9)
                 tab5 := find_byte(memory, tab4 + 1, row_end, 9)
                 tab6 := find_byte(memory, tab5 + 1, row_end, 9)
+                if tab6 >= row_end or tab1 != row_start + 1 or tab2 <= tab1 + 1 or tab3 <= tab2 + 1 or tab4 <= tab3 + 1 or tab5 <= tab4 + 1 or tab6 != tab5 + 2 or tab6 + 1 >= row_end:
+                    println("HARNESS_ERR: malformed runnable obligation")
+                    failed_count = failed_count + 1
+                    break
+                if memory[tab5 + 1] != 48 and memory[tab5 + 1] != 49:
+                    println("HARNESS_ERR: invalid simulation flag")
+                    failed_count = failed_count + 1
+                    break
                 layer_start := tab1 + 1
                 layer_end := tab2
                 id_start := tab2 + 1
@@ -485,7 +661,9 @@ pub fn main() -> u64:
                     if impact_mode == 1:
                         impact_selected = impact_selected + 1
                     current_hash := compute_transitive_hash(memory, path_start, path_end, dep_start, dep_end, manifest_hash)
-                    if incremental_mode == 1 and impact_mode == 0 and cache_has_entry_range(memory, existing_cache_length, id_start, id_end, current_hash) == 1:
+                    # Re-run integration tests until the cache tracks every imported module.
+                    web_test := range_contains_pattern(memory, id_start, id_end, "WEB-")
+                    if incremental_mode == 1 and impact_mode == 0 and web_test == 0 and current_hash != 0 and cache_has_entry_range(memory, existing_cache_length, id_start, id_end, current_hash) == 1:
                         reused_count = reused_count + 1
                         write_cursor = copy_range(memory, write_cursor, id_start, id_end)
                         memory[write_cursor] = 9 as u8
@@ -494,6 +672,8 @@ pub fn main() -> u64:
                         memory[write_cursor] = 10 as u8
                         write_cursor = write_cursor + 1
                     else:
+                        if incremental_mode == 1:
+                            show_path(memory, path_start, path_end)
                         mut command_cursor := copy_range(memory, 0, LARAS_BIN_OFFSET, LARAS_BIN_OFFSET + laras_binary_length)
                         command_cursor = put_text(memory, command_cursor, " run ")
                         command_cursor = copy_range(memory, command_cursor, path_start, path_end)
@@ -521,12 +701,21 @@ pub fn main() -> u64:
                             println("FAIL rc=\(rc) marker_ok=\(has_marker)")
             elif kind == 66:
                 blocked_count = blocked_count + 1
+            elif kind != 35:
+                println("HARNESS_ERR: unknown obligation kind")
+                failed_count = failed_count + 1
+                break
         if row_end >= manifest_end:
             break
         row_start = row_end + 1
 
     if incremental_mode == 1 and impact_mode == 0:
         _ := save_cache(memory, cache_path_slice, write_cursor - CACHE_OUT_OFFSET)
+        finished := linux.host_op(OP_MONOTONIC, 0, 0, 0)
+        if incremental_start > 0 and finished > incremental_start and failed_count == 0:
+            elapsed := finished - incremental_start
+            rebuilt := passed_count + simulated_count
+            println("BENCH incremental_layers_ns=\(elapsed) rebuilt=\(rebuilt) reused=\(reused_count)")
 
     _ := pace.pace_drop(pace_owner, pace_ticket)
     _ := pace.pace_close(pace_owner)
@@ -538,20 +727,65 @@ pub fn main() -> u64:
         println("LAYER_HARNESS_IMPACT: selected=\(impact_selected) token=\(impact_token) pass=\(passed_count) sim=\(simulated_count) fail=\(failed_count)")
         if failed_count > 0:
             return 1
-        if strict_mode == 1 and blocked_count > 0:
-            println("LAYER_HARNESS_IMPACT: FAIL_STRICT (blocked=\(blocked_count))")
-            return 1
         return 0
 
     println("=== SUMMARY: PASS=\(passed_count) PASS_SIM=\(simulated_count) REUSED=\(reused_count) FAIL=\(failed_count) BLOCKED=\(blocked_count) ===")
     if failed_count > 0:
         println("LAYER_HARNESS: FAIL")
         return 1
-    if strict_mode == 1 and blocked_count > 0:
-        println("LAYER_HARNESS: FAIL_STRICT (blocked=\(blocked_count))")
+    if strict_mode == 1 and (blocked_count > 0 or simulated_count > 0 or passed_count == 0):
+        println("LAYER_HARNESS: FAIL_STRICT (blocked=\(blocked_count) simulated=\(simulated_count) native=\(passed_count))")
         return 1
     if blocked_count > 0:
-        println("LAYER_HARNESS: PASS_SCOPED (host=linux-x64, blocked=\(blocked_count), sim=\(simulated_count))")
+        println("LAYER_HARNESS: PASS_SCOPED (blocked=\(blocked_count), sim=\(simulated_count))")
         return 0
     println("LAYER_HARNESS: PASS")
     return 0
+
+## Run the selected layer, architecture or workspace checks from the repository root.
+pub fn main() -> u64:
+    if linux.argc() >= 2 and strings_equal(linux.arg(1), "--bench") == 1:
+        return run_layers(0, 0, 3, 0, "")
+    if linux.argc() >= 2 and strings_equal(linux.arg(1), "--architecture") == 1:
+        return architecture.command()
+    if linux.argc() == 2 and strings_equal(linux.arg(1), "--affected") == 1:
+        return run_layers(0, 0, 2, 0, "")
+    mut strict_mode: u64 := 0
+    mut incremental_mode: u64 := 0
+    mut reset_cache_mode: u64 := 0
+    mut impact_mode: u64 := 0
+    mut impact_token := ""
+    mut argument_index: u64 := 1
+    while argument_index < linux.argc():
+        argument_value := linux.arg(argument_index)
+        if strings_equal(argument_value, "--strict") == 1:
+            strict_mode = 1
+        elif strings_equal(argument_value, "--incremental") == 1 or strings_equal(argument_value, "--changed") == 1:
+            incremental_mode = 1
+        elif strings_equal(argument_value, "--reset-cache") == 1:
+            reset_cache_mode = 1
+        elif strings_equal(argument_value, "--impact") == 1:
+            if impact_mode == 1 or argument_index + 1 >= linux.argc():
+                println("HARNESS_ERR: expected one impact token")
+                return 1
+            argument_index = argument_index + 1
+            impact_token = linux.arg(argument_index)
+            if str.len(impact_token) == 0 or str.at(impact_token, 0) == 45:
+                println("HARNESS_ERR: invalid impact token")
+                return 1
+            impact_mode = 1
+        else:
+            println("HARNESS_ERR: unknown option")
+            return 1
+        argument_index = argument_index + 1
+
+    # A scoped trace or a cache hit cannot establish strict acceptance.
+    if strict_mode == 1 and (impact_mode == 1 or incremental_mode == 1 or reset_cache_mode == 1):
+        println("HARNESS_ERR: strict requires a full uncached run")
+        return 1
+
+    if impact_mode == 0 and reset_cache_mode == 0:
+        status := architecture.enforce()
+        if status != 0:
+            return status
+    return run_layers(strict_mode, incremental_mode, reset_cache_mode, impact_mode, impact_token)

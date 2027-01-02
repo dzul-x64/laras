@@ -57,15 +57,19 @@ const PROT_RW: u64 = 3
 const MAP_PRIV_ANON: u64 = 34
 const MMAP_FILE_DESCRIPTOR_NONE: u64 = 18446744073709551615
 
+## Borrow descriptor 0 for process input.
 pub fn stdin() -> ReadHandle:
     return machine.read_handle(0)
 
+## Borrow descriptor 1 for normal output.
 pub fn stdout() -> WriteHandle:
     return machine.write_handle(1)
 
+## Borrow descriptor 2 for diagnostics independently of normal output.
 pub fn stderr() -> WriteHandle:
     return machine.write_handle(2)
 
+## Borrow a process argument by index. Reject indices outside argc.
 pub fn arg(index: u64) -> Result<slice<u8>, u64>:
     count := machine.argument_count()
     if index >= count:
@@ -76,6 +80,7 @@ pub fn arg(index: u64) -> Result<slice<u8>, u64>:
         count_value = count_value + 1
     return machine.ok(machine.make_slice(cursor, count_value))
 
+## Read into caller storage. Zero bytes indicate EOF only when the supplied buffer was nonempty.
 pub fn read(handle: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
     length := machine.slice_length(buffer)
     if length == 0:
@@ -92,6 +97,7 @@ pub fn read(handle: ReadHandle, buffer: slice<mut u8>) -> Result<u64, u64>:
         return machine.ok(raw)
     return machine.err(ERROR_EIO)
 
+## Keep writing until the slice is exhausted or the descriptor reports an error.
 pub fn write_all(handle: WriteHandle, buffer: slice<u8>) -> Result<u64, u64>:
     total := machine.slice_length(buffer)
     if total == 0:
@@ -139,12 +145,15 @@ fn open_at(dirfd: u64, name: slice<u8>, allow_slash: u64) -> Result<OwnedReadFil
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(machine.wrap_file_descriptor_read(raw))
 
+## Open a sandbox-relative name for reading without accepting path separators.
 pub fn open_read(name: slice<u8>) -> Result<OwnedReadFile, u64>:
     return open_at(DIRECTORY_FILE_DESCRIPTOR_SANDBOX, name, 0)
 
+## Open a path relative to the working directory and transfer the read handle to the caller.
 pub fn open_path(name: slice<u8>) -> Result<OwnedReadFile, u64>:
     return open_at(AT_FDCWD, name, 1)
 
+## Return the byte count of this borrowed slice.
 pub fn len(text_value: slice<u8>) -> u64:
     return machine.slice_length(text_value)
 
@@ -172,24 +181,30 @@ fn create_at(dirfd: u64, name: slice<u8>, allow_slash: u64, mode: u64) -> Result
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(machine.wrap_file_descriptor_write(raw))
 
+## Create a private sandbox file with requested mode 0600 and reject an existing name.
 pub fn create_new(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     return create_at(DIRECTORY_FILE_DESCRIPTOR_SANDBOX, name, 0, CREATE_MODE_0600)
 
+## Request mode 0755 for an executable path resolved from the working directory.
 pub fn create_exec(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     return create_at(AT_FDCWD, name, 1, 493)
 
+## Request mode 0644 for a regular output relative to the working directory.
 pub fn create_file(name: slice<u8>) -> Result<OwnedWriteFile, u64>:
     return create_at(AT_FDCWD, name, 1, FILE_MODE_0644)
 
+## Request mode 0755 when the executable flag is one and 0644 otherwise.
 pub fn create_out(name: slice<u8>, ex: u64) -> Result<OwnedWriteFile, u64>:
     mut mode: u64 := 420
     if ex == 1:
         mode = 493
     return create_at(AT_FDCWD, name, 1, mode)
 
+## Rename a filesystem entry and propagate the operating system result.
 pub fn rename_at(old: slice<u8>, new: slice<u8>) -> Result<u64, u64>:
     return rename_flags(old, new, 0)
 
+## Remove the named directory entry, returning the OS error on failure.
 pub fn unlink_at(path: slice<u8>) -> Result<u64, u64>:
     path_length := machine.slice_length(path)
     if path_length == 0 or path_length > 255:
@@ -251,6 +266,7 @@ fn stat_fill(st: slice<u8>, out: slice<mut u8>) -> u64:
         index = index + 1
     return 0
 
+## Write file metadata for an open descriptor into caller storage.
 pub fn stat_handle(handle: ReadHandle, out: slice<mut u8>) -> Result<u64, u64>:
     fd := machine.unwrap_read_file_descriptor(handle)
     mut st: [u8; 144] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -260,6 +276,7 @@ pub fn stat_handle(handle: ReadHandle, out: slice<mut u8>) -> Result<u64, u64>:
     stat_fill(slice(st, 0, 144), out)
     return machine.ok(0)
 
+## Read path metadata, inspecting the link itself when follow is zero.
 pub fn stat_path(path: slice<u8>, follow: u64, out: slice<mut u8>) -> Result<u64, u64>:
     path_length := machine.slice_length(path)
     if path_length == 0 or path_length > 255:
@@ -283,6 +300,7 @@ pub fn stat_path(path: slice<u8>, follow: u64, out: slice<mut u8>) -> Result<u64
     stat_fill(slice(st, 0, 144), out)
     return machine.ok(0)
 
+## Set mode 0755 on the open descriptor without resolving the path again.
 pub fn chmod_exec(handle: ReadHandle) -> Result<u64, u64>:
     fd := machine.unwrap_read_file_descriptor(handle)
     raw := machine.syscall(SYS_FCHMOD, fd, MODE_EXEC_0755, 0, 0, 0, 0)
@@ -290,6 +308,7 @@ pub fn chmod_exec(handle: ReadHandle) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Return the effective user ID of this process.
 pub fn euid() -> u64:
     raw := machine.syscall(SYS_GETEUID, 0, 0, 0, 0, 0, 0)
     if raw >= ERRNO_MIN_RAW:
@@ -326,17 +345,21 @@ fn rename_flags(old: slice<u8>, new: slice<u8>, flags: u64) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Validate the paths before passing the rename flags to the OS.
 pub fn rename_checked(old: slice<u8>, new: slice<u8>) -> Result<u64, u64>:
     return rename_flags(old, new, 0)
 
+## Move an entry only if its destination does not exist.
 pub fn rename_noreplace(old: slice<u8>, new: slice<u8>) -> Result<u64, u64>:
     return rename_flags(old, new, RENAME_NOREPLACE)
 
+## Swap two existing directory entries in one rename operation.
 pub fn rename_exchange(old: slice<u8>, new: slice<u8>) -> Result<u64, u64>:
     return rename_flags(old, new, RENAME_EXCHANGE)
 
 # Create a directory. `path` must be NUL-terminated: the last byte is 0 and no
 # earlier byte is 0, so the caller's buffer is the syscall argument directly.
+## Create a directory from a NUL-terminated path and reject embedded NUL bytes.
 pub fn make_dir(path: slice<u8>) -> Result<u64, u64>:
     count := machine.slice_length(path)
     if count < 2 or count > 4096:
@@ -353,6 +376,7 @@ pub fn make_dir(path: slice<u8>) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Accept a path of 1 to 255 bytes without embedded NULs and supply the terminator.
 pub fn make_dir_path(path: slice<u8>) -> Result<u64, u64>:
     count := machine.slice_length(path)
     if count == 0 or count > 255:
@@ -371,6 +395,7 @@ pub fn make_dir_path(path: slice<u8>) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Create a symbolic link whose contents are the supplied target path.
 pub fn symlink_at(target: slice<u8>, linkpath: slice<u8>) -> Result<u64, u64>:
     text_length := machine.slice_length(target)
     llen := machine.slice_length(linkpath)
@@ -399,6 +424,7 @@ pub fn symlink_at(target: slice<u8>, linkpath: slice<u8>) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Return the process argument count including the executable name.
 pub fn argc() -> u64:
     return machine.argument_count()
 
@@ -408,6 +434,7 @@ pub fn argc() -> u64:
 # buf[scratch_off .. scratch_off+scratch_len] holds the NUL-terminated path,
 # the argv vector and the envp vector and must be at least path_len + 32
 # bytes. Offsets are checked against the buffer before any access.
+## Wait for the child and report signal termination as 128 plus the signal number.
 pub fn run(buffer: slice<mut u8>, path_offset: u64, path_length: u64) -> Result<u64, u64>:
     body_length := machine.slice_length(buffer)
     if path_length == 0 or path_length > 255:
@@ -459,6 +486,7 @@ pub fn run(buffer: slice<mut u8>, path_offset: u64, path_length: u64) -> Result<
 # Launch a verified executable without a path-swap race: open the path,
 # compare the open handle's identity/size/type against `want` (compact stat
 # layout), then execute that same open descriptor with execveat(AT_EMPTY_PATH).
+## Check identity, size and type against the expected metadata before executing the same open descriptor.
 pub fn run_checked(buffer: slice<mut u8>, path_offset: u64, path_length: u64, want: slice<u8>) -> Result<u64, u64>:
     body_length := machine.slice_length(buffer)
     if path_length == 0 or path_length > 255 or path_offset > body_length or path_length > body_length - path_offset:
@@ -535,6 +563,7 @@ pub fn run_checked(buffer: slice<mut u8>, path_offset: u64, path_length: u64, wa
 # Run a shell command (NUL-terminated bytes at buf[cmd_off .. cmd_off+cmd_len],
 # last byte must be 0). Returns child exit code.
 # Uses virtual syscall 400 handled by the C prelude (Windows and Linux).
+## Pass a NUL-terminated command of at most 32768 bytes to the host shell service.
 pub fn run_cmd(buffer: slice<mut u8>, command_offset: u64, command_length: u64) -> Result<u64, u64>:
     body_length := machine.slice_length(buffer)
     if command_length == 0 or command_length > 32768:
@@ -553,6 +582,7 @@ pub fn run_cmd(buffer: slice<mut u8>, command_offset: u64, command_length: u64) 
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(raw)
 
+## Consume the owned descriptor and report any close error.
 pub fn close(file_handle: OwnedFile) -> Result<u64, u64>:
     fd := machine.unwrap_file_descriptor(file_handle)
     raw := machine.syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
@@ -560,6 +590,7 @@ pub fn close(file_handle: OwnedFile) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Allocate an owned mapping for the requested byte count. Release it with free.
 pub fn alloc(count: u64) -> Result<HeapOwner, u64>:
     if count == 0:
         return machine.err(ERROR_EINVAL)
@@ -570,9 +601,11 @@ pub fn alloc(count: u64) -> Result<HeapOwner, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(machine.make_heap(raw, count))
 
+## Borrow mutable bytes from a live heap owner. The view expires on release.
 pub fn bytes(handle: HeapOwner) -> slice<mut u8>:
     return machine.make_mutable_slice(machine.heap_pointer(handle), machine.heap_length(handle))
 
+## Release the mapping owned by the supplied handle.
 pub fn free(handle: HeapOwner) -> Result<u64, u64>:
     pointer := machine.heap_pointer(handle)
     length := machine.heap_length(handle)
@@ -581,11 +614,14 @@ pub fn free(handle: HeapOwner) -> Result<u64, u64>:
         return machine.err(machine.wrap_subtract(0, raw))
     return machine.ok(0)
 
+## Forward three host arguments and clear the remaining three syscall words.
 pub fn host_op(opcode: u64, a1: u64, a2: u64, a3: u64) -> u64:
     return machine.syscall(opcode, a1, a2, a3, 0, 0, 0)
 
+## Borrow the address of the buffer data without copying the bytes.
 pub fn buf_addr(buffer: slice<mut u8>) -> u64:
     return machine.slice_pointer(buffer)
 
+## Pass six machine words to the selected Linux system call.
 pub fn syscall_raw(opcode: u64, argument_1: u64, argument_2: u64, argument_3: u64, argument_4: u64, argument_5: u64, argument_6: u64) -> u64:
     return machine.syscall(opcode, argument_1, argument_2, argument_3, argument_4, argument_5, argument_6)

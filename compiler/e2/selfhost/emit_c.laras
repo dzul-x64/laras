@@ -139,6 +139,7 @@ pub fn emit_filter_map_closure(source: string, kinds: List<u64>, vals: List<u64>
 
 # Check for mixed signed (i64) and unsigned (u64/u8) binary arithmetic on return.
 # Returns 1 if mixed (after emitting E2_SELF_ERR 40), 0 if valid.
+## Check signedness before emitting arithmetic in the C translator.
 pub fn check_mixed_sign_arith(source: string, p_i64_sts: List<u64>, p_i64_lns: List<u64>, p_u64_sts: List<u64>, p_u64_lns: List<u64>, p_u8_sts: List<u64>, p_u8_lns: List<u64>, la_st: u64, la_line: u64, rb_st: u64, rb_line: u64, opcode_offset: u64) -> u64:
     la_i64 := consts.has_span(source, p_i64_sts, p_i64_lns, la_st, la_line)
     rb_i64 := consts.has_span(source, p_i64_sts, p_i64_lns, rb_st, rb_line)
@@ -155,6 +156,7 @@ pub fn check_mixed_sign_arith(source: string, p_i64_sts: List<u64>, p_i64_lns: L
 
 # Emit C11 `if(v_<mv>.tag==...){...}else if(...){...}` for `match <enum_var>:`.
 # Returns `pos` after the closing dedent, or 0 on non-exhaustive match error.
+## Dispatch on the variant tag and bind its payload inside the selected C branch.
 pub fn emit_enum_match(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, ev_sts: List<u64>, ev_lns: List<u64>, ev_count: u64, start_position: u64) -> u64:
     mut position := start_position
     match_offset := sts.get(position).or(0)
@@ -265,6 +267,7 @@ pub fn emit_enum_match(source: string, kinds: List<u64>, vals: List<u64>, sts: L
         return 0
     return position + 1
 
+## Generate the branch body that consumes a successful result payload.
 pub fn emit_c_match_ok_arm(source: string, ok_st: u64, ok_line: u64, kind: u64) -> u64:
     if kind == 1 or kind == 3 or kind == 4:
         sb.str("if(_l_ok){\nuint64_t v_")
@@ -281,6 +284,7 @@ pub fn emit_c_match_ok_arm(source: string, ok_st: u64, ok_line: u64, kind: u64) 
     sb.str("=l_fs_buf;\n")
     return 1
 
+## Split result handling into success and failure paths in C.
 pub fn emit_c_match_ok(kind: u64) -> u64:
     if kind == 2:
         sb.str(";int _l_ok=(l_lsv!=0);\n")
@@ -294,6 +298,7 @@ pub fn emit_c_match_ok(kind: u64) -> u64:
     sb.str(";int _l_ok=(l_lval!=0);\n")
     return 1
 
+## Choose arithmetic code according to the operator and operand types.
 pub fn emit_c_arith(et: u64) -> u64:
     if et == 30:
         sb.str("+")
@@ -312,6 +317,7 @@ pub fn emit_c_arith(et: u64) -> u64:
         return 1
     return 0
 
+## Translate a source operator token to its C spelling.
 pub fn emit_c_op(et: u64) -> u64:
     if et == 26:
         sb.str(",")
@@ -375,6 +381,7 @@ pub fn emit_c_op(et: u64) -> u64:
         return 1
     return 0
 
+## Expand a file read into C branches for the returned data and the error case.
 pub fn emit_match_fs_read(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, start_position: u64) -> u64:
     mut position := start_position
     while position < kinds.len() and kinds.get(position).or(99) != 20 and kinds.get(position).or(99) != 99:
@@ -406,6 +413,7 @@ pub fn emit_match_fs_read(source: string, kinds: List<u64>, sts: List<u64>, lens
         position = position + 1
     return position + 1
 
+## Start a line of output before translating its argument expression.
 pub fn emit_println_open(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, text_sts: List<u64>, text_lns: List<u64>, position: u64) -> u64:
     mut p_is_text := 0
     mut p_is_opt := 0
@@ -433,6 +441,7 @@ pub fn emit_println_open(source: string, kinds: List<u64>, sts: List<u64>, lens:
                 sb.str("printf(\"%llu\\n\",(unsigned long long)")
     return 0
 
+## Iterate over literal elements using a temporary C array.
 pub fn emit_for_arr_lit(source: string, kinds: List<u64>, vals: List<u64>, current_fv_st: u64, current_fv_line: u64, start_position: u64) -> u64:
     mut position := start_position + 1
     sb.str("uint64_t _arr[]={")
@@ -456,6 +465,7 @@ pub fn emit_for_arr_lit(source: string, kinds: List<u64>, vals: List<u64>, curre
     sb.str("=_arr[_ai];\n")
     return position
 
+## Initialize record fields in C from the constructor arguments.
 pub fn emit_struct_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, id_st: u64, id_line: u64, sl_st: u64, sl_line: u64, start_position: u64) -> u64:
     sb.str("s_")
     _stz := consts.emit_slice(source, sl_st, sl_line)
@@ -492,6 +502,7 @@ pub fn emit_struct_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: 
         position = position + 1
     return position
 
+## Pair the variant discriminator with its constructor arguments in C.
 pub fn emit_enum_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, ev_sts: List<u64>, ev_lns: List<u64>, id_st: u64, id_line: u64, start_position: u64) -> u64:
     mut position := start_position
     vn_st := sts.get(position + 4).or(0)
@@ -523,6 +534,7 @@ pub fn emit_enum_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: Li
         position = position + 1
     return position
 
+## Build the C view from the slice arguments without copying elements.
 pub fn emit_slice_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, id_st: u64, id_line: u64, start_position: u64) -> u64:
     mut position := start_position
     sb.str("uint64_t* v_")
@@ -538,6 +550,7 @@ pub fn emit_slice_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: L
         position = position + 1
     return position
 
+## Place a record initializer where C requires a value expression.
 pub fn emit_expr_struct_ctor(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, cs_st: u64, cs_line: u64, start_position: u64) -> u64:
     sb.str("(s_")
     _scn := consts.emit_slice(source, cs_st, cs_line)
@@ -583,6 +596,7 @@ pub fn emit_expr_struct_ctor(source: string, kinds: List<u64>, vals: List<u64>, 
 
 # An immutable name in a completed sibling block cannot restrict later writes.
 # Walk backwards only on a name collision, skipping closed blocks.
+## Test whether the local binding disallows assignment at this source position.
 pub fn immutable_here(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, imm_sts: List<u64>, imm_lns: List<u64>, position: u64, name: u64, size: u64) -> u64:
     if consts.has_span(source, imm_sts, imm_lns, name, size) == 0:
         return 0
@@ -739,6 +753,7 @@ pub fn emit_parallel_assign(source: string, kinds: List<u64>, vals: List<u64>, s
     sb.str("}\n")
     return position
 
+## Compare generic function string results by content instead of pointer identity.
 pub fn emit_gen_fn_string_eq(source: string, sts: List<u64>, lens: List<u64>, position: u64) -> u64:
     g_st := sts.get(position).or(0)
     g_line := lens.get(position).or(0)
@@ -755,6 +770,7 @@ pub fn emit_gen_fn_string_eq(source: string, sts: List<u64>, lens: List<u64>, po
     sb.str(")")
     return position + 6
 
+## Compare a bound string by content in the generated C expression.
 pub fn emit_id_string_eq(source: string, sts: List<u64>, lens: List<u64>, position: u64) -> u64:
     id_st := sts.get(position).or(0)
     id_line := lens.get(position).or(0)
@@ -767,6 +783,7 @@ pub fn emit_id_string_eq(source: string, sts: List<u64>, lens: List<u64>, positi
     sb.str(")")
     return position + 3
 
+## Translate the elements between the array initializer braces.
 pub fn emit_arr_lit_body(kinds: List<u64>, vals: List<u64>, start_position: u64) -> u64:
     mut position := start_position
     while position < kinds.len() and kinds.get(position).or(99) != 47 and kinds.get(position).or(99) != 99:
@@ -779,6 +796,7 @@ pub fn emit_arr_lit_body(kinds: List<u64>, vals: List<u64>, start_position: u64)
     sb.str("};\n")
     return position + 1
 
+## Keep the declared element type when translating an array binding.
 pub fn emit_typed_arr_decl(source: string, kinds: List<u64>, vals: List<u64>, id_st: u64, id_line: u64, start_position: u64) -> u64:
     mut position := start_position
     if kinds.get(position + 3).or(99) == 55:
@@ -797,6 +815,7 @@ pub fn emit_typed_arr_decl(source: string, kinds: List<u64>, vals: List<u64>, id
     sb.str("ULL);\n")
     return after
 
+## Use unsigned 64-bit elements for the default C array binding.
 pub fn emit_u64_arr_decl(source: string, kinds: List<u64>, vals: List<u64>, id_st: u64, id_line: u64, start_position: u64) -> u64:
     sb.str("uint64_t v_")
     _z := consts.emit_slice(source, id_st, id_line)

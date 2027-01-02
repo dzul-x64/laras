@@ -1,9 +1,10 @@
 # Laras Native Business Simulator HTTP/1.1 + SQLite Server (Stage 16 / AUD.F07)
-# Pure Laras product logic: zero Python, zero Rust, zero sqlite3 CLI subprocess.
+# Build sqlite_host.c as ./laras-sqlite-host in the launch directory.
 # Usage: laras-biz-server <db_path> <port>
 
 use:
     linux
+    std: net
     gpmdi
 
 const ARENA_CAP: u64 = 262144
@@ -25,30 +26,13 @@ const QKEY_OFFSET: u64 = 65536
 const PATH_OFFSET: u64 = 66560
 const SCRATCH_OFFSET: u64 = 67584
 
-const OPCODE_GETPID: u64 = 401
-const OPCODE_INSTALL_SIGNATURE: u64 = 402
-const OPCODE_STOP_REQUEST: u64 = 403
-const OPCODE_DB_OPEN: u64 = 410
-const OPCODE_DB_CLOSE: u64 = 411
-const OPCODE_DB_EXEC: u64 = 412
-const OPCODE_DB_QUERY: u64 = 413
-const OPCODE_TCP_LISTEN: u64 = 420
-const OPCODE_TCP_ACCEPT: u64 = 421
-const OPCODE_TCP_READ: u64 = 422
-const OPCODE_TCP_WRITE: u64 = 423
-const OPCODE_TCP_CLOSE: u64 = 424
+const RUN_CAPTURE: u64 = 417
+const READ_CAPTURE: u64 = 418
 
 fn copy_mem(memory: slice<mut u8>, destination: u64, source: u64, count: u64) -> u64:
     mut index: u64 := 0
     while index < count:
         memory[destination + index] = memory[source + index]
-        index = index + 1
-    return count
-
-fn put_lit(memory: slice<mut u8>, destination: u64, source: slice<u8>, count: u64) -> u64:
-    mut index: u64 := 0
-    while index < count:
-        memory[destination + index] = source[index]
         index = index + 1
     return count
 
@@ -140,25 +124,47 @@ fn sql_quote(memory: slice<mut u8>, destination: u64, source: u64, count: u64) -
     memory[destination + output_offset] = 0
     return output_offset
 
+# Pass the path and SQL through stdin, never through command arguments.
 fn db_exec_buffer(memory: slice<mut u8>, sqlen: u64) -> u64:
-    memory[SQL_OFFSET + sqlen] = 0
-    return linux.host_op(OPCODE_DB_EXEC, linux.buf_addr(slice(memory, SQL_OFFSET, sqlen + 1)), 0, 0)
+    if sqlen >= SQL_CAP:
+        return 1
+    mut n := 0
+    while n < 1023 and memory[DBPATH_OFFSET + n] != 0:
+        n = n + 1
+    if n == 0 or n >= 1023:
+        return 1
+    base := SCRATCH_OFFSET + 64
+    copy_mem(memory, base, DBPATH_OFFSET, n)
+    memory[base + n] = 10 as u8
+    copy_mem(memory, base + n + 1, SQL_OFFSET, sqlen)
+    cmd := put_text(memory, SCRATCH_OFFSET, "./laras-sqlite-host")
+    memory[SCRATCH_OFFSET + cmd] = 0 as u8
+    return linux.host_op(RUN_CAPTURE, linux.buf_addr(slice(memory, SCRATCH_OFFSET, cmd + 1)), linux.buf_addr(slice(memory, base, n + sqlen + 1)), n + sqlen + 1)
 
 fn db_query_buffer(memory: slice<mut u8>, sqlen: u64) -> u64:
-    memory[SQL_OFFSET + sqlen] = 0
-    return linux.host_op(OPCODE_DB_QUERY, linux.buf_addr(slice(memory, SQL_OFFSET, sqlen + 1)), linux.buf_addr(slice(memory, ROW_OFFSET, ROW_CAP)), ROW_CAP)
+    if db_exec_buffer(memory, sqlen) != 0:
+        return ROW_CAP
+    length := linux.host_op(READ_CAPTURE, linux.buf_addr(slice(memory, ROW_OFFSET, ROW_CAP)), ROW_CAP, 0)
+    if length >= ROW_CAP:
+        return ROW_CAP
+    return length
 
 fn init_schema(memory: slice<mut u8>) -> u64:
     mut cursor := put_text(memory, SQL_OFFSET, "PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON")
-    db_exec_buffer(memory, cursor)
+    if db_exec_buffer(memory, cursor) != 0:
+        return 1
     cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS inventory(sku TEXT PRIMARY KEY,stock INTEGER CHECK(stock>=0),unit_price_idr INTEGER)")
-    db_exec_buffer(memory, cursor)
+    if db_exec_buffer(memory, cursor) != 0:
+        return 1
     cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY,sku TEXT,qty INTEGER,amount_idr INTEGER,state TEXT NOT NULL)")
-    db_exec_buffer(memory, cursor)
+    if db_exec_buffer(memory, cursor) != 0:
+        return 1
     cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS idempotency_keys(req_key TEXT PRIMARY KEY,order_id TEXT,qty INTEGER)")
-    db_exec_buffer(memory, cursor)
+    if db_exec_buffer(memory, cursor) != 0:
+        return 1
     cursor = put_text(memory, SQL_OFFSET, "CREATE TABLE IF NOT EXISTS ledger_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,order_id TEXT,account TEXT,debit_idr INTEGER,credit_idr INTEGER)")
-    db_exec_buffer(memory, cursor)
+    if db_exec_buffer(memory, cursor) != 0:
+        return 1
     return 0
 
 fn send_http(memory: slice<mut u8>, cfd: u64, status_code: u64, body_length: u64) -> u64:
@@ -168,7 +174,7 @@ fn send_http(memory: slice<mut u8>, cfd: u64, status_code: u64, body_length: u64
     cursor = cursor + format_u64(memory, RESPONSE_OFFSET + cursor, body_length)
     cursor = cursor + put_text(memory, RESPONSE_OFFSET + cursor, "\r\n\r\n")
     cursor = cursor + copy_mem(memory, RESPONSE_OFFSET + cursor, BODY_OFFSET, body_length)
-    return linux.host_op(OPCODE_TCP_WRITE, cfd, linux.buf_addr(slice(memory, RESPONSE_OFFSET, cursor)), cursor)
+    return net.send_bytes(cfd, slice(memory, RESPONSE_OFFSET, cursor))
 
 fn send_error(memory: slice<mut u8>, cfd: u64, code: u64, message: string) -> u64:
     mut cursor: u64 := put_text(memory, BODY_OFFSET, "{\"error\":\"")
@@ -200,9 +206,13 @@ fn json_get_text(memory: slice<mut u8>, jlen: u64, kind: u64) -> u64:
     cursor = cursor + 1
     mut output_offset: u64 := 0
     while cursor < end and memory[cursor] != 34 and output_offset < 200:
+        if memory[cursor] < 32 or memory[cursor] == 124 or memory[cursor] == 92:
+            return 0
         memory[destination + output_offset] = memory[cursor]
         output_offset = output_offset + 1
         cursor = cursor + 1
+    if cursor >= end or memory[cursor] != 34:
+        return 0
     memory[destination + output_offset] = 0
     return output_offset
 
@@ -229,16 +239,15 @@ fn json_has_fail_payment(memory: slice<u8>, jlen: u64) -> u64:
     return 0
 
 fn handle_health(memory: slice<mut u8>, cfd: u64) -> u64:
-    mut cursor: u64 := put_text(memory, BODY_OFFSET, "{\"service\":\"laras-biz-server\",\"pid\":")
-    pid := linux.host_op(OPCODE_GETPID, 0, 0, 0)
-    cursor = cursor + format_u64(memory, BODY_OFFSET + cursor, pid)
-    cursor = cursor + put_text(memory, BODY_OFFSET + cursor, ",\"status\":\"ok\"}")
+    cursor := put_text(memory, BODY_OFFSET, "{\"service\":\"laras-biz-server\",\"status\":\"ok\"}")
     return send_http(memory, cfd, 200, cursor)
 
 fn handle_state(memory: slice<mut u8>, cfd: u64) -> u64:
     # Query: stock|orders|debit|credit|o1_state
     mut qp: u64 := put_text(memory, SQL_OFFSET, "SELECT stock,(SELECT COUNT(*) FROM orders),(SELECT COALESCE(SUM(debit_idr),0) FROM ledger_entries),(SELECT COALESCE(SUM(credit_idr),0) FROM ledger_entries),COALESCE((SELECT state FROM orders WHERE order_id='O1'),'none') FROM inventory WHERE sku='ITEM-1';")
     rlen := db_query_buffer(memory, qp)
+    if rlen >= ROW_CAP:
+        return send_error(memory, cfd, 500, "database_read_failed")
     if rlen == 0:
         return send_error(memory, cfd, 500, "no_state")
     # Split 5 fields by '|'
@@ -293,10 +302,14 @@ fn handle_orders(memory: slice<mut u8>, cfd: u64, jlen: u64) -> u64:
     mut qp: u64 := put_text(memory, SQL_OFFSET, "SELECT order_id,qty FROM idempotency_keys WHERE req_key=")
     qp = qp + copy_mem(memory, SQL_OFFSET + qp, QKEY_OFFSET, qkey_length)
     rlen := db_query_buffer(memory, qp)
+    if rlen >= ROW_CAP:
+        return send_error(memory, cfd, 500, "database_read_failed")
     if rlen > 0:
         mut bar: u64 := 0
         while bar < rlen and memory[ROW_OFFSET + bar] != 124:
             bar = bar + 1
+        if bar >= rlen:
+            return send_error(memory, cfd, 500, "invalid_row")
         previous_quantity := parse_u64(memory, ROW_OFFSET + bar + 1, rlen - bar - 1)
         mut same_oid: u64 := 0
         if bar == oid_length:
@@ -314,65 +327,46 @@ fn handle_orders(memory: slice<mut u8>, cfd: u64, jlen: u64) -> u64:
         return send_error(memory, cfd, 409, "idempotency_conflict")
 
     mut tp: u64 := put_text(memory, SQL_OFFSET, "BEGIN IMMEDIATE;")
-    if db_exec_buffer(memory, tp) != 0:
-        return send_error(memory, cfd, 409, "db_busy")
-
-    tp = put_text(memory, SQL_OFFSET, "UPDATE inventory SET stock=stock-")
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "UPDATE inventory SET stock=stock-")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, " WHERE sku='ITEM-1';")
-    mut rc := db_exec_buffer(memory, tp)
-    if rc != 0:
-        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
-        return send_error(memory, cfd, 409, "no_stock_or_constraint")
-
-    tp = put_text(memory, SQL_OFFSET, "INSERT INTO orders(order_id,sku,qty,amount_idr,state) SELECT ")
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "INSERT INTO orders(order_id,sku,qty,amount_idr,state) SELECT ")
     tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",'ITEM-1',")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr,'paid' FROM inventory WHERE sku='ITEM-1';")
-    rc = db_exec_buffer(memory, tp)
-    if rc != 0:
-        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
-        return send_error(memory, cfd, 409, "no_stock_or_constraint")
-
-    tp = put_text(memory, SQL_OFFSET, "INSERT INTO idempotency_keys(req_key,order_id,qty) VALUES(")
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "INSERT INTO idempotency_keys(req_key,order_id,qty) VALUES(")
     tp = tp + copy_mem(memory, SQL_OFFSET + tp, QKEY_OFFSET, qkey_length)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
     tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ");")
-    rc = db_exec_buffer(memory, tp)
-    if rc != 0:
-        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
-        return send_error(memory, cfd, 409, "no_stock_or_constraint")
-
-    # Double-entry ledger: debit cash, credit sales
-    tp = put_text(memory, SQL_OFFSET, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
     tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",'cash',")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr,0 FROM inventory WHERE sku='ITEM-1';")
-    db_exec_buffer(memory, tp)
-
-    tp = put_text(memory, SQL_OFFSET, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
+    tp = tp + put_text(memory, SQL_OFFSET + tp, "INSERT INTO ledger_entries(order_id,account,debit_idr,credit_idr) SELECT ")
     tp = tp + copy_mem(memory, SQL_OFFSET + tp, QOID_OFFSET, qoid_length)
     tp = tp + put_text(memory, SQL_OFFSET + tp, ",'sales',0,")
     tp = tp + format_u64(memory, SQL_OFFSET + tp, quantity)
     tp = tp + put_text(memory, SQL_OFFSET + tp, "*unit_price_idr FROM inventory WHERE sku='ITEM-1';")
-    db_exec_buffer(memory, tp)
-
     if fail_pay == 1:
-        db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "ROLLBACK;"))
+        tp = tp + put_text(memory, SQL_OFFSET + tp, "ROLLBACK;")
+    else:
+        tp = tp + put_text(memory, SQL_OFFSET + tp, "COMMIT;")
+    if db_exec_buffer(memory, tp) != 0:
+        return send_error(memory, cfd, 409, "no_stock_or_constraint")
+    if fail_pay == 1:
         return send_error(memory, cfd, 402, "payment_failed_rolled_back")
-
-    db_exec_buffer(memory, put_text(memory, SQL_OFFSET, "COMMIT;"))
-
     qp = put_text(memory, SQL_OFFSET, "SELECT amount_idr FROM orders WHERE order_id=")
     qp = qp + copy_mem(memory, SQL_OFFSET + qp, QOID_OFFSET, qoid_length)
     alen := db_query_buffer(memory, qp)
+    if alen == 0 or alen >= ROW_CAP:
+        return send_error(memory, cfd, 500, "missing_amount")
     amt := parse_u64(memory, ROW_OFFSET, alen)
     mut bp: u64 := put_text(memory, BODY_OFFSET, "{\"order_id\":\"")
     bp = bp + copy_mem(memory, BODY_OFFSET + bp, OID_OFFSET, oid_length)
@@ -390,6 +384,8 @@ fn handle_ship_order(memory: slice<mut u8>, cfd: u64, oid_length: u64) -> u64:
     qp = qp + copy_mem(memory, SQL_OFFSET + qp, QOID_OFFSET, qoid_length)
     qp = qp + put_text(memory, SQL_OFFSET + qp, "),'none')")
     rlen := db_query_buffer(memory, qp)
+    if rlen >= ROW_CAP:
+        return send_error(memory, cfd, 500, "database_read_failed")
     if eq_text(memory, ROW_OFFSET, rlen, "paid") == 0:
         return send_error(memory, cfd, 409, "illegal_state")
     mut tp: u64 := put_text(memory, SQL_OFFSET, "BEGIN IMMEDIATE;UPDATE orders SET state='shipped' WHERE order_id=")
@@ -407,7 +403,9 @@ fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
     mut header_end: u64 := 0
     mut found_header: u64 := 0
     while found_header == 0 and rlen < REQUEST_CAP:
-        key_item := linux.host_op(OPCODE_TCP_READ, cfd, linux.buf_addr(slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen)), REQUEST_CAP - rlen)
+        key_item := net.receive_bytes(cfd, slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen))
+        if net.net_error(key_item) != 0:
+            return 1
         if key_item == 0:
             return 0
         rlen = rlen + key_item
@@ -428,12 +426,14 @@ fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
         while cursor < REQUEST_OFFSET + header_end and (memory[cursor] == 32 or memory[cursor] == 9):
             cursor = cursor + 1
         cl = parse_u64(memory, cursor, REQUEST_OFFSET + header_end - cursor)
-    if cl > BODY_CAP:
+    if cl > BODY_CAP or cl > REQUEST_CAP - header_end:
         return send_error(memory, cfd, 400, "invalid_content_length")
     while rlen < header_end + cl and rlen < REQUEST_CAP:
-        key_item := linux.host_op(OPCODE_TCP_READ, cfd, linux.buf_addr(slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen)), REQUEST_CAP - rlen)
+        key_item := net.receive_bytes(cfd, slice(memory, REQUEST_OFFSET + rlen, REQUEST_CAP - rlen))
+        if net.net_error(key_item) != 0:
+            return 1
         if key_item == 0:
-            rlen = header_end + cl
+            return 1
         else:
             rlen = rlen + key_item
     if cl > 0:
@@ -447,6 +447,8 @@ fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
     mut sp2: u64 := sp1 + 1
     while sp2 < header_end and memory[REQUEST_OFFSET + sp2] != 32:
         sp2 = sp2 + 1
+    if sp2 >= header_end or sp2 <= sp1 + 1 or sp2 - sp1 > 1024:
+        return send_error(memory, cfd, 400, "invalid_path")
     path_length := sp2 - sp1 - 1
     copy_mem(memory, PATH_OFFSET, REQUEST_OFFSET + sp1 + 1, path_length)
     memory[PATH_OFFSET + path_length] = 0
@@ -471,6 +473,7 @@ fn handle_client(memory: slice<mut u8>, cfd: u64) -> u64:
 
     return send_error(memory, cfd, 404, "not_found")
 
+## Accept local connections and close each served stream.
 pub fn main() -> u64:
     owner := gpmdi.open_store(budget_bytes: ARENA_CAP * 2)
     if owner == 0:
@@ -485,43 +488,39 @@ pub fn main() -> u64:
         gpmdi.close_store(owner)
         return 88
     memory := gpmdi.bytes(payload)
-    linux.host_op(OPCODE_INSTALL_SIGNATURE, 0, 0, 0)
-    mut data_length: u64 := 0
-    mut port: u64 := 18080
+    mut path := "biz.db"
     if linux.argc() >= 2:
-        match linux.arg(1):
-            ok(a1):
-                data_length = put_lit(memory, DBPATH_OFFSET, a1, linux.len(a1))
-            err(e):
-                data_length = 0
-    if data_length == 0:
-        data_length = put_text(memory, DBPATH_OFFSET, "biz.db")
-    memory[DBPATH_OFFSET + data_length] = 0
+        path = linux.arg(1)
+    if str.len(path) == 0 or str.len(path) >= 1023:
+        return 2
+    mut i := 0
+    while i < str.len(path):
+        if str.at(path, i) < 32:
+            return 2
+        i = i + 1
+    data_length := put_text(memory, DBPATH_OFFSET, path)
+    memory[DBPATH_OFFSET + data_length] = 0 as u8
+    mut port := 18080
     if linux.argc() >= 3:
-        match linux.arg(2):
-            ok(a2):
-                p_length := put_lit(memory, SCRATCH_OFFSET, a2, linux.len(a2))
-                port = parse_u64(memory, SCRATCH_OFFSET, p_length)
-            err(e):
-                port = 18080
-    if linux.host_op(OPCODE_DB_OPEN, linux.buf_addr(slice(memory, DBPATH_OFFSET, data_length + 1)), 0, 0) != 0:
+        if str.len(linux.arg(2)) > 5:
+            return 2
+        p_length := put_text(memory, SCRATCH_OFFSET, linux.arg(2))
+        port = parse_u64(memory, SCRATCH_OFFSET, p_length)
+    if init_schema(memory) != 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 2
-    init_schema(memory)
-    lfd := linux.host_op(OPCODE_TCP_LISTEN, port, 0, 0)
-    if lfd == 0:
-        linux.host_op(OPCODE_DB_CLOSE, 0, 0, 0)
+    lfd := net.listen_localhost(port)
+    if net.net_error(lfd) != 0:
         gpmdi.release_region(owner, ticket)
         gpmdi.close_store(owner)
         return 3
-    while linux.host_op(OPCODE_STOP_REQUEST, 0, 0, 0) == 0:
-        cfd := linux.host_op(OPCODE_TCP_ACCEPT, lfd, 0, 0)
-        if cfd > 0:
+    while 1 == 1:
+        cfd := net.accept_stream(lfd)
+        if net.net_error(cfd) == 0:
             handle_client(memory, cfd)
-            linux.host_op(OPCODE_TCP_CLOSE, cfd, 0, 0)
-    linux.host_op(OPCODE_TCP_CLOSE, lfd, 0, 0)
-    linux.host_op(OPCODE_DB_CLOSE, 0, 0, 0)
+            net.close_stream(cfd)
+    net.close_stream(lfd)
     gpmdi.release_region(owner, ticket)
     gpmdi.close_store(owner)
     return 0

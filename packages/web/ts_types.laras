@@ -7,44 +7,63 @@
 #! Operates inside caller-owned GPMDI/PACE slices (zero raw `linux.alloc(`).
 
 # Type kinds
+## Require narrowing before treating an unspecified value as a concrete type.
 pub fn ty_unknown() -> u64:
     return 0
+## Allow unchecked compatibility where a dynamic value is accepted.
 pub fn ty_any() -> u64:
     return 1
+## Describe an unreachable result with no possible inhabitants.
 pub fn ty_never() -> u64:
     return 2
+## Classify a text value independently of any literal spelling.
 pub fn ty_string() -> u64:
     return 3
+## Classify numeric values without tracking individual literals.
 pub fn ty_number() -> u64:
     return 4
+## Admit either truth value rather than a single Boolean literal.
 pub fn ty_boolean() -> u64:
     return 5
+## Represent the explicit absence value null.
 pub fn ty_null() -> u64:
     return 6
+## Describe a call whose result is discarded.
 pub fn ty_void() -> u64:
     return 7
+## Resolve structural compatibility through named properties.
 pub fn ty_object() -> u64:
     return 11
+## Allow a value belonging to either member type.
 pub fn ty_union() -> u64:
     return 12
+## Refer to a parameter awaiting type substitution.
 pub fn ty_generic_param() -> u64:
     return 13
+## Restrict a Boolean position to the affirmative literal.
 pub fn ty_lit_true() -> u64:
     return 14
+## Restrict a Boolean position to the negative literal.
 pub fn ty_lit_false() -> u64:
     return 15
+## Require the value to satisfy both constituent types.
 pub fn ty_intersection() -> u64:
     return 16
 
 # Utility kinds
+## Make required properties optional while retaining their types.
 pub fn util_partial() -> u64:
     return 1
+## Remove optionality from each selected property.
 pub fn util_required() -> u64:
     return 2
+## Prevent assignment to the transformed properties.
 pub fn util_readonly() -> u64:
     return 3
+## Retain only properties whose names are selected.
 pub fn util_pick() -> u64:
     return 4
+## Exclude selected names and retain the remaining properties.
 pub fn util_omit() -> u64:
     return 5
 
@@ -103,6 +122,7 @@ pub fn hash_span(arena: slice<u8>, start: u64, length: u64) -> u64:
         index = index + 1
     return h
 
+## Compute the identifier hash used for symbol and property lookup.
 pub fn hash_str(text: string) -> u64:
     mut h: u64 := 2166136261
     mut index: u64 := 0
@@ -131,24 +151,34 @@ pub fn pool_init(arena: slice<mut u8>, base: u64) -> u64:
     _ := set_type(arena, base, 9, ty_lit_false(), 0, 0)
     return 0
 
+## Use the preallocated descriptor for a value that needs narrowing.
 pub fn id_unknown() -> u64:
     return 0
+## Use the arena's permissive type without allocating a descriptor.
 pub fn id_any() -> u64:
     return 1
+## Refer to the empty set of possible values in a type expression.
 pub fn id_never() -> u64:
     return 2
+## Refer to the shared text descriptor when binding a symbol.
 pub fn id_string() -> u64:
     return 3
+## Refer to the shared numeric descriptor when declaring a property.
 pub fn id_number() -> u64:
     return 4
+## Use the shared type that admits both literal truth values.
 pub fn id_boolean() -> u64:
     return 5
+## Refer to the singleton null value in a nullable union.
 pub fn id_null() -> u64:
     return 6
+## Refer to the built-in no-result descriptor for a call.
 pub fn id_void() -> u64:
     return 7
+## Use the affirmative singleton as a discriminant in a union.
 pub fn id_true() -> u64:
     return 8
+## Use the negative singleton as a discriminant in a union.
 pub fn id_false() -> u64:
     return 9
 
@@ -159,17 +189,21 @@ fn set_type(arena: slice<mut u8>, base: u64, id: u64, kind: u64, pa: u64, pb: u6
     _ := wr64(arena, output_offset + 16, pb)
     return id
 
+## Read the descriptor tag before interpreting its two payload words.
 pub fn type_kind(arena: slice<u8>, base: u64, id: u64) -> u64:
     if id >= MAX_TYPES:
         return ty_unknown()
     return rd64(arena, base + OFF_TYPES + id * 24)
 
+## Read the first payload word, which locates the member list for a union.
 pub fn type_pa(arena: slice<u8>, base: u64, id: u64) -> u64:
     return rd64(arena, base + OFF_TYPES + id * 24 + 8)
 
+## Read the second payload word, which gives a union's member count.
 pub fn type_pb(arena: slice<u8>, base: u64, id: u64) -> u64:
     return rd64(arena, base + OFF_TYPES + id * 24 + 16)
 
+## Reserve a descriptor or return the unknown type ID if the type table is full.
 pub fn alloc_type(arena: slice<mut u8>, base: u64, kind: u64, pa: u64, pb: u64) -> u64:
     cnt := rd64(arena, base)
     if cnt >= MAX_TYPES:
@@ -177,9 +211,11 @@ pub fn alloc_type(arena: slice<mut u8>, base: u64, kind: u64, pa: u64, pb: u64) 
     _ := wr64(arena, base, cnt + 1)
     return set_type(arena, base, cnt, kind, pa, pb)
 
+## Create a structural descriptor carrying the hash of the object name.
 pub fn alloc_object(arena: slice<mut u8>, base: u64, name_hash: u64) -> u64:
     return alloc_type(arena, base, ty_object(), name_hash, 0)
 
+## Record owner, name hash, type and flags, returning one when the property table is full.
 pub fn add_prop(arena: slice<mut u8>, base: u64, owner_ty: u64, name_hash: u64, field_ty: u64, flags: u64) -> u64:
     cnt := rd64(arena, base + 8)
     if cnt >= MAX_PROPS:
@@ -192,9 +228,11 @@ pub fn add_prop(arena: slice<mut u8>, base: u64, owner_ty: u64, name_hash: u64, 
     _ := wr64(arena, base + 8, cnt + 1)
     return 0
 
+## Count all property entries in the arena across object types.
 pub fn prop_count(arena: slice<u8>, base: u64) -> u64:
     return rd64(arena, base + 8)
 
+## Match owner and name hash, returning a one-based property index or zero on a miss.
 pub fn find_prop(arena: slice<u8>, base: u64, owner_ty: u64, name_hash: u64) -> u64:
     cnt := rd64(arena, base + 8)
     mut index: u64 := 0
@@ -205,12 +243,15 @@ pub fn find_prop(arena: slice<u8>, base: u64, owner_ty: u64, name_hash: u64) -> 
         index = index + 1
     return 0
 
+## Read the type at a nonzero one-based property index.
 pub fn prop_field_ty(arena: slice<u8>, base: u64, idx1: u64) -> u64:
     return rd64(arena, base + OFF_PROPS + (idx1 - 1) * 32 + 16)
 
+## Read modifiers using the nonzero index returned by property lookup.
 pub fn prop_flags(arena: slice<u8>, base: u64, idx1: u64) -> u64:
     return rd64(arena, base + OFF_PROPS + (idx1 - 1) * 32 + 24)
 
+## Reuse identical operands and fall back to any when two union member slots are unavailable.
 pub fn alloc_union2(arena: slice<mut u8>, base: u64, a_ty: u64, b_ty: u64) -> u64:
     if a_ty == b_ty:
         return a_ty
@@ -271,6 +312,7 @@ pub fn has_excess_prop(arena: slice<u8>, base: u64, src_obj: u64, dst_obj: u64) 
         pi = pi + 1
     return 0
 
+## Update a matching binding or insert a new one, returning one if insertion exceeds capacity.
 pub fn sym_bind(arena: slice<mut u8>, base: u64, name_hash: u64, ty_id: u64) -> u64:
     cnt := rd64(arena, base + 16)
     mut index: u64 := 0
@@ -288,6 +330,7 @@ pub fn sym_bind(arena: slice<mut u8>, base: u64, name_hash: u64, ty_id: u64) -> 
     _ := wr64(arena, base + 16, cnt + 1)
     return 0
 
+## Return the bound type ID or the unknown type ID when the hash is absent.
 pub fn sym_lookup(arena: slice<u8>, base: u64, name_hash: u64) -> u64:
     cnt := rd64(arena, base + 16)
     mut index: u64 := 0

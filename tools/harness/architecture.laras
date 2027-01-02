@@ -1,0 +1,245 @@
+#! Native policy checker for production Laras source. Use repository-relative paths.
+use:
+    alloc.list
+    std.fs
+    linux
+    tokens
+    rules
+    consts
+    lexer
+    source_graph
+    tac
+    tac_state
+    tac_collections
+    laras_to_tac
+
+fn equals(text: string, expected: string) -> u64:
+    return consts.string_eq(text, 0, str.len(text), expected)
+
+fn prefix(text: string, expected: string) -> u64:
+    if str.len(text) < str.len(expected):
+        return 0
+    return consts.string_eq(text, 0, str.len(expected), expected)
+
+# A declaration tree is projected from the compiler's indentation tokens.
+# Each function node owns all nested statements up to its matching dedent.
+fn body_lines(kinds: List<u64>, start: u64) -> u64:
+    mut depth := 0
+    mut lines := 0
+    mut i := start
+    while i < kinds.len():
+        kind := kinds.get(i).or(99)
+        if kind == 91:
+            depth = depth + 1
+        elif kind == 92:
+            if depth <= 1:
+                return lines
+            depth = depth - 1
+        elif kind == 90 and depth > 0:
+            lines = lines + 1
+        elif kind == 99 or kind == 2:
+            return lines
+        i = i + 1
+    return lines
+
+fn measure(source: string, mut result: List<u64>) -> u64:
+    mut kinds: List<u64> := []
+    mut values: List<u64> := []
+    mut starts: List<u64> := []
+    mut sizes: List<u64> := []
+    mut indent: List<u64> := []
+    status := lexer.tokenize_lines(source, kinds, values, starts, sizes, indent, 0)
+    indent.free()
+    mut longest := 0
+    mut constants := 0
+    mut offsets := 0
+    mut leaks := 0
+    mut i := 0
+    while i < kinds.len():
+        kind := kinds.get(i).or(99)
+        if kind == 2:
+            lines := body_lines(kinds, i + 1)
+            if lines > longest:
+                longest = lines
+        elif kind == 64 or kind == 27:
+            if kind == 64:
+                constants = constants + 1
+            length := sizes.get(i + 1).or(0)
+            if length >= 7:
+                position := starts.get(i + 1).or(0) + length - 7
+                if consts.string_eq(source, position, 7, "_OFFSET") == 1:
+                    if kind == 64:
+                        offsets = offsets + 1
+                        if i > 0 and consts.string_eq(source, starts.get(i - 1).or(0), sizes.get(i - 1).or(0), "pub") == 1:
+                            leaks = leaks + 1
+                    else:
+                        leaks = leaks + 1
+        i = i + 1
+    kinds.free()
+    values.free()
+    starts.free()
+    sizes.free()
+    result.add(longest)
+    result.add(constants)
+    result.add(offsets)
+    result.add(leaks)
+    return status
+
+## Read one source file and summarize its token structure for policy checks and timing.
+pub fn scan(path: string, mut result: List<u64>) -> u64:
+    match fs.read_text(path):
+        ok(text):
+            if str.len(text) == 0 or str.len(text) >= 1048575:
+                return 2
+            return measure(text, result)
+        err(e):
+            return 2
+    return 2
+
+fn grew(before: List<u64>, after: List<u64>, metric: u64, budget: u64, label: string) -> u64:
+    old := before.get(metric).or(0)
+    current := after.get(metric).or(0)
+    if current > budget and current > old:
+        println("REVIEW metric=\(label) before=\(old) after=\(current)")
+        return 1
+    return 0
+
+fn compare(old_path: string, path: string) -> u64:
+    mut before: List<u64> := []
+    mut after: List<u64> := []
+    mut status := 0
+    if equals(old_path, "-") == 0:
+        status = scan(old_path, before)
+    if status != 0 or scan(path, after) != 0:
+        status = 2
+    else:
+        status = grew(before, after, 0, 60, "body_lines") + grew(before, after, 1, 10, "constants") + grew(before, after, 2, 0, "offsets") + grew(before, after, 3, 0, "foreign_offsets")
+        if status != 0:
+            status = 3
+    before.free()
+    after.free()
+    return status
+
+fn check_edges(path: string, source: string, modules: List<u64>) -> u64:
+    mut i := 4
+    mut schema_import := 0
+    while i < modules.len():
+        start := modules.get(i).or(0)
+        size := modules.get(i + 1).or(0)
+        parent := modules.get(i + 3).or(0)
+        if size >= 9 and consts.string_eq(source, start, 9, "examples.") == 1:
+            if prefix(path, "compiler/") == 1 or prefix(path, "library/") == 1 or prefix(path, "packages/") == 1:
+                println("FAIL production dependency on examples")
+                return 4
+        if parent == 0 and consts.string_eq(source, start, size, "schema") == 1:
+            schema_import = 1
+        i = i + 4
+    if equals(path, "packages/web/web_verify.laras") == 1 and schema_import == 0:
+        println("FAIL web verification must import schema")
+        return 4
+    return 0
+
+# compile_modules runs the production parser and tac.verify_with_location.
+# Inspect its typed stream before optimization or machine code generation.
+fn check_ir(source: string, modules: List<u64>) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut left: List<u64> := []
+    mut right: List<u64> := []
+    mut types: List<u64> := []
+    mut bytes: List<u64> := []
+    mut offsets: List<u64> := []
+    mut sizes: List<u64> := []
+    mut status := laras_to_tac.compile_modules(source, modules, entry, ops, dsts, left, right, types, bytes, offsets, sizes)
+    if status == 0:
+        if ops.len() == 0 or types.len() != ops.len() or entry.len() == 0:
+            status = 95
+        else:
+            println("IR_CHECK operations=\(ops.len()) types=\(types.len())")
+    entry.free()
+    ops.free()
+    dsts.free()
+    left.free()
+    right.free()
+    types.free()
+    bytes.free()
+    offsets.free()
+    sizes.free()
+    return status
+
+fn unit(path: string) -> u64:
+    mut modules: List<u64> := []
+    mut status := source_graph.read_modules(path, modules)
+    if status == 0:
+        status = check_edges(path, sb.as_str(), modules)
+    if status == 0:
+        mut metrics: List<u64> := []
+        status = measure(sb.as_str(), metrics)
+        if metrics.get(3).or(0) != 0:
+            println("FAIL public or qualified layout offset")
+            status = 4
+        metrics.free()
+    if status == 0:
+        status = check_ir(sb.as_str(), modules)
+    modules.free()
+    return status
+
+# Keep the two regressions at their owners, independent of CLI path spelling.
+fn forbidden(source: string, needle: string) -> u64:
+    mut i := 0
+    while i + str.len(needle) <= str.len(source):
+        if consts.string_eq(source, i, str.len(needle), needle) == 1:
+            println("FAIL forbidden dependency: \(needle)")
+            return 1
+        i = i + 1
+    return 0
+
+fn boundaries() -> u64:
+    match fs.read_text("compiler/semantic/source_graph.laras"):
+        ok(resolver):
+            if str.len(resolver) == 0 or str.len(resolver) >= 1048575:
+                return 2
+            if forbidden(resolver, "packages/web_inventory/") == 1 or forbidden(resolver, "examples/") == 1:
+                return 4
+        err(e):
+            return 2
+    match fs.read_text("packages/web/schema.laras"):
+        ok(schema_text):
+            if str.len(schema_text) == 0 or str.len(schema_text) >= 1048575:
+                return 2
+            if forbidden(schema_text, "/api/sales") == 1 or forbidden(schema_text, "openapi_sales_route") == 1:
+                return 4
+        err(e):
+            return 2
+    return 0
+
+## Check dependency boundaries and lower the selected entry points to verified TAC.
+pub fn enforce() -> u64:
+    mut status := boundaries()
+    if status == 0:
+        status = unit("packages/web/web_verify.laras")
+    if status == 0:
+        status = unit("examples/web/demo/app_demo.laras")
+    if status == 0:
+        status = unit("examples/web/inventory/web_inventory_verify.laras")
+    if status == 0:
+        status = unit("examples/web/inventory/server_main.laras")
+    if status == 0:
+        status = unit("tools/verify/kernel_verify.laras")
+    if status == 0:
+        println("ARCHITECTURE: PASS (web boundaries and typed entry points)")
+    else:
+        println("ARCHITECTURE: FAIL rc=\(status)")
+    return status
+
+## Dispatch the architecture subcommand with its optional unit or comparison paths.
+pub fn command() -> u64:
+    if linux.argc() == 2:
+        return enforce()
+    if linux.argc() == 4 and equals(linux.arg(2), "--unit") == 1:
+        return unit(linux.arg(3))
+    if linux.argc() == 5 and equals(linux.arg(2), "--compare") == 1:
+        return compare(linux.arg(3), linux.arg(4))
+    println("usage: --architecture [--unit entry.laras | --compare old.laras|- new.laras]")
+    return 2

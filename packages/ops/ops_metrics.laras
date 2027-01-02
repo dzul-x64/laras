@@ -1,7 +1,9 @@
 #! Bounded observability metrics stored inside a PACE-backed GPMDI arena (`packages/ops/`).
 #! Enforces D12 cardinality cap (`METRICS_ERROR_DROPPED`) and exposes Prometheus text output.
 
+## Metric collection accepted the observation.
 pub const METRICS_OK: u64 = 0
+## The observation could not be retained in the metric store.
 pub const METRICS_ERROR_DROPPED: u64 = 1
 
 const SLOT_HTTP_REQUESTS_TOTAL: u64 = 0
@@ -105,21 +107,26 @@ pub fn init(arena: slice<mut u8>, base_offset: u64, build_identifier: u64, serie
         slot_index = slot_index + 1
     return METRICS_OK
 
+## Publish whether this instance may receive traffic.
 pub fn set_ready(arena: slice<mut u8>, base_offset: u64, ready_flag: u64) -> u64:
     return write_word(arena, base_offset + SLOT_READY_FLAG, ready_flag)
 
+## Read the current traffic admission flag without changing it.
 pub fn is_ready(arena: slice<u8>, base_offset: u64) -> u64:
     return read_word(arena, base_offset + SLOT_READY_FLAG)
 
+## Read the build identity associated with this metrics region.
 pub fn get_build_identifier(arena: slice<u8>, base_offset: u64) -> u64:
     return read_word(arena, base_offset + SLOT_BUILD_IDENTIFIER)
 
+## Advance the trace counter and return the identifier for the next request.
 pub fn next_trace_identifier(arena: slice<mut u8>, base_offset: u64) -> u64:
     current := read_word(arena, base_offset + SLOT_LAST_TRACE_IDENTIFIER)
     next_identifier := current + 1
     write_word(arena, base_offset + SLOT_LAST_TRACE_IDENTIFIER, next_identifier)
     return next_identifier
 
+## Count every request and increment the error total for status codes of 400 or higher.
 pub fn record_request(arena: slice<mut u8>, base_offset: u64, status_code: u64) -> u64:
     requests := read_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL)
     write_word(arena, base_offset + SLOT_HTTP_REQUESTS_TOTAL, requests + 1)
@@ -131,10 +138,12 @@ pub fn record_request(arena: slice<mut u8>, base_offset: u64, status_code: u64) 
         write_word(arena, base_offset + SLOT_HTTP_REJECTED_BODY_TOTAL, rejected + 1)
     return METRICS_OK
 
+## Count a lookup against an outdated mapping separately from request errors.
 pub fn record_stale_map(arena: slice<mut u8>, base_offset: u64) -> u64:
     stale_count := read_word(arena, base_offset + SLOT_STALE_MAP_TOTAL)
     return write_word(arena, base_offset + SLOT_STALE_MAP_TOTAL, stale_count + 1)
 
+## Track observations omitted by sampling without recording their payloads.
 pub fn record_unsampled(arena: slice<mut u8>, base_offset: u64) -> u64:
     unsampled_count := read_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL)
     return write_word(arena, base_offset + SLOT_UNSAMPLED_TOTAL, unsampled_count + 1)

@@ -1,10 +1,10 @@
 # Laras Compiler Architecture
 
 - [Native compiler](../../compiler/driver/native_cc.laras) → [lowering](../../compiler/ir/laras_to_tac.laras) → [x64 encoding](../../compiler/backend/tac_x64.laras) → [image generation](../../compiler/backend/native_image.laras).
-- The [staging script](../../bootstrap/native/stage-compiler.sh) lists the exact frontend, diagnostics, semantic, IR, PACE and host dependencies.
+- The [bootstrap installer](../../tools/bootstrap/laras_bootstrap.laras) stages the exact frontend, diagnostics, semantic, IR, PACE and host dependencies.
 - [CLI](../../compiler/driver/laras.laras) and [language server](../../tools/lsp/main.laras) are native programs. Cold recovery compiles the C host adapter.
-- **Historical bootstrap / C translator**: `compiler/e2/selfhost/main.laras` (`G2`/`G3` fixed point used in offline recovery `bootstrap/native/recover-linux.sh`)
-- **Active native proof checker**: `tools/verify/main.laras` (`compiler/proof_checker/kernel_verify.laras`, Lean-free)
+- **Historical bootstrap / C translator**: `compiler/e2/main.laras` (`G2`/`G3` fixed point recorded for the retired `bootstrap/native/recover-linux.sh` workflow)
+- **Active native proof checker**: `tools/verify/main.laras` (`tools/verify/kernel_verify.laras`, Lean-free)
 
 ---
 
@@ -63,7 +63,7 @@ Semantic code **never** prints directly to stdout/stderr and **never** calls OS 
 ## 4. Migration Design: `97075b1` Gaps -> Target Architecture
 
 1. **Writer integrity (`AUD.F01` / `S00.F01`)**: At `97075b1`, `e2.exe emit-c` must reject hardlink/symlink/spelling aliases of its input before opening the output path (see [publication.laras](../../reference/compiler/publication.laras)).
-2. **Bootstrap reader limit**: Sealed `G0` (`boot-u64/e2.exe`) emits `static char l_fs_buf[131072]`, truncating `compiler/e2/selfhost/main.laras` (`132246` bytes). Future bootstrap repair must raise or dynamically allocate the source buffer with explicit EOF/size checks so clean builds never depend on a historic intermediate binary.
+2. **Bootstrap reader limit**: Sealed `G0` (`boot-u64/e2.exe`) emits `static char l_fs_buf[131072]`, truncating `compiler/e2/main.laras` (`132246` bytes). Future bootstrap repair must raise or dynamically allocate the source buffer with explicit EOF/size checks so clean builds never depend on a historic intermediate binary.
 3. **Named narrowing propagation**: Wire immutable binding constant tracking (`ValueFact::ConstInt`) into `semantics.assign` so [named_narrowing.laras](../../reference/examples/named_narrowing.laras) is rejected at `mut limit: u8 := count` with `E2_ERR 40`.
 4. **Shared client API for LSP/REPL/CLI**: Gradually replace `laras_cli` / `laras_lsp` spawning `e2` subprocesses with direct linked calls to the shared semantic frontend.
 

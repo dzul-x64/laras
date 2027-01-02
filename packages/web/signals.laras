@@ -8,12 +8,18 @@
 use:
     schema
 
+## Allow direct writes to this input of the reactive graph.
 pub const NODE_SOURCE: u64 = 0
+## Compute this node from dependencies instead of accepting direct writes.
 pub const NODE_DERIVED: u64 = 1
 
+## The graph operation completed without a dependency error.
 pub const RX_OK: u64 = 0
+## A dependency would create a path back to its origin.
 pub const RX_ERROR_CYCLE: u64 = 1
+## Only source nodes may be assigned directly.
 pub const RX_ERROR_READONLY: u64 = 2
+## The graph has exhausted its reserved storage.
 pub const RX_ERROR_CAPACITY: u64 = 3
 
 # Fixed arena layout starting at `base`:
@@ -34,6 +40,7 @@ const MAX_EDGES: u64 = 128
 const NODES_OFFSET: u64 = 64
 const EDGES_OFFSET: u64 = 2112
 
+## Initialize caller storage before allocating reactive nodes.
 pub fn init(arena: slice<mut u8>, base: u64) -> u64:
     schema.set_u64_le(arena, base, 0)
     schema.set_u64_le(arena, base + 8, 0)
@@ -47,6 +54,7 @@ fn node_offset(base: u64, id: u64) -> u64:
 fn edge_offset(base: u64, index: u64) -> u64:
     return base + EDGES_OFFSET + index * 16
 
+## Return the zero-based node ID or 999999 when the graph has no remaining slots.
 pub fn create_node(arena: slice<mut u8>, base: u64, kind: u64, initial: u64) -> u64:
     count := schema.get_u64_le(arena, base)
     if count >= MAX_NODES:
@@ -59,15 +67,19 @@ pub fn create_node(arena: slice<mut u8>, base: u64, kind: u64, initial: u64) -> 
     schema.set_u64_le(arena, base, count + 1)
     return count
 
+## Read the cached node result without triggering evaluation.
 pub fn get_value(arena: slice<u8>, base: u64, id: u64) -> u64:
     return schema.get_u64_le(arena, node_offset(base, id) + 8)
 
+## Read a node's revision to detect changes since a previous observation.
 pub fn get_version(arena: slice<u8>, base: u64, id: u64) -> u64:
     return schema.get_u64_le(arena, node_offset(base, id) + 24)
 
+## Count evaluations across the whole graph rather than one node.
 pub fn get_eval_count(arena: slice<u8>, base: u64) -> u64:
     return schema.get_u64_le(arena, base + 24)
 
+## Test whether dependency changes invalidated the cached result.
 pub fn is_dirty(arena: slice<u8>, base: u64, id: u64) -> u64:
     return schema.get_u64_le(arena, node_offset(base, id) + 16)
 
@@ -152,6 +164,7 @@ pub fn batch_begin(arena: slice<mut u8>, base: u64) -> u64:
     schema.set_u64_le(arena, base + 16, batch_depth + 1)
     return batch_depth + 1
 
+## Decrease nesting by one and return the remaining batch depth, stopping at zero.
 pub fn batch_end(arena: slice<mut u8>, base: u64) -> u64:
     batch_depth := schema.get_u64_le(arena, base + 16)
     if batch_depth > 0:

@@ -4,10 +4,11 @@
 #!   - Server `SETTINGS` (`HEADER_TABLE_SIZE=4096`, `MAX_CONCURRENT_STREAMS=16`)
 #!   - `SETTINGS` ACK, `PING` ACK, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`
 #!   - Full HPACK decoding (static 61-entry + bounded 4096 B dynamic table + Huffman)
-#!   - Full multiplexed streams dispatching to `packages/web_inventory/` + `packages/cms/`
+#!   - Full multiplexed streams dispatching to `examples/web/inventory/` + `packages/cms/`
 #! Zero raw `linux.alloc(`; all buffers live inside caller-owned GPMDI/PACE arena.
 
 use:
+    inventory_layout
     std: net
     schema
     router
@@ -52,11 +53,6 @@ const S_AP_IV: u64 = 33664
 const PLAIN_BUF: u64 = 38912
 const BODY_BUF: u64 = 43008
 const SCRATCH: u64 = 48128
-const STORE_OFFSET: u64 = 102400
-const LEDGER_OFFSET: u64 = 104448
-const OUTBOX_OFFSET: u64 = 106496
-const OUTBOX_SCRATCH: u64 = 108544
-const CMS_OFFSET: u64 = 110592
 const PARSE_SCRATCH: u64 = 112640
 
 # Dedicated HTTP/2 arena offsets (120832..166912 inside 262144-byte arena)
@@ -184,9 +180,9 @@ fn encode_u64_header_val(arena: slice<mut u8>, out_off: u64, name_index: u64, va
     return cursor + len_bytes
 
 fn emit_inventory_page_h2(arena: slice<mut u8>) -> u64:
-    stock := storage_adapter.store_stock(arena, STORE_OFFSET)
-    sales := storage_adapter.store_sales_count(arena, STORE_OFFSET)
-    revenue := storage_adapter.store_revenue_idr(arena, STORE_OFFSET)
+    stock := storage_adapter.store_stock(arena, inventory_layout.store())
+    sales := storage_adapter.store_sales_count(arena, inventory_layout.store())
+    revenue := storage_adapter.store_revenue_idr(arena, inventory_layout.store())
     _ := ui.begin(arena, BODY_BUF)
     _ := ui.document(arena, "Laras HTTP/2 Inventori", "/styles.css")
     _ := ui.open_tag(arena, "main", "card")
@@ -255,13 +251,13 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
         return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
 
     if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/") == 1:
-        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
+        _ := shared_store.shared_refresh(arena, inventory_layout.store(), shared_lock_path(), shared_data_path())
         bl := emit_inventory_page_h2(arena)
         return send_h2_response(socket_fd, arena, stream_id, 200, "text/html; charset=utf-8", 1, "", BODY_BUF, bl, seq_state)
 
     if method == HTTP_METHOD_GET and eq_slice_str(arena, path_start, path_length, "/stock") == 1:
-        _ := shared_store.shared_refresh(arena, STORE_OFFSET, shared_lock_path(), shared_data_path())
-        json_text := controller_ssr.render_stock_json(arena, STORE_OFFSET)
+        _ := shared_store.shared_refresh(arena, inventory_layout.store(), shared_lock_path(), shared_data_path())
+        json_text := controller_ssr.render_stock_json(arena, inventory_layout.store())
         bl := schema.put_string(arena, BODY_BUF, json_text)
         return send_h2_response(socket_fd, arena, stream_id, 200, "application/json", 0, "", BODY_BUF, bl, seq_state)
 
@@ -297,7 +293,7 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
         quantity := schema.get_u64_le(arena, PARSE_SCRATCH + 16)
         mut http_status: u64 := controller_ssr.http_forbidden()
         if supplied_csrf == CSRF_TOKEN_VALUE:
-            buy_status := shared_store.shared_buy(arena, STORE_OFFSET, shared_lock_path(), shared_data_path(), request_key, quantity)
+            buy_status := shared_store.shared_buy(arena, inventory_layout.store(), shared_lock_path(), shared_data_path(), request_key, quantity)
             if buy_status == domain_inventory.status_ok():
                 http_status = controller_ssr.http_ok()
             elif buy_status == domain_inventory.status_conflict_key() or buy_status == domain_inventory.status_insufficient_stock():
@@ -306,8 +302,8 @@ fn dispatch_h2_stream(socket_fd: u64, arena: slice<mut u8>, stream_id: u64, slot
                 http_status = controller_ssr.http_unprocessable_entity()
         if http_status == controller_ssr.http_ok():
             charge := domain_inventory.compute_purchase_charge(quantity, 15000)
-            _ := ledger_adapter.ledger_post_sale(arena, LEDGER_OFFSET, request_key, charge, charge)
-            _ := outbox_adapter.outbox_publish_sale(arena, OUTBOX_OFFSET, OUTBOX_SCRATCH, request_key, quantity, 1000)
+            _ := ledger_adapter.ledger_post_sale(arena, inventory_layout.ledger(), request_key, charge, charge)
+            _ := outbox_adapter.outbox_publish_sale(arena, inventory_layout.outbox(), inventory_layout.outbox_scratch(), request_key, quantity, 1000)
             return send_h2_response(socket_fd, arena, stream_id, 303, "text/plain", 0, "/", BODY_BUF, 0, seq_state)
         if http_status == controller_ssr.http_forbidden():
             bl := schema.put_string(arena, BODY_BUF, "{\"error\":\"csrf_invalid\"}")

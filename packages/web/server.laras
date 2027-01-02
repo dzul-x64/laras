@@ -5,11 +5,17 @@ use:
     std: net
     schema
 
-pub const HEADER_OFFSET: u64 = 16384
-pub const REQUEST_OFFSET: u64 = 0
+## Start of the response header workspace, immediately after request storage.
+const HEADER_OFFSET: u64 = 16384
+## Start of the incoming HTTP request. Callers use read_request to populate it.
+const REQUEST_OFFSET: u64 = 0
+## Maximum incoming request size in bytes, including headers.
 pub const REQUEST_CAPACITY: u64 = 16384
-pub const BODY_OFFSET: u64 = 32768
+## Start of the response payload used by begin_response and respond.
+const BODY_OFFSET: u64 = 32768
+## Capacity of the response body region in bytes.
 pub const BODY_CAP: u64 = 65536
+## Maximum accepted request body length in bytes.
 pub const MAX_BODY_BYTES: u64 = 8192
 
 ## Check whether slice `m[off .. off + n)` equals ASCII literal `lit`.
@@ -134,12 +140,15 @@ pub fn serve_file(fd: u64, arena: slice<mut u8>, rel_path: string, content_type:
 # Concise response helpers for declarative route handlers.
 # ---------------------------------------------------------------------------
 
+## Send an HTTP 200 response with the HTML media type.
 pub fn ok_html(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
     return send_response(fd, arena, "200 OK", "text/html; charset=utf-8", BODY_OFFSET, body_length)
 
+## Send an HTTP 200 response with the CSS media type.
 pub fn ok_css(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
     return send_response(fd, arena, "200 OK", "text/css; charset=utf-8", BODY_OFFSET, body_length)
 
+## Send an HTTP 200 response with the JSON media type.
 pub fn ok_json(fd: u64, arena: slice<mut u8>, body_length: u64) -> u64:
     return send_response(fd, arena, "200 OK", "application/json; charset=utf-8", BODY_OFFSET, body_length)
 
@@ -275,3 +284,28 @@ pub fn send_chunked_chunk(fd: u64, arena: slice<mut u8>, chunk_offset: u64, chun
 pub fn send_chunked_end(fd: u64, arena: slice<mut u8>) -> u64:
     _ := schema.put_string(arena, HEADER_OFFSET, "0\r\n\r\n")
     return net.send_bytes(fd, slice(arena, HEADER_OFFSET, 5))
+
+# The request and response share one arena. Keep its partitioning here.
+## Receive request bytes into the fixed request region, including the headers.
+pub fn read_request(fd: u64, arena: slice<mut u8>) -> u64:
+    return receive_request(fd, arena, REQUEST_OFFSET, REQUEST_CAPACITY)
+
+## Return the byte position after the first CRLF pair of lines or the received length if no delimiter exists.
+pub fn body_start(arena: slice<mut u8>, received: u64) -> u64:
+    return find_body_start(arena, REQUEST_OFFSET, received)
+
+## Reset the shared writer to the beginning of response payload storage.
+pub fn begin_response(arena: slice<mut u8>) -> u64:
+    return schema.w_begin(arena, BODY_OFFSET)
+
+## Write text from the start of the body region, replacing any previous prefix.
+pub fn write_body(arena: slice<mut u8>, text: string) -> u64:
+    return schema.put_string(arena, BODY_OFFSET, text)
+
+## Send the specified byte count from the body region with the supplied status and media type.
+pub fn respond(fd: u64, arena: slice<mut u8>, status: string, media: string, length: u64) -> u64:
+    return send_response(fd, arena, status, media, BODY_OFFSET, length)
+
+## Interpret start relative to the request and place the matching unsigned field in caller storage.
+pub fn request_number(arena: slice<mut u8>, start: u64, length: u64, field: string, output: slice<mut u64>) -> u64:
+    return schema.json_read_u64(arena, REQUEST_OFFSET + start, length, field, output)

@@ -10,7 +10,8 @@ fn nibble(byte_item: u64) -> u64:
         return byte_item - 87
     return byte_item - 48
 
-fn emit(mut code: List<u64>, encoding: string) -> u64:
+## Append machine bytes encoded as pairs of lowercase hexadecimal digits.
+pub fn emit(mut code: List<u64>, encoding: string) -> u64:
     mut position := 0
     while position < str.len(encoding):
         hi := nibble(str.at(encoding, position))
@@ -19,11 +20,13 @@ fn emit(mut code: List<u64>, encoding: string) -> u64:
         position = position + 2
     return 0
 
+## Emit code to save the initial process environment for later host calls.
 pub fn save_environment(mut code: List<u64>) -> u64:
     emit(code, "488b0424")  # mov    rax,QWORD PTR [rsp]
     emit(code, "4c8d7cc410")  # lea    r15,[rsp+rax*8+0x10]
     return 0
 
+## Emit the host service prologue and reserve the capture descriptor.
 pub fn setup(mut code: List<u64>) -> u64:
     emit(code, "6aff")  # push   0xffffffffffffffff
     emit(code, "4157")  # push   r15
@@ -655,7 +658,7 @@ fn capture_file(mut code: List<u64>) -> u64:
     emit(code, "4881c4a0000000")  # add    rsp,0xa0
     return 0
 
-fn capture_session(mut code: List<u64>) -> u64:
+fn capture_session(mut code: List<u64>, measured: u64) -> u64:
     emit(code, "4989c0")  # mov    r8,rax
     emit(code, "4989c9")  # mov    r9,rcx
     emit(code, "4c8b5008")  # mov    r10,QWORD PTR [rax+0x8]
@@ -791,7 +794,10 @@ fn capture_session(mut code: List<u64>) -> u64:
     emit(code, "4889842480000000")  # mov    QWORD PTR [rsp+0x80],rax
     emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
     emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
-    emit(code, "4531d2")  # xor    r10d,r10d
+    if measured == 1:
+        emit(code, "4d89e2") # wait4 rusage pointer in r12, same width as xor
+    else:
+        emit(code, "4531d2")  # xor    r10d,r10d
     emit(code, "ba01000000")  # mov    edx,0x1
     emit(code, "b83d000000")  # mov    eax,0x3d
     emit(code, "0f05")  # syscall
@@ -817,7 +823,10 @@ fn capture_session(mut code: List<u64>) -> u64:
     emit(code, "488bbc2480000000")  # mov    rdi,QWORD PTR [rsp+0x80]
     emit(code, "488db42488000000")  # lea    rsi,[rsp+0x88]
     emit(code, "31d2")  # xor    edx,edx
-    emit(code, "4531d2")  # xor    r10d,r10d
+    if measured == 1:
+        emit(code, "4d89e2") # wait4 rusage pointer in r12, same width as xor
+    else:
+        emit(code, "4531d2")  # xor    r10d,r10d
     emit(code, "b83d000000")  # mov    eax,0x3d
     emit(code, "0f05")  # syscall
     emit(code, "4883f8fc")  # cmp    rax,0xfffffffffffffffc
@@ -1266,6 +1275,7 @@ fn connect_local(mut code: List<u64>) -> u64:
     emit(code, "4889f8")  # mov    rax,rdi
     return 0
 
+## Emit the target instruction sequence selected by the service number.
 pub fn dispatch(mut code: List<u64>, service: u64) -> u64:
     if service == 401:
         return terminal_status(code)
@@ -1294,7 +1304,17 @@ pub fn dispatch(mut code: List<u64>, service: u64) -> u64:
     if service == 415:
         return capture_file(code)
     if service == 417:
-        return capture_session(code)
+        return capture_session(code, 0)
+    if service == 429:
+        # Preserve r12 and reserve Linux x64 struct rusage for this child only.
+        emit(code, "41544881ec900000004989e4")
+        emit(code, "48c74424200000000048c744244000000000")
+        _ := capture_session(code, 1)
+        # Low byte is exit status, then 32 bits of max RSS (KiB), then minor faults.
+        emit(code, "8b54242048c1e2084809d0")
+        emit(code, "488b54244048c1e2284809d0")
+        emit(code, "4881c490000000415c")
+        return 0
     if service == 418:
         return read_capture(code)
     if service == 419:
@@ -1410,11 +1430,14 @@ pub fn init_array(mut code: List<u64>, size: u64, width: u64) -> u64:
     emit(code, "5f")  # pop rdi
     return 0
 
+## Emit an indexed 64-bit load using a word index.
 pub fn load_word(mut code: List<u64>) -> u64:
     return emit(code, "488b04ca")  # mov rax,[rdx+rcx*8]
 
+## Emit an indexed store of RAX to the selected word.
 pub fn store_word(mut code: List<u64>) -> u64:
     return emit(code, "488904ca")  # mov [rdx+rcx*8],rax
 
+## Emit the shift that converts a word index to a byte displacement.
 pub fn scale_word_index(mut code: List<u64>) -> u64:
     return emit(code, "48c1e103")  # shl rcx,3

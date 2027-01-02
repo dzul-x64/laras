@@ -77,7 +77,7 @@ Implements D12 checks:
 - Rising `aethelgard_vlog_bytes` or stalled `aethelgard_oldest_snapshot_seq` → inspect `vlog-maintenance`
 
 ## 5. Verification Strategy (Phase 1 MVP)
-1. `laras check` on all `packages/ops/*.laras` and `packages/web/app_demo.laras` (0 errors, 0 `ALLOC_RAW`, 0 `NAME_ABBR`).
+1. `laras check` on all `packages/ops/*.laras` and `examples/web/demo/app_demo.laras` (0 errors, 0 `ALLOC_RAW`, 0 `NAME_ABBR`).
 2. Live E2E HTTP suite against temporary port `18092` (leaving user port `8090` untouched):
    - `/health/live` returns `200` with `build_id`
    - `/health/ready` returns `200` when ready

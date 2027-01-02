@@ -23,39 +23,51 @@ const SERVICE_STATUS_CONTRACT_VIOLATION: u64 = 11
 
 const MAXIMUM_UINT64: u64 = 18446744073709551615
 
+## The service operation completed within its contract.
 pub fn status_ok() -> u64:
     return SERVICE_STATUS_OK
 
+## No free position remains in the bounded service buffer.
 pub fn status_full() -> u64:
     return SERVICE_STATUS_FULL
 
+## The receiving side has no queued work.
 pub fn status_empty() -> u64:
     return SERVICE_STATUS_EMPTY
 
+## The wait budget elapsed before the operation completed.
 pub fn status_timeout() -> u64:
     return SERVICE_STATUS_TIMEOUT
 
+## Replaying an event did not apply its effects twice.
 pub fn status_duplicate_ignored() -> u64:
     return SERVICE_STATUS_DUPLICATE_IGNORED
 
+## Worker failures exceeded the local recovery budget.
 pub fn status_escalated() -> u64:
     return SERVICE_STATUS_ESCALATED
 
+## The enclosing scope requested that pending work stop.
 pub fn status_cancelled() -> u64:
     return SERVICE_STATUS_CANCELLED
 
+## The provider does not satisfy the requested interface.
 pub fn status_incompatible() -> u64:
     return SERVICE_STATUS_INCOMPATIBLE
 
+## No registered service matches the lookup.
 pub fn status_not_found() -> u64:
     return SERVICE_STATUS_NOT_FOUND
 
+## A service calculation cannot fit in its result type.
 pub fn status_overflow() -> u64:
     return SERVICE_STATUS_OVERFLOW
 
+## The input cannot be decoded into Unicode scalar values.
 pub fn status_invalid_utf8() -> u64:
     return SERVICE_STATUS_INVALID_UTF8
 
+## A required condition failed at the service boundary.
 pub fn status_contract_violation() -> u64:
     return SERVICE_STATUS_CONTRACT_VIOLATION
 
@@ -81,12 +93,14 @@ fn write_word(memory: slice<mut u8>, offset: u64, value: u64) -> u64:
 #   [16..23] count
 #   [24..]   u64 ring entries
 
+## Reset the channel head and buffered count while setting the item capacity.
 pub fn channel_init(memory: slice<mut u8>, base_offset: u64, capacity: u64) -> u64:
     _ := write_word(memory, base_offset, capacity)
     _ := write_word(memory, base_offset + 8, 0)
     _ := write_word(memory, base_offset + 16, 0)
     return SERVICE_STATUS_OK
 
+## Try to enqueue one item, reporting backpressure when the channel is full.
 pub fn channel_send(memory: slice<mut u8>, base_offset: u64, item_value: u64) -> u64:
     capacity := read_word(memory, base_offset)
     head_index := read_word(memory, base_offset + 8)
@@ -122,6 +136,7 @@ pub fn channel_receive_with_deadline(memory: slice<mut u8>, base_offset: u64, cu
 #   [24..31] last_event_key
 #   [32..39] applied_events
 
+## Clear crash history and install the maximum number of permitted restarts.
 pub fn supervisor_init(memory: slice<mut u8>, base_offset: u64, maximum_restarts: u64) -> u64:
     _ := write_word(memory, base_offset, 0)
     _ := write_word(memory, base_offset + 8, maximum_restarts)
@@ -130,6 +145,7 @@ pub fn supervisor_init(memory: slice<mut u8>, base_offset: u64, maximum_restarts
     _ := write_word(memory, base_offset + 32, 0)
     return SERVICE_STATUS_OK
 
+## Count the crash and keep returning escalation once the restart limit is exceeded.
 pub fn supervisor_record_crash(memory: slice<mut u8>, base_offset: u64) -> u64:
     if read_word(memory, base_offset + 16) != 0:
         return SERVICE_STATUS_ESCALATED
@@ -151,21 +167,25 @@ pub fn supervisor_apply_event(memory: slice<mut u8>, base_offset: u64, event_key
     _ := write_word(memory, base_offset + 32, applied_events + 1)
     return SERVICE_STATUS_OK
 
+## Read the number of events accepted by the supervisor.
 pub fn supervisor_applied_events(memory: slice<u8>, base_offset: u64) -> u64:
     return read_word(memory, base_offset + 32)
 
 # --- Kotlin: Structured Coroutine Cancellation Scope ---
 # Parent-child cancellation propagation: cancelling parent cancels child steps immediately.
 
+## Clear the local cancellation flag and link the scope to its immediate parent.
 pub fn scope_cancel_init(memory: slice<mut u8>, base_offset: u64, parent_offset: u64) -> u64:
     _ := write_word(memory, base_offset, 0)
     _ := write_word(memory, base_offset + 8, parent_offset)
     return SERVICE_STATUS_OK
 
+## Set the local cancellation flag so direct children can observe it.
 pub fn scope_cancel_trigger(memory: slice<mut u8>, base_offset: u64) -> u64:
     _ := write_word(memory, base_offset, 1)
     return SERVICE_STATUS_OK
 
+## Return one when this scope or its immediate parent has been cancelled.
 pub fn scope_cancel_is_cancelled(memory: slice<u8>, base_offset: u64) -> u64:
     if read_word(memory, base_offset) != 0:
         return 1
@@ -174,6 +194,7 @@ pub fn scope_cancel_is_cancelled(memory: slice<u8>, base_offset: u64) -> u64:
         return 1
     return 0
 
+## Return cancellation at the await point if the local or parent flag is set.
 pub fn coroutine_await_step(memory: slice<u8>, scope_offset: u64) -> u64:
     if scope_cancel_is_cancelled(memory, scope_offset) != 0:
         return SERVICE_STATUS_CANCELLED
@@ -186,6 +207,7 @@ pub fn coroutine_await_step(memory: slice<u8>, scope_offset: u64) -> u64:
 #   [16..23] minor_version
 #   [24..31] capability_mask
 
+## Record an interface ID with its version and required capability mask at a selected index.
 pub fn provider_register(memory: slice<mut u8>, base_offset: u64, entry_index: u64, interface_identifier: u64, major_version: u64, minor_version: u64, capability_mask: u64) -> u64:
     entry_offset := base_offset + entry_index * 32
     _ := write_word(memory, entry_offset, interface_identifier)
@@ -283,16 +305,19 @@ pub fn argv_literal_roundtrip_check(argument: string) -> u64:
 
 # --- D: Precondition / Postcondition / Invariant Contract Helpers ---
 
+## Reject an operation whose entry condition is false before it can change state.
 pub fn contract_require(condition: u64) -> u64:
     if condition == 0:
         return SERVICE_STATUS_CONTRACT_VIOLATION
     return SERVICE_STATUS_OK
 
+## Report a contract violation when the promised result condition fails.
 pub fn contract_ensure(condition: u64) -> u64:
     if condition == 0:
         return SERVICE_STATUS_CONTRACT_VIOLATION
     return SERVICE_STATUS_OK
 
+## Require the supplied condition to hold across service state changes.
 pub fn contract_invariant(condition: u64) -> u64:
     if condition == 0:
         return SERVICE_STATUS_CONTRACT_VIOLATION

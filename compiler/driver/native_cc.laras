@@ -35,41 +35,6 @@ fn eq_argument(text_value: string, pattern: string) -> u64:
         index = index + 1
     return 1
 
-# Grant execution only to a completely written ELF image. Never reopen by name.
-fn write_raw_file(path: string, memory: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
-    if str.len(path) == 0 or str.len(path) > 1023:
-        return 2
-    mut status := 3
-    match linux.create_file(path):
-        ok(wf):
-            match linux.write_all(wf, slice(memory, 0, nbytes)):
-                ok(w):
-                    if w == nbytes:
-                        status = 0
-                        if is_linux == 1:
-                            match linux.make_executable(wf):
-                                ok(done):
-                                    status = 0
-                                err(perm_error):
-                                    status = 5
-                err(write_error):
-                    status = 3
-            match linux.close(wf):
-                ok(closed):
-                    if status == 0:
-                        return 0
-                err(close_error):
-                    status = 4
-            # Only remove a path after exclusive creation by this invocation.
-            match linux.unlink_at(path):
-                ok(removed):
-                    return status
-                err(cleanup_error):
-                    return 4
-        err(open_error):
-            return 2
-    return 2
-
 # Reuse the output allocation as comparison scratch. A prefix match is
 # insufficient: require EOF and a successful close before reporting unchanged.
 fn compare_bytes(file: u64, scratch: slice<mut u8>, image: List<u64>) -> u64:
@@ -148,7 +113,7 @@ fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> 
                 wrc = 2
             else:
                 copy_bin_to_buffer(bin, memory, 0)
-                wrc = write_raw_file(out_path, memory, nbytes, is_linux)
+                wrc = native_image.write_raw_file(out_path, memory, nbytes, is_linux)
             if pace.pace_drop(owner, ticket) != 0:
                 wrc = 88
         if pace.pace_close(owner) != 0:
@@ -168,6 +133,7 @@ fn parse_opt_flag(argument: string) -> u64:
         return 3
     return 99
 
+## Lower the source entry and write the requested target image to a fresh path.
 pub fn main() -> u64:
     if linux.argc() < 3 or linux.argc() > 7:
         println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3]")

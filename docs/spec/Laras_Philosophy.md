@@ -4,7 +4,7 @@
 
 ## Keputusan aktif B01–B12 • Satu bahasa untuk seluruh produk
 
-Require `design authority` and `roadmap acceptance` and `agent execution`. <br> When `release`, require `evidence` and `revision` and `target`. <br> **Note** — Dokumen ini menetapkan desain dan jaminan. [Roadmap](Laras_Roadmap.md) menetapkan urutan dan bukti penerimaan. [AGENTS.md](AGENTS.md) mengatur pelaksanaan dalam batas keduanya. Klaim rilis memerlukan bukti pada revisi dan target terkait.
+Require `design authority` and `roadmap acceptance` and `agent execution`. <br> When `release`, require `evidence` and `revision` and `target`. <br> **Note** — Dokumen ini menetapkan desain dan jaminan. [Roadmap](Laras_Roadmap.md) menetapkan urutan dan bukti penerimaan. [AGENTS.md](../../AGENTS.md) mengatur pelaksanaan dalam batas keduanya. Klaim rilis memerlukan bukti pada revisi dan target terkait.
 
 Require `B integration` and `ecosystem targets` and `TERSE tooling`. <br> Require `preserve H1 H16` and `safety`. <br> Require `explicit override same aspect`. <br> Require not `example mandate` and not `historical mandate` and not `goal mandate`. <br> When `conflict`, require `report both` and `hold affected only`. <br> **Note** — B01–B12 mengatur integrasi, keputusan ekosistem mengatur target dan prioritas produk, dan [TERSE](#terse) mengatur bantuan tooling. Pertahankan H1–H16 dan seluruh kewajiban keselamatan. Aturan aktif menggantikan ketentuan lama hanya pada aspek yang diubah secara eksplisit. Contoh, sasaran dan laporan historis tidak menetapkan kewajiban baru. Jika dua kewajiban tetap tidak kompatibel, nyatakan keduanya dan tahan hanya keputusan yang terdampak.
 
@@ -365,7 +365,7 @@ Identitas berikut dibekukan pada 22 Desember 2026 dan menjadi acuan penamaan di 
 | Bahasa | Require `language Laras`. <br> **Note** — Laras |
 | CLI | Require `CLI laras`. <br> **Note** — `laras` |
 | Ekstensi berkas sumber | Require `extension laras`. <br> **Note** — `.laras` |
-| Manifest proyek | Require `manifest laras toml`. <br> **Note** — `laras.toml` |
+| Manifest proyek | Require `manifest config laras`. <br> **Note** — `config.laras` |
 | Language server | Require `server laras lsp`. <br> **Note** — `laras-lsp` |
 | Repositori | Require `repo dzul x64 laras`. <br> **Note** — [`laras`](https://github.com/dzul-x64/laras) |
 
@@ -486,7 +486,7 @@ Require `one command per intent`. <br> Require `automatic safe prerequisites`. <
 | 4.1 | Alur terpadu | When `CLI`, require `single file support` and `project support` and `iteration support`. <br> When `single file`, require not `requires init`. <br> When `CLI`, require `new` and `check command` and `compile command` and `run command` and `format command` and `dependency management`. <br> **Note** — Satu CLI untuk file tunggal, proyek, dan pengembangan berulang. Jalankan file tanpa inisialisasi. Sediakan pembuatan proyek, pemeriksaan, kompilasi, eksekusi, formatting, dan pengelolaan dependensi. |
 | 4.2 | Struktur proyek | When `project`, require `minimal layout` and not `unneeded directories`. <br> **Note** — Gunakan struktur minimal tanpa direktori wajib yang tidak diperlukan. |
 | 4.3 | Entry point | When `entry`, require `auto discovery` and `deterministic`. <br> When `ambiguous entry`, require `diagnostic`. <br> **Note** — Temukan secara otomatis dengan aturan deterministik. Laporkan ambiguitas. |
-| 4.4 | Manifest | When `single file`, require not `requires manifest`. <br> **Note** — Jadikan `laras.toml` opsional untuk file tunggal. |
+| 4.4 | Manifest | When `single file`, require not `requires manifest`. <br> **Note** — Jadikan `config.laras` opsional untuk file tunggal. |
 | 4.5 | Konfigurasi | When `config`, require `usable defaults`. When `override`, require `explicit choice`. <br> **Note** — Sediakan default yang memadai dan override eksplisit. |
 | 4.6 | Artefak build | When `artifacts`, require `separate source`. <br> **Note** — Pisahkan artefak dari sumber. |
 | 4.7 | Cache | When `cache`, require `session first`. <br> When `disk cache`, require `optional` and `bounded`. <br> **Note** — Gunakan hasil sesi lebih dahulu. Batasi cache disk opsional sesuai bagian 06. |
@@ -656,7 +656,7 @@ Require `RAM first` and `eliminate work` and `reuse valid` and `cheap recompute`
 |---|---|
 | Token, AST, graf semantik dan borrow, IR, keadaan verifikasi | Require `RAM on demand`. <br> Require `retain proof assumptions`. <br> Require not `routine disk copy`. <br> **Note** — RAM sesuai kebutuhan. Pertahankan bukti beserta asumsi dalam sesi. Jangan membuat salinan disk rutin. |
 | C hasil generasi dan objek | Require `stream if supported`. <br> When `temporary file`, require `private` and `short lived`. <br> Require `explicit snapshot regeneration`. <br> **Note** — Alirkan langsung jika didukung. Gunakan scratch privat berumur pendek bila toolchain memerlukan berkas. Snapshot bootstrap resmi dibuat hanya pada regenerasi eksplisit. |
-| `laras.toml` dan dependency lock | Require `portable` and `trackable`. <br> Require `approved identity` and `integrity`. <br> When `source only edit`, require not `update lock`. <br> Require `separate mixed changes`. <br> Require `allow manifest toolchain pin`. <br> **Note** — Portabel, dapat dilacak Git. Lock berisi identitas dan integritas dependensi yang disetujui. Edit sumber lokal saja tidak menulis ulang lock. Untuk perubahan campuran, pisahkan dampak sumber dari perubahan dependensi sesuai 4.25. Pin versi toolchain deklaratif boleh di manifest. |
+| `config.laras` dan dependency lock | Require `portable` and `trackable`. <br> Require `approved identity` and `integrity`. <br> When `source only edit`, require not `update lock`. <br> Require `separate mixed changes`. <br> Require `allow manifest toolchain pin`. <br> **Note** — Portabel, dapat dilacak Git. Lock berisi identitas dan integritas dependensi yang disetujui. Edit sumber lokal saja tidak menulis ulang lock. Untuk perubahan campuran, pisahkan dampak sumber dari perubahan dependensi sesuai 4.25. Pin versi toolchain deklaratif boleh di manifest. |
 | Fingerprint build | Require `local` and `recomputable`. <br> Require `stage specific fingerprint`. <br> When `cache`, require not `grants authority` and not `revokes trust`. <br> **Note** — Lokal dan dapat dihitung ulang. Identitas compiler aktual, SDK, linker dan path lokal hanya memengaruhi tahap yang menggunakannya. Persetujuan trust tersendiri, tidak dibatalkan atau diberikan oleh cache. |
 | Keluaran | When `check`, require not `project artifact`. <br> When `run`, require not `permanent project executable`. <br> When `build`, require `only changed required`. <br> Require `explicit persistent debug profile log`. <br> Require `avoid duplicate executable`. <br> **Note** — `check` tanpa artefak proyek. `run` tanpa executable permanen di proyek. `build` menulis hanya keluaran yang diperlukan dan berubah. Debug, profil dan log persisten atas permintaan. Hindari duplikasi executable dalam cache. |
 
