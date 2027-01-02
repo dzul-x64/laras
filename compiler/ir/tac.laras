@@ -2896,40 +2896,59 @@ fn select_rows(mut column: List<u64>, kept: List<u64>):
 fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, mut right: List<u64>, mut types: List<u64>) -> u64:
     mut start := 0
     mut changes := 0
-    while start < ops.len():
+    olen := ops.len()
+    o_end := op_fn_end()
+    o_sw := op_stack_words()
+    o_wg := op_word_get()
+    o_ws := op_word_set()
+    o_ic := op_iconst()
+    o_cp := op_copy()
+    o_bg := op_byte_get()
+    o_bs := op_byte_set()
+    o_call := op_call()
+    o_par := op_param()
+    o_lbl := op_label()
+    o_jmp := op_jmp()
+    o_brf := op_br_false()
+    o_ret := op_ret()
+    mut arrays: List<u64> := []
+    mut byte_pcs: List<u64> := []
+    while start < olen:
         mut end := start + 1
         mut width := left.get(start).or(0) + 1
         mut eligible := 1
-        mut arrays: List<u64> := []
+        reset_list(arrays)
         mut has_call := 0
         mut has_byte_op := 0
-        mut byte_pcs: List<u64> := []
-        while end < ops.len() and ops.get(end).or(0) != op_fn_end():
+        reset_list(byte_pcs)
+        while end < olen:
             op := ops.get(end).or(0)
-            if op == op_stack_words() or op == op_word_get() or op == op_word_set():
-                if op == op_stack_words():
+            if op == o_end:
+                break
+            if op == o_sw or op == o_wg or op == o_ws:
+                if op == o_sw:
                     arrays.add(end)
                 if dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
-            elif op == op_iconst() or op == op_copy() or is_foldable_binop(op) == 1:
+            elif op == o_ic or op == o_cp or is_foldable_binop(op) == 1:
                 if dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
-            elif op == op_byte_get() or op == op_byte_set():
+            elif op == o_bg or op == o_bs:
                 has_byte_op = 1
                 byte_pcs.add(end)
-                if op == op_byte_get() and dsts.get(end).or(0) >= width:
+                if op == o_bg and dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
-            elif op == op_call():
+            elif op == o_call:
                 has_call = 1
                 if dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
-            elif op == op_param():
+            elif op == o_par:
                 has_call = 1
-            elif op != op_label() and op != op_jmp() and op != op_br_false() and op != op_ret():
+            elif op != o_lbl and op != o_jmp and op != o_brf and op != o_ret:
                 eligible = 0
             end = end + 1
         # Cap temporary state, never the iteration count of a live analysis.
-        if eligible == 1 and end < ops.len() and width <= 1024 and end - start <= 262144 / width:
+        if eligible == 1 and end < olen and width <= 1024 and end - start <= 262144 / width:
             mut run_flow := 1
             mut byte_aliases_array := 0
             if arrays.len() > 0 and has_byte_op == 1:
@@ -2938,7 +2957,7 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
                     bpc := byte_pcs.get(bi).or(0)
                     bop := ops.get(bpc).or(0)
                     mut bbase := left.get(bpc).or(0)
-                    if bop == op_byte_set():
+                    if bop == o_bs:
                         bbase = dsts.get(bpc).or(0)
                     mut aj := 0
                     while aj < arrays.len():
@@ -2961,9 +2980,9 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
                 run_flow = 0
             if run_flow == 1 and end - start <= 262144 / width:
                 changes = changes + flow_function(ops, dsts, left, right, types, start, end, width)
-        byte_pcs.free()
-        arrays.free()
         start = end + 1
+    byte_pcs.free()
+    arrays.free()
     return changes
 
 ## Apply the selected passes to the parallel TAC arrays in place.
