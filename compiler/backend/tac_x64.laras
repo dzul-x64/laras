@@ -2998,7 +2998,7 @@ fn reg_of_vreg(rv_vregs: List<u64>, vreg: u64) -> u64:
     # Returns 0..4 if vreg is allocated to callee-saved reg, else 99
     mut index := 0
     while index < rv_vregs.len():
-        if rv_vregs.get(index).or(0) == vreg:
+        if rv_vregs.get(index).or(4294967295) == vreg:
             return index
         index = index + 1
     return 99
@@ -3027,35 +3027,37 @@ fn emit_store_v_rax(mut code: List<u64>, rv_vregs: List<u64>, vreg: u64) -> u64:
         emit_mov_slot_rax(code, vreg)
     return 0
 
-fn emit_epilogue_cs(mut code: List<u64>, number_cs: u64, cs_save_base: u64) -> u64:
+fn emit_epilogue_cs(mut code: List<u64>, rv_vregs: List<u64>, cs_save_base: u64) -> u64:
     mut key_item := 0
-    while key_item < number_cs:
-        # mov cs_reg, [rbp - (cs_save_base + k*8)] (preserves rax return value!)
-        if key_item == 0:
-            b_u8(code, 72)
-            b_u8(code, 139)
-            b_u8(code, 157)
-        else:
-            b_u8(code, 76)
-            b_u8(code, 139)
-            b_u8(code, 165 + (key_item - 1) * 8)
-        b_u32(code, rel32_diff(0, cs_save_base + key_item * 8))
+    while key_item < rv_vregs.len():
+        if rv_vregs.get(key_item).or(4294967295) != 4294967295:
+            # mov cs_reg, [rbp - (cs_save_base + k*8)] (preserves rax return value!)
+            if key_item == 0:
+                b_u8(code, 72)
+                b_u8(code, 139)
+                b_u8(code, 157)
+            else:
+                b_u8(code, 76)
+                b_u8(code, 139)
+                b_u8(code, 165 + (key_item - 1) * 8)
+            b_u32(code, rel32_diff(0, cs_save_base + key_item * 8))
         key_item = key_item + 1
     return emit_epilogue_ret(code)
 
-fn emit_save_cs_regs(mut code: List<u64>, number_cs: u64, cs_save_base: u64) -> u64:
+fn emit_save_cs_regs(mut code: List<u64>, rv_vregs: List<u64>, cs_save_base: u64) -> u64:
     mut key_item := 0
-    while key_item < number_cs:
-        # mov [rbp - (cs_save_base + k*8)], cs_reg
-        if key_item == 0:
-            b_u8(code, 72)
-            b_u8(code, 137)
-            b_u8(code, 157)
-        else:
-            b_u8(code, 76)
-            b_u8(code, 137)
-            b_u8(code, 165 + (key_item - 1) * 8)
-        b_u32(code, rel32_diff(0, cs_save_base + key_item * 8))
+    while key_item < rv_vregs.len():
+        if rv_vregs.get(key_item).or(4294967295) != 4294967295:
+            # mov [rbp - (cs_save_base + k*8)], cs_reg
+            if key_item == 0:
+                b_u8(code, 72)
+                b_u8(code, 137)
+                b_u8(code, 157)
+            else:
+                b_u8(code, 76)
+                b_u8(code, 137)
+                b_u8(code, 165 + (key_item - 1) * 8)
+            b_u32(code, rel32_diff(0, cs_save_base + key_item * 8))
         key_item = key_item + 1
     return 0
 
@@ -3153,6 +3155,169 @@ fn bump_weight(mut scores: List<u64>, vreg: u64, weight: u64) -> u64:
         scores.add(0)
     scores.set(vreg, scores.get(vreg).or(0) + weight)
     return 0
+
+fn opcode_uses_stack_slots(opcode: u64) -> u64:
+    if opcode >= tac.op_print_string():
+        return 1
+    if opcode == tac.op_stack_bytes() or opcode == tac.op_stack_words() or opcode == tac.op_tail_view() or opcode == tac.op_word_tail():
+        return 1
+    return 0
+
+fn ra_allowed_regs(ops: List<u64>, start_i: u64, is_linux: u64, training: u64, runtime_flags: u64) -> u64:
+    if is_linux != 1:
+        return 0
+    mut mask := 31
+    if training == 1:
+        mask = mask & 30
+    mut has_call := 0
+    mut clobbers_rbx := 0
+    mut uses_args := 0
+    mut uses_r14 := 0
+    mut uses_r15 := 0
+    mut inner_index := start_i + 1
+    while inner_index < ops.len():
+        sop := ops.get(inner_index).or(0)
+        if sop == tac.op_fn_end():
+            break
+        if sop == tac.op_stack_bytes() or sop == tac.op_stack_words() or sop == tac.op_tail_view() or sop == tac.op_word_tail():
+            return 0
+        if sop == tac.op_call():
+            has_call = 1
+        elif sop == tac.op_argc() or sop == tac.op_arg():
+            uses_args = 1
+        elif sop == tac.op_list_new() or sop == tac.op_list_add() or sop == tac.op_list_free():
+            clobbers_rbx = 1
+            uses_r14 = 1
+        elif sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string():
+            clobbers_rbx = 1
+            uses_r14 = 1
+        elif sop >= tac.op_print_string() and sop != tac.op_list_get() and sop != tac.op_list_length() and sop != tac.op_list_set() and sop != tac.op_string_length() and sop != tac.op_string_at():
+            clobbers_rbx = 1
+        if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec():
+            uses_r15 = 1
+        inner_index = inner_index + 1
+    if clobbers_rbx == 1 or (has_call == 1 and (runtime_flags & 8) != 0):
+        mask = mask & 30
+    if uses_args == 1 or (has_call == 1 and (runtime_flags & 1) != 0):
+        mask = mask & 25
+    if uses_r14 == 1 or (has_call == 1 and (runtime_flags & 2) != 0):
+        mask = mask & 23
+    if uses_r15 == 1 or (has_call == 1 and (runtime_flags & 4) != 0):
+        mask = mask & 15
+    return mask
+
+fn mark_blocked(mut blocked: List<u64>, vreg: u64) -> u64:
+    if vreg >= 4096:
+        return 0
+    while blocked.len() <= vreg:
+        blocked.add(0)
+    blocked.set(vreg, 1)
+    return 0
+
+fn is_blocked(blocked: List<u64>, vreg: u64) -> u64:
+    if vreg >= blocked.len():
+        return 0
+    return blocked.get(vreg).or(0)
+
+fn pick_hot_vregs_general(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64, max_k: u64, allowed_mask: u64, mut rv_vregs: List<u64>) -> u64:
+    _r := clear_list(rv_vregs)
+    if max_k == 0 or allowed_mask == 0:
+        return 0
+    # Find loop body range heuristically: any label followed later by jmp/br_false to it
+    mut l_ids: List<u64> := []
+    mut l_position: List<u64> := []
+    mut blocked: List<u64> := []
+    mut loop_lo := ops.len()
+    mut loop_hi := 0
+    mut inner_index := start_i + 1
+    while inner_index < ops.len() and ops.get(inner_index).or(0) != tac.op_fn_end():
+        sop := ops.get(inner_index).or(0)
+        sd := dsts.get(inner_index).or(0)
+        if sop == tac.op_label():
+            l_ids.add(sd)
+            l_position.add(inner_index)
+        elif sop == tac.op_jmp() or sop == tac.op_br_false():
+            li := x64_ck_find(l_ids, sd)
+            if li < l_ids.len():
+                lp := l_position.get(li).or(0)
+                if lp < loop_lo:
+                    loop_lo = lp
+                if inner_index > loop_hi:
+                    loop_hi = inner_index
+        elif opcode_uses_stack_slots(sop) == 1:
+            mark_blocked(blocked, sd)
+            mark_blocked(blocked, a1s.get(inner_index).or(0))
+            mark_blocked(blocked, a2s.get(inner_index).or(0))
+        inner_index = inner_index + 1
+    l_ids.free()
+    l_position.free()
+
+    mut ww: List<u64> := []
+    inner_index = start_i + 1
+    while inner_index < ops.len() and ops.get(inner_index).or(0) != tac.op_fn_end():
+        sop := ops.get(inner_index).or(0)
+        sd := dsts.get(inner_index).or(0)
+        sa1 := a1s.get(inner_index).or(0)
+        sa2 := a2s.get(inner_index).or(0)
+        mut word_value := 1
+        if loop_lo <= inner_index and inner_index <= loop_hi:
+            word_value = 16
+        if sop == tac.op_iconst():
+            if is_blocked(blocked, sd) == 0:
+                bump_weight(ww, sd, word_value)
+        elif sop == tac.op_copy():
+            if is_blocked(blocked, sd) == 0:
+                bump_weight(ww, sd, word_value)
+            if is_blocked(blocked, sa1) == 0:
+                bump_weight(ww, sa1, word_value)
+        elif sop == tac.op_br_false() or sop == tac.op_param() or sop == tac.op_ret():
+            if is_blocked(blocked, sa1) == 0:
+                bump_weight(ww, sa1, word_value)
+        elif sop == tac.op_call():
+            if is_blocked(blocked, sd) == 0:
+                bump_weight(ww, sd, word_value)
+        elif sop == tac.op_label() or sop == tac.op_jmp():
+            mut dummy_w := 0
+        elif opcode_uses_stack_slots(sop) == 0:
+            if is_blocked(blocked, sd) == 0:
+                bump_weight(ww, sd, word_value)
+            if is_blocked(blocked, sa1) == 0:
+                bump_weight(ww, sa1, word_value)
+            if is_blocked(blocked, sa2) == 0:
+                bump_weight(ww, sa2, word_value)
+        inner_index = inner_index + 1
+
+    # Assign hottest unblocked vregs only to allowed physical register slots (0..4).
+    mut slot_idx := 0
+    while slot_idx < 5:
+        rv_vregs.add(4294967295)
+        slot_idx = slot_idx + 1
+    mut picked := 0
+    mut reg_idx := 0
+    while reg_idx < 5 and picked < max_k:
+        if (allowed_mask & (1 << reg_idx)) != 0:
+            mut best_index := ww.len()
+            mut best_w := 1
+            mut key_item := 0
+            while key_item < ww.len():
+                kw := ww.get(key_item).or(0)
+                if kw > best_w:
+                    best_w = kw
+                    best_index = key_item
+                key_item = key_item + 1
+            if best_index == ww.len():
+                break
+            rv_vregs.set(reg_idx, best_index)
+            x64_list_set_u64(ww, best_index, 0)
+            picked = picked + 1
+        reg_idx = reg_idx + 1
+
+    blocked.free()
+    ww.free()
+    if picked == 0:
+        _r2 := clear_list(rv_vregs)
+        return 0
+    return rv_vregs.len()
 
 fn pick_hot_vregs(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, start_i: u64, max_k: u64, allow_nonleaf: u64, mut rv_vregs: List<u64>) -> u64:
     _r := clear_list(rv_vregs)
@@ -9099,7 +9264,7 @@ fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_lin
     # No silent fallback on unsupported opcodes
     return 71
 
-fn emit_function_frame(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, index: u64, mx_v: u64, opt_level: u64, is_linux: u64, allow_nonleaf: u64, training: u64, mut rv_vregs: List<u64>, mut code: List<u64>) -> u64:
+fn emit_function_frame(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, index: u64, mx_v: u64, opt_level: u64, is_linux: u64, allow_nonleaf: u64, training: u64, runtime_flags: u64, mut rv_vregs: List<u64>, mut code: List<u64>) -> u64:
     view_count := count_frame_views(ops, a1s, index)
     mut max_cs := 0
     if opt_level >= 2:
@@ -9107,13 +9272,18 @@ fn emit_function_frame(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: Lis
             max_cs = 5
         else:
             max_cs = 4
-    number_cs := pick_hot_vregs(ops, dsts, a1s, a2s, index, max_cs, allow_nonleaf, rv_vregs)
+    mut number_cs := 0
+    if is_linux == 1 and opt_level >= 2:
+        allowed_mask := ra_allowed_regs(ops, index, is_linux, training, runtime_flags)
+        number_cs = pick_hot_vregs_general(ops, dsts, a1s, a2s, index, max_cs, allowed_mask, rv_vregs)
+    else:
+        number_cs = pick_hot_vregs(ops, dsts, a1s, a2s, index, max_cs, allow_nonleaf, rv_vregs)
     cs_extra := ((number_cs + 1) / 2) * 16
     base_frame := (((mx_v + 1) * 8 + 192) + 15) / 16 * 16 + view_count * 16
     cs_save_base := (mx_v + 2 + view_count * 2) * 8
     frame_size := base_frame + cs_extra
     emit_prologue_size(code, frame_size)
-    emit_save_cs_regs(code, number_cs, cs_save_base)
+    emit_save_cs_regs(code, rv_vregs, cs_save_base)
     return cs_save_base
 
 fn emit_label_reference(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, mut p_label_fns: List<u64>, mut p_label_ids: List<u64>, current_function: u64, target: u64) -> u64:
@@ -9203,7 +9373,8 @@ fn count_edge(mut code: List<u64>, slot: u64, training: u64):
 fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, options: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, mut function_keys: List<u64>, mut function_offs: List<u64>, mut label_fns: List<u64>, mut label_ids: List<u64>, mut label_offs: List<u64>, mut p_label_fns: List<u64>, mut p_label_ids: List<u64>, profile: List<u64>) -> u64:
     opt_level := options & 3
     mode := (options >> 2) & 3
-    training := options >> 4
+    training := (options >> 4) & 1
+    runtime_flags := options >> 5
     mut slot := 0
     has_arguments := mode & 1
     allow_nonleaf := mode >> 1
@@ -9243,7 +9414,7 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
             mx_v := fn_max_vreg(ops, dsts, a1s, a2s, index)
             # Borrowed slice descriptors live in the current frame, including in loops.
             view_slot = mx_v + 2
-            cs_save_base = emit_function_frame(ops, dsts, a1s, a2s, index, mx_v, opt_level, is_linux, allow_nonleaf, training, rv_vregs, code)
+            cs_save_base = emit_function_frame(ops, dsts, a1s, a2s, index, mx_v, opt_level, is_linux, allow_nonleaf, training, runtime_flags, rv_vregs, code)
             if a1 > tac.max_arguments():
                 result = 70
                 break
@@ -9259,7 +9430,7 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
                 emit_load_rax_v(code, rv_vregs, a1)
             rax_valid = 0
             bc_current = bc_current + 1
-            emit_epilogue_cs(code, rv_vregs.len(), cs_save_base)
+            emit_epilogue_cs(code, rv_vregs, cs_save_base)
             index = index + 1
             continue
 
@@ -9448,11 +9619,16 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
         list_alloc_offset = code.len()
         list_free_offset = emit_list_pool_stubs(code, p_position, p_kind, p_tgt)
 
-    # Nonleaf register allocation is safe only for plain arithmetic programs.
+    # Nonleaf register allocation is safe only for plain arithmetic programs on non-Linux;
+    # on Linux, emit_function_frame uses per-function allowed_regs + blocked_vregs.
     mut mode := has_arguments
     if opt_level >= 2 and has_extension_ops == 0 and has_sb == 0 and has_arguments == 0 and has_services == 0:
         mode = 2
-    mut relocation_status := emit_instruction_stream(ops, dsts, a1s, a2s, text_offs, text_lens, is_linux, opt_level + mode * 4 + training * 16, code, p_position, p_kind, p_tgt, function_keys, function_offs, label_fns, label_ids, label_offs, p_label_fns, p_label_ids, profile)
+    mut r14_live := 0
+    if has_sb == 1 or has_lists == 1:
+        r14_live = 1
+    runtime_flags := has_arguments + r14_live * 2 + has_services * 4 + has_extension_ops * 8
+    mut relocation_status := emit_instruction_stream(ops, dsts, a1s, a2s, text_offs, text_lens, is_linux, opt_level + mode * 4 + training * 16 + runtime_flags * 32, code, p_position, p_kind, p_tgt, function_keys, function_offs, label_fns, label_ids, label_offs, p_label_fns, p_label_ids, profile)
     mut label_index: List<u64> := []
     mut function_index: List<u64> := []
     if relocation_status == 0:
