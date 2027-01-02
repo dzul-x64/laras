@@ -1436,7 +1436,13 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     mut stored := 0
     mut read_kind := 0
     mut index := 0
-    while index < ops.len():
+    olen := ops.len()
+    o_brf := op_br_false()
+    o_jmp := op_jmp()
+    o_ret := op_ret()
+    o_nu8 := op_narrow_u8()
+    o_cp := op_copy()
+    while index < olen:
         opcode := ops.get(index).or(0)
         digit_value := dsts.get(index).or(0)
         mut a1 := a1s.get(index).or(0)
@@ -1445,7 +1451,7 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
         if (fl & 32) != 0:
             read_kind = 0
-            if opcode == op_br_false() and a1 < cap:
+            if opcode == o_brf and a1 < cap:
                 if pgen.get(a1).or(0) == gen:
                     s1 := psrc.get(a1).or(0)
                     if s1 < cap and version.get(s1).or(0) == pver.get(a1).or(0):
@@ -1458,20 +1464,20 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     changes = changes + 1
                 if cgen.get(a1).or(0) == gen and cval.get(a1).or(0) == 0:
                     tys.set(index, 0)
-                    ops.set(index, op_jmp())
+                    ops.set(index, o_jmp)
                     a1s.set(index, 0)
                     a2s.set(index, 0)
                     changes = changes + 1
-            elif opcode == op_ret() and a1 < cap:
+            elif opcode == o_ret and a1 < cap:
                 if pgen.get(a1).or(0) == gen:
                     s1 := psrc.get(a1).or(0)
                     if s1 < cap and version.get(s1).or(0) == pver.get(a1).or(0):
                         a1 = s1
                         a1s.set(index, a1)
                         changes = changes + 1
-            # The fallthrough edge is dominated by this branch. Keep available
+            # The fallthrough edge is dominated by this block. Keep available
             # expressions and specialize the predicate until a join or a clobber.
-            if do_cse == 1 and opcode == op_br_false() and ops.get(index).or(0) == op_br_false() and a1 < cap:
+            if do_cse == 1 and opcode == o_brf and ops.get(index).or(0) == o_brf and a1 < cap:
                 cgen.set(a1, gen)
                 cval.set(a1, 1)
             else:
@@ -1481,9 +1487,9 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
         # Reuse a range fact only while its definition remains valid in this block.
         # Keep the original trap for every value whose upper bound is unknown.
-        if do_strength == 1 and opcode == op_narrow_u8() and a1 < cap:
+        if do_strength == 1 and opcode == o_nu8 and a1 < cap:
             if cgen.get(a1).or(0) == gen and cval.get(a1).or(0) <= 255:
-                ops.set(index, op_copy())
+                ops.set(index, o_cp)
                 changes = changes + 1
                 continue
             if index > 0 and dsts.get(index - 1).or(0) == a1:
@@ -1972,15 +1978,22 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     init_zeros(lbl_v, lbl_cap)
     init_zeros(lbl_g, lbl_cap)
     mut lgen: u64 := 0
+    olen := ops.len()
+    o_beg := op_fn_begin()
+    o_end := op_fn_end()
+    o_jmp := op_jmp()
+    o_brf := op_br_false()
+    o_ret := op_ret()
+    o_lbl := op_label()
 
     mut index := 0
-    while index < ops.len():
+    while index < olen:
         opcode := ops.get(index).or(0)
         digit_value := dsts.get(index).or(0)
         a1 := a1s.get(index).or(0)
         a2 := a2s.get(index).or(0)
 
-        if opcode == op_fn_begin():
+        if opcode == o_beg:
             map_clear(f_lbls, f_tgts)
             lgen = lgen + 1
             # Scan this function for trivial forwarding labels: label L; jmp T
@@ -1989,13 +2002,15 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
             mut has_branch := 0
             mut early_ret := 0
             mut lbl_count: u64 := 0
-            while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
+            while fn_end < olen:
                 fop := ops.get(fn_end).or(0)
-                if fop == op_jmp() or fop == op_br_false():
+                if fop == o_end:
+                    break
+                if fop == o_jmp or fop == o_brf:
                     has_branch = 1
-                elif fop == op_ret() and fn_end + 1 < ops.len() and ops.get(fn_end + 1).or(0) != op_fn_end():
+                elif fop == o_ret and fn_end + 1 < olen and ops.get(fn_end + 1).or(0) != o_end:
                     early_ret = 1
-                elif fop == op_label():
+                elif fop == o_lbl:
                     lid := dsts.get(fn_end).or(0)
                     lbl_count = lbl_count + 1
                     if lbl_count * 2 >= lbl_cap:
