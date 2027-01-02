@@ -540,7 +540,7 @@ fn compiler_fingerprint() -> u64:
             h = 9001
     return h
 
-fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: u64, mut out: slice<mut u8>) -> u64:
+fn format_cache_path_prefix(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: u64, is_stat: u64, mut out: slice<mut u8>) -> u64:
     mut h := 14695981039346656037
     h = fn_cache.mix_u64(h, is_linux)
     h = fn_cache.mix_u64(h, opt_level)
@@ -548,7 +548,7 @@ fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: 
     while i < str.len(entry_path):
         h = fn_cache.mix_u64(h, str.at(entry_path, i) & 255)
         i = i + 1
-    # ".laras-cache/img-" (17) + 16 hex + ".bin"/".tmp" (4) = 37 bytes
+    # ".laras-cache/img-" or ".laras-cache/stm-" (17) + 16 hex + ".bin"/".tmp" (4) = 37 bytes
     out[0] = 46
     out[1] = 108
     out[2] = 97
@@ -562,9 +562,14 @@ fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: 
     out[10] = 104
     out[11] = 101
     out[12] = 47
-    out[13] = 105
-    out[14] = 109
-    out[15] = 103
+    if is_stat == 1:
+        out[13] = 115
+        out[14] = 116
+        out[15] = 109
+    else:
+        out[13] = 105
+        out[14] = 109
+        out[15] = 103
     out[16] = 45
     mut pos := 17
     mut shift := 60
@@ -587,6 +592,77 @@ fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: 
         out[35] = 105
         out[36] = 110
     return 37
+
+fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: u64, mut out: slice<mut u8>) -> u64:
+    return format_cache_path_prefix(entry_path, is_linux, opt_level, is_tmp, 0, out)
+
+fn try_write_stat_manifest(entry_path: string, is_linux: u64, opt_level: u64, key: u64, src_bytes: u64, mod_count: u64, path_log: List<u64>) -> u64:
+    if path_log.len() == 0:
+        return 1
+    mut sbin: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut stmp: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    sbl := format_cache_path_prefix(entry_path, is_linux, opt_level, 0, 1, slice(sbin, 0, 40))
+    stl := format_cache_path_prefix(entry_path, is_linux, opt_level, 1, 1, slice(stmp, 0, 40))
+    cap := 65536
+    mut rc := 2
+    owner := pace.pace_open(cap)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, cap, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            rc = fn_cache.write_stat_manifest(slice(sbin, 0, sbl), slice(stmp, 0, stl), key, compiler_fingerprint(), src_bytes, mod_count, path_log, scratch)
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 3
+        if pace.pace_close(owner) != 0:
+            rc = 4
+    return rc
+
+fn try_stat_cache_fast_path(entry_path: string, target: string, out_path: string, is_linux: u64, opt_level: u64, structured: u64, emit_timing: u64, t_total0: u64) -> u64:
+    mut sbin: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    sbl := format_cache_path_prefix(entry_path, is_linux, opt_level, 0, 1, slice(sbin, 0, 40))
+    mut meta: List<u64> := []
+    mut ok := 1
+    cap := 65536
+    owner := pace.pace_open(cap)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, cap, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            ok = fn_cache.check_stat_manifest(slice(sbin, 0, sbl), compiler_fingerprint(), meta, scratch)
+            if pace.pace_drop(owner, ticket) != 0:
+                ok = 2
+        if pace.pace_close(owner) != 0:
+            ok = 3
+    if ok != 0 or meta.len() < 3:
+        meta.free()
+        return 1
+    saved_key := meta.get(0).or(0)
+    src_bytes := meta.get(1).or(0)
+    mod_count := meta.get(2).or(0)
+    meta.free()
+    read_ns := native_image.clock_ns() - t_total0
+    mut cbin: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    cbl := format_cache_path(entry_path, is_linux, opt_level, 0, slice(cbin, 0, 40))
+    mut cached_len: List<u64> := []
+    mut cached_wns: List<u64> := []
+    pub_rc := try_read_and_publish_default_cache(slice(cbin, 0, cbl), saved_key, out_path, is_linux, structured, cached_len, cached_wns)
+    mut fast_rc := 1
+    if pub_rc == 0:
+        if emit_timing == 1:
+            mut timings: List<u64> := []
+            mut ti := 0
+            while ti < 8:
+                timings.add(0)
+                ti = ti + 1
+            total_ns := native_image.clock_ns() - t_total0
+            emit_timing_line(target, opt_level, src_bytes, mod_count, cached_len.get(0).or(0), read_ns, cached_wns.get(0).or(0), total_ns, 1, 0, timings)
+            timings.free()
+        fast_rc = 0
+    cached_wns.free()
+    cached_len.free()
+    return fast_rc
 
 fn try_read_and_publish_default_cache(path: slice<mut u8>, key: u64, out_path: string, is_linux: u64, structured: u64, mut out_len: List<u64>, mut write_ns_out: List<u64>) -> u64:
     mut st: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -687,7 +763,7 @@ fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_co
     sb.u64(total_ns)
     println(sb.as_str())
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, read_ns: u64, t_total0: u64) -> u64:
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, path_log: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, read_ns: u64, t_total0: u64) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -773,7 +849,9 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
         if built == 0 and use_default_cache == 1:
             bl2 := format_cache_path(linux.arg(1), is_linux, opt_level, 0, slice(cache_bin_buf, 0, 40))
             tl2 := format_cache_path(linux.arg(1), is_linux, opt_level, 1, slice(cache_tmp_buf, 0, 40))
-            _wrc := try_write_default_cache(slice(cache_bin_buf, 0, bl2), slice(cache_tmp_buf, 0, tl2), default_key, bin)
+            wrc_c := try_write_default_cache(slice(cache_bin_buf, 0, bl2), slice(cache_tmp_buf, 0, tl2), default_key, bin)
+            if wrc_c == 0:
+                _sm := try_write_stat_manifest(linux.arg(1), is_linux, opt_level, default_key, source_bytes, module_count, path_log)
     mut result := built
     mut write_ns := 0
     mut artifact_bytes := bin.len()
@@ -880,18 +958,29 @@ pub fn main() -> u64:
             return 1
         structured = 1
     t_total0 := native_image.clock_ns()
+    mut out_arg := ""
+    if eff_argc >= 4 and str.len(linux.arg(3)) != 0:
+        out_arg = linux.arg(3)
+    mut has_cmp_main := 0
+    if linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and is_option_flag(linux.arg(4)) == 0:
+        has_cmp_main = 1
+    if no_cache == 0 and eq_argument(linux.arg(2), "linux-x64") == 1 and str.len(cache_path) == 0 and str.len(profile_path) == 0 and str.len(out_arg) > 0 and has_cmp_main == 0:
+        if try_stat_cache_fast_path(linux.arg(1), linux.arg(2), out_arg, 1, opt_level, structured, emit_timing, t_total0) == 0:
+            return 0
     mut modules: List<u64> := []
-    mut status := source_graph.read_modules(linux.arg(1), modules)
+    mut path_log: List<u64> := []
+    mut log_on := 0
+    if no_cache == 0 and eq_argument(linux.arg(2), "linux-x64") == 1 and str.len(cache_path) == 0 and str.len(profile_path) == 0 and str.len(out_arg) > 0 and has_cmp_main == 0:
+        log_on = 1
+    mut status := source_graph.read_modules_with_log(linux.arg(1), modules, path_log, log_on)
     read_ns := native_image.clock_ns() - t_total0
     if status == 0:
-        mut out_arg := ""
-        if eff_argc >= 4 and str.len(linux.arg(3)) != 0:
-            out_arg = linux.arg(3)
-        elif eff_argc >= 4 and eff_argc < 5:
+        if eff_argc >= 4 and str.len(out_arg) == 0 and eff_argc < 5:
             status = 2
         if status == 0:
-            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, read_ns, t_total0)
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, path_log, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, read_ns, t_total0)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
+    path_log.free()
     modules.free()
     return status

@@ -59,7 +59,24 @@ fn directory_prefix_length(path: string) -> u64:
         index = index - 1
     return 0
 
-fn try_read_in_directory(directory: string, data_length: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
+fn log_str_path(mut path_log: List<u64>, p: string) -> u64:
+    n := str.len(p)
+    path_log.add(n)
+    mut i := 0
+    while i < n:
+        path_log.add(str.at(p, i) & 255)
+        i = i + 1
+    return 0
+
+fn log_slice_path(mut path_log: List<u64>, p: slice<mut u8>, n: u64) -> u64:
+    path_log.add(n)
+    mut i := 0
+    while i < n:
+        path_log.add((p[i] as u64) & 255)
+        i = i + 1
+    return 0
+
+fn try_read_in_directory(directory: string, data_length: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64, log_on: u64, mut path_log: List<u64>) -> u64:
     # Returns 0 if loaded, 9 if not found, 97 if buffer overflow.
     if data_length == 0 or data_length + size + 7 > 511:
         return 9
@@ -114,6 +131,8 @@ fn try_read_in_directory(directory: string, data_length: u64, text: string, star
                         if status == 0:
                             sb.byte(10)
                             status = collect_edges(modules, index)
+                            if status == 0 and log_on == 1:
+                                log_slice_path(path_log, pm, output_offset)
                     match linux.close(fd):
                         ok(cd):
                             status = status
@@ -130,84 +149,88 @@ fn try_read_in_directory(directory: string, data_length: u64, text: string, star
             return 97
     return 9
 
-fn load_sibling(root_path: string, root_data_length: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64) -> u64:
+fn load_sibling(root_path: string, root_data_length: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64, log_on: u64, mut path_log: List<u64>) -> u64:
     if size > 4 and consts.string_eq(text, start, 4, "pkg.") == 1:
-        return try_read_in_directory("packages/", 9, text, start + 4, size - 4, modules, index)
-    match fs.read_text(str.mod_path(text, start, size)):
+        return try_read_in_directory("packages/", 9, text, start + 4, size - 4, modules, index, log_on, path_log)
+    mp := str.mod_path(text, start, size)
+    match fs.read_text(mp):
         ok(unit):
-            return append_source(unit, modules, index)
+            arc := append_source(unit, modules, index)
+            if arc == 0 and log_on == 1:
+                log_str_path(path_log, mp)
+            return arc
         err(e):
-            mut rc := try_read_in_directory(root_path, root_data_length, text, start, size, modules, index)
+            mut rc := try_read_in_directory(root_path, root_data_length, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/frontend/", 18, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/frontend/", 18, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/diagnostics/", 21, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/diagnostics/", 21, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/semantic/", 18, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/semantic/", 18, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/ir/", 12, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/ir/", 12, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/backend/", 17, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/backend/", 17, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/driver/", 16, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/driver/", 16, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("library/alloc/", 14, text, start, size, modules, index)
+            rc = try_read_in_directory("library/alloc/", 14, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("library/core/", 13, text, start, size, modules, index)
+            rc = try_read_in_directory("library/core/", 13, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("library/std/", 12, text, start, size, modules, index)
+            rc = try_read_in_directory("library/std/", 12, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/laras_native/", 22, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/laras_native/", 22, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/typed_ir/", 18, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/typed_ir/", 18, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/e2/selfhost/", 21, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/e2/selfhost/", 21, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/std/", 13, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/std/", 13, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("compiler/sysroot/linux/", 23, text, start, size, modules, index)
+            rc = try_read_in_directory("compiler/sysroot/linux/", 23, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/web/", 13, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/web/", 13, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/cms/", 13, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/cms/", 13, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/queue/", 15, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/queue/", 15, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/concurrency/", 21, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/concurrency/", 21, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/security/", 18, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/security/", 18, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/ops/", 13, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/ops/", 13, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            rc = try_read_in_directory("packages/terse/", 15, text, start, size, modules, index)
+            rc = try_read_in_directory("packages/terse/", 15, text, start, size, modules, index, log_on, path_log)
             if rc != 9:
                 return rc
-            return try_read_in_directory("packages/aethelgard/", 20, text, start, size, modules, index)
+            return try_read_in_directory("packages/aethelgard/", 20, text, start, size, modules, index, log_on, path_log)
     return 9
 
-## Read the root and each imported source once into the shared source buffer.
-pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
+## Read the root and each imported source once into the shared source buffer, logging resolved paths.
+pub fn read_modules_with_log(path: string, mut modules: List<u64>, mut path_log: List<u64>, log_on: u64) -> u64:
     sb.reset()
     modules.add(0)
     modules.add(0)
@@ -218,6 +241,8 @@ pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
         ok(root):
             if append_source(root, modules, 0) != 0:
                 return 97
+            if log_on == 1:
+                log_str_path(path_log, path)
         err(e):
             return 2
     mut index := 4
@@ -225,8 +250,15 @@ pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
         start := modules.get(index).or(0)
         size := modules.get(index + 1).or(0)
         if reuse(modules, index) == 0:
-            load_status := load_sibling(path, root_data_length, sb.as_str(), start, size, modules, index)
+            load_status := load_sibling(path, root_data_length, sb.as_str(), start, size, modules, index, log_on, path_log)
             if load_status != 0:
                 return load_status
         index = index + 4
     return 0
+
+## Read the root and each imported source once into the shared source buffer.
+pub fn read_modules(path: string, mut modules: List<u64>) -> u64:
+    mut empty_log: List<u64> := []
+    rc := read_modules_with_log(path, modules, empty_log, 0)
+    empty_log.free()
+    return rc

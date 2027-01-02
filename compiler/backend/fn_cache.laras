@@ -398,3 +398,157 @@ pub fn read_image_cache(path: slice<mut u8>, expected_key: u64, mut bin: List<u6
         bin.add((scratch[40 + i] as u64) & 255)
         i = i + 1
     return 0
+
+## Distinct magic for stat-based warm cache manifests ("LRSM").
+pub fn stat_manifest_magic() -> u64:
+    return 1297306188
+
+## Write a stat manifest atomically for all unique module paths in path_log.
+## Each entry encodes: size(8), mtime_sec(8), mtime_nsec(8), path_len(8), path_bytes(path_len).
+pub fn write_stat_manifest(path: slice<mut u8>, tmp_path: slice<mut u8>, key: u64, fp: u64, src_bytes: u64, mod_count: u64, path_log: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 64 or linux.len(path) == 0 or linux.len(path) > 250 or linux.len(tmp_path) == 0 or linux.len(tmp_path) > 250:
+        return 1
+    mut st: [u8; 104] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut pbuf: [u8; 256] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut pos := 56
+    mut count := 0
+    mut li := 0
+    llen := path_log.len()
+    while li < llen:
+        plen := path_log.get(li).or(0)
+        li = li + 1
+        if plen == 0 or plen > 250 or li + plen > llen or pos + 32 + plen > cap:
+            return 2
+        mut pi := 0
+        while pi < plen:
+            pbuf[pi] = (path_log.get(li + pi).or(0) & 255) as u8
+            pi = pi + 1
+        li = li + plen
+        pbuf[plen] = 0
+        mut stat_ok := 0
+        match linux.stat_path(slice(pbuf, 0, plen), 1, slice(st, 0, 104)):
+            ok(z):
+                stat_ok = 1
+            err(e):
+                return 3
+        if stat_ok == 1:
+            sz := get_u64_le_slice(slice(st, 0, 104), 48)
+            mt_sec := get_u64_le_slice(slice(st, 0, 104), 88)
+            mt_nsec := get_u64_le_slice(slice(st, 0, 104), 96)
+            if mt_sec == 0:
+                return 4
+            put_u64_le_slice(scratch, pos, sz)
+            put_u64_le_slice(scratch, pos + 8, mt_sec)
+            put_u64_le_slice(scratch, pos + 16, mt_nsec)
+            put_u64_le_slice(scratch, pos + 24, plen)
+            mut ci := 0
+            while ci < plen:
+                scratch[pos + 32 + ci] = pbuf[ci]
+                ci = ci + 1
+            pos = pos + 32 + plen
+            count = count + 1
+    if count == 0:
+        return 5
+    put_u64_le_slice(scratch, 0, stat_manifest_magic())
+    put_u64_le_slice(scratch, 8, 1)
+    put_u64_le_slice(scratch, 16, key)
+    put_u64_le_slice(scratch, 24, fp)
+    put_u64_le_slice(scratch, 32, src_bytes)
+    put_u64_le_slice(scratch, 40, mod_count)
+    put_u64_le_slice(scratch, 48, count)
+    match linux.unlink_at(tmp_path):
+        ok(removed):
+            mut rm_ok := 0
+        err(re):
+            mut rm_err := 0
+    mut wrc := 6
+    match linux.create_file(tmp_path):
+        ok(wf):
+            wrc = 0
+            match linux.write_all(wf, slice(scratch, 0, pos)):
+                ok(wn):
+                    if wn != pos:
+                        wrc = 7
+                err(we):
+                    wrc = 7
+            match linux.close(wf):
+                ok(z):
+                    mut c_ok := 0
+                err(ce):
+                    wrc = 8
+            if wrc == 0:
+                match linux.rename_at(tmp_path, path):
+                    ok(z):
+                        wrc = 0
+                    err(re):
+                        wrc = 9
+        err(oe):
+            wrc = 6
+    return wrc
+
+## Verify a stat manifest against the filesystem. Returns 0 on exact hit and appends
+## [key, src_bytes, mod_count] to out_meta. Any mismatch, zero mtime, or I/O error returns nonzero.
+pub fn check_stat_manifest(path: slice<mut u8>, expected_fp: u64, mut out_meta: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 64:
+        return 1
+    mut fsize := 0
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            status = 0
+            while status == 0 and fsize < cap:
+                match linux.read(rf, slice(scratch, fsize, cap - fsize)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        fsize = fsize + n
+                    err(re):
+                        status = 3
+            match linux.close(rf):
+                ok(z):
+                    mut c_ok := 0
+                err(ce):
+                    status = 4
+        err(oe):
+            return 2
+    if status != 0 or fsize < 56:
+        return 5
+    if get_u64_le_slice(scratch, 0) != stat_manifest_magic() or get_u64_le_slice(scratch, 8) != 1 or get_u64_le_slice(scratch, 24) != expected_fp:
+        return 6
+    key := get_u64_le_slice(scratch, 16)
+    src_bytes := get_u64_le_slice(scratch, 32)
+    mod_count := get_u64_le_slice(scratch, 40)
+    count := get_u64_le_slice(scratch, 48)
+    if count == 0:
+        return 7
+    mut st: [u8; 104] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut pos := 56
+    mut idx := 0
+    while idx < count:
+        if pos + 32 > fsize:
+            return 8
+        sz := get_u64_le_slice(scratch, pos)
+        mt_sec := get_u64_le_slice(scratch, pos + 8)
+        mt_nsec := get_u64_le_slice(scratch, pos + 16)
+        plen := get_u64_le_slice(scratch, pos + 24)
+        if plen == 0 or plen > 250 or pos + 32 + plen > fsize or mt_sec == 0:
+            return 9
+        match linux.stat_path(slice(scratch, pos + 32, plen), 1, slice(st, 0, 104)):
+            ok(z):
+                csz := get_u64_le_slice(slice(st, 0, 104), 48)
+                cmt_sec := get_u64_le_slice(slice(st, 0, 104), 88)
+                cmt_nsec := get_u64_le_slice(slice(st, 0, 104), 96)
+                if csz != sz or cmt_sec != mt_sec or cmt_nsec != mt_nsec:
+                    return 10
+            err(e):
+                return 11
+        pos = pos + 32 + plen
+        idx = idx + 1
+    if pos != fsize:
+        return 12
+    out_meta.add(key)
+    out_meta.add(src_bytes)
+    out_meta.add(mod_count)
+    return 0
