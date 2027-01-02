@@ -260,3 +260,51 @@ Verifikasi:
 - `laras verify std`: `PASS`
 - `laras doctor`: `42` (`LSP_VERIFY: PASS (13/13, frames=6)`)
 - `git diff --check`: bersih
+
+---
+
+## 10. Hasil Plan World-Class Compile Speed (`c91eb6f`, `e4231b2`, & `last_def`/`source_start`/`pack_elf64`)
+
+Plan: [docs/superpowers/plans/2027-01-02-world-class-compile-speed.md](../superpowers/plans/2027-01-02-world-class-compile-speed.md)
+
+- **`c91eb6f` (Task 2):** O(1) gen-stamped label maps (`verify_map_get_gen` / `verify_map_put_gen`) di `opt_simplify_config` dan `flow_function` + hoisted `reach`/`work` buffers (`opt_ns`: `557 ms → 340 ms`, **−1,00 B instruksi pada `-O2`**).
+- **`e4231b2` (Task 3):** fusi pass 1+2 `fn_begin` di `verify_with_location` + lewati re-verify di `-O2` bila `opt_changes == 0` (`verify_ns`: `150 ms → 108 ms`; **`tac_verify` tetap selalu aktif**).
+- **Terbaru (Tasks 1/4/5):** hoist `tac.op_fn_begin()` di `last_def_index`, lazy `source_start` di `find_constant`, fast-exit `offset == 0` + hoist `mlen` di `source_start`, dan salinan langsung `out.add(... & 255)` di `pack_elf64` / `pack_elf64_rodata` (`pack_ns`: `57,5 ms → 42,6–47,4 ms`).
+
+### Bootstrap Penuh (`laras_bootstrap install`)
+
+| Mode | Baseline Awal | Sesudah `#2` (`70b2056`) | Sesudah `8342489` | **Terbaru** | Percepatan vs Awal |
+|---|---:|---:|---:|---:|---:|
+| **`install` (fast G1)** | 30.796 ms | 8.586 ms | 2.682 ms | **2.801 ms** | **10,99×** |
+| **`install --verify` (`G2 == G3`)** | 54.486 ms | 16.327 ms | 5.594 ms | **5.080 ms** | **10,73×** |
+
+### Self-Compile `laras-native` (`perf stat` + `--timing`, 192 modul, 1.006.225 B, 23.877 LOC, 704 fungsi, 121.209 TAC ops)
+
+| Metrik | Baseline (`e0ea370`) | Sebelum Plan (`8342489`) | **Sesudah Tasks 1–6** |
+|---|---:|---:|---:|
+| **`-O0 total_ns`** | 17.811,2 ms | 1.215,0 ms | **1.095,1 ms (16,26×)** |
+| **`-O0 lower_ns`** | 10.607,1 ms | 947,0 ms | **835,8 ms (12,69×)** |
+| **`-O0 pack_ns`** | 54,5 ms | 53,2 ms | **47,4 ms** |
+| **`-O0 cycles`** | — | 2,31 B | **2,10 B** |
+| **`-O0 instructions`** | — | 4,72 B | **4,40 B** |
+| **`-O0 IPC`** | — | 2,05 | **2,09** |
+| **`-O0 branch-misses`** | — | 0,31% | **0,33%** |
+| **`-O0 LOC/s` / `µs/fn`** | ~1.341 / ~25.300 | 19.652 / 1.726 | **21.805 LOC/s / 1.555 µs/fn** |
+| **`-O2 total_ns`** | 18.046,1 ms | 2.001,5 ms | **1.632,0 ms (11,06×)** |
+| **`-O2 lower_ns`** | 10.212,0 ms | 940,8 ms | **844,7 ms (12,09×)** |
+| **`-O2 opt_ns`** | 753,1 ms | 557,3 ms | **340,3 ms** |
+| **`-O2 verify_ns`** | 6.609,3 ms | 150,1 ms | **107,9 ms** |
+| **`-O2 pack_ns`** | 50,1 ms | 49,3 ms | **42,6 ms** |
+| **`-O2 cycles`** | — | 3,83 B | **3,11 B** |
+| **`-O2 instructions`** | — | 7,92 B | **6,56 B** |
+| **`-O2 IPC`** | — | 2,07 | **2,11** |
+| **`-O2 branch-misses`** | — | 0,38% | **0,34%** |
+| **`-O2 LOC/s` / `µs/fn`** | ~1.323 / ~25.634 | 11.927 / 2.843 | **14.631 LOC/s / 2.318 µs/fn** |
+
+Verifikasi:
+- Fixed point **`G2 == G3` byte-identical**: `c89c37c04249bcd88447442d70b0774e70ace9397d614607947813502091450b`
+- `lto_verify.laras` `-O0` & `-O2`: `PASS result=48 banner=LTO_SHARED_LITERAL_CHECK`
+- `laras verify std`: `PASS`
+- `laras doctor`: `42` (`LSP_VERIFY: PASS (13/13, frames=6)`)
+- `git diff --check`: bersih
+- Catatan: Task 7 (default `fn_cache` inkremental, paralelisasi *per-module lowering*, *AST-free streaming*, dan opsi `g1 -O0` untuk fast `install`) memerlukan persetujuan owner sebelum diimplementasikan.
