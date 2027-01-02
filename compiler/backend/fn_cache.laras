@@ -1,0 +1,147 @@
+#! Persistent per-function verified TAC cache record encoder/decoder.
+#! Format (little-endian 64-bit words):
+#!   [0] magic (1279349315)
+#!   [1] version (1)
+#!   [2] key
+#!   [3] inst_count
+#!   [4] checksum (over key, inst_count, and all 5*inst_count payload words)
+#!   [5..] ops, dsts, a1s, a2s, tys (inst_count words each)
+use:
+    alloc.list
+
+pub fn cache_magic() -> u64:
+    return 1279349315
+
+pub fn cache_version() -> u64:
+    return 1
+
+## Overflow-safe u64 mixing function (safe under Laras checked multiplication).
+pub fn mix_u64(hash: u64, value: u64) -> u64:
+    x := hash ^ value
+    lo := x & 4294967295
+    vlo := value & 65535
+    vhi := (value >> 16) & 65535
+    mut h := ((lo << 5) + lo) ^ (x >> 17)
+    h = h ^ (vlo * 131 + vhi * 257 + 17)
+    return h
+
+## Derive a cache key over function identity, body, dependencies, API, target, compiler version and opt level.
+pub fn compute_key(fn_id: u64, body_hash: u64, dep_hash: u64, api_hash: u64, target_id: u64, compiler_version: u64, opt_level: u64) -> u64:
+    mut h := 14695981039346656037
+    h = mix_u64(h, fn_id)
+    h = mix_u64(h, body_hash)
+    h = mix_u64(h, dep_hash)
+    h = mix_u64(h, api_hash)
+    h = mix_u64(h, target_id)
+    h = mix_u64(h, compiler_version)
+    h = mix_u64(h, opt_level)
+    return h
+
+fn append_u64_le(mut out: List<u64>, value: u64):
+    mut shift := 0
+    while shift < 64:
+        out.add((value >> shift) & 255)
+        shift = shift + 8
+
+fn read_u64_le(buf: List<u64>, offset: u64) -> u64:
+    mut word := 0
+    mut shift := 0
+    mut i := 0
+    while i < 8:
+        word = word | ((buf.get(offset + i).or(0) & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    return word
+
+fn payload_checksum(key: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
+    n := ops.len()
+    mut h := 14695981039346656037
+    h = mix_u64(h, key)
+    h = mix_u64(h, n)
+    mut i := 0
+    while i < n:
+        h = mix_u64(h, ops.get(i).or(0))
+        h = mix_u64(h, dsts.get(i).or(0))
+        h = mix_u64(h, a1s.get(i).or(0))
+        h = mix_u64(h, a2s.get(i).or(0))
+        h = mix_u64(h, tys.get(i).or(0))
+        i = i + 1
+    return h
+
+## Encode one verified function's TAC into a byte list (0 = ok, nonzero = length mismatch).
+pub fn encode_record(key: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, mut out_bytes: List<u64>) -> u64:
+    n := ops.len()
+    if dsts.len() != n or a1s.len() != n or a2s.len() != n or tys.len() != n:
+        return 1
+    chk := payload_checksum(key, ops, dsts, a1s, a2s, tys)
+    append_u64_le(out_bytes, cache_magic())
+    append_u64_le(out_bytes, cache_version())
+    append_u64_le(out_bytes, key)
+    append_u64_le(out_bytes, n)
+    append_u64_le(out_bytes, chk)
+    mut i := 0
+    while i < n:
+        append_u64_le(out_bytes, ops.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, dsts.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, a1s.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, a2s.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, tys.get(i).or(0))
+        i = i + 1
+    return 0
+
+## Decode and validate a cached function record. Returns 0 on exact hit, nonzero on miss/corruption.
+pub fn decode_record(raw: List<u64>, expected_key: u64, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    if raw.len() < 40:
+        return 1
+    if read_u64_le(raw, 0) != cache_magic():
+        return 2
+    if read_u64_le(raw, 8) != cache_version():
+        return 3
+    key := read_u64_le(raw, 16)
+    if key != expected_key:
+        return 4
+    n := read_u64_le(raw, 24)
+    if n > 1000000:
+        return 5
+    if raw.len() != 40 + n * 40:
+        return 6
+    stored_chk := read_u64_le(raw, 32)
+    mut h := 14695981039346656037
+    h = mix_u64(h, key)
+    h = mix_u64(h, n)
+    mut i := 0
+    while i < n:
+        op_w := read_u64_le(raw, 40 + i * 8)
+        dst_w := read_u64_le(raw, 40 + (n + i) * 8)
+        a1_w := read_u64_le(raw, 40 + (2 * n + i) * 8)
+        a2_w := read_u64_le(raw, 40 + (3 * n + i) * 8)
+        ty_w := read_u64_le(raw, 40 + (4 * n + i) * 8)
+        h = mix_u64(h, op_w)
+        h = mix_u64(h, dst_w)
+        h = mix_u64(h, a1_w)
+        h = mix_u64(h, a2_w)
+        h = mix_u64(h, ty_w)
+        i = i + 1
+    if h != stored_chk:
+        return 7
+    i = 0
+    while i < n:
+        ops.add(read_u64_le(raw, 40 + i * 8))
+        dsts.add(read_u64_le(raw, 40 + (n + i) * 8))
+        a1s.add(read_u64_le(raw, 40 + (2 * n + i) * 8))
+        a2s.add(read_u64_le(raw, 40 + (3 * n + i) * 8))
+        tys.add(read_u64_le(raw, 40 + (4 * n + i) * 8))
+        i = i + 1
+    return 0

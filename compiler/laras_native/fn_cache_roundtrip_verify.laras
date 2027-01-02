@@ -1,0 +1,115 @@
+#! Verify fn_cache record encoding, decoding, key sensitivity, and corruption rejection.
+use:
+    alloc.list
+    fn_cache
+
+fn main() -> u64:
+    if fn_cache.cache_magic() != 1279349315 or fn_cache.cache_version() != 1:
+        println("FN_CACHE_RT: FAIL header constants")
+        return 1
+
+    k_base := fn_cache.compute_key(1, 101, 202, 303, 1, 9001, 3)
+    if k_base != fn_cache.compute_key(1, 101, 202, 303, 1, 9001, 3):
+        println("FN_CACHE_RT: FAIL key not deterministic")
+        return 2
+    if k_base == fn_cache.compute_key(2, 101, 202, 303, 1, 9001, 3):
+        println("FN_CACHE_RT: FAIL fn_id ignored")
+        return 3
+    if k_base == fn_cache.compute_key(1, 102, 202, 303, 1, 9001, 3):
+        println("FN_CACHE_RT: FAIL body_hash ignored")
+        return 4
+    if k_base == fn_cache.compute_key(1, 101, 203, 303, 1, 9001, 3):
+        println("FN_CACHE_RT: FAIL dep_hash ignored")
+        return 5
+    if k_base == fn_cache.compute_key(1, 101, 202, 304, 1, 9001, 3):
+        println("FN_CACHE_RT: FAIL api_hash ignored")
+        return 6
+    if k_base == fn_cache.compute_key(1, 101, 202, 303, 2, 9001, 3):
+        println("FN_CACHE_RT: FAIL target_id ignored")
+        return 7
+    if k_base == fn_cache.compute_key(1, 101, 202, 303, 1, 9002, 3):
+        println("FN_CACHE_RT: FAIL compiler_version ignored")
+        return 8
+    if k_base == fn_cache.compute_key(1, 101, 202, 303, 1, 9001, 2):
+        println("FN_CACHE_RT: FAIL opt_level ignored")
+        return 9
+
+    mut ops := [10, 20, 30]
+    mut dsts := [1, 2, 3]
+    mut a1s := [4, 5, 6]
+    mut a2s := [7, 8, 9]
+    mut tys := [100, 101, 102]
+    mut raw: List<u64> := []
+
+    rc_enc := fn_cache.encode_record(k_base, ops, dsts, a1s, a2s, tys, raw)
+    if rc_enc != 0 or raw.len() != 160:
+        println("FN_CACHE_RT: FAIL encode rc=\(rc_enc) len=\(raw.len())")
+        return 10
+
+    mut d_ops: List<u64> := []
+    mut d_dsts: List<u64> := []
+    mut d_a1s: List<u64> := []
+    mut d_a2s: List<u64> := []
+    mut d_tys: List<u64> := []
+
+    rc_dec := fn_cache.decode_record(raw, k_base, d_ops, d_dsts, d_a1s, d_a2s, d_tys)
+    if rc_dec != 0 or d_ops.len() != 3:
+        println("FN_CACHE_RT: FAIL decode rc=\(rc_dec) len=\(d_ops.len())")
+        return 11
+    if d_ops.get(1).or(0) != 20 or d_dsts.get(2).or(0) != 3 or d_tys.get(0).or(0) != 100:
+        println("FN_CACHE_RT: FAIL payload mismatch")
+        return 12
+
+    # Wrong key must fail
+    if fn_cache.decode_record(raw, k_base ^ 1, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_RT: FAIL accepted wrong key")
+        return 13
+
+    # Corrupted magic must fail
+    saved0 := raw.get(0).or(0)
+    raw.set(0, saved0 ^ 255)
+    if fn_cache.decode_record(raw, k_base, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_RT: FAIL accepted bad magic")
+        return 14
+    raw.set(0, saved0)
+
+    # Corrupted version must fail
+    saved8 := raw.get(8).or(0)
+    raw.set(8, saved8 ^ 1)
+    if fn_cache.decode_record(raw, k_base, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_RT: FAIL accepted bad version")
+        return 15
+    raw.set(8, saved8)
+
+    # Corrupted payload byte (checksum mismatch) must fail
+    saved40 := raw.get(40).or(0)
+    raw.set(40, saved40 ^ 1)
+    if fn_cache.decode_record(raw, k_base, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_RT: FAIL accepted corrupt payload")
+        return 16
+    raw.set(40, saved40)
+
+    # Truncated buffer must fail
+    mut short_buf: List<u64> := []
+    mut i := 0
+    while i < 100:
+        short_buf.add(raw.get(i).or(0))
+        i = i + 1
+    if fn_cache.decode_record(short_buf, k_base, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_RT: FAIL accepted truncated record")
+        return 17
+
+    short_buf.free()
+    d_ops.free()
+    d_dsts.free()
+    d_a1s.free()
+    d_a2s.free()
+    d_tys.free()
+    raw.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+    println("FN_CACHE_RT: PASS (17/17 checks)")
+    return 0
