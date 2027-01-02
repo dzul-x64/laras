@@ -1,0 +1,53 @@
+#! Verify F7: risky-precedence explicit-parentheses diagnostic (G1 #8).
+use:
+    gpmdi
+    policy_check
+
+fn copy_text(buffer: slice<mut u8>, text: string) -> u64:
+    n := str.len(text)
+    mut index: u64 := 0
+    while index < n:
+        buffer[index] = str.at(text, index) as u8
+        index = index + 1
+    return n
+
+fn check_case(buffer: slice<mut u8>, text: string, expect: u64) -> u64:
+    n := copy_text(buffer, text)
+    got := policy_check.check_precedence_parens(buffer, n)
+    if got == expect:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    store := gpmdi.open_store(256)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 256, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    buffer := gpmdi.bytes(handle)
+    mut passed: u64 := 0
+
+    # Unparenthesized risky combinations flagged
+    passed = passed + check_case(buffer, "if a & mask == 0:\n", policy_check.POLICY_HINT_PRECEDENCE_PARENS)
+    passed = passed + check_case(buffer, "x := 1 << n + 1\n", policy_check.POLICY_HINT_PRECEDENCE_PARENS)
+    passed = passed + check_case(buffer, "if a | flag != 0:\n", policy_check.POLICY_HINT_PRECEDENCE_PARENS)
+
+    # Parenthesized forms and comments/strings produce zero diagnostic
+    passed = passed + check_case(buffer, "if (a & mask) == 0:\n", policy_check.POLICY_OK)
+    passed = passed + check_case(buffer, "x := (1 << n) + 1\n", policy_check.POLICY_OK)
+    passed = passed + check_case(buffer, "# if a & mask == 0:\n", policy_check.POLICY_OK)
+    passed = passed + check_case(buffer, "msg := \"a & mask == 0\"\n", policy_check.POLICY_OK)
+
+    gpmdi.release_and_close_preserving_error(store, region, 0)
+    if passed == 7:
+        println("PRECEDENCE_LINT_VERIFY: PASS (7/7)")
+        return 0
+    print("PRECEDENCE_LINT_VERIFY: FAIL passed=")
+    println(passed)
+    return 1

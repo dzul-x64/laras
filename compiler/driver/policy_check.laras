@@ -1,10 +1,11 @@
 #! Shared compiler frontend policy checks for D22 reactive cycles and PACE/GPMDI allocation consent.
 #! Pure byte-scanning leaf module used by `laras check` to match LSP diagnostics (`lsp_d22`, `lsp_alloc`).
 
-const POLICY_OK: u64 = 0
+pub const POLICY_OK: u64 = 0
 const POLICY_WARN_ALLOC_RAW: u64 = 1
 const POLICY_ERROR_D22_CYCLE: u64 = 2
 const POLICY_HINT_NAME_ABBR: u64 = 4
+pub const POLICY_HINT_PRECEDENCE_PARENS: u64 = 8
 
 fn equals_ascii(bytes: slice<u8>, offset: u64, length: u64, pattern: string) -> u64:
     pattern_length := str.len(pattern)
@@ -239,5 +240,79 @@ pub fn check_source_policies(bytes: slice<u8>, text_offset: u64, text_length: u6
                     result = result | POLICY_HINT_NAME_ABBR
                     println("POLICY_HINT NAME_ABBR line \(line_number): avoid abbreviated variable segments; use full words")
         line_number = line_number + 1
+        cursor = line_end + 1
+    return result
+
+## Flag unparenthesized risky precedence combinations per G1 #8 without changing `prec_of`.
+## Returns `POLICY_HINT_PRECEDENCE_PARENS` if any line mixes:
+##   - bitwise (`&`, `|`, `^`) with comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) at paren depth 0
+##   - shift (`<<`, `>>`) with additive (`+`, `-`) at paren depth 0
+pub fn check_precedence_parens(bytes: slice<u8>, length: u64) -> u64:
+    mut result: u64 := POLICY_OK
+    mut cursor: u64 := 0
+    while cursor < length:
+        mut line_end: u64 := cursor
+        while line_end < length and (bytes[line_end] as u64) != 10:
+            line_end = line_end + 1
+        mut depth: u64 := 0
+        mut in_str: u64 := 0
+        mut has_bitwise: u64 := 0
+        mut has_cmp: u64 := 0
+        mut has_shift: u64 := 0
+        mut has_add: u64 := 0
+        mut scan: u64 := cursor
+        while scan < line_end:
+            byte_val := bytes[scan] as u64
+            if in_str == 1:
+                if byte_val == 92 and scan + 1 < line_end:
+                    scan = scan + 2
+                    continue
+                if byte_val == 34:
+                    in_str = 0
+                scan = scan + 1
+                continue
+            if byte_val == 35:
+                break
+            if byte_val == 34:
+                in_str = 1
+                scan = scan + 1
+                continue
+            if byte_val == 40:
+                depth = depth + 1
+                scan = scan + 1
+                continue
+            if byte_val == 41:
+                if depth > 0:
+                    depth = depth - 1
+                scan = scan + 1
+                continue
+            if depth == 0:
+                if byte_val == 38 or byte_val == 124 or byte_val == 94:
+                    has_bitwise = 1
+                elif byte_val == 60 and scan + 1 < line_end and (bytes[scan + 1] as u64) == 60:
+                    has_shift = 1
+                    scan = scan + 2
+                    continue
+                elif byte_val == 62 and scan + 1 < line_end and (bytes[scan + 1] as u64) == 62:
+                    has_shift = 1
+                    scan = scan + 2
+                    continue
+                elif byte_val == 45 and scan + 1 < line_end and (bytes[scan + 1] as u64) == 62:
+                    scan = scan + 2
+                    continue
+                elif (byte_val == 61 and scan + 1 < line_end and (bytes[scan + 1] as u64) == 61) or (byte_val == 33 and scan + 1 < line_end and (bytes[scan + 1] as u64) == 61):
+                    has_cmp = 1
+                    scan = scan + 2
+                    continue
+                elif byte_val == 60 or byte_val == 62:
+                    has_cmp = 1
+                    if scan + 1 < line_end and (bytes[scan + 1] as u64) == 61:
+                        scan = scan + 2
+                        continue
+                elif byte_val == 43 or byte_val == 45:
+                    has_add = 1
+            scan = scan + 1
+        if (has_bitwise == 1 and has_cmp == 1) or (has_shift == 1 and has_add == 1):
+            result = result | POLICY_HINT_PRECEDENCE_PARENS
         cursor = line_end + 1
     return result
