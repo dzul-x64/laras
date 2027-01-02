@@ -70,10 +70,12 @@ run_expect_fail "a02_unknown_label" 81 $'fn p(a: u64, b: u64) -> u64:\n    retur
 run_expect_fail "immutable_assign" 49 $'pub fn main() -> u64:\n    x := 1\n    x = 2\n    return x'
 run_expect_fail "qmark_not_active_yet" 80 $'fn f() -> Result<u64, u64>:\n    return ok(1)\nfn g() -> Result<u64, u64>:\n    v := f()?\n    return ok(v)\npub fn main() -> u64:\n    return 0'
 
+# --- Implemented & verified unreachable statement rejections (G1 #1) ---
+run_expect_fail "trailing_after_break" 81 $'pub fn main() -> u64:\n    while true:\n        break\n        println("dead")\n    return 0'
+run_expect_fail "trailing_after_continue" 81 $'pub fn main() -> u64:\n    while true:\n        continue\n        println("dead")\n    return 0'
+run_expect_fail "trailing_after_return" 81 $'pub fn main() -> u64:\n    return 0\n    println("dead")'
+
 # --- Known divergences (G1 target = reject, current parser accepts) ---
-run_divergence "trailing_after_break" $'pub fn main() -> u64:\n    while true:\n        break\n        println("dead")\n    return 0'
-run_divergence "trailing_after_continue" $'pub fn main() -> u64:\n    while true:\n        continue\n        println("dead")\n    return 0'
-run_divergence "trailing_after_return" $'pub fn main() -> u64:\n    return 0\n    println("dead")'
 run_divergence "reversed_bare_ident_a02" $'fn p(owner: u64, ticket: u64) -> u64:\n    return owner + ticket\npub fn main() -> u64:\n    owner := 1\n    ticket := 2\n    return p(ticket, owner)'
 
 # --- Approved G1 targets (acceptance tests for next implementation phase) ---
