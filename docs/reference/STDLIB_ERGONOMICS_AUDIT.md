@@ -62,5 +62,17 @@ Migrate strictly bottom-up so no circular bootstrap dependency or recursive meta
   - Wave 4 (`packages/`, `examples/`): 14 files (`92adb92`; `gpmdi_pace/main.laras`, `inventory/main.laras`, `aethelgard_sstable_verify.laras` verified).
   - Wave 5 (internal tests): `compiler/std/pace_verify.laras` and `compiler/std/owned_verify.laras` retain direct `pace.` solely for internal `U + C + R + A = L` ledger invariant assertions (no private PACE ledger internals re-exported through `gpmdi`).
 - **Remaining `\bpace\.` references across all 621 `.laras` files:** ONLY `library/alloc/gpmdi.laras`, `compiler/std/pace_verify.laras`, `compiler/std/owned_verify.laras`, string literal filename `"pace.laras"` in `tools/bootstrap/laras_bootstrap.laras`, comment in `library/std/mem.laras`, and text scanners `policy_check.laras` / `lsp_alloc.laras`. **Zero consumer `pace.` bypasses remain.**
-- **Still open for future dedicated migration:** 104 direct `linux.alloc(` files (primarily `packages/web/` and `compiler/std/*_verify.laras`) and 1,970 `_* :=` discard lines tied to future G1 `?` / H9 automatic cleanup.
+- **Direct `linux.alloc(` migration complete (`3db498d..d313b67`):**
+  - Migrated `compiler/semantic/source_graph.laras` (`G2 == G3 PASS 1,815,162 B`) and `compiler/std/fmt_verify.laras` (`3db498d`).
+  - Migrated `compiler/laras_native/native_x64.laras` (`HELLO42_RC=42`) and `compiler/laras_native/native_arm64.laras` (`ARM64_EMIT=OK`) (`4d07482`).
+  - Migrated all 42 non-exempt `compiler/std/*_verify.laras` and `compiler/typed_ir/*_verify.laras` test files (`d313b67`, **42/42 PASS**; 36 single-region + 6 multi-store).
+  - Earlier "104 files (primarily `packages/web/`)" included `#! Zero raw linux.alloc(` documentation comments; real non-comment matches across the entire repo are now **6 exempt files only**:
+    - `library/alloc/pace.laras` (3 calls — private PACE implementation)
+    - `compiler/std/pace_verify.laras` (2 calls — internal PACE ledger invariant test)
+    - `bootstrap/E1/src/app/main.laras` (5 calls — frozen E1 bootstrap source)
+    - `compiler/e2/main.laras` (1 call — single-file E1-compiled bootstrap translator)
+    - `compiler/driver/policy_check.laras` (3 string literals — policy scanner)
+    - `tools/lsp/lsp_alloc.laras` (1 string literal — LSP scanner)
+  - **Zero** non-exempt `linux.alloc(` calls remain anywhere in `compiler/`, `library/`, `packages/`, `examples/`, or `tools/`.
+- **Still open for future compiler-level work:** `qmark_operator` (`?`), `top_level_script_no_main`, `implicit_tail_expr_fn`, `reversed_bare_ident_a02` caller migration, `gpmdi` `Result<Handle, AllocError>` + H9 automatic LIFO cleanup, and `1,970` `_* :=` discard lines tied to `?` / H9.
 - **G5 Verification Suite (11/11 PASS):** `verify_status_verify`, `naming_parity_verify`, `argument_binding_verify`, `project_value_verify`, `source_location_verify`, `short_circuit_opt_verify`, `syntax_matrix_verify`, `syntax_matrix_negative_verify`, `lrt3_fn_cache_verify`, `mod_shard_verify`, `owned_verify`.
