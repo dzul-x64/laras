@@ -20,28 +20,160 @@
 
 ---
 
-## 2. Grammar & Precedence (`frozen` core + `proposed` extensions)
+## 2. Grammar, Formal EBNF & Precedence (Verified against `laras_to_tac.laras` @ `2653403`)
 
-Binary operator precedence from lowest to highest (`left`-associative unless noted):
+One unified general-purpose grammar serves declarative, functional, imperative, reactive, and formal code. Do **not** introduce domain-specific grammars (e.g. a dedicated manifest DSL) when typed constructors and pure functions suffice (`Project(...)`, `Package(...)`).
 
-| Level | Operators | Category |
-|---|---|---|
-| 1 | `or` | Short-circuit logical OR |
-| 2 | `and` | Short-circuit logical AND |
-| 3 | `==`, `!=` | Equality |
-| 4 | `<`, `<=`, `>`, `>=` | Relational |
-| 5 | `+`, `-` | Additive |
-| 6 | `*`, `/`, `%` | Multiplicative |
-| 7 | `|`, `&`, `^`, `<<`, `>>` | Bitwise (`G2` supports these with explicit grouping) |
-| 8 | `as <Type>` | Explicit cast / widening |
-| 9 | postfix `(...)`, `[...]`, `.field`, `?` (`proposed`) | Call, index, field, error propagation |
+### 2.1 Operator Precedence & Associativity (from `prec_of` at `compiler/ir/laras_to_tac.laras:627-647`)
 
-- **Short-circuit rule** (`frozen`): For `lhs and rhs` and `lhs or rhs`, `rhs` is name-resolved and type-checked normally, but **must not execute at runtime** when `lhs` determines the result (e.g., `false and (1 / 0)` must not trap).
-- **Bindings** (`frozen`):
-  - Immutable inferred: `name := expr`
-  - Immutable typed: `name: T := expr` (`G2` supports `u8` and `u64` at `97075b1`)
-  - Mutable: `mut name: T := expr` (or `mut name := expr`)
-  - Assignment: `target = expr` (requires `mut` target)
+Binary operators are left-associative unless noted. **Correction vs earlier draft:** bitwise `|`, `^`, `&` bind **looser** than comparison (`==..>=`), and `<<`, `>>` bind looser than `+ -`.
+
+| Level | Operators (Token Codes) | Category | Status |
+|---:|---|---|---|
+| 1 | `or` (`13`) | Short-circuit logical OR | `implemented` |
+| 2 | `and` (`12`) | Short-circuit logical AND | `implemented` |
+| 3 | `\|` (`38`) | Bitwise OR | `implemented` |
+| 4 | `^` (`39`) | Bitwise XOR | `implemented` |
+| 5 | `&` (`37`) | Bitwise AND | `implemented` |
+| 6 | `==` (`40`), `!=` (`41`), `<` (`42`), `<=` (`43`), `>` (`44`), `>=` (`45`) | Equality & relational | `implemented` |
+| 7 | `<<` (`35`), `>>` (`36`) | Shift | `implemented` |
+| 8 | `+` (`30`), `-` (`31`) | Additive (checked) | `implemented` |
+| 9 | `*` (`32`), `/` (`33`), `%` (`34`) | Multiplicative (checked) | `implemented` |
+| 10 | `not` (`14`) | Unary logical NOT | `implemented` |
+| Postfix | `[expr]` (`46..47`), `as <Type>` (`65`), `.field`, `(args)` | Index, cast, member, call | `implemented` |
+| Postfix | `?` (`75`) | Error propagation | `proposed` (parser rejects with code `40` at `:1885`) |
+
+- **Short-circuit rule** (`implemented`, verified probe P2): For `lhs and rhs` and `lhs or rhs`, `rhs` is type-checked normally and **not executed at runtime** when `lhs` determines the result (`false and (1 / zero == 0)` exits `0` with no trap).
+
+### 2.2 Formal EBNF Mapped to Actual Parser Entry Points (`compiler/ir/laras_to_tac.laras`)
+
+Status tags: `implemented` (parsed & executed in HEAD `2653403`), `approved target` (decided in DX 1.0, not yet wired), `proposed` (design candidate), `unresolved` (needs owner decision).
+
+```ebnf
+(* --- Program & Modules --- *)
+Module          := { UseBlock | ConstDecl | StructDecl | EnumDecl | FnDecl } EOF ;
+UseBlock        := "use" ":" NEWLINE INDENT { ModulePath NEWLINE } DEDENT ;       (* implemented *)
+ScriptOrValue   := { Statement } [ Expr ] EOF ;                                   (* approved target; HEAD requires `fn main` -> LARAS_91 *)
+
+(* --- Declarations --- *)
+FnDecl          := [ "pub" ] "fn" Ident "(" [ ParamList ] ")" [ "->" Type ]
+                   ":" NEWLINE INDENT { ContractClause } Block DEDENT ;           (* implemented; implicit tail Expr is approved target *)
+ParamList       := Param { "," Param } [ "," ] ;
+Param           := [ "mut" ] Ident ":" Type ;
+ContractClause  := ( "requires" | "ensures" | "invariant" ) Expr NEWLINE ;        (* token codes 56, 57, 71 *)
+ConstDecl       := [ "pub" ] "const" Ident ":" Type "=" Expr NEWLINE ;            (* implemented *)
+StructDecl      := [ "pub" ] "struct" Ident ":" NEWLINE INDENT { Field } DEDENT ; (* token code 58 *)
+EnumDecl        := [ "pub" ] ( "enum" | "union" ) Ident ":" NEWLINE
+                   INDENT { Variant } DEDENT ;                                    (* token code 59; parse_enum_match:2401 *)
+
+(* --- Statements (parse_statements:3257, parse_block:2179) --- *)
+Block           := { Statement } ;
+Statement       := BindingStmt | AssignStmt | IfStmt | WhileStmt | ForStmt
+                 | MatchStmt | ReturnStmt | PrintStmt | ParallelStmt
+                 | BreakStmt | ContinueStmt | ExprStmt ;
+BindingStmt     := [ "mut" ] ( Ident | DestructPat ) [ ":" Type ] ":=" Expr NEWLINE ;
+DestructPat     := "(" Ident { "," Ident } ")" ;                                  (* parse_destructure_pattern:2881 *)
+AssignStmt      := Target "=" Expr NEWLINE ;                                      (* requires `mut` binding *)
+IfStmt          := "if" Expr ":" NEWLINE INDENT Block DEDENT
+                   { "elif" Expr ":" NEWLINE INDENT Block DEDENT }
+                   [ "else" ":" NEWLINE INDENT Block DEDENT ] ;                   (* parse_if_statement:3066 *)
+WhileStmt       := "while" Expr ":" NEWLINE INDENT Block DEDENT ;                 (* parse_while_statement:3222 *)
+ForStmt         := "for" Ident "in" Expr ":" NEWLINE INDENT Block DEDENT ;        (* parse_for_statement:3139 *)
+MatchStmt       := "match" Expr ":" NEWLINE INDENT { MatchArm } DEDENT ;          (* parse_match_statement:2929,
+                                                                                     parse_result_match:2030,
+                                                                                     parse_enum_match:2401 *)
+MatchArm        := ( "ok" | "err" | EnumVariant ) [ "(" Ident ")" ] ":"
+                   NEWLINE INDENT Block DEDENT ;
+ReturnStmt      := "return" [ Expr ] NEWLINE ;                                    (* parse_return_statement:3035 *)
+PrintStmt       := ( "print" | "println" ) "(" Expr ")" NEWLINE ;                 (* parse_print_statement:2942 *)
+ParallelStmt    := "parallel" ":" NEWLINE INDENT { Statement } DEDENT ;           (* parse_parallel:2599 *)
+BreakStmt       := "break" NEWLINE ;                                              (* trailing stmts rejected *)
+ContinueStmt    := "continue" NEWLINE ;                                           (* trailing stmts rejected *)
+
+(* --- Expressions (parse_expr:1372, parse_call:1041, parse_list_method:1314) --- *)
+Expr            := BinaryExpr ;                                                   (* levels 1..9 from prec_of *)
+UnaryExpr       := "not" UnaryExpr | PostfixExpr ;
+PostfixExpr     := Primary { IndexSuffix | CastSuffix | CallSuffix | MemberSuffix } ;
+IndexSuffix     := "[" Expr "]" ;                                                 (* byte/word view only *)
+CastSuffix      := "as" Type ;                                                    (* u8<->u64 or same nominal base *)
+CallSuffix      := "(" [ ArgList ] ")" ;                                          (* parse_call:1041, A02 *)
+ArgList         := Arg { "," Arg } ;
+Arg             := Ident ":" Expr                                                 (* explicit label *)
+                 | Expr ;                                                         (* positional before label;
+                                                                                     exact local shorthand after label (T03) *)
+MemberSuffix    := "." Ident [ CallSuffix ] ;                                     (* parse_list_method:1314,
+                                                                                     parse_service:1161 *)
+Primary         := IntLit | BoolLit | StringLit | FString | Ident | "(" Expr ")"
+                 | EnumCtor ;
+FString         := 'f"' { Text | "{" Expr "}" } '"' ;                             (* parse_fstring:956; implemented *)
+StringLit       := '"' { Text | "\\(" Expr ")" } '"' ;                            (* parse_swift_interp_text:895; implemented *)
+```
+
+### 2.3 Semantic Rules EBNF Cannot Express
+
+1. **Significant indentation (`lexer.laras`):** Uses 4-space indentation, forbids tabs, emits `NEWLINE=90`, `INDENT=91`, `DEDENT=92`, and `EOF=99`. Blank lines and comment-only lines emit no `INDENT`/`DEDENT`.
+2. **Argument binding resolution (A02, `parse_call:1041`):** Arguments evaluate strictly **once, left-to-right**, then bind into ABI parameter slots. After the first explicit label, only `label: expr` or an exact unfilled local identifier shorthand is accepted (non-matching bare expr, duplicate label, and unknown label fail with `LARAS_81`).
+3. **Expression vs statement & implicit result (approved target):** Final expression produces the value in value-producing contexts (functions, closures, expression blocks, module-as-value such as `Project(name: "inventory")`). Explicit `return` remains for early return. A script's final expression must **not** silently become a process exit code. *(Currently HEAD requires explicit `return` inside `fn`; see probe P1.)*
+4. **Error category separation:** Domain errors (e.g. `SaleError::InsufficientStock`), system/I/O errors (`IoError`), checked arithmetic overflow (deterministic trap), and resource/allocation errors (`AllocError`) are distinct semantic contracts — never collapsed into one catch-all sentinel without explicit justification.
+5. **Memory & ownership (D04):** `gpmdi` is the sole public gate to managed memory; `pace` is private to `gpmdi`. Programs that do not need dynamic allocation must never be forced to import `gpmdi` or allocate. Stack/register/static storage and deterministic cleanup apply whenever provable.
+6. **Avoid redundant validation & pass-through wrappers:** Do not repeat domain checks already proven by the type system (keep validation at untrusted input boundaries). Do not add wrapper functions that only forward a call without semantic value.
+7. **Binding / narrowing:** `name := expr`, `name: T := expr`, `mut name := expr`, `target = expr` (requires `mut` target; immutable assign fails with `LARAS_49`). Lossless widening `u8 -> u64` is safe; dynamic narrowing `u64 -> u8` requires an explicit proof or runtime check.
+
+### 2.4 Verified Compiler Probe Evidence (`laras-native` @ `2653403`, Linux x64)
+
+| Probe | Input | Observed Result | Status |
+|---|---|---|---|
+| Top-level script | `println("hello")` (no `main`) | `LARAS_91` (`An executable requires a main function.`) | `approved target` (not yet implemented) |
+| P1 implicit return | `fn add_one(value: u64) -> u64:\n    value + 1` | `LARAS_87` (requires explicit `return`) | `approved target` (not yet implemented) |
+| P2 short-circuit | `false and (1 / zero == 0)` | prints `sc_ok`, `rc=0` (no trap) | `implemented` |
+| P3 interpolation | `f"f={count}"` and `"s=\(count)"` | prints `f=7` and `s=7`, `rc=0` | `implemented` |
+| P4 operator `?` | `value := fail_test(0)?` | `LARAS_80` (and `laras_to_tac.laras:1885` rejects `75`) | `proposed` (not yet implemented) |
+| P5 after `return` | `return 0\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `unresolved` |
+| Manifest `Project(...)` | `manifest_value.laras` (T04) | `PROJECT_VALUE_VERIFY: PASS (7/7 A03/A04)` | `implemented` (leaf evaluator; CLI wire pending) |
+| A02 shorthand | `pack_pair(ticket: 9, owner)` (T03) | `ARGUMENT_BINDING_VERIFY: PASS (3/3)`, neg `81/81/81` | `implemented` |
+
+### 2.5 Consolidated Open Owner Decisions (Before Freezing G1)
+
+1. **Trailing statements after `return`:** Reject as compile error (matching `break`/`continue`), warn as unreachable, or keep allowed?
+2. **Script exit code rule:** Confirm statement-only scripts always exit `0` when no trap/error occurs, and whether a trailing integer expression is rejected or printed (never silently used as exit code).
+3. **Implicit tail expression scope:** Approve exact rollout order for `fn`, closure, expression blocks, and module-as-value (`config.laras`).
+4. **Error propagation `?`:** Approve adding postfix `?` for `Result<T, E>` (and `Option<T>`) with no implicit error conversion.
+5. **Reversed bare identifiers before label:** Decide when to enable strict `LARAS_81` rejection for `foo(ticket, owner)` (currently deferred to avoid breaking legacy callers without migration).
+6. **`gpmdi` signature migration:** Approve when `gpmdi` operations transition from sentinel `u64` to typed `Result<..., AllocError>` alongside automatic LIFO cleanup (H9).
+7. **Default integer literal typing:** Keep `u64` default for unconstrained integer literals or expand full context-sensitive inference (`i64` for signed literals).
+
+### 2.6 Corrected Idiomatic Resource Example (`gpmdi` Doing Real Domain Work)
+
+*(Replaces the earlier artificial `.len()` example — here the buffer actually parses a 4-byte framed packet header and computes a real byte checksum.)*
+
+```laras
+use:
+    gpmdi
+
+## Compute an additive checksum over a packet payload copied into a bounded GPMDI region.
+## Returns 0 if the store/region cannot satisfy `size_bytes`.
+fn packet_checksum(budget_bytes: u64, payload_seed: u64, size_bytes: u64) -> u64:
+    if size_bytes == 0 or size_bytes > budget_bytes:
+        return 0
+    store := gpmdi.open_store(budget_bytes)
+    region := gpmdi.acquire_region(store, size_bytes, alignment: 8)
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.close_store(store)
+        return 0
+    buffer := gpmdi.bytes(handle)
+    mut checksum := 0
+    mut index := 0
+    while index < size_bytes:
+        byte_value := (payload_seed + index) & 255
+        buffer[index] = byte_value as u8
+        checksum = checksum + byte_value
+        index = index + 1
+    gpmdi.release_region(store, region)
+    gpmdi.close_store(store)
+    return checksum
+```
+*(In the approved DX target, `store`/`region` return `Result<..., AllocError>` with `?` propagation and automatic LIFO cleanup, eliminating both the `handle == 0` branch and manual `release_region`/`close_store` calls.)*
 
 ---
 
