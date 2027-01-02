@@ -1015,7 +1015,7 @@ pub fn op_flags(opcode: u64) -> u64:
         return 32
     if opcode == op_br_false() or opcode == op_ret():
         return 40
-    if opcode == op_param() or opcode == op_print_u64() or opcode == op_print_string_value() or opcode == op_list_free() or opcode == op_sb_byte() or opcode == op_release():
+    if opcode == op_param() or opcode == op_print_u64() or opcode == op_print_string_value() or opcode == op_list_free() or opcode == op_sb_byte() or opcode == op_sb_string() or opcode == op_release():
         return 8
     if opcode == op_call():
         return 36
@@ -1805,22 +1805,67 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
         if opcode == op_fn_begin():
             map_clear(f_lbls, f_tgts)
             # Scan this function for trivial forwarding labels: label L; jmp T
-            mut text_value := index + 1
-            while text_value + 1 < ops.len() and ops.get(text_value).or(0) != op_fn_end():
-                if ops.get(text_value).or(0) == op_label() and ops.get(text_value + 1).or(0) == op_jmp():
-                    lid := dsts.get(text_value).or(0)
-                    tid := dsts.get(text_value + 1).or(0)
+            mut fn_end := index + 1
+            while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
+                if fn_end + 1 < ops.len() and ops.get(fn_end).or(0) == op_label() and ops.get(fn_end + 1).or(0) == op_jmp():
+                    lid := dsts.get(fn_end).or(0)
+                    tid := dsts.get(fn_end + 1).or(0)
                     if lid != tid:
                         map_set(f_lbls, f_tgts, lid, tid)
-                text_value = text_value + 1
-            # Emit fn_begin and copy function body with unreachable stripping & jump threading
+                fn_end = fn_end + 1
+            # Mark instructions reachable from function entry so dead self-loops
+            # (e.g. formatting loops after a folded branch) are dropped whole.
+            mut reach: List<u64> := []
+            mut work: List<u64> := []
+            init_zeros(reach, fn_end - index + 1)
+            if index + 1 < fn_end:
+                reach.set(1, 1)
+                work.add(index + 1)
+            mut wpos := 0
+            while wpos < work.len():
+                mut pc := work.get(wpos).or(0)
+                wpos = wpos + 1
+                while pc < fn_end:
+                    wop := ops.get(pc).or(0)
+                    if wop == op_ret():
+                        break
+                    if wop == op_jmp() or wop == op_br_false():
+                        mut wtarget := dsts.get(pc).or(0)
+                        mut steps := 0
+                        while steps < 8:
+                            fi := map_find(f_lbls, wtarget)
+                            if fi < f_lbls.len():
+                                nt := f_tgts.get(fi).or(0)
+                                if nt != wtarget:
+                                    wtarget = nt
+                                else:
+                                    break
+                            else:
+                                break
+                            steps = steps + 1
+                        tpc := find_label_pc(ops, dsts, index, wtarget)
+                        if tpc > index and tpc < fn_end and reach.get(tpc - index).or(0) == 0:
+                            reach.set(tpc - index, 1)
+                            work.add(tpc)
+                        if wop == op_jmp():
+                            break
+                        if wop == op_br_false() and a2s.get(pc).or(0) == 1:
+                            pc = pc + 1
+                            continue
+                    if pc + 1 < fn_end and reach.get(pc + 1 - index).or(0) == 0:
+                        reach.set(pc + 1 - index, 1)
+                        pc = pc + 1
+                    else:
+                        break
+            work.free()
+            # Emit fn_begin and copy only reachable instructions with jump threading
             out_types.add(tys.get(index).or(0))
             out_ops.add(opcode)
             out_dsts.add(digit_value)
             out_a1s.add(a1)
             out_a2s.add(a2)
+            fn_start := index
             index = index + 1
-            mut dead := 0
             while index < ops.len():
                 cop := ops.get(index).or(0)
                 mut cd := dsts.get(index).or(0)
@@ -1834,16 +1879,7 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     out_a2s.add(ca2)
                     index = index + 1
                     break
-                if cop == op_label():
-                    dead = 0
-                    out_types.add(tys.get(index).or(0))
-                    out_ops.add(cop)
-                    out_dsts.add(cd)
-                    out_a1s.add(ca1)
-                    out_a2s.add(ca2)
-                    index = index + 1
-                    continue
-                if dead == 1:
+                if reach.get(index - fn_start).or(0) == 0:
                     changes = changes + 1
                     index = index + 1
                     continue
@@ -1865,7 +1901,6 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                         steps = steps + 1
                     # Drop jmp L if next instruction is label L
                     if cop == op_jmp() and index + 1 < ops.len() and ops.get(index + 1).or(0) == op_label() and dsts.get(index + 1).or(0) == cd:
-                        dead = 1
                         changes = changes + 1
                         index = index + 1
                         continue
@@ -1874,9 +1909,8 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 out_dsts.add(cd)
                 out_a1s.add(ca1)
                 out_a2s.add(ca2)
-                if cop == op_jmp() or cop == op_ret():
-                    dead = 1
                 index = index + 1
+            reach.free()
             continue
 
         out_types.add(tys.get(index).or(0))
