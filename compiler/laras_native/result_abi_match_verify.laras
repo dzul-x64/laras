@@ -1,0 +1,162 @@
+#! Verify zero-heap (rax=tag, rdx=payload) Result ABI, builtin match ok(v)/err(e),
+#! nested/recursive calls, register liveness, Unit return type, and negative rejections.
+use:
+    alloc.list
+    tac
+    laras_to_tac
+
+fn make_res(flag: u64, value: u64) -> Result<u64, u64>:
+    if flag == 0:
+        return err(value)
+    return ok(value)
+
+fn chain_call(flag: u64, value: u64) -> Result<u64, u64>:
+    v := make_res(flag, value)?
+    return ok(v + 1)
+
+fn chain_local(flag: u64, value: u64) -> Result<u64, u64>:
+    r := make_res(flag, value)
+    v := r?
+    return ok(v + 10)
+
+fn recurse_sum(n: u64, fail_at: u64) -> Result<u64, u64>:
+    if n == 0:
+        return ok(0)
+    if n == fail_at:
+        return err(900 + n)
+    keep := n * 10
+    sub := recurse_sum(n - 1, fail_at)?
+    return ok(sub + n + (keep - keep))
+
+fn diff_t_same_e(flag: u64) -> Result<bool, u64>:
+    v := make_res(flag, 42)?
+    return ok(v == 42)
+
+fn unit_fallthrough(flag: u64, mut seen: List<u64>) -> Unit:
+    if flag == 0:
+        return
+    seen.add(77)
+
+fn check_rejected(source: string, expect_rc: u64) -> u64:
+    mut modules: List<u64> := []
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut tb: List<u64> := []
+    mut to: List<u64> := []
+    mut tl: List<u64> := []
+    rc := laras_to_tac.compile_modules(source, modules, entry, ops, dsts, a1s, a2s, tys, tb, to, tl)
+    tl.free()
+    to.free()
+    tb.free()
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    modules.free()
+    if rc == expect_rc:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # 1. Exact tag and payload via builtin match ok(v) / err(e)
+    r_ok_call := chain_call(1, 42)
+    match r_ok_call:
+        ok(v):
+            if v == 43:
+                passed = passed + 1
+        err(_e):
+            passed = passed + 0
+
+    r_err_call := chain_call(0, 99)
+    match r_err_call:
+        ok(_v):
+            passed = passed + 0
+        err(e):
+            if e == 99:
+                passed = passed + 1
+
+    r_ok_local := chain_local(1, 42)
+    match r_ok_local:
+        ok(v):
+            if v == 52:
+                passed = passed + 1
+        err(_e):
+            passed = passed + 0
+
+    r_err_local := chain_local(0, 99)
+    match r_err_local:
+        ok(_v):
+            passed = passed + 0
+        err(e):
+            if e == 99:
+                passed = passed + 1
+
+    # 2. Full 64-bit u64::MAX payload preserved (no tag bit stealing)
+    r_max := make_res(1, 18446744073709551615)
+    match r_max:
+        ok(v):
+            if v == 18446744073709551615:
+                passed = passed + 1
+        err(_e):
+            passed = passed + 0
+
+    # 3. Recursion + register liveness across calls (ok and err paths)
+    rec_ok := recurse_sum(5, 99)
+    match rec_ok:
+        ok(v):
+            if v == 15:
+                passed = passed + 1
+        err(_e):
+            passed = passed + 0
+
+    rec_err := recurse_sum(5, 3)
+    match rec_err:
+        ok(_v):
+            passed = passed + 0
+        err(e):
+            if e == 903:
+                passed = passed + 1
+
+    # 4. Different T, same E propagation + typed bool payload match
+    dt_ok := diff_t_same_e(1)
+    match dt_ok:
+        ok(b):
+            if b:
+                passed = passed + 1
+        err(_e):
+            passed = passed + 0
+
+    dt_err := diff_t_same_e(0)
+    match dt_err:
+        ok(_b):
+            passed = passed + 0
+        err(e):
+            if e == 42:
+                passed = passed + 1
+
+    # 5. Unit return type (bare return & fallthrough)
+    mut seen: List<u64> := []
+    unit_fallthrough(0, seen)
+    unit_fallthrough(1, seen)
+    if seen.len() == 1 and seen.get(0).or(0) == 77:
+        passed = passed + 1
+    seen.free()
+
+    # 6. Negative compile-time checks (exhaustiveness, T/E, Unit, tuple)
+    passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(1)\npub fn main() -> u64:\n    r := f()\n    match r:\n        ok(v):\n            return v\n    return 0\n", 84)
+    passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(true)\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return err(true)\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn a() -> Result<u64, bool>:\n    return err(true)\nfn b() -> Result<u64, u64>:\n    v := a()?\n    return ok(v)\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn u() -> Unit:\n    return 42\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn f() -> Result<(u64, u64), u64>:\n    return ok(1)\npub fn main() -> u64:\n    return 0\n", 93)
+
+    if passed == 16:
+        println("RESULT_ABI_MATCH_VERIFY: PASS (16/16)")
+        return 0
+    print("RESULT_ABI_MATCH_VERIFY: FAIL passed=")
+    println(passed)
+    return 1

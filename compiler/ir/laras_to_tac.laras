@@ -31,6 +31,8 @@ fn resolve_type_annotation_flags(source: string, kinds: List<u64>, sts: List<u64
         return rules.type_i64()
     if token_word_eq(source, sts, lens, cursor, "bool") == 1:
         return rules.type_bool()
+    if token_word_eq(source, sts, lens, cursor, "Unit") == 1:
+        return rules.type_unit()
     if token_word_eq(source, sts, lens, cursor, "string") == 1:
         return rules.type_string()
     if tac_state.tk_at(kinds, cursor) == 54 and tac_state.tk_at(kinds, cursor + 1) == 42:
@@ -1944,11 +1946,10 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                 tac_state.st_set(st_buffer, 3, payload_rc)
                                 return 0
                             res_tag_r := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, res_tag_num)
-                            res_size := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 16)
                             res_w0 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
                             res_w1 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 1)
                             res_box := tac_state.fresh_vreg(st_buffer)
-                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_alloc(), res_box, res_size, 0, enclosing_ctor_ret)
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_stack_words(), res_box, 2, 0, enclosing_ctor_ret)
                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w0, res_tag_r, rules.type_u64())
                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w1, payload_v, expected_payload)
                             lhs_v = res_box
@@ -1991,8 +1992,6 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                 emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, lhs_v, 0, enclosing_ret_type)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), try_l_ok, 0, 0, 0)
-                try_rel_r := tac_state.fresh_vreg(st_buffer)
-                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_release(), try_rel_r, lhs_v, 0, rules.type_u64())
                 lhs_v = try_val
                 tac_state.st_set(st_buffer, 0, cp + 1)
                 continue
@@ -3041,6 +3040,63 @@ fn emit_destructure_assign(source_v: u64, out_names: List<u64>, mut sym_h: List<
         index = index + 1
     return 0
 
+fn parse_value_result_match(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut count_stk: List<u64>, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
+    cursor_position := tac_state.st_get(st_buffer, 0)
+    if tac_state.tk_at(kinds, cursor_position + 2) != 22 or tac_state.tk_at(kinds, cursor_position + 3) != 90 or tac_state.tk_at(kinds, cursor_position + 4) != 91:
+        return 84
+    mv_key := consts.hash_span(source, sts.get(cursor_position + 1).or(0), lens.get(cursor_position + 1).or(0))
+    mv_index := binding_index(sym_h, mv_key)
+    if mv_index == 999999:
+        return 83
+    res_reg := sym_v.get(mv_index).or(0) / 4
+    res_type := register_type(st_buffer, ops, dsts, tys, res_reg)
+    if rules.is_result_type(res_type) != 1:
+        return rules.error_type_mismatch()
+    tag_reg := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, res_reg, 0, rules.type_u64())
+    zero := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
+    is_ok := tac_state.fresh_vreg(st_buffer)
+    failure := tac_state.fresh_label(st_buffer)
+    done := tac_state.fresh_label(st_buffer)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_eq(), is_ok, tag_reg, zero, rules.type_bool())
+    tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, failure, is_ok, rules.type_bool())
+    mut cursor := cursor_position + 5
+    mut arm := 0
+    while arm < 2:
+        if tac_state.tk_at(kinds, cursor) != 51 + arm or tac_state.tk_at(kinds, cursor + 1) != 20 or tac_state.tk_at(kinds, cursor + 2) != 10 or tac_state.tk_at(kinds, cursor + 3) != 21:
+            return 84
+        if tac_state.tk_at(kinds, cursor + 4) != 22 or tac_state.tk_at(kinds, cursor + 5) != 90 or tac_state.tk_at(kinds, cursor + 6) != 91:
+            return 84
+        mut arm_names: List<u64> := []
+        mut arm_values: List<u64> := []
+        inherit_bindings(sym_h, arm_names)
+        inherit_bindings(sym_v, arm_values)
+        arm_names.add(consts.hash_span(source, sts.get(cursor + 2).or(0), lens.get(cursor + 2).or(0)))
+        mut payload_t := rules.result_ok_type(res_type)
+        if arm == 1:
+            payload_t = rules.result_err_type(res_type)
+        payload_reg := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, res_reg, 1, payload_t)
+        bind_register(arm_values, payload_reg, 0)
+        tac_state.st_set(st_buffer, 0, cursor + 7)
+        parse_block(source, kinds, vals, sts, lens, function_names, modules, arm_names, arm_values, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+        merge_bindings(sym_v, arm_values)
+        arm_names.free()
+        arm_values.free()
+        if tac_state.st_get(st_buffer, 3) != 0:
+            return tac_state.st_get(st_buffer, 3)
+        cursor = tac_state.st_get(st_buffer, 0)
+        if tac_state.tk_at(kinds, cursor) != 92:
+            return 84
+        cursor = cursor + 1
+        if arm == 0:
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), done, 0, 0, 0)
+            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), failure, 0, 0, 0)
+        arm = arm + 1
+    if tac_state.tk_at(kinds, cursor) != 92:
+        return 84
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), done, 0, 0, 0)
+    tac_state.st_set(st_buffer, 0, cursor + 1)
+    return 0
+
 fn parse_match_statement(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut brk_stk: List<u64>, mut count_stk: List<u64>, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
     cursor := tac_state.st_get(st_buffer, 0)
     if tac_state.tk_at(kinds, cursor + 1) == 10 and (tac_state.tk_at(kinds, cursor + 2) == 22 or (tac_state.tk_at(kinds, cursor + 2) == 27 and tac_state.tk_at(kinds, cursor + 4) == 22)):
@@ -3052,6 +3108,8 @@ fn parse_match_statement(source: string, kinds: List<u64>, vals: List<u64>, sts:
                 mv_declaration := raw_desc - 4294967296
                 if tac_state.tk_at(kinds, mv_declaration) == 59 or tac_state.tk_at(kinds, cursor + 2) == 27:
                     return parse_enum_match(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+            elif tac_state.tk_at(kinds, cursor + 2) == 22 and rules.is_result_type(register_type(st_buffer, ops, dsts, tys, raw_desc)) == 1:
+                return parse_value_result_match(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
     return parse_result_match(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
 
 fn parse_print_statement(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, mut sym_h: List<u64>, mut sym_v: List<u64>, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
@@ -3153,10 +3211,14 @@ fn parse_return_statement(source: string, kinds: List<u64>, vals: List<u64>, sts
     next_tk := tac_state.tk_at(kinds, cursor + 1)
     if next_tk == 90 or next_tk == 92 or next_tk == 99:
         zv := tac_state.fresh_vreg(st_buffer)
+        enclosing_unit_ret := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
+        mut bare_ret_ty := rules.type_u64()
+        if enclosing_unit_ret == rules.type_unit():
+            bare_ret_ty = rules.type_unit()
         emit_with_frees(st_buffer, ops, dsts, a1s, a2s, tys, 0, 0)
         emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.type_u64())
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, rules.type_u64())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, bare_ret_ty)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, bare_ret_ty)
         return 0
     mut rv := parse_expr(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, 1, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
     if tac_state.st_get(st_buffer, 3) != 0:
@@ -5574,10 +5636,11 @@ fn lower_one_function(source: string, kinds: List<u64>, vals: List<u64>, sts: Li
     mut is_void_header: u64 := 0
     if header_colon > 0 and tac_state.tk_at(kinds, header_colon - 1) == 21:
         is_void_header = 1
-    if is_void_header == 1 and tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
+    enclosing_ret_at_end := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
+    if (is_void_header == 1 or enclosing_ret_at_end == rules.type_unit()) and tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
         zv := tac_state.fresh_vreg(st_buffer)
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.type_u64())
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, rules.type_u64())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, enclosing_ret_at_end)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, enclosing_ret_at_end)
     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), fid, 0, 0, 0)
     sym_h.free()
     sym_v.free()

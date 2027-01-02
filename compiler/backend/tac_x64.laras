@@ -9357,8 +9357,11 @@ fn resolve_relocations(text_bytes: List<u64>, text_offs: List<u64>, is_linux: u6
         pk = pk + 1
     return 0
 
-fn count_frame_views(ops: List<u64>, a1s: List<u64>, index: u64) -> u64:
+fn count_frame_views(ops: List<u64>, a1s: List<u64>, tys: List<u64>, is_linux: u64, index: u64) -> u64:
     mut view_count := 0
+    mut target_is_x64 := 1
+    if is_linux == 2:
+        target_is_x64 = 0
     mut scan := index + 1
     while scan < ops.len() and ops.get(scan).or(0) != tac.op_fn_end():
         if ops.get(scan).or(0) == tac.op_tail_view() or ops.get(scan).or(0) == tac.op_word_tail():
@@ -9368,6 +9371,8 @@ fn count_frame_views(ops: List<u64>, a1s: List<u64>, index: u64) -> u64:
         elif ops.get(scan).or(0) == tac.op_stack_bytes():
             view_count = view_count + 1 + (a1s.get(scan).or(0) + 15) / 16
         elif ops.get(scan).or(0) == tac.op_list_new():
+            view_count = view_count + 2
+        elif ops.get(scan).or(0) == tac.op_call() and rules.is_pair_return_type(tys.get(scan).or(0), target_is_x64) == 1:
             view_count = view_count + 2
         scan = scan + 1
     return view_count
@@ -9467,6 +9472,56 @@ fn emit_direct_call(mut code: List<u64>, mut pending_source: List<u64>, rv_vregs
     emit_store_v_rax(code, rv_vregs, digit_value)
     return 0
 
+fn emit_direct_call_pair(mut code: List<u64>, mut pending_source: List<u64>, rv_vregs: List<u64>, is_linux: u64, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, a1: u64, digit_value: u64, view_slot: u64) -> u64:
+    mut ci := 0
+    while ci < pending_source.len():
+        emit_load_argument_v(code, is_linux, rv_vregs, ci, pending_source.get(ci).or(0))
+        ci = ci + 1
+
+    _cps2 := clear_list(pending_source)
+    # call rel32
+    b_u8(code, 232)
+    emit_rel32_patch(code, p_position, p_kind, p_tgt, 2, a1)
+    # Spill callee (rax=tag, rdx=payload) into caller stack descriptor + 2-word payload
+    # lea rcx, [rbp + disp32_slot(view_slot + 2)]
+    b_u8(code, 72)
+    b_u8(code, 141)
+    b_u8(code, 141)
+    b_u32(code, disp32_slot(view_slot + 2))
+    # lea r11, [rcx + 16]
+    b_u8(code, 76)
+    b_u8(code, 141)
+    b_u8(code, 89)
+    b_u8(code, 16)
+    # mov [rcx], r11
+    b_u8(code, 76)
+    b_u8(code, 137)
+    b_u8(code, 25)
+    # mov qword [rcx + 8], 2
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 65)
+    b_u8(code, 8)
+    b_u8(code, 2)
+    b_u8(code, 0)
+    b_u8(code, 0)
+    b_u8(code, 0)
+    # mov [r11], rax
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 3)
+    # mov [r11 + 8], rdx
+    b_u8(code, 73)
+    b_u8(code, 137)
+    b_u8(code, 83)
+    b_u8(code, 8)
+    # mov rax, rcx
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 200)
+    emit_store_v_rax(code, rv_vregs, digit_value)
+    return view_slot + 4
+
 fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, view_slot: u64, has_arguments: u64, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
     if opcode == tac.op_print_u64():
         emit_operation_print_u64(code, p_position, p_kind, p_tgt, is_linux, a1)
@@ -9526,8 +9581,8 @@ fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_lin
     # No silent fallback on unsupported opcodes
     return 71
 
-fn emit_function_frame(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, index: u64, mx_v: u64, opt_level: u64, is_linux: u64, allow_nonleaf: u64, training: u64, runtime_flags: u64, mut rv_vregs: List<u64>, mut code: List<u64>) -> u64:
-    view_count := count_frame_views(ops, a1s, index)
+fn emit_function_frame(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, index: u64, mx_v: u64, opt_level: u64, is_linux: u64, allow_nonleaf: u64, training: u64, runtime_flags: u64, mut rv_vregs: List<u64>, mut code: List<u64>) -> u64:
+    view_count := count_frame_views(ops, a1s, tys, is_linux, index)
     mut max_cs := 0
     if opt_level >= 2:
         if is_linux == 1 and training == 0:
@@ -9632,11 +9687,12 @@ fn count_edge(mut code: List<u64>, slot: u64, training: u64):
         b_u32(code, 4294965248 + slot * 8)
         b_u8(code, 157)
 
-fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, options: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, mut function_keys: List<u64>, mut function_offs: List<u64>, mut label_fns: List<u64>, mut label_ids: List<u64>, mut label_offs: List<u64>, mut p_label_fns: List<u64>, mut p_label_ids: List<u64>, profile: List<u64>) -> u64:
+fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_offs: List<u64>, text_lens: List<u64>, options: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, mut function_keys: List<u64>, mut function_offs: List<u64>, mut label_fns: List<u64>, mut label_ids: List<u64>, mut label_offs: List<u64>, mut p_label_fns: List<u64>, mut p_label_ids: List<u64>, profile: List<u64>) -> u64:
     opt_level := options & 3
     mode := (options >> 2) & 3
     training := (options >> 4) & 1
-    runtime_flags := options >> 5
+    is_linux := (options >> 5) & 3
+    runtime_flags := options >> 7
     mut slot := 0
     has_arguments := mode & 1
     allow_nonleaf := mode >> 1
@@ -9676,7 +9732,7 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
             mx_v := fn_max_vreg(ops, dsts, a1s, a2s, index)
             # Borrowed slice descriptors live in the current frame, including in loops.
             view_slot = mx_v + 2
-            cs_save_base = emit_function_frame(ops, dsts, a1s, a2s, index, mx_v, opt_level, is_linux, allow_nonleaf, training, runtime_flags, rv_vregs, code)
+            cs_save_base = emit_function_frame(ops, dsts, a1s, a2s, tys, index, mx_v, opt_level, is_linux, allow_nonleaf, training, runtime_flags, rv_vregs, code)
             if a1 > tac.max_arguments():
                 result = 70
                 break
@@ -9688,8 +9744,27 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
             continue
 
         if opcode == tac.op_fn_end() or opcode == tac.op_ret():
-            if opcode == tac.op_ret() and not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
-                emit_load_rax_v(code, rv_vregs, a1)
+            if opcode == tac.op_ret():
+                if not (opt_level >= 1 and rax_valid == 1 and rax_vreg == a1):
+                    emit_load_rax_v(code, rv_vregs, a1)
+                mut target_is_x64 := 1
+                if is_linux == 2:
+                    target_is_x64 = 0
+                if rules.is_pair_return_type(tys.get(index).or(0), target_is_x64) == 1:
+                    # Load (tag, payload) from stack descriptor into (rax, rdx)
+                    # mov rcx, [rax]
+                    b_u8(code, 72)
+                    b_u8(code, 139)
+                    b_u8(code, 8)
+                    # mov rax, [rcx]
+                    b_u8(code, 72)
+                    b_u8(code, 139)
+                    b_u8(code, 1)
+                    # mov rdx, [rcx + 8]
+                    b_u8(code, 72)
+                    b_u8(code, 139)
+                    b_u8(code, 81)
+                    b_u8(code, 8)
             rax_valid = 0
             bc_current = bc_current + 1
             emit_epilogue_cs(code, rv_vregs, cs_save_base)
@@ -9802,7 +9877,13 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
                 b_u32(code, rel32_diff(function_body_offset, code.len() + 4))
                 index = index + 2
                 continue
-            _ := emit_direct_call(code, pending_source, rv_vregs, is_linux, p_position, p_kind, p_tgt, a1, digit_value)
+            mut call_x64 := 1
+            if is_linux == 2:
+                call_x64 = 0
+            if rules.is_pair_return_type(tys.get(index).or(0), call_x64) == 1:
+                view_slot = emit_direct_call_pair(code, pending_source, rv_vregs, is_linux, p_position, p_kind, p_tgt, a1, digit_value, view_slot)
+            else:
+                _ := emit_direct_call(code, pending_source, rv_vregs, is_linux, p_position, p_kind, p_tgt, a1, digit_value)
             rax_valid = 1
             rax_vreg = digit_value
             bc_current = bc_current + 1
@@ -9825,8 +9906,8 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
     rv_vregs.free()
     return result
 
-## Emit an x64 program and resolve its branch, function and text relocations.
-pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, opt_level: u64, mut code: List<u64>, profile: List<u64>) -> u64:
+## Emit an x64 program with typed IR metadata (enables layout-driven pair return ABI).
+pub fn compile_tac_to_x64_string_opt_typed(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, opt_level: u64, mut code: List<u64>, profile: List<u64>) -> u64:
     # Entry stub: call entry_fn_id; on Linux: mov edi, eax; mov eax, 60; syscall; on Win64: ret
     # When str_lens.len() > 0, patches RIP-relative/abs addresses for .rodata/.rdata prints.
     mut p_position: List<u64> := []
@@ -9890,7 +9971,7 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
     if has_sb == 1 or has_lists == 1 or has_arguments == 1:
         r14_live = 1
     runtime_flags := has_arguments + r14_live * 2 + has_services * 4 + has_extension_ops * 8
-    mut relocation_status := emit_instruction_stream(ops, dsts, a1s, a2s, text_offs, text_lens, is_linux, opt_level + mode * 4 + training * 16 + runtime_flags * 32, code, p_position, p_kind, p_tgt, function_keys, function_offs, label_fns, label_ids, label_offs, p_label_fns, p_label_ids, profile)
+    mut relocation_status := emit_instruction_stream(ops, dsts, a1s, a2s, tys, text_offs, text_lens, opt_level + mode * 4 + training * 16 + is_linux * 32 + runtime_flags * 128, code, p_position, p_kind, p_tgt, function_keys, function_offs, label_fns, label_ids, label_offs, p_label_fns, p_label_ids, profile)
     mut label_index: List<u64> := []
     mut function_index: List<u64> := []
     if relocation_status == 0:
@@ -10385,4 +10466,11 @@ pub fn pack_pe32plus(code: List<u64>, mut out: List<u64>) -> u64:
     while out.len() < 512 + txt_size:
         b_u8(out, 0)
     return out.len()
+
+## Legacy untyped entry point forwarding with empty type metadata.
+pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, entry_function_id: u64, is_linux: u64, opt_level: u64, mut code: List<u64>, profile: List<u64>) -> u64:
+    mut empty_tys: List<u64> := []
+    rc := compile_tac_to_x64_string_opt_typed(ops, dsts, a1s, a2s, empty_tys, text_bytes, text_offs, text_lens, entry_function_id, is_linux, opt_level, code, profile)
+    empty_tys.free()
+    return rc
 
