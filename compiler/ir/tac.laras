@@ -593,6 +593,84 @@ pub fn tac_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64
     issue.free()
     return code
 
+fn verify_hash(key: u64, mask: u64) -> u64:
+    lo := key & 65535
+    mid := (key >> 16) & 65535
+    hi := (key >> 32) & 65535
+    return (lo * 2654435761 + mid * 40503 + hi * 2246822519) & mask
+
+fn verify_set_grow(new_cap: u64, mut keys: List<u64>, mut gens: List<u64>):
+    mut i := 0
+    while i < gens.len():
+        gens.set(i, 0)
+        i = i + 1
+    while keys.len() < new_cap:
+        keys.add(0)
+        gens.add(0)
+
+fn verify_set_has(keys: List<u64>, gens: List<u64>, mask: u64, gen: u64, key: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) != gen:
+            return 0
+        if keys.get(slot).or(0) == key:
+            return 1
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 0
+
+fn verify_set_add(mut keys: List<u64>, mut gens: List<u64>, mask: u64, gen: u64, key: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) != gen:
+            keys.set(slot, key)
+            gens.set(slot, gen)
+            return 0
+        if keys.get(slot).or(0) == key:
+            return 1
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 2
+
+fn verify_map_get(keys: List<u64>, vals: List<u64>, gens: List<u64>, mask: u64, key: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) == 0:
+            return 999999
+        if keys.get(slot).or(0) == key:
+            return vals.get(slot).or(999999)
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 999999
+
+fn verify_map_put(mut keys: List<u64>, mut vals: List<u64>, mut gens: List<u64>, mask: u64, key: u64, value: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) == 0:
+            keys.set(slot, key)
+            vals.set(slot, value)
+            gens.set(slot, 1)
+            return 0
+        if keys.get(slot).or(0) == key:
+            return 1
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 2
+
+fn next_pow2_min(n: u64, floor: u64) -> u64:
+    mut cap := floor
+    while cap < n:
+        cap = cap * 2
+    return cap
+
 ## Record the enclosing function for a rejected instruction or exit path.
 ## Stream-level failures without an identifiable function leave issue empty.
 pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, mut issue: List<u64>) -> u64:
@@ -601,18 +679,51 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
         return verify_bad_stream_length()
 
     mut error_code: u64 := 0
-    mut function_ids: List<u64> := []
+    mut fn_count := 0
     mut fi := 0
     while fi < count and error_code == 0:
         fop := ops.get(fi).or(0)
         if is_valid_opcode(fop) == 0:
             error_code = verify_bad_opcode()
-        else:
-            if fop == op_fn_begin():
-                if list_has(function_ids, dsts.get(fi).or(0)) == 1 or a1s.get(fi).or(0) > max_arguments():
-                    error_code = verify_bad_callee()
-                function_ids.add(dsts.get(fi).or(0))
+        elif fop == op_fn_begin():
+            fn_count = fn_count + 1
         fi = fi + 1
+
+    fn_cap := next_pow2_min(fn_count * 2 + 16, 64)
+    fn_mask := fn_cap - 1
+    mut fn_keys: List<u64> := []
+    mut fn_pcs: List<u64> := []
+    mut fn_gens: List<u64> := []
+    verify_set_grow(fn_cap, fn_keys, fn_gens)
+    mut fzi := 0
+    while fzi < fn_cap:
+        fn_pcs.add(0)
+        fzi = fzi + 1
+
+    if error_code == 0:
+        fi = 0
+        while fi < count and error_code == 0:
+            if ops.get(fi).or(0) == op_fn_begin():
+                if a1s.get(fi).or(0) > max_arguments():
+                    error_code = verify_bad_callee()
+                elif verify_map_put(fn_keys, fn_pcs, fn_gens, fn_mask, dsts.get(fi).or(0), fi) != 0:
+                    error_code = verify_bad_callee()
+            fi = fi + 1
+
+    # Reusable generation-stamped hash sets for per-function labels and defined vregs (O(1)).
+    mut lbl_cap := 256
+    mut lbl_mask := lbl_cap - 1
+    mut lbl_keys: List<u64> := []
+    mut lbl_gens: List<u64> := []
+    verify_set_grow(lbl_cap, lbl_keys, lbl_gens)
+    mut lbl_gen := 1
+
+    mut def_cap := 2048
+    mut def_mask := def_cap - 1
+    mut def_keys: List<u64> := []
+    mut def_gens: List<u64> := []
+    verify_set_grow(def_cap, def_keys, def_gens)
+    mut def_gen := 1
 
     mut enclosing := 0
     mut in_function := 0
@@ -630,22 +741,38 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                 in_function = 1
                 saw_ret = 0
                 nparams := a1s.get(index).or(0)
-                mut lbls: List<u64> := []
-                mut defs: List<u64> := []
-                mut pi := 0
-                while pi < nparams:
-                    defs.add(pi)
-                    pi = pi + 1
+                lbl_gen = lbl_gen + 1
+                def_gen = def_gen + 1
                 mut inner_index := index + 1
+                mut fn_lbl_count := 0
                 while inner_index < count and ops.get(inner_index).or(0) != op_fn_end():
                     if ops.get(inner_index).or(0) == op_label():
-                        if list_has(lbls, dsts.get(inner_index).or(0)) == 1:
-                            error_code = verify_bad_label()
-                        lbls.add(dsts.get(inner_index).or(0))
+                        fn_lbl_count = fn_lbl_count + 1
                     inner_index = inner_index + 1
                 if inner_index >= count:
                     error_code = verify_unbalanced_fn()
                 else:
+                    fn_span := inner_index - index
+                    if fn_lbl_count * 2 + 16 > lbl_cap:
+                        lbl_cap = next_pow2_min(fn_lbl_count * 2 + 16, lbl_cap)
+                        lbl_mask = lbl_cap - 1
+                        verify_set_grow(lbl_cap, lbl_keys, lbl_gens)
+                        lbl_gen = 1
+                    if (fn_span + nparams) * 2 + 32 > def_cap:
+                        def_cap = next_pow2_min((fn_span + nparams) * 2 + 32, def_cap)
+                        def_mask = def_cap - 1
+                        verify_set_grow(def_cap, def_keys, def_gens)
+                        def_gen = 1
+                    mut pi := 0
+                    while pi < nparams:
+                        _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, pi)
+                        pi = pi + 1
+                    mut li := index + 1
+                    while li < inner_index and error_code == 0:
+                        if ops.get(li).or(0) == op_label():
+                            if verify_set_add(lbl_keys, lbl_gens, lbl_mask, lbl_gen, dsts.get(li).or(0)) != 0:
+                                error_code = verify_bad_label()
+                        li = li + 1
                     mut pending := 0
                     mut key_item := index + 1
                     while key_item < inner_index and error_code == 0:
@@ -666,57 +793,55 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                                 error_code = verify_bad_callee()
                             pending = pending + 1
                         elif kop == op_call():
-                            callee_pc := find_fn_pc(ops, dsts, ka1)
+                            callee_pc := verify_map_get(fn_keys, fn_pcs, fn_gens, fn_mask, ka1)
                             if callee_pc == 999999 or pending != ka2 or a1s.get(callee_pc).or(0) != ka2:
                                 error_code = verify_bad_callee()
                             pending = 0
                         elif pending != 0:
                             error_code = verify_bad_callee()
                         if kop == op_jmp() or kop == op_br_false():
-                            if list_has(lbls, kdst) == 0:
+                            if verify_set_has(lbl_keys, lbl_gens, lbl_mask, lbl_gen, kdst) == 0:
                                 error_code = verify_bad_label()
                         if error_code == 0 and kop == op_br_false():
                             if rules.ir_check_branch_cond(tys.get(key_item).or(0)) != rules.code_ok():
                                 error_code = rules.error_non_bool_cond()
                         if error_code == 0 and host_service(kop) == 1:
-                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0 or list_has(defs, kdst) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka2) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, kdst) == 0:
                                 error_code = verify_undef_vreg()
                         elif error_code == 0 and is_binop_opcode(kop) == 1:
-                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka2) == 0:
                                 error_code = verify_undef_vreg()
                             else:
-                                defs.add(kdst)
+                                _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, kdst)
                         elif error_code == 0 and is_unary_use_a1(kop) == 1:
-                            if list_has(defs, ka1) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0:
                                 error_code = verify_undef_vreg()
                             else:
                                 if (kop >= op_open_path() and kop <= op_make_dir()) or kop == op_stdin_ready() or kop == op_sleep_ms() or kop == op_wait_pid() or kop == op_spawn_path() or kop == op_getrandom() or kop == op_set_nonblock() or kop == op_alloc() or kop == op_release() or kop == op_bytes() or kop == op_narrow_u8() or kop == op_arg() or kop == op_copy() or kop == op_list_length() or kop == op_list_sum() or kop == op_string_length() or kop == op_fs_read():
-                                    defs.add(kdst)
+                                    _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, kdst)
                         elif error_code == 0 and (kop == op_iconst() or kop == op_stack_words() or kop == op_stack_bytes() or kop == op_string_lit() or kop == op_list_new() or kop == op_sb_length() or kop == op_sb_as_string() or kop == op_argc() or kop == op_epoll_create()):
-                            defs.add(kdst)
+                            _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, kdst)
                         elif error_code == 0 and kop == op_call():
-                            if list_has(function_ids, ka1) == 0:
+                            if verify_map_get(fn_keys, fn_pcs, fn_gens, fn_mask, ka1) == 999999:
                                 error_code = verify_bad_callee()
                             else:
-                                defs.add(kdst)
+                                _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, kdst)
                         elif error_code == 0 and (kop == op_list_set() or kop == op_byte_set() or kop == op_word_set()):
-                            if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, kdst) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka2) == 0:
                                 error_code = verify_undef_vreg()
                         elif error_code == 0 and kop == op_list_add():
-                            if list_has(defs, kdst) == 0 or list_has(defs, ka1) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, kdst) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0:
                                 error_code = verify_undef_vreg()
                         elif error_code == 0 and ((kop >= op_tail_view() and kop <= op_rename_noreplace()) or kop == op_stat_path() or kop == op_word_get() or kop == op_word_tail() or kop == op_byte_get() or kop == op_list_get() or kop == op_string_at() or kop == op_write_exec() or kop == op_fs_write() or kop == op_string_mod_path()):
-                            if list_has(defs, ka1) == 0 or list_has(defs, ka2) == 0:
+                            if verify_set_has(def_keys, def_gens, def_mask, def_gen, ka1) == 0 or verify_set_has(def_keys, def_gens, def_mask, def_gen, ka2) == 0:
                                 error_code = verify_undef_vreg()
                             else:
-                                defs.add(kdst)
+                                _da := verify_set_add(def_keys, def_gens, def_mask, def_gen, kdst)
                         key_item = key_item + 1
                     if pending != 0 and error_code == 0:
                         error_code = verify_bad_callee()
                 if error_code == 0:
                     error_code = verify_exit_paths(ops, dsts, index, inner_index)
-                defs.free()
-                lbls.free()
         if error_code == 0 and opcode == op_ret():
             saw_ret = 1
             if in_function == 0:
@@ -731,7 +856,13 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
                     enclosing = 0
                     in_function = 0
         index = index + 1
-    function_ids.free()
+    def_keys.free()
+    def_gens.free()
+    lbl_keys.free()
+    lbl_gens.free()
+    fn_keys.free()
+    fn_pcs.free()
+    fn_gens.free()
     if enclosing != 0 and (error_code != 0 or in_function != 0):
         issue.add(enclosing)
     if error_code != 0:
