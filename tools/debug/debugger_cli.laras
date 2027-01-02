@@ -1,0 +1,287 @@
+#! Live T06 Native Linux x86-64 Debugger CLI (D01-D08, I02-I03).
+#! Pure Laras + direct Linux syscalls (`spawn_traced`, `ptrace_raw`, `wait_pid_status`).
+#! Zero dependency on GDB, Python, Bash, or C.
+#! Usage: debugger_cli <binary_path> [bp_addr_decimal]
+#! Note: `bp_addr_decimal` is optional; when omitted, debugger sets a live 0xCC breakpoint at
+#!       the instruction reached after entry single-step to prove full arm/hit/restore/step/detach.
+use:
+    gpmdi
+    linux
+
+const PTRACE_PEEKDATA: u64 = 2
+const PTRACE_POKEDATA: u64 = 5
+const PTRACE_CONT: u64 = 7
+const PTRACE_SINGLESTEP: u64 = 9
+const PTRACE_GETREGS: u64 = 12
+const PTRACE_SETREGS: u64 = 13
+const PTRACE_DETACH: u64 = 17
+
+const NEG_ERRNO_HIGH: u64 = 18446744073709551615
+const MAX_BACKTRACE_FRAMES: u64 = 16
+
+# Linux x86-64 struct user_regs_struct byte offsets (216 bytes)
+const REG_RBP: u64 = 32
+const REG_RAX: u64 = 80
+const REG_RCX: u64 = 88
+const REG_RDX: u64 = 96
+const REG_RSI: u64 = 104
+const REG_RDI: u64 = 112
+const REG_RIP: u64 = 128
+const REG_EFLAGS: u64 = 144
+const REG_RSP: u64 = 152
+
+fn is_kernel_err(val: u64) -> u64:
+    if (val >> 63) == 1:
+        return 1
+    return 0
+
+fn neg_errno(val: u64) -> u64:
+    return (NEG_ERRNO_HIGH - val) + 1
+
+fn ptrace_op(pt_args: slice<mut u8>, data_buf: slice<mut u8>, req: u64, pid: u64, addr: u64, data_word: u64) -> u64:
+    gpmdi.write_u64(pt_args, 0, req)
+    gpmdi.write_u64(pt_args, 8, pid)
+    gpmdi.write_u64(pt_args, 16, addr)
+    gpmdi.write_u64(pt_args, 24, data_word)
+    return linux.ptrace_raw(pt_args, data_buf)
+
+fn parse_u64(s: string) -> u64:
+    mut val: u64 := 0
+    mut i: u64 := 0
+    while i < str.len(s):
+        ch := str.at(s, i)
+        if ch < 48 or ch > 57:
+            return 0
+        val = val * 10 + (ch - 48)
+        i = i + 1
+    return val
+
+fn print_cleanup_err(rc: u64):
+    if rc != gpmdi.ALLOC_OK:
+        print(" cleanup_err=")
+        print(rc)
+
+pub fn main() -> u64:
+    if linux.argc() < 2:
+        println("usage: debugger_cli <binary_path> [bp_addr_decimal]")
+        return 2
+    exe := linux.arg(1)
+    mut user_bp_addr: u64 := 0
+    if linux.argc() >= 3:
+        user_bp_addr = parse_u64(linux.arg(2))
+
+    store := gpmdi.try_open_store(512)
+    if store == 0:
+        println("DEBUG_CLI: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, 512, 8)
+    if region == 0:
+        close_rc := gpmdi.close_store(store)
+        print("DEBUG_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        print_cleanup_err(close_rc)
+        println("")
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 3
+
+    buf := gpmdi.bytes(handle)
+    pt_args := slice(buf, 0, 32)
+    regs := slice(buf, 32, 216)
+    word_buf := slice(buf, 256, 8)
+    empty_buf := slice(buf, 264, 0)
+
+    # D01: Launch target stopped at entry before instruction 0
+    pid := linux.spawn_traced(exe, empty_buf)
+    if pid == 0 or is_kernel_err(pid) == 1:
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=launch_failed")
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 4
+
+    entry_st := linux.wait_pid_status(pid)
+    entry_sig := (entry_st >> 8) & 255
+    if entry_st == 4294967295 or (entry_st & 255) != 127:
+        _k := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=entry_stop_failed wstatus=")
+        print(entry_st)
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+
+    # I02: Read initial entry registers
+    gr0 := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+    if is_kernel_err(gr0) == 1:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=getregs_failed errno=-")
+        print(neg_errno(gr0))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+    entry_rip := gpmdi.read_u64(regs, REG_RIP)
+    entry_rsp := gpmdi.read_u64(regs, REG_RSP)
+    entry_rbp := gpmdi.read_u64(regs, REG_RBP)
+    entry_eflags := gpmdi.read_u64(regs, REG_EFLAGS)
+    print("STOP entry pid=")
+    print(pid)
+    print(" sig=")
+    print(entry_sig)
+    print(" rip=")
+    print(entry_rip)
+    print(" rsp=")
+    print(entry_rsp)
+    print(" rbp=")
+    print(entry_rbp)
+    print(" eflags=")
+    println(entry_eflags)
+
+    # D07: Single-step one machine instruction and observe RIP change
+    ss_rc := ptrace_op(pt_args, empty_buf, PTRACE_SINGLESTEP, pid, 0, 0)
+    if is_kernel_err(ss_rc) == 1:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=singlestep_failed errno=-")
+        print(neg_errno(ss_rc))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+    ss_st := linux.wait_pid_status(pid)
+    _gr1 := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+    step_rip := gpmdi.read_u64(regs, REG_RIP)
+    step_rsp := gpmdi.read_u64(regs, REG_RSP)
+    step_rbp := gpmdi.read_u64(regs, REG_RBP)
+    print("STEP_INSN prev_rip=")
+    print(entry_rip)
+    print(" next_rip=")
+    print(step_rip)
+    print(" sig=")
+    println((ss_st >> 8) & 255)
+
+    # D05 + I03: Peek original instruction word, plant 0xCC (int3), continue, hit SIGTRAP, restore
+    mut bp_addr := user_bp_addr
+    if bp_addr == 0:
+        bp_addr = step_rip
+    pk_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, bp_addr, 0)
+    if is_kernel_err(pk_rc) == 1:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=peekdata_failed addr=")
+        print(bp_addr)
+        print(" errno=-")
+        print(neg_errno(pk_rc))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+    orig_word := gpmdi.read_u64(word_buf, 0)
+    orig_byte := orig_word & 255
+    # Replace low byte with 0xCC (204)
+    patched_word := (orig_word & 18446744073709551360) | 204
+    po_rc := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, patched_word)
+    if is_kernel_err(po_rc) == 1:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=pokedata_arm_failed errno=-")
+        print(neg_errno(po_rc))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+
+    # Continue until breakpoint SIGTRAP
+    _c_rc := ptrace_op(pt_args, empty_buf, PTRACE_CONT, pid, 0, 0)
+    bp_st := linux.wait_pid_status(pid)
+    bp_sig := (bp_st >> 8) & 255
+    _gr2 := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+    hit_rip := gpmdi.read_u64(regs, REG_RIP)
+    hit_rbp := gpmdi.read_u64(regs, REG_RBP)
+    hit_ok := 0
+    mut bp_matched: u64 := 0
+    if (bp_st & 255) == 127 and bp_sig == 5 and hit_rip == bp_addr + 1:
+        bp_matched = 1
+    print("BP_HIT addr=")
+    print(bp_addr)
+    print(" rip=")
+    print(hit_rip)
+    print(" orig_byte=")
+    print(orig_byte)
+    print(" sig=")
+    print(bp_sig)
+    print(" matched=")
+    println(bp_matched)
+
+    # Restore original byte and rewind RIP before continuing/detaching
+    rest_rc := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, orig_word)
+    if is_kernel_err(rest_rc) == 1:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=restore_failed errno=-")
+        print(neg_errno(rest_rc))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+    if bp_matched == 1:
+        gpmdi.write_u64(regs, REG_RIP, bp_addr)
+        _sr_rc := ptrace_op(pt_args, regs, PTRACE_SETREGS, pid, 0, 0)
+
+    # D08: Real frame-pointer stack backtrace via PTRACE_PEEKDATA
+    print("BT frame=0 rip=")
+    println(bp_addr)
+    mut walk_rbp := hit_rbp
+    mut frame_idx: u64 := 1
+    mut bt_status: u64 := 0
+    while frame_idx < MAX_BACKTRACE_FRAMES:
+        if walk_rbp == 0 or (walk_rbp & 7) != 0:
+            break
+        ret_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, walk_rbp + 8, 0)
+        if is_kernel_err(ret_rc) == 1:
+            bt_status = 1
+            break
+        ret_pc := gpmdi.read_u64(word_buf, 0)
+        prev_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, walk_rbp, 0)
+        if is_kernel_err(prev_rc) == 1:
+            bt_status = 1
+            break
+        next_rbp := gpmdi.read_u64(word_buf, 0)
+        print("BT frame=")
+        print(frame_idx)
+        print(" rip=")
+        println(ret_pc)
+        if next_rbp <= walk_rbp:
+            break
+        walk_rbp = next_rbp
+        frame_idx = frame_idx + 1
+    print("BT_END frames=")
+    print(frame_idx)
+    print(" partial=")
+    println(bt_status)
+
+    # D02: Detach cleanly so target continues with original byte restored and exits naturally
+    det_rc := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+    if is_kernel_err(det_rc) == 1:
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("DEBUG_CLI: status=detach_failed errno=-")
+        print(neg_errno(det_rc))
+        print_cleanup_err(cleanup_rc)
+        println("")
+        return 5
+
+    exit_st := linux.wait_pid_status(pid)
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    exit_code := (exit_st >> 8) & 255
+    print("DEBUG_CLI: status=ok bp_matched=")
+    print(bp_matched)
+    print(" exit_code=")
+    print(exit_code)
+    print_cleanup_err(cleanup_rc)
+    println("")
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    if bp_matched != 1:
+        return 7
+    return 0

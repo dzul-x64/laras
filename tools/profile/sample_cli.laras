@@ -1,0 +1,151 @@
+#! Live T08 Native PC Sampling CLI (R01, R02, R04, R05).
+#! Pure Laras + direct Linux syscalls (`spawn_traced`, `ptrace_raw`, `kill_pid`, `sleep_ms`, `wait_pid_status`).
+#! Samples REAL live instruction pointers (RIP) of an executing target via periodic SIGSTOP + PTRACE_GETREGS,
+#! aggregates hit counts in a bounded GPMDI-owned table, reports unknown/overflow separately, and exits cleanly.
+use:
+    gpmdi
+    linux
+
+const PTRACE_CONT: u64 = 7
+const PTRACE_GETREGS: u64 = 12
+const PTRACE_DETACH: u64 = 17
+const SIGSTOP: u64 = 19
+const REG_RIP: u64 = 128
+const MAX_BUCKETS: u64 = 64
+const MAX_SAMPLES: u64 = 200
+const SAMPLE_INTERVAL_MS: u64 = 1
+
+fn is_kernel_err(val: u64) -> u64:
+    if (val >> 63) == 1:
+        return 1
+    return 0
+
+fn ptrace_op(pt_args: slice<mut u8>, data_buf: slice<mut u8>, req: u64, pid: u64, addr: u64, data_word: u64) -> u64:
+    gpmdi.write_u64(pt_args, 0, req)
+    gpmdi.write_u64(pt_args, 8, pid)
+    gpmdi.write_u64(pt_args, 16, addr)
+    gpmdi.write_u64(pt_args, 24, data_word)
+    return linux.ptrace_raw(pt_args, data_buf)
+
+pub fn main() -> u64:
+    if linux.argc() < 2:
+        println("usage: sample_cli <binary_path>")
+        return 2
+    exe := linux.arg(1)
+
+    # GPMDI layout: pt_args(32) + regs(216) + bucket_pcs(512) + bucket_cnts(512) = 1280 bytes
+    store := gpmdi.try_open_store(2048)
+    if store == 0:
+        println("SAMPLE_CLI: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, 2048, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        println("SAMPLE_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        return 3
+
+    buf := gpmdi.bytes(handle)
+    pt_args := slice(buf, 0, 32)
+    regs := slice(buf, 32, 216)
+    empty_buf := slice(buf, 256, 0)
+    bucket_pcs := slice(buf, 264, 512)
+    bucket_cnts := slice(buf, 776, 512)
+    mut bi: u64 := 0
+    while bi < 1024:
+        buf[264 + bi] = 0
+        bi = bi + 1
+
+    pid := linux.spawn_traced(exe, empty_buf)
+    if pid == 0 or is_kernel_err(pid) == 1:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_CLI: status=launch_failed")
+        return 4
+
+    entry_st := linux.wait_pid_status(pid)
+    if entry_st == 4294967295 or (entry_st & 255) != 127:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_CLI: status=entry_stop_failed")
+        return 5
+
+    mut used_buckets: u64 := 0
+    mut accepted: u64 := 0
+    mut lost_overflow: u64 := 0
+    mut exit_code: u64 := 0
+    mut exited: u64 := 0
+    mut iter: u64 := 0
+
+    while iter < MAX_SAMPLES:
+        _c := ptrace_op(pt_args, empty_buf, PTRACE_CONT, pid, 0, 0)
+        _sl := linux.sleep_ms(SAMPLE_INTERVAL_MS)
+        _k := linux.terminate(pid, SIGSTOP)
+        st := linux.wait_pid_status(pid)
+        if st == 4294967295:
+            break
+        if (st & 127) == 0:
+            exit_code = (st >> 8) & 255
+            exited = 1
+            break
+        if (st & 255) != 127:
+            exited = 1
+            break
+        gr := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+        if is_kernel_err(gr) == 0:
+            pc := gpmdi.read_u64(regs, REG_RIP)
+            accepted = accepted + 1
+            # Group by 16-byte instruction cacheline bucket
+            bkey := pc & 18446744073709551600
+            mut found: u64 := 0
+            mut j: u64 := 0
+            while j < used_buckets:
+                if gpmdi.read_u64(bucket_pcs, j * 8) == bkey:
+                    gpmdi.write_u64(bucket_cnts, j * 8, gpmdi.read_u64(bucket_cnts, j * 8) + 1)
+                    found = 1
+                    break
+                j = j + 1
+            if found == 0:
+                if used_buckets < MAX_BUCKETS:
+                    gpmdi.write_u64(bucket_pcs, used_buckets * 8, bkey)
+                    gpmdi.write_u64(bucket_cnts, used_buckets * 8, 1)
+                    used_buckets = used_buckets + 1
+                else:
+                    lost_overflow = lost_overflow + 1
+        iter = iter + 1
+
+    if exited == 0:
+        _d := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)
+        est := linux.wait_pid_status(pid)
+        if (est & 127) == 0:
+            exit_code = (est >> 8) & 255
+
+    mut j: u64 := 0
+    while j < used_buckets:
+        bpc := gpmdi.read_u64(bucket_pcs, j * 8)
+        bcnt := gpmdi.read_u64(bucket_cnts, j * 8)
+        mut pct: u64 := 0
+        if accepted > 0:
+            pct = (bcnt * 100) / accepted
+        print("HOTSPOT pc_bucket=")
+        print(bpc)
+        print(" hits=")
+        print(bcnt)
+        print(" pct=")
+        println(pct)
+        j = j + 1
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    print("SAMPLE_CLI: status=ok accepted=")
+    print(accepted)
+    print(" buckets=")
+    print(used_buckets)
+    print(" lost_overflow=")
+    print(lost_overflow)
+    print(" exit_code=")
+    println(exit_code)
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    return 0

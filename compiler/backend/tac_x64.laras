@@ -3265,7 +3265,7 @@ fn ra_allowed_regs(ops: List<u64>, start_i: u64, is_linux: u64, training: u64, r
             uses_r14 = 1
         elif sop >= tac.op_print_string() and sop != tac.op_list_get() and sop != tac.op_list_length() and sop != tac.op_list_set() and sop != tac.op_string_length() and sop != tac.op_string_at():
             clobbers_rbx = 1
-        if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_ptrace() or sop == tac.op_perf_event_open() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec():
+        if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_ptrace() or sop == tac.op_perf_event_open() or sop == tac.op_ptrace_raw() or sop == tac.op_perf_event_open_ext() or sop == tac.op_spawn_traced() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec():
             uses_r15 = 1
         inner_index = inner_index + 1
     if training == 1:
@@ -7548,6 +7548,105 @@ fn emit_x64_perf_event_open(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64
     emit_mov_slot_rax(code, digit_value)
     return 0
 
+fn emit_x64_ptrace_raw(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, digit_value: u64) -> u64:
+    if is_linux != 1:
+        return 70
+    # a1 = args slice [req, pid, addr, data_word] (32B LE), a2 = data_buf slice.
+    # If data_buf.len() > 0, kernel receives r10 = data_buf.ptr (for GETREGS/SETREGS/PEEKDATA).
+    # Otherwise r10 = args[3] (for POKEDATA/CONT/SINGLESTEP/ATTACH/DETACH).
+    emit_mov_rax_slot(code, a2)
+    # mov r8, [rax] (data_buf ptr)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 0)
+    # mov r9, [rax + 8] (data_buf len)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 72)
+    b_u8(code, 8)
+    emit_mov_rax_slot(code, a1)
+    # mov rcx, [rax] (args ptr)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 8)
+    # mov rdi, [rcx] (req)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 57)
+    # mov rsi, [rcx + 8] (pid)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 113)
+    b_u8(code, 8)
+    # mov rdx, [rcx + 16] (addr)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 81)
+    b_u8(code, 16)
+    # mov r10, [rcx + 24] (data_word)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 81)
+    b_u8(code, 24)
+    # test r9, r9; cmovnz r10, r8
+    b_u8(code, 77)
+    b_u8(code, 133)
+    b_u8(code, 201)
+    b_u8(code, 77)
+    b_u8(code, 15)
+    b_u8(code, 69)
+    b_u8(code, 208)
+    # mov eax, 101 (SYS_ptrace)
+    b_u8(code, 184)
+    b_u32(code, 101)
+    # syscall
+    b_u8(code, 15)
+    b_u8(code, 5)
+    emit_mov_slot_rax(code, digit_value)
+    return 0
+
+fn emit_x64_perf_event_open_ext(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, digit_value: u64) -> u64:
+    if is_linux != 1:
+        return 70
+    # a1 = attr slice, a2 = args slice [pid, cpu, group_fd, flags]
+    emit_mov_rax_slot(code, a1)
+    # mov rdi, [rax] (attr ptr)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 56)
+    emit_mov_rax_slot(code, a2)
+    # mov rcx, [rax] (args ptr)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 8)
+    # mov rsi, [rcx] (pid)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 49)
+    # mov rdx, [rcx + 8] (cpu)
+    b_u8(code, 72)
+    b_u8(code, 139)
+    b_u8(code, 81)
+    b_u8(code, 8)
+    # mov r10, [rcx + 16] (group_fd)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 81)
+    b_u8(code, 16)
+    # mov r8, [rcx + 24] (flags)
+    b_u8(code, 76)
+    b_u8(code, 139)
+    b_u8(code, 65)
+    b_u8(code, 24)
+    # mov eax, 298 (SYS_perf_event_open)
+    b_u8(code, 184)
+    b_u32(code, 298)
+    # syscall
+    b_u8(code, 15)
+    b_u8(code, 5)
+    emit_mov_slot_rax(code, digit_value)
+    return 0
+
 fn emit_x64_wait_pid_status(is_linux: u64, mut code: List<u64>, a1: u64, digit_value: u64) -> u64:
     if is_linux != 1:
         return 70
@@ -7825,7 +7924,7 @@ fn emit_x64_spawn_path(is_linux: u64, mut code: List<u64>, a1: u64, digit_value:
     emit_mov_slot_rax(code, digit_value)
     return 0
 
-fn emit_x64_spawn_argv(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, digit_value: u64) -> u64:
+fn emit_x64_spawn_argv_impl(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, digit_value: u64, trace_me: u64) -> u64:
     if is_linux != 1:
         return 70
     emit_mov_rax_slot(code, a1)
@@ -7968,6 +8067,19 @@ fn emit_x64_spawn_argv(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, dig
     b_u8(code, 72)
     b_u8(code, 137)
     b_u8(code, 23)
+    if trace_me == 1:
+        # child: ptrace(PTRACE_TRACEME=0, 0, 0, 0) before execve so parent catches entry stop
+        b_u8(code, 49)
+        b_u8(code, 255)
+        b_u8(code, 49)
+        b_u8(code, 246)
+        b_u8(code, 69)
+        b_u8(code, 49)
+        b_u8(code, 210)
+        b_u8(code, 184)
+        b_u32(code, 101)
+        b_u8(code, 15)
+        b_u8(code, 5)
     # mov rdi, rsp; lea rsi, [rsp+0x800]
     b_u8(code, 72)
     b_u8(code, 137)
@@ -9172,6 +9284,18 @@ fn emit_process_operations(is_linux: u64, mut code: List<u64>, mut p_position: L
         if emit_x64_perf_event_open(is_linux, code, a1, a2, digit_value) != 0:
             return 70
         return 1
+    if opcode == tac.op_ptrace_raw():
+        if emit_x64_ptrace_raw(is_linux, code, a1, a2, digit_value) != 0:
+            return 70
+        return 1
+    if opcode == tac.op_perf_event_open_ext():
+        if emit_x64_perf_event_open_ext(is_linux, code, a1, a2, digit_value) != 0:
+            return 70
+        return 1
+    if opcode == tac.op_spawn_traced():
+        if emit_x64_spawn_argv_impl(is_linux, code, a1, a2, digit_value, 1) != 0:
+            return 70
+        return 1
     if opcode == tac.op_getdents():
         if emit_x64_getdents(is_linux, code, p_position, p_kind, p_tgt, a1, a2, digit_value) != 0:
             return 70
@@ -9185,7 +9309,7 @@ fn emit_process_operations(is_linux: u64, mut code: List<u64>, mut p_position: L
             return 70
         return 1
     if opcode == tac.op_spawn_argv():
-        if emit_x64_spawn_argv(is_linux, code, a1, a2, digit_value) != 0:
+        if emit_x64_spawn_argv_impl(is_linux, code, a1, a2, digit_value, 0) != 0:
             return 70
         return 1
     return 0
@@ -9932,7 +10056,7 @@ pub fn compile_tac_to_x64_string_opt_typed(ops: List<u64>, dsts: List<u64>, a1s:
         if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_ptrace() or sop == tac.op_perf_event_open() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_ptrace() or sop == tac.op_perf_event_open() or sop == tac.op_ptrace_raw() or sop == tac.op_perf_event_open_ext() or sop == tac.op_spawn_traced() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:

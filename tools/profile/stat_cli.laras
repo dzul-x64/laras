@@ -1,27 +1,197 @@
-#! Live T07 CLI: launch a target binary directly, measure monotonic wall time (`native_image.clock_ns`),
-#! report actual exit code (separating launch failure from non-zero exit), and report PMU truthfully
-#! as `not_attempted` (this CLI does not open hardware PMU events).
-#! Preserves secondary GPMDI cleanup errors alongside primary launch/wait status.
+#! Live T07 CLI (P01-P09): launch a target binary directly using `spawn_traced`, attach real
+#! Linux `perf_event_open_ext` hardware & software counters (with `PERF_FORMAT_TOTAL_TIME_ENABLED |
+#! PERF_FORMAT_TOTAL_TIME_RUNNING`), detach to run target at full native speed, wait via
+#! `wait_pid_status`, read & scale counters via `stat.scale_counter`, compute IPC via
+#! `stat.compute_ipc_milli`, and report exact kernel errno when an event is denied or unsupported.
+#! Supports `--list` (P03 event inventory) and `--all-mode` (tests exclude_kernel=0 denial path).
 use:
     gpmdi
+    linux
     native_image
+    stat
 
-fn print_cleanup_status(cleanup_rc: u64) -> u64:
+const PERF_TYPE_HARDWARE: u64 = 0
+const PERF_TYPE_SOFTWARE: u64 = 1
+
+const PTRACE_DETACH: u64 = 17
+const INVALID_FD_MASK: u64 = 1
+const NEG_ERRNO_HIGH: u64 = 18446744073709551615
+
+fn is_kernel_err(val: u64) -> u64:
+    if (val >> 63) == INVALID_FD_MASK:
+        return 1
+    return 0
+
+fn neg_errno(val: u64) -> u64:
+    return (NEG_ERRNO_HIGH - val) + 1
+
+fn print_errno_name(err_num: u64):
+    if err_num == 1:
+        print("EPERM")
+    elif err_num == 2:
+        print("ENOENT")
+    elif err_num == 13:
+        print("EACCES")
+    elif err_num == 22:
+        print("EINVAL")
+    elif err_num == 95:
+        print("EOPNOTSUPP")
+    else:
+        print("ERRNO_")
+        print(err_num)
+
+fn print_cleanup_status(cleanup_rc: u64):
     if cleanup_rc != gpmdi.ALLOC_OK:
         print(" cleanup_err=")
         print(cleanup_rc)
+
+fn open_perf_event(attr: slice<mut u8>, pe_args: slice<mut u8>, ev_type: u64, ev_config: u64, pid: u64, group_fd: u64, exclude_kernel: u64) -> u64:
+    mut i: u64 := 0
+    while i < 128:
+        attr[i] = 0
+        i = i + 1
+    # type (u32 LE at offset 0)
+    attr[0] = (ev_type & 255) as u8
+    # size (u32 LE at offset 4) = 128
+    attr[4] = 128
+    # config (u64 LE at offset 8)
+    attr[8] = (ev_config & 255) as u8
+    # read_format (u64 LE at offset 32) = PERF_FORMAT_TOTAL_TIME_ENABLED(1) | TOTAL_TIME_RUNNING(2)
+    attr[32] = 3
+    # flags (u64 LE at offset 40): bit 1=inherit(2), bit 5=exclude_kernel(32), bit 6=exclude_hv(64)
+    if exclude_kernel == 1:
+        attr[40] = 98
+    else:
+        attr[40] = 2
+    gpmdi.write_u64(pe_args, 0, pid)
+    gpmdi.write_u64(pe_args, 8, NEG_ERRNO_HIGH)
+    gpmdi.write_u64(pe_args, 16, group_fd)
+    gpmdi.write_u64(pe_args, 24, 0)
+    return linux.perf_event_open_ext(attr, pe_args)
+
+fn read_and_print_event(name: string, fd: u64, out_vals: slice<mut u8>, slot_base: u64) -> u64:
+    if is_kernel_err(fd) == 1:
+        en := neg_errno(fd)
+        print("EVENT ")
+        print(name)
+        print(" status=denied errno=-")
+        print(en)
+        print(" reason=")
+        print_errno_name(en)
+        println("")
+        gpmdi.write_u64(out_vals, slot_base, 0)
+        gpmdi.write_u64(out_vals, slot_base + 8, 0)
+        gpmdi.write_u64(out_vals, slot_base + 16, 0)
+        return 1
+    mut buf: [u8; 24] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut n: u64 := 0
+    match linux.read(fd, slice(buf, 0, 24)):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    mut close_failed: u64 := 0
+    match linux.close(fd):
+        ok(z):
+            close_failed = 0
+        err(e):
+            close_failed = 1
+    if n < 24:
+        print("EVENT ")
+        print(name)
+        print(" status=unavailable reason=short_read bytes=")
+        println(n)
+        gpmdi.write_u64(out_vals, slot_base, 0)
+        gpmdi.write_u64(out_vals, slot_base + 8, 0)
+        gpmdi.write_u64(out_vals, slot_base + 16, 0)
+        return 2
+    raw := gpmdi.read_u64(slice(buf, 0, 24), 0)
+    enabled := gpmdi.read_u64(slice(buf, 0, 24), 8)
+    running := gpmdi.read_u64(slice(buf, 0, 24), 16)
+    if stat.scale_status(running) != stat.STAT_OK:
+        print("EVENT ")
+        print(name)
+        print(" status=not_running raw=")
+        print(raw)
+        print(" enabled=")
+        print(enabled)
+        print(" running=")
+        println(running)
+        gpmdi.write_u64(out_vals, slot_base, 0)
+        gpmdi.write_u64(out_vals, slot_base + 8, enabled)
+        gpmdi.write_u64(out_vals, slot_base + 16, running)
+        return 3
+    scaled := stat.scale_counter(raw, enabled, running)
+    gpmdi.write_u64(out_vals, slot_base, scaled)
+    gpmdi.write_u64(out_vals, slot_base + 8, enabled)
+    gpmdi.write_u64(out_vals, slot_base + 16, running)
+    print("EVENT ")
+    print(name)
+    print(" status=ok value=")
+    print(scaled)
+    print(" raw=")
+    print(raw)
+    print(" enabled=")
+    print(enabled)
+    print(" running=")
+    print(running)
+    if close_failed != 0:
+        print(" close_err=1")
+    println("")
     return 0
+
+fn print_event_list():
+    println("hw.cycles           type=hardware config=0  (user scope when perf_event_paranoid>=2)")
+    println("hw.instructions     type=hardware config=1  (user scope when perf_event_paranoid>=2)")
+    println("hw.cache_references type=hardware config=2  (user scope when perf_event_paranoid>=2)")
+    println("hw.cache_misses     type=hardware config=3  (user scope when perf_event_paranoid>=2)")
+    println("hw.branches         type=hardware config=4  (user scope when perf_event_paranoid>=2)")
+    println("hw.branch_misses    type=hardware config=5  (user scope when perf_event_paranoid>=2)")
+    println("sw.task_clock       type=software config=1  (unit=ns)")
+    println("sw.page_faults      type=software config=2  (minor+major)")
+    println("sw.context_switches type=software config=3  (OS counter)")
+    println("sw.cpu_migrations   type=software config=4  (OS counter)")
+
+fn is_flag(s: string, flag: string) -> u64:
+    if str.len(s) != str.len(flag):
+        return 0
+    mut i: u64 := 0
+    while i < str.len(s):
+        if str.at(s, i) != str.at(flag, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn close_if_open(fd: u64):
+    if is_kernel_err(fd) == 0:
+        match linux.close(fd):
+            ok(z):
+                mut ok_flag: u64 := 0
+            err(e):
+                mut err_flag: u64 := 1
 
 pub fn main() -> u64:
     if linux.argc() < 2:
-        println("usage: stat_cli <binary_path>")
+        println("usage: stat_cli [--list] [--all-mode] <binary_path>")
         return 2
-    exe := linux.arg(1)
-    store := gpmdi.try_open_store(64)
+    first := linux.arg(1)
+    if is_flag(first, "--list") == 1:
+        print_event_list()
+        return 0
+    mut exe := first
+    mut exclude_kernel: u64 := 1
+    if is_flag(first, "--all-mode") == 1:
+        if linux.argc() < 3:
+            println("usage: stat_cli --all-mode <binary_path>")
+            return 2
+        exe = linux.arg(2)
+        exclude_kernel = 0
+
+    store := gpmdi.try_open_store(512)
     if store == 0:
         println("STAT_CLI: status=unavailable reason=gpmdi_open_failed")
         return 3
-    region := gpmdi.acquire_region(store, 64, 1)
+    region := gpmdi.acquire_region(store, 512, 8)
     if region == 0:
         close_rc := gpmdi.close_store(store)
         print("STAT_CLI: status=unavailable reason=gpmdi_acquire_failed")
@@ -35,25 +205,105 @@ pub fn main() -> u64:
         print_cleanup_status(cleanup_rc)
         println("")
         return 3
-    empty_argv := gpmdi.bytes(handle)
+
+    buf := gpmdi.bytes(handle)
+    attr := slice(buf, 0, 128)
+    pe_args := slice(buf, 128, 32)
+    pt_args := slice(buf, 160, 32)
+    empty_data := slice(buf, 192, 0)
+    empty_argv := slice(buf, 192, 0)
+    out_vals := slice(buf, 200, 240)
+
     t_start := native_image.clock_ns()
-    pid := linux.spawn_argv(exe, slice(empty_argv, 0, 0))
-    if pid == 0 or pid == 18446744073709551615:
+    pid := linux.spawn_traced(exe, empty_argv)
+    if pid == 0 or is_kernel_err(pid) == 1:
         cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
-        print("STAT_CLI: status=launch_failed exit_code=unavailable pmu=not_attempted reason=wall_clock_only")
+        print("STAT_CLI: status=launch_failed exit_code=unavailable")
         print_cleanup_status(cleanup_rc)
         println("")
         return 4
+
+    # Wait for initial entry SIGTRAP from PTRACE_TRACEME before attaching PMU counters
+    entry_st := linux.wait_pid_status(pid)
+    if entry_st == 4294967295:
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("STAT_CLI: status=entry_wait_failed")
+        print_cleanup_status(cleanup_rc)
+        println("")
+        return 5
+
+    # Open hardware counters (group leader = cycles when available) and OS software counters
+    fd_cycles := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 0, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    mut group_fd: u64 := NEG_ERRNO_HIGH
+    if is_kernel_err(fd_cycles) == 0:
+        group_fd = fd_cycles
+    fd_inst := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 1, pid, group_fd, exclude_kernel)
+    fd_branches := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 4, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_branch_miss := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 5, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_task_clk := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 1, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_page_faults := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 2, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_ctx_sw := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 3, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_cpu_mig := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 4, pid, NEG_ERRNO_HIGH, exclude_kernel)
+
+    # Detach cleanly so the traced child executes at full native speed with zero ptrace overhead
+    gpmdi.write_u64(pt_args, 0, PTRACE_DETACH)
+    gpmdi.write_u64(pt_args, 8, pid)
+    gpmdi.write_u64(pt_args, 16, 0)
+    gpmdi.write_u64(pt_args, 24, 0)
+    det_rc := linux.ptrace_raw(pt_args, empty_data)
+    if is_kernel_err(det_rc) == 1:
+        close_if_open(fd_cpu_mig)
+        close_if_open(fd_ctx_sw)
+        close_if_open(fd_page_faults)
+        close_if_open(fd_task_clk)
+        close_if_open(fd_branch_miss)
+        close_if_open(fd_branches)
+        close_if_open(fd_inst)
+        close_if_open(fd_cycles)
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("STAT_CLI: status=detach_failed errno=-")
+        print(neg_errno(det_rc))
+        print_cleanup_status(cleanup_rc)
+        println("")
+        return 5
+
     wstatus := linux.wait_pid_status(pid)
     t_end := native_image.clock_ns()
-    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
     mut wall_ns: u64 := 0
     if t_end >= t_start:
         wall_ns = t_end - t_start
+
+    mut pmu_ok: u64 := 0
+    if read_and_print_event("hw.cycles", fd_cycles, out_vals, 0) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("hw.instructions", fd_inst, out_vals, 24) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("hw.branches", fd_branches, out_vals, 48) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("hw.branch_misses", fd_branch_miss, out_vals, 72) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("sw.task_clock_ns", fd_task_clk, out_vals, 96) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("sw.page_faults", fd_page_faults, out_vals, 120) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("sw.context_switches", fd_ctx_sw, out_vals, 144) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("sw.cpu_migrations", fd_cpu_mig, out_vals, 168) == 0:
+        pmu_ok = pmu_ok + 1
+
+    cycles_val := gpmdi.read_u64(out_vals, 0)
+    cycles_run := gpmdi.read_u64(out_vals, 16)
+    inst_val := gpmdi.read_u64(out_vals, 24)
+    inst_run := gpmdi.read_u64(out_vals, 40)
+    mut min_run := cycles_run
+    if inst_run < min_run:
+        min_run = inst_run
+    ipc_st := stat.compute_ipc_status(cycles_val, inst_val, 1, 1, min_run)
+
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
     if wstatus == 4294967295:
         print("STAT_CLI: status=wait_failed wall_ns=")
         print(wall_ns)
-        print(" pmu=not_attempted reason=wall_clock_only")
         print_cleanup_status(cleanup_rc)
         println("")
         return 5
@@ -64,7 +314,18 @@ pub fn main() -> u64:
         print(exit_code)
         print(" wall_ns=")
         print(wall_ns)
-        print(" pmu=not_attempted reason=wall_clock_only")
+        print(" pmu_events_ok=")
+        print(pmu_ok)
+        if exclude_kernel == 1:
+            print(" scope=user")
+        else:
+            print(" scope=all")
+        if ipc_st == stat.STAT_OK:
+            print(" ipc_milli=")
+            print(stat.compute_ipc_milli(cycles_val, inst_val, 1, 1, min_run))
+        else:
+            print(" ipc_status=")
+            print(ipc_st)
         print_cleanup_status(cleanup_rc)
         println("")
         if cleanup_rc != gpmdi.ALLOC_OK:
@@ -74,7 +335,8 @@ pub fn main() -> u64:
     print(term_sig)
     print(" wall_ns=")
     print(wall_ns)
-    print(" pmu=not_attempted reason=wall_clock_only")
+    print(" pmu_events_ok=")
+    print(pmu_ok)
     print_cleanup_status(cleanup_rc)
     println("")
     if cleanup_rc != gpmdi.ALLOC_OK:
