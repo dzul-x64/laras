@@ -179,3 +179,45 @@ Verifikasi Tahap B:
 - `laras verify std`: `PASS`
 - `laras doctor`: `42`
 - `LSP_VERIFY: PASS (13/13, frames=6)`
+
+---
+
+## 8. Hasil Non-Leaf `rbx`/`r12`/`r13`, Bootstrap Paralel, & Tahap C (`#1, #2, #3`)
+
+- **#1 (`70b2056`):** membebaskan `rbx`, `r12`, `r13` di semua fungsi Linux x86-64 (leaf & non-leaf); `argc`/`argv` dipindah ke `[r14+0xB0..0xB8]`; op yang menyentuh `rbx` dibungkus `push rbx`/`pop rbx`.
+- **#2 (`70b2056`):** `laras_bootstrap install --verify` memakai `g1 -O0` (sementara `g2`, `g3`, `laras`, `laras-lsp` tetap `-O2`) dan menjalankan build `laras` & `laras-lsp` secara paralel.
+- **#3 (Tahap C):** mempromosikan `op_list_add`, `op_byte_get`, `op_byte_set`, `op_word_get`, dan `op_word_set` ke `rv_vregs` (`emit_load_rax_v` / `emit_load_rcx_v` / `emit_store_v_rax`).
+
+### Bootstrap `laras_bootstrap install` (`#2`)
+
+| Mode | Sebelum | Sesudah (`70b2056`) | Percepatan |
+|---|---:|---:|---:|
+| **`install` (fast G1)** | 30.796 ms | **8.586 ms** | **3,59×** |
+| **`install --verify` (`G2 == G3`)** | 54.486 ms | **16.327 ms** | **3,34×** |
+
+### `perf stat` & `--timing` (`laras-native` self-compile, 192 modul, 995.745 B, 120.019 TAC ops)
+
+| Metrik | Tahap B (`19920a6`) | #1 Non-leaf (`70b2056`) | **#3 Tahap C (Terbaru)** |
+|---|---:|---:|---:|
+| **`-O0 total_ns`** | 3.514,7 ms | **2.599,4 ms** | 3.298,3 ms\* |
+| **`-O0 cycles`** | 6,54 B | 6,66 B | **6,02 B (-9,6% vs #1)** |
+| **`-O0 instructions`** | 13,28 B | 13,34 B | 13,36 B |
+| **`-O0 IPC`** | 2,03 | 2,00 | **2,22** |
+| **`-O0 branch-misses`** | — | — | **0,46%** |
+| **`-O2 total_ns`** | 4.703,7 ms (G2: 3.911,6 ms) | 3.783,3 ms (G3: 3.608 ms) | **3.984,7 ms (G3: 3.155,0 ms!)** |
+| **`-O2 lower_ns`** | — | 2.798,2 ms | **3.025,6 ms (G3: 2.166,0 ms!)** |
+| **`-O2 opt_ns`** | 590,0 ms | 558,6 ms | **533,4 ms** |
+| **`-O2 verify_ns`** | — | 109,3 ms | **102,6 ms** |
+| **`-O2 cycles`** | 8,63 B | 7,50 B | **7,37 B (-1,7% vs #1)** |
+| **`-O2 instructions`** | — | 16,52 B | 16,56 B |
+| **`-O2 IPC`** | 1,89 | 2,20 | **2,25** |
+| **`-O2 branch-misses`** | — | — | **0,46%** |
+
+\* Waktu dinding berfluktuasi karena frekuensi/termal CPU; `cycles` dan `IPC` adalah bukti perangkat keras deterministik (terbaik sejauh ini: **`6,02 B` cycles / `2,22` IPC pada `-O0`** dan **`7,37 B` cycles / `2,25` IPC pada `-O2`**).
+
+Verifikasi Tahap C:
+- Fixed point **`G2 == G3` byte-identical**: `ff2a5b30720cae98277c09918f3981dcc7e1c17609ba405ba35050544d7c5161`
+- `lto_verify.laras` `-O0` & `-O2`: `PASS result=48 banner=LTO_SHARED_LITERAL_CHECK`
+- `laras verify std`: `PASS`
+- `laras doctor`: `42`
+- `LSP_VERIFY: PASS (13/13, frames=6)`

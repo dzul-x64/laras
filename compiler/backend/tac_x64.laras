@@ -3157,7 +3157,7 @@ fn bump_weight(mut scores: List<u64>, vreg: u64, weight: u64) -> u64:
     return 0
 
 fn opcode_uses_stack_slots(opcode: u64) -> u64:
-    if opcode == tac.op_list_get() or opcode == tac.op_list_length() or opcode == tac.op_list_set() or opcode == tac.op_string_length() or opcode == tac.op_string_at():
+    if opcode == tac.op_list_get() or opcode == tac.op_list_length() or opcode == tac.op_list_set() or opcode == tac.op_list_add() or opcode == tac.op_string_length() or opcode == tac.op_string_at() or opcode == tac.op_byte_get() or opcode == tac.op_byte_set() or opcode == tac.op_word_get() or opcode == tac.op_word_set():
         return 0
     if opcode >= tac.op_print_string():
         return 1
@@ -5157,10 +5157,10 @@ fn emit_operation_print_string(mut code: List<u64>, mut p_position: List<u64>, m
         b_u8(code, 64)
     return 0
 
-fn emit_operation_list_add(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_linux: u64, digit_value: u64, a1: u64) -> u64:
+fn emit_operation_list_add(mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_linux: u64, digit_value: u64, a1: u64) -> u64:
     # dst = list_vreg, a1 = val_vreg
-    emit_mov_rax_slot(code, digit_value)
-    emit_mov_rcx_slot(code, a1)
+    emit_load_rax_v(code, rv_vregs, digit_value)
+    emit_load_rcx_v(code, rv_vregs, a1)
     if is_linux == 1:
         host_x64.emit(code, "53") # push rbx
     # sub rsp, 64
@@ -5782,13 +5782,13 @@ fn emit_operation_release(mut code: List<u64>, mut p_position: List<u64>, mut p_
     emit_mov_slot_rax(code, digit_value)
     return 0
 
-fn emit_operation_byte_get(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, digit_value: u64, a1: u64, a2: u64) -> u64:
+fn emit_operation_byte_get(mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, digit_value: u64, a1: u64, a2: u64) -> u64:
     if opcode == tac.op_byte_get() or opcode == tac.op_word_get():
-        emit_mov_rax_slot(code, a1)
-        emit_mov_rcx_slot(code, a2)
+        emit_load_rax_v(code, rv_vregs, a1)
+        emit_load_rcx_v(code, rv_vregs, a2)
     else:
-        emit_mov_rax_slot(code, digit_value)
-        emit_mov_rcx_slot(code, a1)
+        emit_load_rax_v(code, rv_vregs, digit_value)
+        emit_load_rcx_v(code, rv_vregs, a1)
     # cmp    rcx,QWORD PTR [rax+0x8]
     b_u8(code, 72)
     b_u8(code, 59)
@@ -5803,9 +5803,9 @@ fn emit_operation_byte_get(mut code: List<u64>, mut p_position: List<u64>, mut p
     b_u8(code, 16)
     if opcode == tac.op_word_get():
         host_x64.load_word(code)
-        emit_mov_slot_rax(code, digit_value)
+        emit_store_v_rax(code, rv_vregs, digit_value)
     elif opcode == tac.op_word_set():
-        emit_mov_rax_slot(code, a2)
+        emit_load_rax_v(code, rv_vregs, a2)
         host_x64.store_word(code)
     elif opcode == tac.op_byte_get():
         # movzx  eax,BYTE PTR [rdx+rcx*1]
@@ -5813,9 +5813,9 @@ fn emit_operation_byte_get(mut code: List<u64>, mut p_position: List<u64>, mut p
         b_u8(code, 182)
         b_u8(code, 4)
         b_u8(code, 10)
-        emit_mov_slot_rax(code, digit_value)
+        emit_store_v_rax(code, rv_vregs, digit_value)
     else:
-        emit_mov_rax_slot(code, a2)
+        emit_load_rax_v(code, rv_vregs, a2)
         # mov    BYTE PTR [rdx+rcx*1],al
         b_u8(code, 136)
         b_u8(code, 4)
@@ -8855,7 +8855,7 @@ fn emit_slice_view(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: L
 
 fn emit_list_operations(level: u64, is_linux: u64, mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
     if opcode == tac.op_list_add():
-        emit_operation_list_add(code, p_position, p_kind, p_tgt, is_linux, digit_value, a1)
+        emit_operation_list_add(code, rv_vregs, p_position, p_kind, p_tgt, is_linux, digit_value, a1)
         return 1
 
     if opcode == tac.op_list_length():
@@ -8918,7 +8918,7 @@ fn emit_memory_operations(text_offs: List<u64>, text_lens: List<u64>, is_linux: 
         return 1
 
     if opcode == tac.op_byte_get() or opcode == tac.op_byte_set() or opcode == tac.op_word_get() or opcode == tac.op_word_set():
-        emit_operation_byte_get(code, p_position, p_kind, p_tgt, opcode, digit_value, a1, a2)
+        emit_operation_byte_get(code, rv_vregs, p_position, p_kind, p_tgt, opcode, digit_value, a1, a2)
         return 1
     return 0
 
