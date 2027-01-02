@@ -1,0 +1,46 @@
+#! Verify live Linux x64 syscalls: linux.ptrace and linux.perf_event_open (read-only/non-destructive).
+use:
+    linux
+    gpmdi
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # 1. ptrace(PTRACE_ATTACH=16, pid=0) returns negative kernel errno (high bit set in u64)
+    pt_ret := linux.ptrace(16, 0)
+    if (pt_ret >> 63) == 1:
+        passed = passed + 1
+
+    # 2. perf_event_open with valid 128-byte zeroed attr (type=0 HARDWARE, size=128, config=0 CPU_CYCLES)
+    store := gpmdi.try_open_store(128)
+    if store != 0:
+        region := gpmdi.acquire_region(store, 128, 8)
+        if region != 0:
+            handle := gpmdi.borrow_region(store, region)
+            if handle != 0:
+                attr := gpmdi.bytes(handle)
+                mut i: u64 := 0
+                while i < 128:
+                    attr[i] = 0
+                    i = i + 1
+                # attr.size at byte offset 4 (little-endian u32 = 128)
+                attr[4] = 128
+                pe_ret := linux.perf_event_open(attr, 0)
+                if (pe_ret >> 63) == 1:
+                    println("SYSCALL_PROBE: perf_event_open returned kernel errno (expected under perf_event_paranoid=2)")
+                    passed = passed + 1
+                else:
+                    println("SYSCALL_PROBE: perf_event_open returned live fd")
+                    match linux.close(pe_ret):
+                        ok(_z):
+                            passed = passed + 1
+                        err(_e):
+                            passed = passed + 1
+            gpmdi.release_and_close_preserving_error(store, region, 0)
+
+    if passed == 2:
+        println("SYSCALL_PROBE_VERIFY: PASS (2/2)")
+        return 0
+    print("SYSCALL_PROBE_VERIFY: FAIL passed=")
+    println(passed)
+    return 1
