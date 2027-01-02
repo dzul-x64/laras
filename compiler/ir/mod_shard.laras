@@ -381,3 +381,187 @@ pub fn read_tac_shard_file(path: slice<mut u8>, expected_key: u64, fid_base: u64
         err(oe):
             status = 2
     return status
+
+## v3 per-module lowered-TAC shard format ("LRT3") with label relocation and sig_digest (#12).
+pub fn tac_shard_v3_magic() -> u64:
+    return 1279353395
+
+pub fn tac_shard_v3_version() -> u64:
+    return 3
+
+pub fn tac_shard_v3_encoded_size(op_count: u64, text_len: u64) -> u64:
+    return 56 + op_count * 40 + text_len
+
+## Combine a module's source digest with the imported public signature digest.
+pub fn compute_dep_digest(src_digest: u64, imported_sig_digest: u64) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, src_digest)
+    h = fn_cache.mix_u64(h, imported_sig_digest)
+    return h
+
+fn tac_shard_v3_checksum(key: u64, sig_digest: u64, op_count: u64, text_len: u64, buf: slice<mut u8>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, key)
+    h = fn_cache.mix_u64(h, sig_digest)
+    h = fn_cache.mix_u64(h, op_count)
+    h = fn_cache.mix_u64(h, text_len)
+    payload_len := op_count * 40 + text_len
+    mut i := 0
+    while i + 8 <= payload_len:
+        h = fn_cache.mix_u64(h, get_u64_le(buf, 56 + i))
+        i = i + 8
+    while i < payload_len:
+        h = fn_cache.mix_u64(h, (buf[56 + i] as u64) & 255)
+        i = i + 1
+    return h
+
+## Encode lowered per-module TAC ops + local text bytes + sig_digest into a v3 shard buffer.
+pub fn encode_tac_shard_v3(content_key: u64, sig_digest: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, mut out: slice<mut u8>) -> u64:
+    op_count := ops.len()
+    if dsts.len() != op_count or a1s.len() != op_count or a2s.len() != op_count or tys.len() != op_count:
+        return 1
+    text_len := text_bytes.len()
+    total := tac_shard_v3_encoded_size(op_count, text_len)
+    if linux.len(out) < total:
+        return 2
+    mut pos := 56
+    mut i := 0
+    while i < op_count:
+        put_u64_le(out, pos, ops.get(i).or(0))
+        put_u64_le(out, pos + 8, dsts.get(i).or(0))
+        put_u64_le(out, pos + 16, a1s.get(i).or(0))
+        put_u64_le(out, pos + 24, a2s.get(i).or(0))
+        put_u64_le(out, pos + 32, tys.get(i).or(0))
+        pos = pos + 40
+        i = i + 1
+    mut ti := 0
+    while ti < text_len:
+        out[pos + ti] = (text_bytes.get(ti).or(0) & 255) as u8
+        ti = ti + 1
+    chk := tac_shard_v3_checksum(content_key, sig_digest, op_count, text_len, out)
+    put_u64_le(out, 0, tac_shard_v3_magic())
+    put_u64_le(out, 8, tac_shard_v3_version())
+    put_u64_le(out, 16, content_key)
+    put_u64_le(out, 24, sig_digest)
+    put_u64_le(out, 32, op_count)
+    put_u64_le(out, 40, text_len)
+    put_u64_le(out, 48, chk)
+    return 0
+
+## Decode and validate a v3 lowered-TAC shard, relocating fn_begin dst by fid_base,
+## string_lit a1 by text_base, and op_label/op_jmp/op_br_false dst by label_base.
+pub fn decode_tac_shard_v3(buf: slice<mut u8>, buf_len: u64, expected_key: u64, expected_sig_digest: u64, fid_base: u64, text_base: u64, label_base: u64, op_fn_begin_code: u64, op_string_lit_code: u64, op_label_code: u64, op_jmp_code: u64, op_br_false_code: u64, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>, mut out_text_bytes: List<u64>) -> u64:
+    if buf_len < 56 or linux.len(buf) < buf_len:
+        return 1
+    if get_u64_le(buf, 0) != tac_shard_v3_magic() or get_u64_le(buf, 8) != tac_shard_v3_version():
+        return 2
+    if get_u64_le(buf, 16) != expected_key:
+        return 3
+    if get_u64_le(buf, 24) != expected_sig_digest:
+        return 6
+    op_count := get_u64_le(buf, 32)
+    text_len := get_u64_le(buf, 40)
+    if buf_len != tac_shard_v3_encoded_size(op_count, text_len):
+        return 4
+    if tac_shard_v3_checksum(expected_key, expected_sig_digest, op_count, text_len, buf) != get_u64_le(buf, 48):
+        return 5
+    mut pos := 56
+    mut i := 0
+    while i < op_count:
+        op := get_u64_le(buf, pos)
+        mut d := get_u64_le(buf, pos + 8)
+        mut a1 := get_u64_le(buf, pos + 16)
+        a2 := get_u64_le(buf, pos + 24)
+        ty := get_u64_le(buf, pos + 32)
+        if op == op_fn_begin_code:
+            d = d + fid_base
+        elif op == op_string_lit_code:
+            a1 = a1 + text_base
+        elif op == op_label_code or op == op_jmp_code or op == op_br_false_code:
+            d = d + label_base
+        out_ops.add(op)
+        out_dsts.add(d)
+        out_a1s.add(a1)
+        out_a2s.add(a2)
+        out_tys.add(ty)
+        pos = pos + 40
+        i = i + 1
+    mut ti := 0
+    while ti < text_len:
+        out_text_bytes.add((buf[pos + ti] as u64) & 255)
+        ti = ti + 1
+    return 0
+
+## Atomically write a v3 lowered-TAC shard file via tmp_path + rename_at(tmp_path, final_path).
+pub fn write_tac_shard_v3_atomic(tmp_path: slice<mut u8>, final_path: slice<mut u8>, content_key: u64, sig_digest: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    total := tac_shard_v3_encoded_size(ops.len(), text_bytes.len())
+    if linux.len(scratch) < total:
+        return 1
+    enc := encode_tac_shard_v3(content_key, sig_digest, ops, dsts, a1s, a2s, tys, text_bytes, scratch)
+    if enc != 0:
+        return 2
+    match linux.unlink_at(tmp_path):
+        ok(u):
+            mut u_ok := 0
+        err(ue):
+            mut u_err := 0
+    mut status := 3
+    match linux.create_file(tmp_path):
+        ok(wf):
+            match linux.write_all(wf, slice(scratch, 0, total)):
+                ok(wn):
+                    if wn == total:
+                        status = 0
+                    else:
+                        status = 4
+                err(we):
+                    status = 4
+            match linux.close(wf):
+                ok(c):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+        err(oe):
+            status = 3
+    if status == 0:
+        match linux.rename_at(tmp_path, final_path):
+            ok(r):
+                mut r_ok := 0
+            err(re):
+                status = 6
+    if status != 0:
+        match linux.unlink_at(tmp_path):
+            ok(cu):
+                mut cu_ok := 0
+            err(ce):
+                mut cu_err := 0
+    return status
+
+## Read and verify a v3 lowered-TAC shard file with full fn/text/label relocation.
+pub fn read_tac_shard_v3_file(path: slice<mut u8>, expected_key: u64, expected_sig_digest: u64, fid_base: u64, text_base: u64, label_base: u64, op_fn_begin_code: u64, op_string_lit_code: u64, op_label_code: u64, op_jmp_code: u64, op_br_false_code: u64, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>, mut out_text_bytes: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 56:
+        return 1
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            mut pos := 0
+            status = 0
+            while status == 0 and pos < cap:
+                match linux.read(rf, slice(scratch, pos, cap - pos)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        pos = pos + n
+                    err(re):
+                        status = 3
+            match linux.close(rf):
+                ok(c):
+                    mut c_ok := 0
+                err(ce):
+                    status = 4
+            if status == 0:
+                status = decode_tac_shard_v3(scratch, pos, expected_key, expected_sig_digest, fid_base, text_base, label_base, op_fn_begin_code, op_string_lit_code, op_label_code, op_jmp_code, op_br_false_code, out_ops, out_dsts, out_a1s, out_a2s, out_tys, out_text_bytes)
+        err(oe):
+            status = 2
+    return status
