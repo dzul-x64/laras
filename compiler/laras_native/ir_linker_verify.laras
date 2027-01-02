@@ -1,0 +1,125 @@
+#! Verify ir_linker multi-unit LTO symbol resolution, duplicate/unresolved rejection, and ABI/corruption checks.
+use:
+    alloc.list
+    ir_unit
+    ir_linker
+
+fn main() -> u64:
+    # Unit A: exports [100], imports [200], 2 TAC instructions
+    mut exp_a := [100]
+    mut imp_a := [200]
+    mut ops_a := [10, 20]
+    mut dsts_a := [1, 2]
+    mut a1s_a := [3, 4]
+    mut a2s_a := [5, 6]
+    mut tys_a := [7, 8]
+    mut unit_a: List<u64> := []
+    if ir_unit.encode_unit(1, 4242, exp_a, imp_a, ops_a, dsts_a, a1s_a, a2s_a, tys_a, unit_a) != 0:
+        println("IR_LINK: FAIL encode A")
+        return 1
+
+    # Unit B: exports [200], imports [], 2 TAC instructions
+    mut exp_b := [200]
+    mut imp_b: List<u64> := []
+    mut ops_b := [30, 40]
+    mut dsts_b := [10, 20]
+    mut a1s_b := [30, 40]
+    mut a2s_b := [50, 60]
+    mut tys_b := [70, 80]
+    mut unit_b: List<u64> := []
+    if ir_unit.encode_unit(1, 4242, exp_b, imp_b, ops_b, dsts_b, a1s_b, a2s_b, tys_b, unit_b) != 0:
+        println("IR_LINK: FAIL encode B")
+        return 2
+
+    # 1. Valid link
+    mut out_exp: List<u64> := []
+    mut out_ops: List<u64> := []
+    mut out_dsts: List<u64> := []
+    mut out_a1s: List<u64> := []
+    mut out_a2s: List<u64> := []
+    mut out_tys: List<u64> := []
+    rc_ok := ir_linker.link_units(unit_a, unit_b, 1, 4242, 100, out_exp, out_ops, out_dsts, out_a1s, out_a2s, out_tys)
+    if rc_ok != 0 or out_exp.len() != 2 or out_ops.len() != 4:
+        println("IR_LINK: FAIL valid link rc=\(rc_ok) exp=\(out_exp.len()) ops=\(out_ops.len())")
+        return 3
+    if out_ops.get(0).or(0) != 10 or out_ops.get(3).or(0) != 40:
+        println("IR_LINK: FAIL linked TAC mismatch")
+        return 4
+
+    # 2. Reject missing entry symbol
+    mut d_exp: List<u64> := []
+    mut d_ops: List<u64> := []
+    mut d_dsts: List<u64> := []
+    mut d_a1s: List<u64> := []
+    mut d_a2s: List<u64> := []
+    mut d_tys: List<u64> := []
+    if ir_linker.link_units(unit_a, unit_b, 1, 4242, 999, d_exp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) != 12:
+        println("IR_LINK: FAIL missing entry not rejected")
+        return 5
+
+    # 3. Reject duplicate export symbol
+    mut exp_dup := [100]
+    mut unit_dup: List<u64> := []
+    _ := ir_unit.encode_unit(1, 4242, exp_dup, imp_b, ops_b, dsts_b, a1s_b, a2s_b, tys_b, unit_dup)
+    if ir_linker.link_units(unit_a, unit_dup, 1, 4242, 100, d_exp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) != 10:
+        println("IR_LINK: FAIL duplicate export not rejected")
+        return 6
+
+    # 4. Reject unresolved import symbol
+    mut imp_miss := [999]
+    mut unit_miss: List<u64> := []
+    _ := ir_unit.encode_unit(1, 4242, exp_a, imp_miss, ops_a, dsts_a, a1s_a, a2s_a, tys_a, unit_miss)
+    if ir_linker.link_units(unit_miss, unit_b, 1, 4242, 100, d_exp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) != 11:
+        println("IR_LINK: FAIL unresolved import not rejected")
+        return 7
+
+    # 5. Reject ABI mismatch
+    mut unit_abi: List<u64> := []
+    _ := ir_unit.encode_unit(1, 9999, exp_b, imp_b, ops_b, dsts_b, a1s_b, a2s_b, tys_b, unit_abi)
+    if ir_linker.link_units(unit_a, unit_abi, 1, 4242, 100, d_exp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_LINK: FAIL abi mismatch accepted")
+        return 8
+
+    # 6. Reject corrupt checksum
+    last_i := unit_b.len() - 1
+    saved := unit_b.get(last_i).or(0)
+    unit_b.set(last_i, saved ^ 1)
+    if ir_linker.link_units(unit_a, unit_b, 1, 4242, 100, d_exp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_LINK: FAIL corrupt unit accepted")
+        return 9
+
+    exp_a.free()
+    imp_a.free()
+    ops_a.free()
+    dsts_a.free()
+    a1s_a.free()
+    a2s_a.free()
+    tys_a.free()
+    unit_a.free()
+    exp_b.free()
+    imp_b.free()
+    ops_b.free()
+    dsts_b.free()
+    a1s_b.free()
+    a2s_b.free()
+    tys_b.free()
+    unit_b.free()
+    out_exp.free()
+    out_ops.free()
+    out_dsts.free()
+    out_a1s.free()
+    out_a2s.free()
+    out_tys.free()
+    d_exp.free()
+    d_ops.free()
+    d_dsts.free()
+    d_a1s.free()
+    d_a2s.free()
+    d_tys.free()
+    exp_dup.free()
+    unit_dup.free()
+    imp_miss.free()
+    unit_miss.free()
+    unit_abi.free()
+    println("IR_LINK: PASS (9/9 checks)")
+    return 0

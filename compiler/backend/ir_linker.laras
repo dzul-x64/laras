@@ -1,0 +1,117 @@
+#! Minimal multi-unit LTO symbol resolver & linker over validated .laras-ir units.
+#! Preserves exported symbols, checks target/ABI compatibility, rejects duplicate exports,
+#! rejects unresolved imports, and requires the entry symbol to exist.
+use:
+    alloc.list
+    ir_unit
+
+fn contains_sym(syms: List<u64>, target: u64) -> u64:
+    mut i := 0
+    while i < syms.len():
+        if syms.get(i).or(0) == target:
+            return 1
+        i = i + 1
+    return 0
+
+fn clear_unit_bufs(mut exp: List<u64>, mut imp: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>):
+    exp.free()
+    imp.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+
+## Validate and link two .laras-ir units into a single combined TAC stream and export table.
+## Return codes:
+##   0  = success
+##   1..8 = decode/integrity error from ir_unit.decode_unit
+##   10 = duplicate exported symbol
+##   11 = unresolved imported symbol
+##   12 = missing entry symbol
+pub fn link_units(raw_a: List<u64>, raw_b: List<u64>, target_id: u64, abi_hash: u64, entry_sym: u64, mut out_exports: List<u64>, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>) -> u64:
+    mut exp_a: List<u64> := []
+    mut imp_a: List<u64> := []
+    mut ops_a: List<u64> := []
+    mut dsts_a: List<u64> := []
+    mut a1s_a: List<u64> := []
+    mut a2s_a: List<u64> := []
+    mut tys_a: List<u64> := []
+
+    mut exp_b: List<u64> := []
+    mut imp_b: List<u64> := []
+    mut ops_b: List<u64> := []
+    mut dsts_b: List<u64> := []
+    mut a1s_b: List<u64> := []
+    mut a2s_b: List<u64> := []
+    mut tys_b: List<u64> := []
+
+    mut status := ir_unit.decode_unit(raw_a, target_id, abi_hash, exp_a, imp_a, ops_a, dsts_a, a1s_a, a2s_a, tys_a)
+    if status == 0:
+        status = ir_unit.decode_unit(raw_b, target_id, abi_hash, exp_b, imp_b, ops_b, dsts_b, a1s_b, a2s_b, tys_b)
+
+    mut combined_exports: List<u64> := []
+    if status == 0:
+        # 1. Build combined export table and reject duplicates
+        mut i := 0
+        while i < exp_a.len() and status == 0:
+            sym := exp_a.get(i).or(0)
+            if contains_sym(combined_exports, sym) == 1:
+                status = 10
+            else:
+                combined_exports.add(sym)
+            i = i + 1
+        i = 0
+        while i < exp_b.len() and status == 0:
+            sym := exp_b.get(i).or(0)
+            if contains_sym(combined_exports, sym) == 1:
+                status = 10
+            else:
+                combined_exports.add(sym)
+            i = i + 1
+
+    if status == 0:
+        # 2. Verify all imports from both units resolve against combined exports
+        mut i := 0
+        while i < imp_a.len() and status == 0:
+            if contains_sym(combined_exports, imp_a.get(i).or(0)) == 0:
+                status = 11
+            i = i + 1
+        i = 0
+        while i < imp_b.len() and status == 0:
+            if contains_sym(combined_exports, imp_b.get(i).or(0)) == 0:
+                status = 11
+            i = i + 1
+
+    if status == 0:
+        # 3. Verify entry symbol is exported
+        if contains_sym(combined_exports, entry_sym) == 0:
+            status = 12
+
+    if status == 0:
+        # 4. Commit combined exports and concatenated verified TAC streams
+        mut i := 0
+        while i < combined_exports.len():
+            out_exports.add(combined_exports.get(i).or(0))
+            i = i + 1
+        i = 0
+        while i < ops_a.len():
+            out_ops.add(ops_a.get(i).or(0))
+            out_dsts.add(dsts_a.get(i).or(0))
+            out_a1s.add(a1s_a.get(i).or(0))
+            out_a2s.add(a2s_a.get(i).or(0))
+            out_tys.add(tys_a.get(i).or(0))
+            i = i + 1
+        i = 0
+        while i < ops_b.len():
+            out_ops.add(ops_b.get(i).or(0))
+            out_dsts.add(dsts_b.get(i).or(0))
+            out_a1s.add(a1s_b.get(i).or(0))
+            out_a2s.add(a2s_b.get(i).or(0))
+            out_tys.add(tys_b.get(i).or(0))
+            i = i + 1
+
+    combined_exports.free()
+    clear_unit_bufs(exp_a, imp_a, ops_a, dsts_a, a1s_a, a2s_a, tys_a)
+    clear_unit_bufs(exp_b, imp_b, ops_b, dsts_b, a1s_b, a2s_b, tys_b)
+    return status
