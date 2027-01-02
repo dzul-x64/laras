@@ -1,0 +1,65 @@
+# Bootstrap & Self-Compile Baseline (Phase 0.3)
+
+- **Tanggal:** 2027-01-02
+- **Commit baseline:** `main` @ `e0ea370` (setelah Task 1 `--timing`, sebelum perubahan Phase 1)
+- **Host:** Linux x86-64 (`gcc`, `clang`, `ld`, `mold`, `lld`, `as`, `cmp`, `sha256sum`, `bash`, `sh`; `tcc` dan `/usr/bin/time` tidak terpasang)
+- **Toolchain uji:** `/tmp/laras-v3-dir/` (`LARAS_SYSROOT="$PWD/compiler/sysroot"`)
+
+---
+
+## 1. Self-Compile `laras-native` (18-file closure, `--timing`)
+
+Input: `native_cc.laras` + 17 dependensi (`source_bytes=975561`, `modules=192`, `tac_in=117722`).
+
+| Run | Mode | Artifact (B) | `read` | **`lower`** | `opt` | **`verify`** | `codegen` | `pack` | `write` | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cold | `-O0 --timing` | 1.646.203 | 27,6 ms | **10.607,1 ms** | 0 ms | **6.727,8 ms** | 354,0 ms | 54,5 ms | 20,1 ms | **17.811,2 ms** |
+| Warm | `-O0 --timing` | 1.646.203 | 21,8 ms | **10.249,2 ms** | 0 ms | **6.725,0 ms** | 351,7 ms | 58,6 ms | 20,0 ms | **17.441,8 ms** |
+| Cold | `-O2 --timing` | 1.523.946 | 20,8 ms | **10.212,0 ms** | 753,1 ms | **6.609,3 ms** | 365,1 ms | 50,1 ms | 20,0 ms | **18.046,1 ms** |
+| Warm | `-O2 --timing` | 1.523.946 | 19,7 ms | **10.224,5 ms** | 755,9 ms | **6.605,9 ms** | 359,1 ms | 49,7 ms | 19,4 ms | **18.049,8 ms** |
+
+> **Catatan penting (`-O0` dengan vs tanpa `--timing`):**
+> Tanpa `--timing`, `prepare_program` melewati `tac.tac_verify` pada `-O0`, sehingga waktu *self-compile* `-O0` default adalah **11.387 ms** (~10,25 s `lower` + 0,35 s `codegen` + 0,06 s `pack` + 0,04 s I/O). Pada `build_measured_timed`, `tac.tac_verify` ikut diukur sehingga tampak 17,44 s — ini mengungkap bahwa `tac_verify` saja memakan **6,6–6,7 detik** pada IR `laras-native`!
+
+### Identifikasi Bottleneck Utama (Exit Gate Phase 0.3)
+
+- **Pada `-O0` default (~11,39 s):** **`lower_ns` (`laras_to_tac.compile_modules`) = ~90–95% waktu total.**
+- **Pada `-O2` (18,05 s):** **`lower_ns` (56,6%) + `verify_ns` (36,6%) = 93,2% waktu total.**
+- **`codegen_ns` (2,0%) + `pack_ns` (0,3%) + `read_ns` (0,1%) + `write_ns` (0,1%) = ~0,45 s (2,5%)** — dan **0** subprocess `gcc`/`as`/`ld`.
+- Implikasi: Untuk Phase 2/3 nanti (yang ditunda owner sampai laporan ini dibaca), optimasi berdampak tinggi ada di **`laras_to_tac.compile_modules` (~10,2 s)** dan **`tac.tac_verify` (~6,7 s)**, bukan di x86-64 codegen atau ELF packer.
+
+### Output Raw `--timing`
+
+```text
+O0_COLD: TIMING target=linux-x64 opt=O0 source_bytes=975561 modules=192 tac_in=117722 tac_out=117722 artifact_bytes=1646203 read_ns=27645293 lower_ns=10607054566 opt_ns=0 verify_ns=6727828759 dedup_ns=0 codegen_ns=354018550 pack_ns=54523252 write_ns=20115289 total_ns=17811188591
+O0_WARM: TIMING target=linux-x64 opt=O0 source_bytes=975561 modules=192 tac_in=117722 tac_out=117722 artifact_bytes=1646203 read_ns=21829229 lower_ns=10249215956 opt_ns=0 verify_ns=6724951031 dedup_ns=0 codegen_ns=351650162 pack_ns=58633317 write_ns=20028590 total_ns=17441807766
+O2_COLD: TIMING target=linux-x64 opt=O2 source_bytes=975561 modules=192 tac_in=117722 tac_out=116156 artifact_bytes=1523946 read_ns=20807585 lower_ns=10211961889 opt_ns=753129046 verify_ns=6609284696 dedup_ns=0 codegen_ns=365089930 pack_ns=50094704 write_ns=20029555 total_ns=18046118516
+O2_WARM: TIMING target=linux-x64 opt=O2 source_bytes=975561 modules=192 tac_in=117722 tac_out=116156 artifact_bytes=1523946 read_ns=19672079 lower_ns=10224527869 opt_ns=755941125 verify_ns=6605934209 dedup_ns=0 codegen_ns=359083358 pack_ns=49685866 write_ns=19396296 total_ns=18049802873
+```
+
+---
+
+## 2. Bootstrap Baseline
+
+| Jalur | Mode | Wall time | Hasil |
+|---|---|---:|---|
+| `bootstrap/C/bootstrap.sh` | Default lama (`gcc -std=gnu11 -O2` + double-build E1 + sampel) | **27.242 ms** | `C_BOOTSTRAP: PASS` (`PAIR: PASS`, `native1 == native2` SHA `0edb4903...`) |
+| `tools/bootstrap/laras_bootstrap.laras` | Lama (16-file closure, 3× `G1/G2/G3`) | *Terdampak bug 16-file* | Kekurangan `fn_cache.laras` & `pgo_profile.laras` (diperbaiki di Task 3) |
+
+---
+
+## 3. Proyek Kecil & Sampel
+
+| Perintah | Cold | Warm | Catatan |
+|---|---:|---:|---|
+| `laras check <hello>` | 10 ms | 13 ms | Starter dari `laras new` |
+| `laras build <hello>` | 11 ms | 13 ms | Starter dari `laras new` |
+| `laras-native lto_verify.laras -O0` | 15 ms | 9 ms | 1.166 B, 253 TAC ops, 14.146 B ELF |
+| `laras-native benchmark_workload.laras -O0 --timing` | 14 ms | — | 1.673 B, 297 TAC ops, `total_ns=9.509.479` |
+| `laras-native benchmark_workload.laras -O2 --timing` | 18 ms | — | 1.673 B, 268 TAC ops, `total_ns=14.488.889` |
+
+---
+
+## 4. Pengukuran Sesudah Phase 1
+
+*(Akan dilengkapi di Task 5 setelah Task 3 & Task 4 selesai.)*
