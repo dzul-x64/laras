@@ -1915,6 +1915,36 @@ fn opt_unified_bb_pass(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     folded.free()
     return changes
 
+fn verify_map_get_gen(keys: List<u64>, vals: List<u64>, gens: List<u64>, mask: u64, gen: u64, key: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) != gen:
+            return 999999
+        if keys.get(slot).or(0) == key:
+            return vals.get(slot).or(999999)
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 999999
+
+fn verify_map_put_gen(mut keys: List<u64>, mut vals: List<u64>, mut gens: List<u64>, mask: u64, gen: u64, key: u64, value: u64) -> u64:
+    mut slot := verify_hash(key, mask)
+    mut probes := 0
+    limit := mask + 1
+    while probes < limit:
+        if gens.get(slot).or(0) != gen:
+            keys.set(slot, key)
+            vals.set(slot, value)
+            gens.set(slot, gen)
+            return 0
+        if keys.get(slot).or(0) == key:
+            vals.set(slot, value)
+            return 1
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 2
+
 fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
     # 1. Build label -> target forwarding map inside each function (L1: jmp L2)
     mut changes := 0
@@ -1925,6 +1955,17 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
     mut out_dsts: List<u64> := []
     mut out_a1s: List<u64> := []
     mut out_a2s: List<u64> := []
+    mut reach: List<u64> := []
+    mut work: List<u64> := []
+    mut rgen: u64 := 0
+    mut lbl_cap: u64 := 128
+    mut lbl_k: List<u64> := []
+    mut lbl_v: List<u64> := []
+    mut lbl_g: List<u64> := []
+    init_zeros(lbl_k, lbl_cap)
+    init_zeros(lbl_v, lbl_cap)
+    init_zeros(lbl_g, lbl_cap)
+    mut lgen: u64 := 0
 
     mut index := 0
     while index < ops.len():
@@ -1935,22 +1976,39 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
 
         if opcode == op_fn_begin():
             map_clear(f_lbls, f_tgts)
+            lgen = lgen + 1
             # Scan this function for trivial forwarding labels: label L; jmp T
-            # Also detect branchless straight-line functions to skip BFS allocation.
+            # Also detect branchless straight-line functions and index labels in O(1).
             mut fn_end := index + 1
             mut has_branch := 0
             mut early_ret := 0
+            mut lbl_count: u64 := 0
             while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
                 fop := ops.get(fn_end).or(0)
                 if fop == op_jmp() or fop == op_br_false():
                     has_branch = 1
                 elif fop == op_ret() and fn_end + 1 < ops.len() and ops.get(fn_end + 1).or(0) != op_fn_end():
                     early_ret = 1
-                if fn_end + 1 < ops.len() and fop == op_label() and ops.get(fn_end + 1).or(0) == op_jmp():
+                elif fop == op_label():
                     lid := dsts.get(fn_end).or(0)
-                    tid := dsts.get(fn_end + 1).or(0)
-                    if lid != tid:
-                        map_set(f_lbls, f_tgts, lid, tid)
+                    lbl_count = lbl_count + 1
+                    if lbl_count * 2 >= lbl_cap:
+                        lbl_cap = lbl_cap * 2
+                        while lbl_k.len() < lbl_cap:
+                            lbl_k.add(0)
+                            lbl_v.add(0)
+                            lbl_g.add(0)
+                        lgen = lgen + 1
+                        mut rli := index + 1
+                        while rli < fn_end:
+                            if ops.get(rli).or(0) == op_label():
+                                _lp := verify_map_put_gen(lbl_k, lbl_v, lbl_g, lbl_cap - 1, lgen, dsts.get(rli).or(0), rli)
+                            rli = rli + 1
+                    _lp2 := verify_map_put_gen(lbl_k, lbl_v, lbl_g, lbl_cap - 1, lgen, lid, fn_end)
+                    if fn_end + 1 < ops.len() and ops.get(fn_end + 1).or(0) == op_jmp():
+                        tid := dsts.get(fn_end + 1).or(0)
+                        if lid != tid:
+                            map_set(f_lbls, f_tgts, lid, tid)
                 fn_end = fn_end + 1
             if has_branch == 0 and early_ret == 0:
                 mut si := index
@@ -1965,12 +2023,16 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 continue
             # Mark instructions reachable from function entry so dead self-loops
             # (e.g. formatting loops after a folded branch) are dropped whole.
-            mut reach: List<u64> := []
-            mut work: List<u64> := []
-            init_zeros(reach, fn_end - index + 1)
+            rgen = rgen + 1
+            need_reach := fn_end - index + 1
+            if reach.len() < need_reach:
+                ensure_length(reach, need_reach)
+            _rw := reset_list(work)
             if index + 1 < fn_end:
-                reach.set(1, 1)
+                reach.set(1, rgen)
                 work.add(index + 1)
+            lbl_mask := lbl_cap - 1
+            has_fwd := f_lbls.len()
             mut wpos := 0
             while wpos < work.len():
                 mut pc := work.get(wpos).or(0)
@@ -1981,33 +2043,33 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                         break
                     if wop == op_jmp() or wop == op_br_false():
                         mut wtarget := dsts.get(pc).or(0)
-                        mut steps := 0
-                        while steps < 8:
-                            fi := map_find(f_lbls, wtarget)
-                            if fi < f_lbls.len():
-                                nt := f_tgts.get(fi).or(0)
-                                if nt != wtarget:
-                                    wtarget = nt
+                        if has_fwd > 0:
+                            mut steps := 0
+                            while steps < 8:
+                                fi := map_find(f_lbls, wtarget)
+                                if fi < f_lbls.len():
+                                    nt := f_tgts.get(fi).or(0)
+                                    if nt != wtarget:
+                                        wtarget = nt
+                                    else:
+                                        break
                                 else:
                                     break
-                            else:
-                                break
-                            steps = steps + 1
-                        tpc := find_label_pc(ops, dsts, index, wtarget)
-                        if tpc > index and tpc < fn_end and reach.get(tpc - index).or(0) == 0:
-                            reach.set(tpc - index, 1)
+                                steps = steps + 1
+                        tpc := verify_map_get_gen(lbl_k, lbl_v, lbl_g, lbl_mask, lgen, wtarget)
+                        if tpc != 999999 and tpc > index and tpc < fn_end and reach.get(tpc - index).or(0) != rgen:
+                            reach.set(tpc - index, rgen)
                             work.add(tpc)
                         if wop == op_jmp():
                             break
                         if wop == op_br_false() and a2s.get(pc).or(0) == 1:
                             pc = pc + 1
                             continue
-                    if pc + 1 < fn_end and reach.get(pc + 1 - index).or(0) == 0:
-                        reach.set(pc + 1 - index, 1)
+                    if pc + 1 < fn_end and reach.get(pc + 1 - index).or(0) != rgen:
+                        reach.set(pc + 1 - index, rgen)
                         pc = pc + 1
                     else:
                         break
-            work.free()
             # Emit fn_begin and copy only reachable instructions with jump threading
             out_types.add(tys.get(index).or(0))
             out_ops.add(opcode)
@@ -2029,7 +2091,7 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     out_a2s.add(ca2)
                     index = index + 1
                     break
-                if reach.get(index - fn_start).or(0) == 0:
+                if reach.get(index - fn_start).or(0) != rgen:
                     changes = changes + 1
                     index = index + 1
                     continue
@@ -2038,17 +2100,18 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                     changes = changes + 1
                     continue
                 if cop == op_jmp() or cop == op_br_false():
-                    mut steps := 0
-                    while steps < 8:
-                        fi := map_find(f_lbls, cd)
-                        if fi < f_lbls.len():
-                            nt := f_tgts.get(fi).or(0)
-                            if nt != cd:
-                                cd = nt
-                                changes = changes + 1
-                        else:
-                            break
-                        steps = steps + 1
+                    if has_fwd > 0:
+                        mut steps := 0
+                        while steps < 8:
+                            fi := map_find(f_lbls, cd)
+                            if fi < f_lbls.len():
+                                nt := f_tgts.get(fi).or(0)
+                                if nt != cd:
+                                    cd = nt
+                                    changes = changes + 1
+                            else:
+                                break
+                            steps = steps + 1
                     # Drop jmp L if next instruction is label L
                     if cop == op_jmp() and index + 1 < ops.len() and ops.get(index + 1).or(0) == op_label() and dsts.get(index + 1).or(0) == cd:
                         changes = changes + 1
@@ -2060,7 +2123,6 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
                 out_a1s.add(ca1)
                 out_a2s.add(ca2)
                 index = index + 1
-            reach.free()
             continue
 
         out_types.add(tys.get(index).or(0))
@@ -2070,6 +2132,11 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
         out_a2s.add(a2)
         index = index + 1
 
+    lbl_k.free()
+    lbl_v.free()
+    lbl_g.free()
+    reach.free()
+    work.free()
     f_lbls.free()
     f_tgts.free()
 
@@ -2583,6 +2650,35 @@ fn flow_function(mut ops: List<u64>, dsts: List<u64>, mut left: List<u64>, mut r
     init_zeros(values, width)
     init_zeros(states, (end - start + 1) * width)
     init_zeros(seen, end - start + 1)
+    # Build O(1) label -> pc map once per function
+    mut lbl_cap: u64 := 64
+    mut lbl_k: List<u64> := []
+    mut lbl_v: List<u64> := []
+    mut lbl_g: List<u64> := []
+    init_zeros(lbl_k, lbl_cap)
+    init_zeros(lbl_v, lbl_cap)
+    init_zeros(lbl_g, lbl_cap)
+    mut lgen: u64 := 1
+    mut lbl_count: u64 := 0
+    mut li := start + 1
+    while li < end:
+        if ops.get(li).or(0) == op_label():
+            lbl_count = lbl_count + 1
+            if lbl_count * 2 >= lbl_cap:
+                lbl_cap = lbl_cap * 2
+                while lbl_k.len() < lbl_cap:
+                    lbl_k.add(0)
+                    lbl_v.add(0)
+                    lbl_g.add(0)
+                lgen = lgen + 1
+                mut rli := start + 1
+                while rli < li:
+                    if ops.get(rli).or(0) == op_label():
+                        _lp := verify_map_put_gen(lbl_k, lbl_v, lbl_g, lbl_cap - 1, lgen, dsts.get(rli).or(0), rli)
+                    rli = rli + 1
+            _lp2 := verify_map_put_gen(lbl_k, lbl_v, lbl_g, lbl_cap - 1, lgen, dsts.get(li).or(0), li)
+        li = li + 1
+    lbl_mask := lbl_cap - 1
     mut r := 0
     while r < left.get(start).or(0):
         values.set(r, intern_fact(facts, op_param(), 0, r, 0))
@@ -2630,8 +2726,8 @@ fn flow_function(mut ops: List<u64>, dsts: List<u64>, mut left: List<u64>, mut r
                 predicate := values.get(a).or(0)
                 known := op == op_br_false() and facts.get(predicate).or(0) == op_iconst()
                 if not known or facts.get(predicate + 2).or(0) == 0:
-                    target := find_label_pc(ops, dsts, start, d)
-                    if target > start and target < end:
+                    target := verify_map_get_gen(lbl_k, lbl_v, lbl_g, lbl_mask, lgen, d)
+                    if target != 999999 and target > start and target < end:
                         merge_edge(states, seen, queue, values, target - start)
                     if op == op_jmp() or known:
                         continue
@@ -2645,6 +2741,9 @@ fn flow_function(mut ops: List<u64>, dsts: List<u64>, mut left: List<u64>, mut r
                 if seen.get(j).or(0) == 1:
                     queue.add(j)
                 j = j + 1
+    lbl_k.free()
+    lbl_v.free()
+    lbl_g.free()
     facts.free()
     values.free()
     states.free()
