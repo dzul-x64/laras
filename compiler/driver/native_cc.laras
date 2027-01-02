@@ -936,7 +936,7 @@ fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_co
     sb.u64(total_ns)
     println(sb.as_str())
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, path_log: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, read_ns: u64, t_total0: u64) -> u64:
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, path_log: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, stream_fe: u64, read_ns: u64, t_total0: u64) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -996,7 +996,24 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
             built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
         elif emit_timing == 1:
             mut empty_profile: List<u64> := []
-            if is_linux == 1 and jobs > 1 and opt_level >= 1 and opt_level <= 2:
+            if stream_fe == 1 and str.len(profile_path) == 0:
+                mut sk: List<u64> := []
+                mut sv: List<u64> := []
+                mut ss: List<u64> := []
+                mut sl: List<u64> := []
+                t_sl0 := native_image.clock_ns()
+                slrc := lexer.tokenize_via_stream(source, sk, sv, ss, sl, 0)
+                sl_ns := native_image.clock_ns() - t_sl0
+                if slrc == 0:
+                    plex_status = 3
+                    built = native_image.build_measured_timed_prelexed(is_linux, source, modules, sk, sv, ss, sl, bin, structured, opt_level, timings, empty_profile, sl_ns)
+                else:
+                    built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                sl.free()
+                ss.free()
+                sv.free()
+                sk.free()
+            elif is_linux == 1 and jobs > 1 and opt_level >= 1 and opt_level <= 2:
                 mut ent_p: List<u64> := []
                 mut ops_p: List<u64> := []
                 mut dst_p: List<u64> := []
@@ -1125,6 +1142,7 @@ pub fn main() -> u64:
     mut emit_timing := 0
     mut no_cache := 0
     mut jobs := 1
+    mut stream_fe := 0
     mut eff_argc := linux.argc()
     while eff_argc > 3:
         tail := linux.arg(eff_argc - 1)
@@ -1137,6 +1155,9 @@ pub fn main() -> u64:
             eff_argc = eff_argc - 1
         elif eq_argument(tail, "--no-cache") == 1:
             no_cache = 1
+            eff_argc = eff_argc - 1
+        elif eq_argument(tail, "--stream-fe") == 1:
+            stream_fe = 1
             eff_argc = eff_argc - 1
         elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--jobs") == 1:
             parsed_jobs := parse_u64_decimal(tail)
@@ -1179,7 +1200,7 @@ pub fn main() -> u64:
         if eff_argc >= 4 and str.len(out_arg) == 0 and eff_argc < 5:
             status = 2
         if status == 0:
-            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, path_log, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, read_ns, t_total0)
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, path_log, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, stream_fe, read_ns, t_total0)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
     path_log.free()

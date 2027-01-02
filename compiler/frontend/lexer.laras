@@ -279,6 +279,293 @@ pub fn tokenize_range(source: string, start: u64, end: u64, mut kinds: List<u64>
 
     return 0
 
+## Initialize caller-owned state for token-free streaming lexing (#13).
+## state = [index, depth, bol, pending_eof_dedents], out_tok = [kind, val, start, len].
+pub fn stream_init(start: u64, mut state: List<u64>, mut ind: List<u64>, mut out_tok: List<u64>):
+    ind.add(0)
+    state.add(start)
+    state.add(1)
+    state.add(1)
+    state.add(0)
+    out_tok.add(0)
+    out_tok.add(0)
+    out_tok.add(0)
+    out_tok.add(0)
+
+## Advance the streaming lexer by exactly one token without materializing a token array (#13).
+## Writes [kind, val, start, len] into out_tok[0..3]. Returns 0 on success (EOF emits kind=99),
+## or the same nonzero lexical error code as tokenize_range.
+pub fn next_token(source: string, end: u64, mut state: List<u64>, mut ind: List<u64>, mut out_tok: List<u64>, report: u64) -> u64:
+    mut index := state.get(0).or(0)
+    mut depth := state.get(1).or(1)
+    mut bol := state.get(2).or(1)
+    mut eof_dedents := state.get(3).or(0)
+    count := end
+    if eof_dedents > 0:
+        if depth > 1:
+            depth = ind.get(depth - 2).or(1)
+            state.set(1, depth)
+            out_tok.set(0, 92)
+            out_tok.set(1, 0)
+            out_tok.set(2, 0)
+            out_tok.set(3, 0)
+            return 0
+        out_tok.set(0, 99)
+        out_tok.set(1, 0)
+        out_tok.set(2, 0)
+        out_tok.set(3, 0)
+        return 0
+    while index < count:
+        if bol == 1:
+            mut sp := 0
+            while index < count and str.at(source, index) == 32:
+                sp = sp + 1
+                index = index + 1
+            if index < count and str.at(source, index) == 13:
+                index = index + 1
+            if index < count and str.at(source, index) == 10:
+                index = index + 1
+                continue
+            if index < count and str.at(source, index) == 35:
+                while index < count and str.at(source, index) != 10:
+                    index = index + 1
+                continue
+            if index >= count:
+                break
+            top := ind.get(depth - 1).or(0)
+            if sp > top:
+                ind.add(depth)
+                ind.add(sp)
+                depth = ind.len()
+                state.set(0, index)
+                state.set(1, depth)
+                state.set(2, 0)
+                out_tok.set(0, 91)
+                out_tok.set(1, 0)
+                out_tok.set(2, 0)
+                out_tok.set(3, 0)
+                return 0
+            if depth > 1 and sp < ind.get(depth - 1).or(0):
+                depth = ind.get(depth - 2).or(1)
+                state.set(0, index - sp)
+                state.set(1, depth)
+                state.set(2, 1)
+                out_tok.set(0, 92)
+                out_tok.set(1, 0)
+                out_tok.set(2, 0)
+                out_tok.set(3, 0)
+                return 0
+            bol = 0
+        character_code := str.at(source, index)
+        if character_code == 10:
+            state.set(0, index + 1)
+            state.set(1, depth)
+            state.set(2, 1)
+            out_tok.set(0, 90)
+            out_tok.set(1, 0)
+            out_tok.set(2, 0)
+            out_tok.set(3, 0)
+            return 0
+        if character_code == 32 or character_code == 9 or character_code == 13:
+            index = index + 1
+            continue
+        if character_code == 35:
+            while index < count and str.at(source, index) != 10:
+                index = index + 1
+            continue
+        if character_code == 47 and index + 1 < count and str.at(source, index + 1) == 47:
+            while index < count and str.at(source, index) != 10:
+                index = index + 1
+            continue
+        mut tk := 0
+        mut tv := 0
+        st := index
+        mut tl := 1
+        if character_code == 114 and index + 1 < count and str.at(source, index + 1) == 34:
+            mut se := 0
+            if index + 3 < count and str.at(source, index + 2) == 34 and str.at(source, index + 3) == 34:
+                se = consts.scan_triple_string(source, st + 1, count, 1, report)
+            else:
+                se = consts.scan_raw_string(source, st + 1, count, report)
+            if se == 0:
+                ind.add(st)
+                return 1
+            index = se
+            tk = 60
+            tl = index - st
+        if tk == 0 and character_code == 102 and index + 1 < count and str.at(source, index + 1) == 34:
+            mut se := 0
+            if index + 3 < count and str.at(source, index + 2) == 34 and str.at(source, index + 3) == 34:
+                se = consts.scan_triple_string(source, st + 1, count, 0, report)
+            else:
+                se = consts.scan_string(source, st + 1, count, report)
+            if se == 0:
+                ind.add(st)
+                return 1
+            index = se
+            tk = 73
+            tl = index - st
+        if tk == 0 and character_code == 34:
+            mut se := 0
+            if index + 2 < count and str.at(source, index + 1) == 34 and str.at(source, index + 2) == 34:
+                se = consts.scan_triple_string(source, st, count, 0, report)
+            else:
+                se = consts.scan_string(source, st, count, report)
+            if se == 0:
+                ind.add(st)
+                return 1
+            index = se
+            tk = 60
+            tl = index - st
+        if tk == 0:
+            if character_code == 39:
+                index = index + 1
+                if index >= count:
+                    ind.add(st)
+                    return 11
+                tv = str.at(source, index)
+                index = index + 1
+                if index >= count or str.at(source, index) != 39:
+                    ind.add(st)
+                    return 12
+                index = index + 1
+                tk = 11
+                tl = index - st
+            else:
+                if character_code >= 48 and character_code <= 57:
+                    if character_code == 48 and index + 1 < count and (str.at(source, index + 1) == 120 or str.at(source, index + 1) == 88):
+                        index = index + 2
+                        hs := index
+                        while index < count and (tokens.is_hex_digit(str.at(source, index)) == 1 or str.at(source, index) == 95):
+                            index = index + 1
+                        tk = 11
+                        tl = index - st
+                        if fits_word(source, hs, index, 16) == 0:
+                            ind.add(st)
+                            return 43
+                        tv = consts.parse_hex(source, hs, index - hs)
+                    else:
+                        if character_code == 48 and index + 1 < count and (str.at(source, index + 1) == 98 or str.at(source, index + 1) == 66):
+                            index = index + 2
+                            bs := index
+                            while index < count and (str.at(source, index) == 48 or str.at(source, index) == 49 or str.at(source, index) == 95):
+                                index = index + 1
+                            tk = 11
+                            tl = index - st
+                            if fits_word(source, bs, index, 2) == 0:
+                                ind.add(st)
+                                return 43
+                            tv = consts.parse_bin(source, bs, index - bs)
+                        else:
+                            while index < count and (tokens.is_digit(str.at(source, index)) == 1 or str.at(source, index) == 95):
+                                index = index + 1
+                            tk = 11
+                            tl = index - st
+                            if fits_word(source, st, index, 10) == 0:
+                                ind.add(st)
+                                return 43
+                            tv = consts.parse_uint(source, st, tl)
+                    if index + 3 <= count and (str.at(source, index) == 117 or str.at(source, index) == 105) and str.at(source, index + 1) == 54 and str.at(source, index + 2) == 52:
+                        if index + 3 >= count or tokens.is_ident_char(str.at(source, index + 3)) == 0:
+                            index = index + 3
+                            tl = index - st
+                    else:
+                        if index + 2 <= count and (str.at(source, index) == 117 or str.at(source, index) == 105) and str.at(source, index + 1) == 56:
+                            if index + 2 >= count or tokens.is_ident_char(str.at(source, index + 2)) == 0:
+                                if str.at(source, index) == 117 and tv > 255:
+                                    ind.add(st)
+                                    return 43
+                                if str.at(source, index) == 105 and tv > 127:
+                                    ind.add(st)
+                                    return 43
+                                index = index + 2
+                                tl = index - st
+                else:
+                    if (character_code >= 65 and character_code <= 90) or (character_code >= 97 and character_code <= 122) or character_code == 95:
+                        while index < count:
+                            ic := str.at(source, index)
+                            if (ic >= 97 and ic <= 122) or (ic >= 65 and ic <= 90) or (ic >= 48 and ic <= 57) or ic == 95:
+                                index = index + 1
+                            else:
+                                break
+                        tl = index - st
+                        kw := tokens.kw_code(source, st, tl)
+                        if kw != 0:
+                            if (kw == 51 or kw == 52) and (index >= count or str.at(source, index) != 40):
+                                tk = 10
+                            else:
+                                tk = kw
+                        else:
+                            tk = 10
+                    else:
+                        mut nx := 0
+                        if index + 1 < count:
+                            nx = str.at(source, index + 1)
+                        mut nx2 := 0
+                        if index + 2 < count:
+                            nx2 = str.at(source, index + 2)
+                        if character_code == 46 and nx == 46 and nx2 == 61:
+                            tk = 74
+                            tl = 3
+                        else:
+                            tk = tokens.op2_code(character_code, nx)
+                            if tk != 0:
+                                tl = 2
+                            else:
+                                tk = tokens.op1_code(character_code)
+                        if tk == 0:
+                            ind.add(st)
+                            return 13
+                        index = index + tl
+        state.set(0, index)
+        state.set(1, depth)
+        state.set(2, 0)
+        out_tok.set(0, tk)
+        out_tok.set(1, tv)
+        out_tok.set(2, st)
+        out_tok.set(3, tl)
+        return 0
+    state.set(0, index)
+    state.set(2, 0)
+    state.set(3, 1)
+    if depth > 1:
+        depth = ind.get(depth - 2).or(1)
+        state.set(1, depth)
+        out_tok.set(0, 92)
+        out_tok.set(1, 0)
+        out_tok.set(2, 0)
+        out_tok.set(3, 0)
+        return 0
+    out_tok.set(0, 99)
+    out_tok.set(1, 0)
+    out_tok.set(2, 0)
+    out_tok.set(3, 0)
+    return 0
+
+## Materialize tokens via next_token for differential parity verification against tokenize_range.
+pub fn tokenize_via_stream(source: string, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, report: u64) -> u64:
+    mut state: List<u64> := []
+    mut ind: List<u64> := []
+    mut out_tok: List<u64> := []
+    end := str.len(source)
+    stream_init(0, state, ind, out_tok)
+    mut rc := 0
+    while rc == 0:
+        rc = next_token(source, end, state, ind, out_tok, report)
+        if rc != 0:
+            break
+        tk := out_tok.get(0).or(99)
+        kinds.add(tk)
+        vals.add(out_tok.get(1).or(0))
+        sts.add(out_tok.get(2).or(0))
+        lens.add(out_tok.get(3).or(0))
+        if tk == 99:
+            break
+    out_tok.free()
+    ind.free()
+    state.free()
+    return rc
+
 ## Collect function names and parameter masks for mutable list arguments.
 pub fn scan_mut_list_fns(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, mut ml_function_hashes: List<u64>, mut ml_function_masks: List<u64>) -> u64:
     mut msi := 0
