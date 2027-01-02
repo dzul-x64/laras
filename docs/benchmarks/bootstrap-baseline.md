@@ -379,3 +379,37 @@ Plan: [docs/superpowers/plans/2027-01-02-task7-horizon-plan.md](../superpowers/p
 - `laras verify std`: **PASS**
 - `laras doctor`: **42** (`LSP_VERIFY: PASS (13/13, frames=6)`)
 - Keputusan jujur: `--jobs 1` dipertahankan sebagai default karena serialisasi/I/O shard (`~286 ms` tambahan pada `--jobs 4`) melebihi waktu *lexing* in-memory tunggal (`~215 ms`). Parallel `--jobs` baru akan menang secara bersih ketika fase *lowering* juga di-*shard* per modul atau shard di-*cache* lintas build.
+
+---
+
+## 13. Hasil Horizon Lanjutan (4 MiB Cap, Stat-Manifest Warm Hit, `global_values` Hoist, Shard v2 & `partition_fn_ranges`)
+
+Plan: [docs/superpowers/plans/2027-01-02-cold-warm-compile-next.md](../superpowers/plans/2027-01-02-cold-warm-compile-next.md)
+
+### Ringkasan Perubahan
+- **Task 1 (`0528c89` — Prasyarat):** Menaikkan batas `source_graph` (`1048574 → 4194302`) dan `op_fs_read` (`tac_x64.laras`: buffer `1048576 → 4194304`, read/truncate check `1048575 → 4194303`). Uji positif `1.080.032 B` → exit `42`; uji negatif `4.256.032 B` → `LARAS_2` (exit `2`).
+- **Task 2 (`54b7e5c` — Poin 2):** Menghapus scan ganda `register_type` di `laras_to_tac.laras:4068` (`register_type_from_def`) dan pembacaan `tys.get(d_index)` saat `d_index == 999999`.
+  - *Eksperimen yang dibatalkan:* Cursor-based `last_def_index_cached` di `st_buffer` diukur **net-negative** (`lower_ns -O2`: `892 ms → 1.122–1.620 ms`) karena membaca semua `ops` dan menulis 2 slot `state` untuk setiap op definisi, padahal fast-reject `dsts.get(index) == vreg` sebelumnya sudah melewati 99%+ op. Langsung di-*revert*.
+- **Task 3 (`c8f7970` — Poin 3):** Menambah salinan opsional `st_mtime` (`sec @ 88`, `nsec @ 96` untuk buffer `>= 104 B`) di `op_stat_path()`, pencatatan `read_modules_with_log` di `source_graph.laras`, dan stat-manifest `.laras-cache/stm-<hash>.bin` (`LRSM`) di `fn_cache.laras` + `native_cc.laras`.
+  - Warm `-O2` **`read_ns`: `34,3 ms → 0,156 ms` (`220×` lebih cepat)**; **`total_ns`: `62,4–97,9 ms → 22,8 ms` (`792×` vs baseline 18.046 ms!)**.
+  - Semua uji kontrak lulus: warm parity byte-identical, `-O0` invalidation, corrupt manifest fallback bersih (`read_ns=28,7 ms`), dan same-size edit (`ED1=10 → ED2=20`).
+- **Task 4 (`13b3310` — Poin 4):** Meng-*hoist* 14 konstanta `op_*()`, `olen`, serta me-reuse list `arrays`/`byte_pcs` lintas fungsi di `tac.laras:global_values` (`opt_ns`: `376,3 ms → 308,8 ms`).
+- **Task 5 (`815901b` — Poin 1, fondasi v2):** Menambah format shard *lowered TAC* `v2` (`LRT2`) di `compiler/ir/mod_shard.laras` (`encode_tac_shard` / `decode_tac_shard` dengan relokasi `fid_base` dan `text_base`) + 4 uji baru di `compiler/laras_native/mod_shard_verify.laras` (**`PASS (10/10 checks)`**).
+- **Task 6 (Poin 5 & 6, fondasi backend):** Menambah `partition_fn_ranges` di `compiler/backend/native_image.laras` (partisi kontigu tepat di batas `op_fn_begin`, `<= min(jobs, 8)`).
+
+### Pengukuran Akhir (`1.067.528 B`, 204 module edges, 127.704 TAC ops, `1.670.927 B` artifact)
+
+| Mode | `cache_hit` | `read_ns` | `lower_ns` | `opt_ns` | `verify_ns` | `codegen_ns` | `pack_ns` | `total_ns` | vs Baseline (`18.046 ms`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Cold `-O0` (`--no-cache`)** | 0 | 26,3 ms | 790,3 ms | 0,0 ms | 0,0 ms | 150,1 ms | 40,4 ms | **1.041,4 ms** | **17,1×** (vs 17.811 ms) |
+| **Cold `-O2` (`--no-cache`)** | 0 | 25,9 ms | 794,9 ms | 308,8 ms | 100,5 ms | 215,1 ms | 39,0 ms | **1.578,1 ms** | **11,4×** |
+| **Warm `-O2` (stat manifest)** | **1** | **0,16 ms** | 0,0 ms | 0,0 ms | 0,0 ms | 0,0 ms | 0,0 ms | **22,8 ms** | **792×** |
+
+### Verifikasi Akhir
+- `G2 == G3` byte-identical (`--no-cache`): **PASS (`1.670.927 B`)**
+- `WARM_STAT_PARITY_O2`: **PASS (`22,8 ms`, `read_ns=0,16 ms`)**
+- `LTO_VERIFY` (`-O0` & `-O2`): **PASS (`result=48 banner=LTO_SHARED_LITERAL_CHECK`)**
+- `MOD_SHARD_VERIFY`: **PASS (10/10 checks)**
+- `laras verify std`: **PASS**
+- `laras doctor`: **`42`** (`LSP_VERIFY: PASS (13/13, frames=6)`)
+- *Sisa arsitektural (di luar perubahan minimal aman ini):* Koordinator multi-proses penuh untuk merge *lowered TAC* lintas 204 modul yang saling mengimpor dan worker paralel per rentang fungsi di `tac_x64` tetap pekerjaan arsitektural lanjutan; `--jobs 1` tetap default karena jujur masih paling cepat untuk cold compile saat ini.

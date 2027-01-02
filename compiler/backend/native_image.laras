@@ -563,3 +563,44 @@ pub fn write_raw_file(path: string, memory: slice<u8>, nbytes: u64, is_linux: u6
         err(open_error):
             return 2
     return 2
+
+## Partition verified TAC into up to min(req_jobs, 8) contiguous ranges strictly
+## along op_fn_begin boundaries for future per-function parallel backend workers.
+pub fn partition_fn_ranges(ops: List<u64>, req_jobs: u64, mut out_starts: List<u64>, mut out_ends: List<u64>) -> u64:
+    total := ops.len()
+    if total == 0:
+        return 0
+    mut max_w := req_jobs
+    if max_w == 0:
+        max_w = 1
+    if max_w > 8:
+        max_w = 8
+    fn_beg := tac.op_fn_begin()
+    mut fn_starts: List<u64> := []
+    mut i := 0
+    while i < total:
+        if ops.get(i).or(0) == fn_beg:
+            fn_starts.add(i)
+        i = i + 1
+    nfn := fn_starts.len()
+    if nfn <= 1 or max_w == 1:
+        fn_starts.free()
+        out_starts.add(0)
+        out_ends.add(total)
+        return 1
+    mut workers := max_w
+    if workers > nfn:
+        workers = nfn
+    mut w := 0
+    while w < workers:
+        f0 := (w * nfn) / workers
+        f1 := ((w + 1) * nfn) / workers
+        s_off := fn_starts.get(f0).or(0)
+        mut e_off := total
+        if f1 < nfn:
+            e_off = fn_starts.get(f1).or(total)
+        out_starts.add(s_off)
+        out_ends.add(e_off)
+        w = w + 1
+    fn_starts.free()
+    return workers
