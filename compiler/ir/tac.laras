@@ -680,17 +680,8 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
 
     mut error_code: u64 := 0
     mut fn_count := 0
-    mut fi := 0
-    while fi < count and error_code == 0:
-        fop := ops.get(fi).or(0)
-        if is_valid_opcode(fop) == 0:
-            error_code = verify_bad_opcode()
-        elif fop == op_fn_begin():
-            fn_count = fn_count + 1
-        fi = fi + 1
-
-    fn_cap := next_pow2_min(fn_count * 2 + 16, 64)
-    fn_mask := fn_cap - 1
+    mut fn_cap: u64 := 2048
+    mut fn_mask := fn_cap - 1
     mut fn_keys: List<u64> := []
     mut fn_pcs: List<u64> := []
     mut fn_gens: List<u64> := []
@@ -700,15 +691,30 @@ pub fn verify_with_location(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s
         fn_pcs.add(0)
         fzi = fzi + 1
 
-    if error_code == 0:
-        fi = 0
-        while fi < count and error_code == 0:
-            if ops.get(fi).or(0) == op_fn_begin():
-                if a1s.get(fi).or(0) > max_arguments():
+    mut fi := 0
+    while fi < count and error_code == 0:
+        fop := ops.get(fi).or(0)
+        if is_valid_opcode(fop) == 0:
+            error_code = verify_bad_opcode()
+        elif fop == op_fn_begin():
+            if a1s.get(fi).or(0) > max_arguments():
+                error_code = verify_bad_callee()
+            else:
+                fn_count = fn_count + 1
+                if fn_count * 2 + 16 > fn_cap:
+                    fn_cap = fn_cap * 2
+                    fn_mask = fn_cap - 1
+                    verify_set_grow(fn_cap, fn_keys, fn_gens)
+                    while fn_pcs.len() < fn_cap:
+                        fn_pcs.add(0)
+                    mut rfi := 0
+                    while rfi < fi:
+                        if ops.get(rfi).or(0) == op_fn_begin():
+                            _rp := verify_map_put(fn_keys, fn_pcs, fn_gens, fn_mask, dsts.get(rfi).or(0), rfi)
+                        rfi = rfi + 1
+                if verify_map_put(fn_keys, fn_pcs, fn_gens, fn_mask, dsts.get(fi).or(0), fi) != 0:
                     error_code = verify_bad_callee()
-                elif verify_map_put(fn_keys, fn_pcs, fn_gens, fn_mask, dsts.get(fi).or(0), fi) != 0:
-                    error_code = verify_bad_callee()
-            fi = fi + 1
+        fi = fi + 1
 
     # Reusable generation-stamped hash sets for per-function labels and defined vregs (O(1)).
     mut lbl_cap := 256
