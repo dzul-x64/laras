@@ -9,15 +9,22 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
 ## Pekerjaan internal
 
 - [ ] **SCCP dan GVN.** Batas state sementara sudah dinaikkan dari 256 register /
-  65.536 slot menjadi 512 register / 131.072 slot (`70962a2`), dan `global_values`
-  sudah mendukung `op_call`/`op_param` dengan invalidasi konservatif (`9904010`).
-  Tersisa: perluasan efek memori umum, uji batas fungsi >512 register, dan kasus
-  jalur baru pasca-loop. Pertahankan fallback bila fakta tidak dapat dibuktikan.
-- [ ] **SROA dan penggunaan ulang bukti.** Saat ini satu array lokal hingga 32 word
-  dengan indeks konstan dan akses yang terbukti aman. Tangani beberapa agregat,
-  field struct, serta indeks dinamis dengan bukti rentang. Batalkan fakta saat
-  nilai berubah, referensi keluar, atau alias dapat menulis. Uji batas, trap,
-  mutasi melalui slice, dan urutan cleanup.
+  65.536 slot → 512 / 131.072 (`70962a2`) → 1.024 register / 262.144 slot
+  (`0691969`). `global_values` sudah mendukung `op_call`/`op_param` (`9904010`)
+  serta `op_byte_get`/`op_byte_set` dengan invalidasi konservatif (`0691969`).
+  Uji join-point, `op_call`, loop-late branch, dan mutasi byte ada di
+  [sccp_mem_verify.laras](compiler/laras_native/sccp_mem_verify.laras) dan lulus
+  `O0–O3` (`O2 tac_saved=10`, `O3 tac_saved=15`). Tersisa: perluasan efek memori
+  umum beralias penuh dan uji fungsi >1.024 register. Pertahankan fallback bila
+  fakta tidak dapat dibuktikan.
+- [ ] **SROA dan penggunaan ulang bukti.** Kini mendukung beberapa agregat array
+  lokal non-escape hingga 64 word (`302e470`), diuji di
+  [sroa_multi_verify.laras](compiler/laras_native/sroa_multi_verify.laras)
+  (`O2 tac_saved=53`, `O3 tac_saved=66`). Field struct, invalidasi alias mutasi
+  slice, dan loop indeks dinamis diuji di
+  [sroa_safety_verify.laras](compiler/laras_native/sroa_safety_verify.laras)
+  (`O2 tac_saved=7`, `O3 tac_saved=18`). Tersisa: promosi field struct lintas
+  blok dan eliminasi cek rentang dinamis dengan bukti penuh.
 - [ ] **Vektorisasi.** Jalur aktif mencakup loop word in-place berlangkah satu
   dengan XOR, AND, atau OR konstan pada SSE2. Matriks 30 kasus SIMD + short-slice
   sudah masuk ke [simd_matrix_verify.laras](compiler/laras_native/simd_matrix_verify.laras)
@@ -36,17 +43,20 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   yang dikompilasi terpisah sambil mempertahankan simbol ekspor, ABI, dan target
   panggilan tidak langsung.
 - [ ] **Kompilasi inkremental.** Perubahan profil memakai ulang TAC terverifikasi.
-  Cache layer menyimpan hasil pengujian. Perubahan source masih membangun ulang
-  entry terpilih. Tambahkan reuse persisten per fungsi beserta invalidasi atas
-  perubahan dependensi, target, versi kompiler dan opsi. Uji tanpa perubahan,
-  edit fungsi privat, perubahan API, penghapusan modul dan cache rusak. Bandingkan
-  hasil dengan build bersih. Dua tes web tetap berjalan sampai dependensi lengkap.
-- [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns` dan
-  `p95_ns` bersama median, Q1/Q3, RSS, minor faults, ukuran kode dan payload IR
-  (`70962a2`). Regresi `O0–O3` terverifikasi pada `benchmark_workload`,
-  `enum_aggregate_verify`, `simd_matrix_verify`, `pgo_hot_sites_verify` dan
-  `lto_verify`. Tersisa: pemisahan biaya instrumentasi dari executable akhir,
-  jumlah sampel lebih besar, dan metrik akses stack/frame/spill.
+  Cache layer menyimpan hasil pengujian. Logika kunci cache & invalidasi 10 kasus
+  (hit tanpa perubahan, edit privat, edit dep, edit API, target, versi kompiler,
+  level opt, dep dihapus, magic salah, checksum rusak) diverifikasi lewat
+  [incremental_key_verify.laras](compiler/laras_native/incremental_key_verify.laras)
+  (`0691969`, `O0–O3`). Tersisa: integrasi reuse persisten per fungsi ke disk di
+  driver kompiler beserta perbandingan hasil terhadap build bersih. Dua tes web
+  tetap berjalan sampai dependensi lengkap.
+- [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns`,
+  `p95_ns`, dan `tac_saved` bersama median, Q1/Q3, RSS, minor faults, ukuran
+  kode dan payload IR (`70962a2`, `0691969`). Regresi `O0–O3` terverifikasi pada
+  `benchmark_workload`, `enum_aggregate_verify`, `simd_matrix_verify`,
+  `pgo_hot_sites_verify`, `lto_verify`, `sccp_mem_verify`, `sroa_multi_verify`,
+  `sroa_safety_verify` dan `incremental_key_verify`. Tersisa: jumlah sampel lebih
+  besar dan metrik akses stack/frame/spill.
 
 ## Verifikasi lingkungan eksternal
 
