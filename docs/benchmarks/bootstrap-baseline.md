@@ -426,3 +426,29 @@ Diuji pada Linux x64 (`main`, binary terpasang `/tmp/laras-v3-dir/laras-native` 
 | **#12 — Format `LRT3` v3 + Relokasi Label + Simpan Aman** | `95e7934` | `MOD_SHARD_VERIFY: PASS (15/15 checks)` | Header 56 B (`magic=1279353395`, `version=3`, `content_key`, `sig_digest`, `op_count`, `text_len`, `chk`), `compute_dep_digest`, relokasi label (`op_label`/`op_jmp`/`op_br_false`), `write_tac_shard_v3_atomic` (`.tmp` + `rename_at`), serta penolakan `sig_digest` salah dan 1-bit rusak. Catatan jujur: `laras_to_tac.laras:lower_from_tokens` masih 1 loop besar lintas semua modul, sehingga *re-lower* 1 modul saja membutuhkan pemecahan loop tersebut. |
 | **#13 — Lexer Streaming (`next_token`) + `--stream-fe`** | `d934ce4` | `STREAM_LEXER_VERIFY: PASS (5/5 samples)`, `STREAM_FE_FULL_PARITY PASS 1.743.232 B` (`plex=3`), `G2 == G3` (`1.743.232 B`) | Flag opsional `--stream-fe` menghasilkan binary **100% sama persis byte demi byte** pada seluruh `1.104.516 B` / `204` modul (`total=1.945,6 ms` vs `1.902,9–2.047,7 ms` jalur lama). |
 | **Cek Cache Hangat (stat manifest)** | `d934ce4` | `WARM_STAT_PARITY_O2: PASS 1.743.232 B` | Cold `-O2`: `read=44,8 ms`, `total=1.887,7 ms` • Warm `-O2`: **`read=0,156 ms`, `total=30,7 ms`** (`cache_hit=1`). |
+
+---
+
+## 15. Hasil Plan Lower-Only Speed (`e04b422`, `28bfff8`, `a26003c`)
+
+Plan: [docs/superpowers/plans/2027-01-02-lower-only-speed-plan.md](../superpowers/plans/2027-01-02-lower-only-speed-plan.md)
+
+### Pecahan `lower_ns` (Task 1, `LOWER_SPLIT` sebelum optimasi)
+- **`lex_ns`:** `101,1–135,3 ms` (~**12%**)
+- **`post_lex_ns` (`prescan_fns` + body lowering):** `698,1–1.177,7 ms` (~**88%**)
+
+### Hasil per Task (`linux-x64`, `main`, binary akhir `1.744.839 B`, `source_bytes=1.105.432`, `modules=204`, `tac_in=131.717`, `tac_verify` selalu aktif)
+
+| Task | Commit | Perubahan | Hasil Terukur |
+|---|---|---|---|
+| **Task 2 (`tokens.kw_code`)** | `e04b422` | Dispatch keyword berdasarkan panjang kata (`2..9`) | Back-to-back: `lower_ns` `1.094,0 → 882,3–895,6 ms` (**−198 s/d −212 ms**), `G2 == G3 PASS 1.744.487 B`, `STREAM_LEXER_VERIFY: PASS (6/6)` |
+| **Task 3 (`last_def_index`)** | `28bfff8` | Hoist 18 konstanta `tac.op_*()` keluar dari loop | Back-to-back: `lower_ns` `1.030,3 → 960,6 ms` (**−69,8 ms**), `total_ns` `1.932,0 → 1.860,3 ms`, `G2 == G3 PASS 1.744.130 B` (`−357 B`) |
+| **Task 4 (`find_imported_constant_value`)** | `a26003c` | Hoist `klen` + `target_first` & ganti 6 `tac_state.tk_at` dengan `kinds.get(...).or(99)` | `lower_ns` **`759,9–793,6 ms`**, `total_ns` **`1.527,6–1.568,7 ms`** (`G2 == G3 PASS 1.744.839 B`) — catatan: 1 run setelah uji lain sempat `984 ms` karena fluktuasi clock CPU |
+
+### Verifikasi Akhir
+- `G2 == G3` byte-identical (`--no-cache`): **PASS (`1.744.839 B`)**
+- `STREAM_LEXER_VERIFY`: **PASS (6/6 samples, 100% token parity)**
+- `MOD_SHARD_VERIFY`: **PASS (15/15 checks)**
+- `WARM_STAT_PARITY_O2`: **PASS (`1.744.839 B`, `read_ns=0,246 ms`, `total_ns=31,1 ms`)**
+- `git diff --check` & `git status --short`: bersih
+- **Rekomendasi berikutnya:** `post_lex_ns` masih ~88% dari `lower_ns`. Langkah besar berikutnya untuk memangkas `lower_ns` lebih jauh adalah memecah loop tunggal `laras_to_tac.laras:lower_from_tokens` agar modul yang tidak berubah bisa memakai cache shard **`LRT3`** (#12).
