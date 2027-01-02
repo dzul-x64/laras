@@ -452,3 +452,26 @@ Plan: [docs/superpowers/plans/2027-01-02-lower-only-speed-plan.md](../superpower
 - `WARM_STAT_PARITY_O2`: **PASS (`1.744.839 B`, `read_ns=0,246 ms`, `total_ns=31,1 ms`)**
 - `git diff --check` & `git status --short`: bersih
 - **Rekomendasi berikutnya:** `post_lex_ns` masih ~88% dari `lower_ns`. Langkah besar berikutnya untuk memangkas `lower_ns` lebih jauh adalah memecah loop tunggal `laras_to_tac.laras:lower_from_tokens` agar modul yang tidak berubah bisa memakai cache shard **`LRT3`** (#12).
+
+---
+
+## 16. Benchmark Lengkap Sesudah `lower_one_function` & Cache Fungsi `LRT3` (`10a4bee..af64383`)
+
+Diuji pada Linux x64 (`main`, binary `/tmp/laras-v3-dir/laras-native` = **`1.793.386 B`**, `source_bytes=1.131.064`, `modules=204`, `tac_in=134.580`, `tac_out=132.153`, **`tac_verify` selalu aktif**):
+
+| Mode | `read_ns` | `lower_ns` | `opt_ns` | `verify_ns` | `codegen_ns` | `pack_ns` | `write_ns` | **`total_ns`** | vs Baseline Awal |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Cold `-O0`** (`--no-cache`) | 41,6 ms | 767,3 ms | 0,0 ms | 0,0 ms | 139,3 ms | 43,1 ms | 18,4 ms | **1.026,7 ms** | **17,3×** (vs 17.811 ms) |
+| **Cold `-O2`** (`--no-cache`) | 30,0 ms | 777,7 ms | 307,3 ms | 104,2 ms | 209,3 ms | 41,7 ms | 22,0 ms | **1.508,7 ms** | **12,0×** (vs 18.046 ms) |
+| **`--lrt3-cache` Pass 1** (isi cache) | 29,3 ms | 840,6 ms | 314,9 ms | 100,0 ms | 214,6 ms | 42,3 ms | 20,3 ms | **1.674,4 ms** | **10,8×** |
+| **`--lrt3-cache` Pass 2** (cache fungsi) | 28,4 ms | **399,9 ms** | 308,1 ms | 100,7 ms | 221,2 ms | 39,8 ms | 17,2 ms | **1.135,3 ms** | **15,9×** |
+| **Warm `-O2`** (cache gambar + stat) | **0,25 ms** | 0,0 ms | 0,0 ms | 0,0 ms | 0,0 ms | 0,0 ms | 1,21 ms | **31,8 ms** | **567×** |
+
+### Verifikasi
+- `G2 == G3` byte-identical (`--no-cache`): **PASS (`1.793.386 B`)**
+- `PARITY_O2_LRT3` (`-O2` cold == `--lrt3-cache` Pass 2): **PASS**
+- `PARITY_O2_WARM` (`-O2` cold == warm stat hit): **PASS**
+- `LRT3_FN_CACHE_VERIFY`: **PASS (4/4 fase, edit 1 baris `hits=3/4`)**
+- `MOD_SHARD_VERIFY`: **PASS (15/15 checks)**
+- `STREAM_LEXER_VERIFY`: **PASS (6/6 samples)**
+- Ukuran cache `.laras-cache/lrt3-fns.bin`: **`5,5 MB`** (mencakup semua fungsi termasuk literal string; penulisan dilewati saat `misses == 0`).
