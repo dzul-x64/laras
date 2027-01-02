@@ -142,8 +142,8 @@ cache update, separately from compilation.
 ### Profile and incremental measurements
 
 Linux x64 O3 first emits a training image. It counts visits and fall-throughs
-at the first 31 conditional sites in emission order. The runner checks the
-training output against the reference and consumes the 512-byte trailer.
+at the first 63 conditional sites in emission order. The runner checks the
+training output against the reference and consumes the 1024-byte trailer.
 It then reuses the same verified TAC to align hot fused fall-throughs with
 at least 128 visits and a majority of fall-throughs. Later sites retain the
 ordinary layout. The timed image contains no counters. Direct compiler builds
