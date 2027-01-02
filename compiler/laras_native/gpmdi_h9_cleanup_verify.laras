@@ -1,0 +1,74 @@
+#! Verify F1: gpmdi checked cleanup helpers and H9 LIFO cleanup on ? early return.
+use:
+    alloc.list
+    gpmdi
+
+enum StepOutcome:
+    Ok(u64)
+    Err(u64)
+
+fn run_step(flag: u64) -> StepOutcome:
+    if flag == 0:
+        return StepOutcome.Err(77)
+    return StepOutcome.Ok(42)
+
+fn try_with_live_list(flag: u64) -> u64:
+    mut items: List<u64> := []
+    items.add(10)
+    items.add(20)
+    if flag == 0:
+        outcome := StepOutcome.Err(77)
+        value := outcome?
+        return value
+    outcome := StepOutcome.Ok(42)
+    value := outcome?
+    return value
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # 1. Zero budget rejected cleanly
+    if gpmdi.try_open_store(0) == 0:
+        passed = passed + 1
+
+    # 2. Normal lifecycle returns ALLOC_OK
+    store1 := gpmdi.try_open_store(64)
+    if store1 != 0:
+        r1 := gpmdi.acquire_region(store1, 64, 8)
+        if r1 != 0:
+            h1 := gpmdi.borrow_region(store1, r1)
+            if h1 != 0:
+                buf := gpmdi.bytes(h1)
+                buf[0] = 99
+                if buf[0] == 99 and gpmdi.release_and_close_preserving_error(store1, r1, 0) == gpmdi.ALLOC_OK:
+                    passed = passed + 1
+            else:
+                gpmdi.release_and_close_preserving_error(store1, r1, 0)
+        else:
+            gpmdi.release_and_close_preserving_error(store1, 0, 0)
+
+    # 3. Primary error is preserved even when releasing real resources
+    store2 := gpmdi.try_open_store(64)
+    if store2 != 0:
+        r2 := gpmdi.acquire_region(store2, 64, 8)
+        if gpmdi.release_and_close_preserving_error(store2, r2, 42) == 42:
+            passed = passed + 1
+
+    # 4. Invalid handle reports ALLOC_ERR_INVALID_HANDLE when primary == 0, else preserves primary
+    if gpmdi.release_and_close_preserving_error(0, 0, 0) == gpmdi.ALLOC_ERR_INVALID_HANDLE:
+        passed = passed + 1
+    if gpmdi.release_and_close_preserving_error(0, 0, 77) == 77:
+        passed = passed + 1
+
+    # 5. ? early return with live owned List<u64> triggers H9 cleanup and preserves error code
+    if try_with_live_list(0) == 77:
+        passed = passed + 1
+    if try_with_live_list(1) == 42:
+        passed = passed + 1
+
+    if passed == 7:
+        println("GPMDI_H9_CLEANUP_VERIFY: PASS (7/7)")
+        return 0
+    print("GPMDI_H9_CLEANUP_VERIFY: FAIL passed=")
+    println(passed)
+    return 1

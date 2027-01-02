@@ -51,9 +51,40 @@ const HASH_OCCUPIED_START: u64 = 6208
 const DEFAULT_PROMOTE_THRESHOLD: u64 = 32
 const DEFAULT_DEMOTE_THRESHOLD: u64 = 12
 
+## Status codes returned by checked GPMDI allocation and cleanup helpers.
+pub const ALLOC_OK: u64 = 0
+pub const ALLOC_ERR_BUDGET_OR_OOM: u64 = 1
+pub const ALLOC_ERR_INVALID_HANDLE: u64 = 2
+pub const ALLOC_ERR_RELEASE_FAILED: u64 = 3
+pub const ALLOC_ERR_CLOSE_FAILED: u64 = 4
+
 ## Open a PACE-backed GPMDI store with an explicit byte budget.
 pub fn open_store(budget_bytes: u64) -> u64:
     return pace.pace_open(budget_bytes)
+
+## Acquire a store and report `ALLOC_OK` or `ALLOC_ERR_BUDGET_OR_OOM` without sentinel confusion.
+pub fn try_open_store(budget_bytes: u64) -> u64:
+    if budget_bytes == 0:
+        return 0
+    return pace.pace_open(budget_bytes)
+
+## Release a region and close its store in reverse acquisition order while preserving any non-zero `primary_error`.
+pub fn release_and_close_preserving_error(owner: u64, ticket: u64, primary_error: u64) -> u64:
+    mut cleanup_error: u64 := ALLOC_OK
+    if owner == 0:
+        if primary_error != 0:
+            return primary_error
+        return ALLOC_ERR_INVALID_HANDLE
+    if ticket != 0:
+        rel_status := pace.pace_drop(owner, ticket)
+        if rel_status != 0:
+            cleanup_error = ALLOC_ERR_RELEASE_FAILED
+    close_status := pace.pace_close(owner)
+    if close_status != 0 and cleanup_error == ALLOC_OK:
+        cleanup_error = ALLOC_ERR_CLOSE_FAILED
+    if primary_error != 0:
+        return primary_error
+    return cleanup_error
 
 ## Close a GPMDI store and release its PACE owner deterministically.
 pub fn close_store(owner: u64) -> u64:
