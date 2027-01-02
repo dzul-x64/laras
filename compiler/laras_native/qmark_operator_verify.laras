@@ -1,0 +1,85 @@
+#! Verify F2: postfix ? error propagation on Result-shaped and Option-shaped 2-variant enums,
+#! plus negative type-rejection cases (no implicit conversion or Option/Result mixing).
+use:
+    alloc.list
+    tac
+    laras_to_tac
+
+enum StepOutcome:
+    Ok(u64)
+    Err(u64)
+
+enum MaybeValue:
+    Some(u64)
+    None
+
+fn unwrap_outcome(flag: u64) -> u64:
+    if flag == 0:
+        res := StepOutcome.Err(91)
+        val := res?
+        return val
+    res := StepOutcome.Ok(42)
+    val := res?
+    return val
+
+fn unwrap_maybe(flag: u64) -> u64:
+    if flag == 0:
+        item := MaybeValue.None
+        val := item?
+        return val + 1
+    item := MaybeValue.Some(7)
+    val := item?
+    return val + 1
+
+fn check_rejected(source: string, expect_rc: u64) -> u64:
+    mut modules: List<u64> := []
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut tb: List<u64> := []
+    mut to: List<u64> := []
+    mut tl: List<u64> := []
+    rc := laras_to_tac.compile_modules(source, modules, entry, ops, dsts, a1s, a2s, tys, tb, to, tl)
+    tl.free()
+    to.free()
+    tb.free()
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    modules.free()
+    if rc == expect_rc:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # 1. Ok/Err propagation
+    if unwrap_outcome(0) == 91:
+        passed = passed + 1
+    if unwrap_outcome(1) == 42:
+        passed = passed + 1
+
+    # 2. Some/None propagation (None returns 0 early, Some unwraps and adds 1)
+    if unwrap_maybe(0) == 0:
+        passed = passed + 1
+    if unwrap_maybe(1) == 8:
+        passed = passed + 1
+
+    # 3. Negative: ? on u64 rejected (40)
+    passed = passed + check_rejected("pub fn main() -> u64:\n    x := 5\n    y := x?\n    return y\n", 40)
+
+    # 4. Negative: ? with mismatched error payload type rejected (40)
+    passed = passed + check_rejected("enum E:\n    Ok(u64)\n    Err(bool)\npub fn main() -> u64:\n    r := E.Err(true)\n    v := r?\n    return v\n", 40)
+
+    # 5. Negative: ? on Option-shaped enum inside bool-returning fn rejected (40)
+    passed = passed + check_rejected("enum Opt:\n    Some(u64)\n    None\nfn f() -> bool:\n    o := Opt.None\n    v := o?\n    return v == 1\npub fn main() -> u64:\n    return 0\n", 40)
+
+    if passed == 7:
+        println("QMARK_OPERATOR_VERIFY: PASS (7/7)")
+        return 0
+    print("QMARK_OPERATOR_VERIFY: FAIL passed=")
+    println(passed)
+    return 1
