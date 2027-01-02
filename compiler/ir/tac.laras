@@ -2647,6 +2647,8 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
         mut eligible := 1
         mut arrays: List<u64> := []
         mut has_call := 0
+        mut has_byte_op := 0
+        mut byte_pcs: List<u64> := []
         while end < ops.len() and ops.get(end).or(0) != op_fn_end():
             op := ops.get(end).or(0)
             if op == op_stack_words() or op == op_word_get() or op == op_word_set():
@@ -2658,7 +2660,8 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
                 if dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
             elif op == op_byte_get() or op == op_byte_set():
-                has_call = 1
+                has_byte_op = 1
+                byte_pcs.add(end)
                 if op == op_byte_get() and dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
             elif op == op_call():
@@ -2673,7 +2676,22 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
         # Cap temporary state, never the iteration count of a live analysis.
         if eligible == 1 and end < ops.len() and width <= 1024 and end - start <= 262144 / width:
             mut run_flow := 1
-            if arrays.len() > 0 and has_call == 0:
+            mut byte_aliases_array := 0
+            if arrays.len() > 0 and has_byte_op == 1:
+                mut bi := 0
+                while bi < byte_pcs.len() and byte_aliases_array == 0:
+                    bpc := byte_pcs.get(bi).or(0)
+                    bop := ops.get(bpc).or(0)
+                    mut bbase := left.get(bpc).or(0)
+                    if bop == op_byte_set():
+                        bbase = dsts.get(bpc).or(0)
+                    mut aj := 0
+                    while aj < arrays.len():
+                        if dsts.get(arrays.get(aj).or(0)).or(0) == bbase:
+                            byte_aliases_array = 1
+                        aj = aj + 1
+                    bi = bi + 1
+            if arrays.len() > 0 and has_call == 0 and byte_aliases_array == 0:
                 mut ai := 0
                 while ai < arrays.len():
                     arr_pc := arrays.get(ai).or(0)
@@ -2684,10 +2702,11 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
                     width = width + arr_count
                     changes = changes + 1
                     ai = ai + 1
-            elif arrays.len() > 0 and has_call == 1:
+            elif arrays.len() > 0 and (has_call == 1 or byte_aliases_array == 1):
                 run_flow = 0
             if run_flow == 1 and end - start <= 262144 / width:
                 changes = changes + flow_function(ops, dsts, left, right, types, start, end, width)
+        byte_pcs.free()
         arrays.free()
         start = end + 1
     return changes
