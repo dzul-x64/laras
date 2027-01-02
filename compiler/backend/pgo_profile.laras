@@ -4,6 +4,7 @@
 #!   v1 (legacy):  1024 bytes = [63*(visits, falls), cycles, instructions]
 use:
     alloc.list
+    linux
 
 pub fn magic_v2() -> u64:
     return 1346850866
@@ -114,3 +115,81 @@ pub fn decode_trailer(trailer: List<u64>, mut out_profile: List<u64>, mut out_me
         return 0
 
     return 1
+
+## Write a v2 PGO profile file to path (0 = ok, nonzero = I/O error).
+## Removes the created file if writing fails partially.
+pub fn write_profile_file(path: string, visits: List<u64>, falls: List<u64>, cycles: u64, instructions: u64) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023:
+        return 1
+    mut raw: List<u64> := []
+    if encode_v2(visits, falls, cycles, instructions, raw) != 0:
+        raw.free()
+        return 2
+    mut status := 3
+    match linux.create_file(path):
+        ok(wf):
+            mut chunk: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut pos := 0
+            status = 0
+            while pos < raw.len() and status == 0:
+                mut count := raw.len() - pos
+                if count > 64:
+                    count = 64
+                mut ci := 0
+                while ci < count:
+                    chunk[ci] = (raw.get(pos + ci).or(0) & 255) as u8
+                    ci = ci + 1
+                match linux.write_all(wf, slice(chunk, 0, count)):
+                    ok(written):
+                        if written != count:
+                            status = 4
+                    err(we):
+                        status = 4
+                pos = pos + count
+            match linux.close(wf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+            if status != 0:
+                match linux.unlink_at(path):
+                    ok(removed):
+                        mut rm_ok := 0
+                    err(ue):
+                        mut rm_err := 0
+        err(oe):
+            status = 3
+    raw.free()
+    return status
+
+## Read and validate a v2/v1 PGO profile file from path (0 = ok, nonzero = missing/corrupt).
+pub fn read_profile_file(path: string, mut out_profile: List<u64>, mut out_meta: List<u64>) -> u64:
+    if str.len(path) == 0 or str.len(path) > 1023:
+        return 1
+    mut raw: List<u64> := []
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            mut chunk: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            status = 0
+            while status == 0:
+                match linux.read(rf, slice(chunk, 0, 64)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        mut ci := 0
+                        while ci < n:
+                            raw.add(chunk[ci] as u64)
+                            ci = ci + 1
+                    err(re):
+                        status = 3
+            match linux.close(rf):
+                ok(closed):
+                    if status == 0:
+                        status = decode_trailer(raw, out_profile, out_meta)
+                err(ce):
+                    status = 4
+        err(oe):
+            status = 2
+    raw.free()
+    return status

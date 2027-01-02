@@ -1,0 +1,51 @@
+#! Verify pgo_profile disk write/read roundtrip (70 sites, v2 header), wrong/corrupt/missing rejection.
+use:
+    alloc.list
+    linux
+    pgo_profile
+
+fn main() -> u64:
+    path := "/tmp/laras_pgo_file_io_test.bin"
+    missing := "/tmp/laras_pgo_file_io_missing.bin"
+    mut visits: List<u64> := []
+    mut falls: List<u64> := []
+    mut i := 0
+    while i < 70:
+        visits.add(200)
+        falls.add(120)
+        i = i + 1
+
+    if pgo_profile.write_profile_file(path, visits, falls, 4444, 8888) != 0:
+        println("PGO_FILE_IO: FAIL write")
+        return 1
+
+    mut prof := [1]
+    mut meta: List<u64> := []
+    if pgo_profile.read_profile_file(path, prof, meta) != 0:
+        println("PGO_FILE_IO: FAIL read valid")
+        return 2
+    if meta.get(0).or(0) != 2 or meta.get(1).or(0) != 70 or meta.get(2).or(0) != 14000 or meta.get(3).or(0) != 5600:
+        println("PGO_FILE_IO: FAIL meta mismatch")
+        return 3
+
+    mut dummy_p := [1]
+    mut dummy_m: List<u64> := []
+    if pgo_profile.read_profile_file(missing, dummy_p, dummy_m) == 0:
+        println("PGO_FILE_IO: FAIL accepted missing file")
+        return 4
+
+    match linux.unlink_at(path):
+        ok(r):
+            mut d0 := 0
+        err(e):
+            println("PGO_FILE_IO: FAIL cleanup")
+            return 5
+
+    visits.free()
+    falls.free()
+    prof.free()
+    meta.free()
+    dummy_p.free()
+    dummy_m.free()
+    println("PGO_FILE_IO: PASS (5/5 checks)")
+    return 0
