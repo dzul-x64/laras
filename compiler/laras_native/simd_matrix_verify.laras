@@ -1,0 +1,84 @@
+#! Repeatable 30-case SIMD matrix (10 lengths x 3 ops: XOR, AND, OR)
+#! plus short-slice boundary checks for SSE2 vector_prefix parity across O0-O3.
+
+fn fill_pattern(mut words: slice<mut u64>, count: u64, seed: u64):
+    mut i := 0
+    while i < count:
+        words[i] = seed + i * 17 + 3
+        i = i + 1
+
+fn check_case(op_kind: u64, limit: u64, mask: u64, seed: u64) -> u64:
+    mut storage: [u64; 16] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut words := slice(storage, 0, 16)
+    fill_pattern(words, 16, seed)
+    mut i := 0
+    if op_kind == 0:
+        while i < limit:
+            words[i] = words[i] ^ mask
+            i = i + 1
+    elif op_kind == 1:
+        while i < limit:
+            words[i] = words[i] & mask
+            i = i + 1
+    else:
+        while i < limit:
+            words[i] = words[i] | mask
+            i = i + 1
+    mut check := 0
+    while check < 16:
+        orig := seed + check * 17 + 3
+        mut expected := orig
+        if check < limit:
+            if op_kind == 0:
+                expected = orig ^ mask
+            elif op_kind == 1:
+                expected = orig & mask
+            else:
+                expected = orig | mask
+        if words[check] != expected:
+            return 1
+        check = check + 1
+    return 0
+
+fn run_short_slice_check() -> u64:
+    mut storage: [u64; 4] := [11, 22, 33, 44]
+    mut short := slice(storage, 0, 3)
+    mut i := 0
+    while i < 3:
+        short[i] = short[i] ^ 90
+        i = i + 1
+    if short[0] != (11 ^ 90) or short[1] != (22 ^ 90) or short[2] != (33 ^ 90):
+        return 1
+    if storage[3] != 44:
+        return 2
+    return 0
+
+fn main() -> u64:
+    mut passed := 0
+    mut failed := 0
+    mut lengths: [u64; 10] := [0, 1, 2, 3, 4, 5, 7, 8, 15, 16]
+    mut op_kind := 0
+    while op_kind < 3:
+        mut idx := 0
+        while idx < 10:
+            limit := lengths[idx]
+            mut mask := 90909
+            if op_kind == 1:
+                mask = 65535
+            elif op_kind == 2:
+                mask = 4096
+            if check_case(op_kind, limit, mask, 100 + op_kind * 100 + idx * 7) == 0:
+                passed = passed + 1
+            else:
+                failed = failed + 1
+            idx = idx + 1
+        op_kind = op_kind + 1
+    short_err := run_short_slice_check()
+    if short_err != 0:
+        println("SIMD_MATRIX: FAIL short=\(short_err)")
+        return 1
+    if failed != 0 or passed != 30:
+        println("SIMD_MATRIX: FAIL passed=\(passed) failed=\(failed)")
+        return 1
+    println("SIMD_MATRIX: PASS (30/30 + short-slice)")
+    return 0
