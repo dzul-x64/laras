@@ -2508,7 +2508,7 @@ fn flow_function(mut ops: List<u64>, dsts: List<u64>, mut left: List<u64>, mut r
 fn split_words(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, mut right: List<u64>, mut types: List<u64>, start: u64, end: u64, width: u64) -> u64:
     count := left.get(start).or(0)
     owner := dsts.get(start).or(0)
-    if count == 0 or count > 32:
+    if count == 0 or count > 64:
         return 0
     mut known: List<u64> := []
     mut fields: List<u64> := []
@@ -2523,20 +2523,34 @@ fn split_words(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, mut
         a := left.get(pos).or(0)
         b := right.get(pos).or(0)
         if op == op_word_set() or op == op_word_get():
-            mut slot := known.get(b).or(0)
-            if op == op_word_set():
-                slot = known.get(a).or(0)
-            if slot == 0 or slot > count or b == owner:
-                safe = 0
-            elif op == op_word_set():
-                if d != owner:
+            if (op == op_word_set() and d != owner) or (op == op_word_get() and a != owner):
+                # Access to a distinct local array; fail if our owner leaks into it.
+                if a == owner or b == owner or d == owner:
                     safe = 0
-                initialized.set(slot - 1, 1)
-            elif a != owner or d == owner or initialized.get(slot - 1).or(0) == 0:
+                elif op == op_word_get():
+                    known.set(d, 0)
+                fields.add(0)
+            else:
+                mut slot := known.get(b).or(0)
+                if op == op_word_set():
+                    slot = known.get(a).or(0)
+                if slot == 0 or slot > count or b == owner:
+                    safe = 0
+                elif op == op_word_set():
+                    if d != owner:
+                        safe = 0
+                    initialized.set(slot - 1, 1)
+                elif a != owner or d == owner or initialized.get(slot - 1).or(0) == 0:
+                    safe = 0
+                else:
+                    known.set(d, 0)
+                fields.add(slot)
+        elif op == op_stack_words():
+            if d == owner:
                 safe = 0
             else:
                 known.set(d, 0)
-            fields.add(slot)
+            fields.add(0)
         else:
             fields.add(0)
             if op == op_iconst() and d != owner:
@@ -2631,15 +2645,13 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
         mut end := start + 1
         mut width := left.get(start).or(0) + 1
         mut eligible := 1
-        mut array := 0
+        mut arrays: List<u64> := []
         mut has_call := 0
         while end < ops.len() and ops.get(end).or(0) != op_fn_end():
             op := ops.get(end).or(0)
             if op == op_stack_words() or op == op_word_get() or op == op_word_set():
                 if op == op_stack_words():
-                    if array != 0:
-                        eligible = 0
-                    array = end
+                    arrays.add(end)
                 if dsts.get(end).or(0) >= width:
                     width = dsts.get(end).or(0) + 1
             elif op == op_iconst() or op == op_copy() or is_foldable_binop(op) == 1:
@@ -2656,16 +2668,23 @@ fn global_values(mut ops: List<u64>, mut dsts: List<u64>, mut left: List<u64>, m
             end = end + 1
         # Cap temporary state, never the iteration count of a live analysis.
         if eligible == 1 and end < ops.len() and width <= 512 and end - start <= 131072 / width:
-            if array != 0 and has_call == 0:
-                if split_words(ops, dsts, left, right, types, array, end, width) == 0:
-                    start = end + 1
-                    continue
-                width = width + 32
-                changes = changes + 1
-            elif array != 0 and has_call == 1:
-                start = end + 1
-                continue
-            changes = changes + flow_function(ops, dsts, left, right, types, start, end, width)
+            mut run_flow := 1
+            if arrays.len() > 0 and has_call == 0:
+                mut ai := 0
+                while ai < arrays.len():
+                    arr_pc := arrays.get(ai).or(0)
+                    arr_count := left.get(arr_pc).or(0)
+                    if width + arr_count > 512 or split_words(ops, dsts, left, right, types, arr_pc, end, width) == 0:
+                        run_flow = 0
+                        break
+                    width = width + arr_count
+                    changes = changes + 1
+                    ai = ai + 1
+            elif arrays.len() > 0 and has_call == 1:
+                run_flow = 0
+            if run_flow == 1 and end - start <= 131072 / width:
+                changes = changes + flow_function(ops, dsts, left, right, types, start, end, width)
+        arrays.free()
         start = end + 1
     return changes
 
