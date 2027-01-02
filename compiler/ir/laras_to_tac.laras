@@ -5029,6 +5029,61 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         return 90
     return lower_from_tokens(source, modules, out_entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens, require_main, kinds, vals, sts, lens, st_buffer, function_names)
 
+## Compute a deterministic digest of all declared function names for LRT3 cache validation (#12).
+pub fn compute_sig_digest(source: string, sts: List<u64>, lens: List<u64>, function_names: List<u64>) -> u64:
+    count := fn_ht_base(function_names)
+    mut h := 14695981039346656037
+    h = (h ^ count) * 1099511628211
+    mut i := 0
+    while i < count:
+        tok := function_names.get(i).or(0)
+        st := sts.get(tok).or(0)
+        ln := lens.get(tok).or(0)
+        nh := consts.hash_span(source, st, ln)
+        h = (h ^ nh) * 1099511628211
+        h = (h ^ ln) * 1099511628211
+        i = i + 1
+    return h
+
+## Lower a single function body into caller-owned TAC and text buffers (#12 Phase 2 unit).
+fn lower_one_function(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, fid: u64, pp: u64, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>):
+    active := signature_offset(fid)
+    tac_state.st_set(st_buffer, 5, active)
+    mut sym_h: List<u64> := []
+    mut sym_v: List<u64> := []
+    nparams := tac_state.st_get(st_buffer, active + 2)
+    mut param := 0
+    while param < nparams:
+        sym_h.add(tac_state.st_get(st_buffer, active + 3 + param * 2))
+        bind_register(sym_v, param, 0)
+        param = param + 1
+    tac_state.st_set(st_buffer, 1, nparams)
+    tac_state.st_set(st_buffer, 0, pp + 1)
+    mut brk_stk: List<u64> := []
+    mut count_stk: List<u64> := []
+    cleanup_pop_to(st_buffer, 0)
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), fid, nparams, 0, 0)
+    parse_statements(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    brk_stk.free()
+    count_stk.free()
+    if tac_state.st_get(st_buffer, 3) == 0 and tac_state.tk_at(kinds, tac_state.st_get(st_buffer, 0)) == 92:
+        tac_state.st_set(st_buffer, 0, tac_state.st_get(st_buffer, 0) + 1)
+    # Synthesize `return 0` only for void-style headers (`fn name(...):`).
+    # Explicit `-> Type` functions must return on every reachable path (LARAS_95).
+    mut header_colon := pp
+    while header_colon > 0 and tac_state.tk_at(kinds, header_colon) != 22:
+        header_colon = header_colon - 1
+    mut is_void_header: u64 := 0
+    if header_colon > 0 and tac_state.tk_at(kinds, header_colon - 1) == 21:
+        is_void_header = 1
+    if is_void_header == 1 and tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
+        zv := tac_state.fresh_vreg(st_buffer)
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.type_u64())
+        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, rules.type_u64())
+    tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), fid, 0, 0, 0)
+    sym_h.free()
+    sym_v.free()
+
 fn lower_from_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>, require_main: u64, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut st_buffer: List<u64>, mut function_names: List<u64>) -> u64:
     if modules.len() <= 4 and has_lambda(kinds) == 1:
         mut lam_rc: List<u64> := []
@@ -5162,47 +5217,12 @@ fn lower_from_tokens(source: string, modules: List<u64>, mut out_entry: List<u64
         fid := resolve_function(source, kinds, sts, lens, function_names, modules, cursor_position + 1)
         if fid == 999999:
             return 92
-        active := signature_offset(fid)
-        tac_state.st_set(st_buffer, 5, active)
-        mut pp := tac_state.st_get(st_buffer, active)
+        mut pp := tac_state.st_get(st_buffer, signature_offset(fid))
         while tac_state.tk_at(kinds, pp) == 90:
             pp = pp + 1
         if tac_state.tk_at(kinds, pp) != 91:
             return 93
-        mut sym_h: List<u64> := []
-        mut sym_v: List<u64> := []
-        nparams := tac_state.st_get(st_buffer, active + 2)
-        mut param := 0
-        while param < nparams:
-            sym_h.add(tac_state.st_get(st_buffer, active + 3 + param * 2))
-            bind_register(sym_v, param, 0)
-            param = param + 1
-        tac_state.st_set(st_buffer, 1, nparams)
-        tac_state.st_set(st_buffer, 0, pp + 1)
-        mut brk_stk: List<u64> := []
-        mut count_stk: List<u64> := []
-        cleanup_pop_to(st_buffer, 0)
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_begin(), fid, nparams, 0, 0)
-        parse_statements(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, brk_stk, count_stk, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
-        brk_stk.free()
-        count_stk.free()
-        if tac_state.st_get(st_buffer, 3) == 0 and tac_state.tk_at(kinds, tac_state.st_get(st_buffer, 0)) == 92:
-            tac_state.st_set(st_buffer, 0, tac_state.st_get(st_buffer, 0) + 1)
-        # Synthesize `return 0` only for void-style headers (`fn name(...):`).
-        # Explicit `-> Type` functions must return on every reachable path (LARAS_95).
-        mut header_colon := pp
-        while header_colon > 0 and tac_state.tk_at(kinds, header_colon) != 22:
-            header_colon = header_colon - 1
-        mut is_void_header: u64 := 0
-        if header_colon > 0 and tac_state.tk_at(kinds, header_colon - 1) == 21:
-            is_void_header = 1
-        if is_void_header == 1 and tac_state.st_get(st_buffer, 3) == 0 and ops.len() > 0 and ops.get(ops.len() - 1).or(0) != tac.op_ret():
-            zv := tac_state.fresh_vreg(st_buffer)
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), zv, 0, 0, rules.type_u64())
-            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, zv, 0, rules.type_u64())
-        tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_fn_end(), fid, 0, 0, 0)
-        sym_h.free()
-        sym_v.free()
+        lower_one_function(source, kinds, vals, sts, lens, function_names, modules, fid, pp, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
 
     error_code := tac_state.st_get(st_buffer, 3)
     if error_code == 0:
