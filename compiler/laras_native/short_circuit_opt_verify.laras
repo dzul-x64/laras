@@ -1,0 +1,83 @@
+#! G2.1 regression test: short-circuit boolean correctness across -O0, -O1, -O2, -O3.
+use:
+    alloc.list
+
+fn bump(mut log: List<u64>, tag: u64, result: u64) -> bool:
+    log.add(tag)
+    return result == 1
+
+fn check_bool_val(flag: bool) -> u64:
+    if flag:
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    mut failures := 0
+    zero := 0
+
+    # 1. Constant short-circuit with trapping RHS + negation (the exact P0 witness)
+    if not (true or (1 / zero == 0)):
+        println("SC_FAIL const_not_or_trap")
+        failures = failures + 1
+    if false and (1 / zero == 0):
+        println("SC_FAIL const_and_trap")
+        failures = failures + 1
+    if not (not (false and (1 / zero == 0))):
+        println("SC_FAIL const_not_not_and_trap")
+        failures = failures + 1
+
+    # 2. Short-circuit boolean stored as value (not only branch condition)
+    or_val := check_bool_val(true or (1 / zero == 0))
+    and_val := check_bool_val(false and (1 / zero == 0))
+    not_or_val := check_bool_val(not (true or (1 / zero == 0)))
+    if or_val != 1 or and_val != 0 or not_or_val != 0:
+        println("SC_FAIL bool_as_value")
+        failures = failures + 1
+
+    # 3. Runtime operands + side-effect count (must evaluate RHS only when needed)
+    mut log: List<u64> := []
+    t_rt := log.len() == 0
+    f_rt := log.len() != 0
+    # Short-circuited: bump must NOT run
+    if t_rt or bump(log, 1, 0):
+        mut kept_or := 1
+    else:
+        println("SC_FAIL rt_or_true")
+        failures = failures + 1
+    if f_rt and bump(log, 2, 1):
+        println("SC_FAIL rt_and_false")
+        failures = failures + 1
+    if log.len() != 0:
+        println("SC_FAIL skipped_rhs_executed")
+        failures = failures + 1
+
+    # Non-short-circuited: bump MUST run exactly once
+    if f_rt or bump(log, 3, 1):
+        mut kept_or2 := 1
+    else:
+        println("SC_FAIL rt_or_false_eval")
+        failures = failures + 1
+    if t_rt and bump(log, 4, 1):
+        mut kept_and2 := 1
+    else:
+        println("SC_FAIL rt_and_true_eval")
+        failures = failures + 1
+    if log.len() != 2 or log.get(0).or(0) != 3 or log.get(1).or(0) != 4:
+        println("SC_FAIL rhs_eval_count")
+        failures = failures + 1
+
+    # 4. Nested boolean expression with single evaluation of shared operand
+    if not ((bump(log, 5, 0) or bump(log, 6, 1)) and (t_rt or bump(log, 7, 1))):
+        println("SC_FAIL nested_bool")
+        failures = failures + 1
+    if log.len() != 4 or log.get(2).or(0) != 5 or log.get(3).or(0) != 6:
+        println("SC_FAIL nested_eval_order")
+        failures = failures + 1
+
+    log.free()
+    if failures != 0:
+        print("SHORT_CIRCUIT_OPT_VERIFY: FAIL count=")
+        println(failures)
+        return 1
+    println("SHORT_CIRCUIT_OPT_VERIFY: PASS (4/4 equivalence groups)")
+    return 0

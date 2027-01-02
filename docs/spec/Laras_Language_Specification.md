@@ -130,7 +130,7 @@ StringLit       := '"' { Text | "\\(" Expr ")" } '"' ;                          
 | P4 operator `?` | `value := fail_test(0)?` | `LARAS_80` (and `laras_to_tac.laras:1885` rejects `75`) | `proposed` (not yet implemented) |
 | P5 after `return` | `return 0\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `known divergence` |
 | P6 after `break` | `break\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `known divergence` |
-| P7 `not (true or (1 / zero == 0))` | `-O0` vs `-O2` | `-O0` prints `OK` (`rc=0`); **`-O2` prints `BUG_O2` (`rc=1`)** | `known divergence` (real `-O2` optimizer bug caught by G2) |
+| P7 `not (true or (1 / zero == 0))` | `-O0`..`-O3` | **FIXED (G2.1):** CFG reachability in `tac.laras:2065-2072` skipped fallthrough and marked dead false edge reachable for known-true `br_false`; now **PASS across `-O0`, `-O1`, `-O2`, `-O3`** (`short_circuit_opt_verify.laras`) | `implemented` |
 | Manifest `Project(...)` | `manifest_value.laras` (T04) | `PROJECT_VALUE_VERIFY: PASS (7/7 A03/A04)` | `implemented` (leaf evaluator; CLI wire pending) |
 | A02 shorthand | `pack_pair(ticket: 9, owner)` (T03) | `ARGUMENT_BINDING_VERIFY: PASS (3/3)`, neg `81/81/81` | `implemented` |
 
