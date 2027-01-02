@@ -1,0 +1,160 @@
+#! End-to-end verification of lower_unit_prelexed_cached (#12):
+#! 1. Cold run populates cache (hits=0, misses=4)
+#! 2. Warm identical run hits all 4 functions (hits=4, misses=0, exact TAC parity)
+#! 3. 1-line body edit re-lowers ONLY 1 function (hits=3, misses=1, exact TAC parity)
+#! 4. Public signature rename changes sig_digest and invalidates cache (hits=0)
+use:
+    alloc.list
+    tokens
+    rules
+    consts
+    lexer
+    tac
+    tac_state
+    tac_collections
+    laras_to_tac
+
+fn lex_str(src: string, mut k: List<u64>, mut v: List<u64>, mut s: List<u64>, mut l: List<u64>) -> u64:
+    mut ind: List<u64> := []
+    rc := lexer.tokenize_lines(src, k, v, s, l, ind, 0)
+    ind.free()
+    return rc
+
+fn same_list(a: List<u64>, b: List<u64>) -> u64:
+    if a.len() != b.len():
+        return 0
+    mut i := 0
+    while i < a.len():
+        if a.get(i).or(0) != b.get(i).or(0):
+            return 0
+        i = i + 1
+    return 1
+
+fn main() -> u64:
+    src1 := "fn h1(x: u64) -> u64:\n    if x > 0:\n        return x + 1\n    return 0\nfn h2(x: u64) -> u64:\n    return x * 2\nfn h3(x: u64) -> u64:\n    return x + 7\npub fn main() -> u64:\n    return h1(1) + h2(2) + h3(3)\n"
+    src2 := "fn h1(x: u64) -> u64:\n    if x > 0:\n        return x + 9\n    return 0\nfn h2(x: u64) -> u64:\n    return x * 2\nfn h3(x: u64) -> u64:\n    return x + 7\npub fn main() -> u64:\n    return h1(1) + h2(2) + h3(3)\n"
+    src3 := "fn h1(x: u64) -> u64:\n    if x > 0:\n        return x + 9\n    return 0\nfn h2_ren(x: u64) -> u64:\n    return x * 2\nfn h3(x: u64) -> u64:\n    return x + 7\npub fn main() -> u64:\n    return h1(1) + h2_ren(2) + h3(3)\n"
+
+    mut mods: List<u64> := []
+    mut k1: List<u64> := []
+    mut v1: List<u64> := []
+    mut s1: List<u64> := []
+    mut l1: List<u64> := []
+    if lex_str(src1, k1, v1, s1, l1) != 0:
+        println("LRT3_FN_CACHE: FAIL lex src1")
+        return 1
+
+    # Pass 1: cold cached lowering
+    mut e1: List<u64> := []
+    mut o1: List<u64> := []
+    mut d1: List<u64> := []
+    mut a11: List<u64> := []
+    mut a21: List<u64> := []
+    mut t1: List<u64> := []
+    mut tb1: List<u64> := []
+    mut to1: List<u64> := []
+    mut tl1: List<u64> := []
+    mut cin1: List<u64> := []
+    mut cout1: List<u64> := []
+    mut st1: List<u64> := []
+    if laras_to_tac.lower_unit_prelexed_cached(src1, mods, k1, v1, s1, l1, e1, o1, d1, a11, a21, t1, tb1, to1, tl1, 1, cin1, cout1, st1) != 0:
+        println("LRT3_FN_CACHE: FAIL pass 1")
+        return 2
+    if st1.get(0).or(99) != 0 or st1.get(1).or(0) != 4:
+        println("LRT3_FN_CACHE: FAIL pass 1 stats")
+        return 3
+
+    # Pass 2: warm identical lowering (must hit all 4 functions, exact TAC parity)
+    mut e2: List<u64> := []
+    mut o2: List<u64> := []
+    mut d2: List<u64> := []
+    mut a12: List<u64> := []
+    mut a22: List<u64> := []
+    mut t2: List<u64> := []
+    mut tb2: List<u64> := []
+    mut to2: List<u64> := []
+    mut tl2: List<u64> := []
+    mut cout2: List<u64> := []
+    mut st2: List<u64> := []
+    if laras_to_tac.lower_unit_prelexed_cached(src1, mods, k1, v1, s1, l1, e2, o2, d2, a12, a22, t2, tb2, to2, tl2, 1, cout1, cout2, st2) != 0:
+        println("LRT3_FN_CACHE: FAIL pass 2")
+        return 4
+    if st2.get(0).or(0) != 4 or st2.get(1).or(99) != 0:
+        println("LRT3_FN_CACHE: FAIL pass 2 expected hits=4 misses=0")
+        return 5
+    if same_list(o1, o2) == 0 or same_list(d1, d2) == 0 or same_list(a11, a12) == 0 or same_list(a21, a22) == 0 or same_list(t1, t2) == 0:
+        println("LRT3_FN_CACHE: FAIL pass 2 TAC mismatch")
+        return 6
+
+    # Pass 3: 1-line body edit in h1 (must hit 3, miss 1, match fresh cold lowering)
+    mut k2: List<u64> := []
+    mut v2: List<u64> := []
+    mut s2: List<u64> := []
+    mut l2: List<u64> := []
+    if lex_str(src2, k2, v2, s2, l2) != 0:
+        println("LRT3_FN_CACHE: FAIL lex src2")
+        return 7
+    mut e3: List<u64> := []
+    mut o3: List<u64> := []
+    mut d3: List<u64> := []
+    mut a13: List<u64> := []
+    mut a23: List<u64> := []
+    mut t3: List<u64> := []
+    mut tb3: List<u64> := []
+    mut to3: List<u64> := []
+    mut tl3: List<u64> := []
+    mut cout3: List<u64> := []
+    mut st3: List<u64> := []
+    if laras_to_tac.lower_unit_prelexed_cached(src2, mods, k2, v2, s2, l2, e3, o3, d3, a13, a23, t3, tb3, to3, tl3, 1, cout2, cout3, st3) != 0:
+        println("LRT3_FN_CACHE: FAIL pass 3")
+        return 8
+    if st3.get(0).or(0) != 3 or st3.get(1).or(0) != 1:
+        println("LRT3_FN_CACHE: FAIL pass 3 expected hits=3 misses=1")
+        return 9
+    mut er: List<u64> := []
+    mut orr: List<u64> := []
+    mut dr: List<u64> := []
+    mut a1r: List<u64> := []
+    mut a2r: List<u64> := []
+    mut tr: List<u64> := []
+    mut tbr: List<u64> := []
+    mut tor: List<u64> := []
+    mut tlr: List<u64> := []
+    if laras_to_tac.lower_unit_prelexed(src2, mods, k2, v2, s2, l2, er, orr, dr, a1r, a2r, tr, tbr, tor, tlr, 1) != 0:
+        println("LRT3_FN_CACHE: FAIL ref lower")
+        return 10
+    if same_list(o3, orr) == 0 or same_list(d3, dr) == 0 or same_list(a13, a1r) == 0 or same_list(a23, a2r) == 0 or same_list(t3, tr) == 0:
+        println("LRT3_FN_CACHE: FAIL pass 3 TAC mismatch vs fresh cold")
+        return 11
+
+    # Pass 4: public signature rename invalidates entire cache (hits=0, misses=4)
+    mut k3: List<u64> := []
+    mut v3: List<u64> := []
+    mut s3: List<u64> := []
+    mut l3: List<u64> := []
+    if lex_str(src3, k3, v3, s3, l3) != 0:
+        println("LRT3_FN_CACHE: FAIL lex src3")
+        return 12
+    mut e4: List<u64> := []
+    mut o4: List<u64> := []
+    mut d4: List<u64> := []
+    mut a14: List<u64> := []
+    mut a24: List<u64> := []
+    mut t4: List<u64> := []
+    mut tb4: List<u64> := []
+    mut to4: List<u64> := []
+    mut tl4: List<u64> := []
+    mut cout4: List<u64> := []
+    mut st4: List<u64> := []
+    if laras_to_tac.lower_unit_prelexed_cached(src3, mods, k3, v3, s3, l3, e4, o4, d4, a14, a24, t4, tb4, to4, tl4, 1, cout3, cout4, st4) != 0:
+        println("LRT3_FN_CACHE: FAIL pass 4")
+        return 13
+    if st4.get(0).or(99) != 0 or st4.get(1).or(0) != 4:
+        println("LRT3_FN_CACHE: FAIL pass 4 expected hits=0 misses=4")
+        return 14
+    if st4.get(3).or(0) == st3.get(3).or(0):
+        println("LRT3_FN_CACHE: FAIL sig_digest did not change")
+        return 15
+
+    println("LRT3_FN_CACHE_VERIFY: PASS (4/4 phases, 1-line edit hits=3/4, exact TAC parity)")
+    return 0

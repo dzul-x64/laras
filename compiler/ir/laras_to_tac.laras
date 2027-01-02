@@ -5029,19 +5029,304 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         return 90
     return lower_from_tokens(source, modules, out_entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens, require_main, kinds, vals, sts, lens, st_buffer, function_names)
 
+## Find the matching DEDENT token index for a function body starting at INDENT `pp`.
+## Returns 0 if unbalanced or if EOF is reached before closing DEDENT.
+fn find_fn_body_end(kinds: List<u64>, pp: u64) -> u64:
+    klen := kinds.len()
+    if pp >= klen or kinds.get(pp).or(99) != 91:
+        return 0
+    mut depth := 1
+    mut i := pp + 1
+    while i < klen:
+        tk := kinds.get(i).or(99)
+        if tk == 91:
+            depth = depth + 1
+        elif tk == 92:
+            depth = depth - 1
+            if depth == 0:
+                return i
+        elif tk == 99:
+            return 0
+        i = i + 1
+    return 0
+
+## Overflow-free 64-bit hash mixer (matches fn_cache.mix_u64).
+fn mix_hash_u64(hash: u64, value: u64) -> u64:
+    x := hash ^ value
+    lo := x & 4294967295
+    vlo := value & 65535
+    vhi := (value >> 16) & 65535
+    mut h := ((lo << 5) + lo) ^ (x >> 17)
+    h = h ^ (vlo * 131 + vhi * 257 + 17)
+    return h
+
+## Hash the exact token stream and source bytes covering a function body [pp..end_tok].
+fn hash_fn_tokens(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, pp: u64, end_tok: u64) -> u64:
+    mut h := 5381
+    mut i := pp
+    while i <= end_tok:
+        tk := kinds.get(i).or(99)
+        tv := vals.get(i).or(0)
+        tl := lens.get(i).or(0)
+        h = mix_hash_u64(h, tk)
+        h = mix_hash_u64(h, tv)
+        h = mix_hash_u64(h, tl)
+        if tk == 10 or tk == 60 or tk == 73:
+            st := sts.get(i).or(0)
+            mut j := 0
+            while j < tl:
+                h = mix_hash_u64(h, str.at(source, st + j))
+                j = j + 1
+        i = i + 1
+    return h
+
+## Compute a global signature + declaration digest for LRT3 function cache validation.
+## Changes whenever any function, struct, enum, const, or type alias name/count changes.
+fn compute_decl_sig_digest(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>) -> u64:
+    mut h := compute_sig_digest(source, sts, lens, function_names)
+    klen := kinds.len()
+    mut i := 0
+    while i + 1 < klen:
+        tk := kinds.get(i).or(99)
+        if tk == 58 or tk == 59 or tk == 64:
+            st := sts.get(i + 1).or(0)
+            ln := lens.get(i + 1).or(0)
+            h = mix_hash_u64(h, tk)
+            h = mix_hash_u64(h, consts.hash_span(source, st, ln))
+        elif tk == 10 and lens.get(i).or(0) == 4 and token_word_eq(source, sts, lens, i, "type") == 1:
+            st := sts.get(i + 1).or(0)
+            ln := lens.get(i + 1).or(0)
+            h = mix_hash_u64(h, 901)
+            h = mix_hash_u64(h, consts.hash_span(source, st, ln))
+        i = i + 1
+    return h
+
+## Append a freshly lowered string-free function record to cache_out with labels normalized to 0.
+fn append_fn_cache_record(mut cache_out: List<u64>, fid: u64, bhash: u64, lbl0: u64, lbl_delta: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, ops0: u64):
+    op_cnt := ops.len() - ops0
+    c_lbl := tac.op_label()
+    c_jmp := tac.op_jmp()
+    c_brf := tac.op_br_false()
+    cache_out.add(fid)
+    cache_out.add(bhash)
+    cache_out.add(lbl_delta)
+    cache_out.add(op_cnt)
+    mut i := ops0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        mut d := dsts.get(i).or(0)
+        if op == c_lbl or op == c_jmp or op == c_brf:
+            d = d - lbl0
+        cache_out.add(op)
+        cache_out.add(d)
+        cache_out.add(a1s.get(i).or(0))
+        cache_out.add(a2s.get(i).or(0))
+        cache_out.add(tys.get(i).or(0))
+        i = i + 1
+
+## Splice a cached function record into ops..tys, relocating labels by lbl0.
+fn splice_fn_cache_record(cache_in: List<u64>, rec_off: u64, lbl0: u64, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    lbl_delta := cache_in.get(rec_off + 2).or(0)
+    op_cnt := cache_in.get(rec_off + 3).or(0)
+    c_lbl := tac.op_label()
+    c_jmp := tac.op_jmp()
+    c_brf := tac.op_br_false()
+    mut pos := rec_off + 4
+    mut i := 0
+    while i < op_cnt:
+        op := cache_in.get(pos).or(0)
+        mut d := cache_in.get(pos + 1).or(0)
+        if op == c_lbl or op == c_jmp or op == c_brf:
+            d = d + lbl0
+        ops.add(op)
+        dsts.add(d)
+        a1s.add(cache_in.get(pos + 2).or(0))
+        a2s.add(cache_in.get(pos + 3).or(0))
+        tys.add(cache_in.get(pos + 4).or(0))
+        pos = pos + 5
+        i = i + 1
+    return lbl_delta
+
+## Incremental per-function lowering backed by an in-memory LRT3 function cache table.
+## cache_stats receives [hits, misses, skipped_with_strings, sig_digest].
+pub fn lower_unit_prelexed_cached(source: string, modules: List<u64>, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>, require_main: u64, cache_in: List<u64>, mut cache_out: List<u64>, mut cache_stats: List<u64>) -> u64:
+    if modules.len() <= 4 and (has_lambda(kinds) == 1 or has_generic_or_trait(kinds) == 1):
+        cache_stats.add(0)
+        cache_stats.add(0)
+        cache_stats.add(0)
+        cache_stats.add(0)
+        return lower_unit_prelexed(source, modules, kinds, vals, sts, lens, out_entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens, require_main)
+    mut st_buffer: List<u64> := [0, 0, 1, 0, 0, 0, 0, 0]
+    mut function_names: List<u64> := []
+    if prescan_fns(source, kinds, vals, sts, lens, function_names, modules, st_buffer) != 0:
+        out_entry.add(sts.get(tac_state.st_get(st_buffer, 0)).or(str.len(source)))
+        return 93
+    tac_state.st_set(st_buffer, 0, 0)
+    if require_main == 1 and tac_state.st_get(st_buffer, 4) == 0:
+        return 91
+    sig_digest := compute_decl_sig_digest(source, kinds, sts, lens, function_names)
+    fn_count := fn_ht_base(function_names)
+    mut idx_by_fid: List<u64> := []
+    mut fi := 0
+    while fi <= fn_count:
+        idx_by_fid.add(0)
+        fi = fi + 1
+    if cache_in.len() >= 2 and cache_in.get(0).or(0) == sig_digest:
+        ent_cnt := cache_in.get(1).or(0)
+        mut pos := 2
+        mut ei := 0
+        while ei < ent_cnt and pos + 4 <= cache_in.len():
+            cfid := cache_in.get(pos).or(0)
+            cop := cache_in.get(pos + 3).or(0)
+            next_pos := pos + 4 + cop * 5
+            if next_pos <= cache_in.len() and cfid > 0 and cfid <= fn_count:
+                idx_by_fid.set(cfid, pos)
+            pos = next_pos
+            ei = ei + 1
+    cache_out.add(sig_digest)
+    cache_out.add(0)
+    mut out_entries := 0
+    mut hits := 0
+    mut misses := 0
+    mut skipped_str := 0
+    while tac_state.st_get(st_buffer, 3) == 0:
+        mut cursor_position := tac_state.st_get(st_buffer, 0)
+        while tac_state.tk_at(kinds, cursor_position) == 90 or tac_state.tk_at(kinds, cursor_position) == 1:
+            cursor_position = cursor_position + 1
+        tac_state.st_set(st_buffer, 0, cursor_position)
+        if tac_state.tk_at(kinds, cursor_position) == 99:
+            break
+        if tac_state.tk_at(kinds, cursor_position) == 10 and token_word_eq(source, sts, lens, cursor_position, "type") == 1:
+            if tac_state.tk_at(kinds, cursor_position + 1) != 10 or tac_state.tk_at(kinds, cursor_position + 2) != 25:
+                break
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_count + 1), cursor_position + 1) != 0:
+                tac_state.st_set(st_buffer, 3, 92)
+                break
+            if tac_state.tk_at(kinds, cursor_position + 3) == 10 and token_word_eq(source, sts, lens, cursor_position + 3, "distinct") == 1:
+                st_buffer.add(cursor_position + 1)
+                tac_state.st_set(st_buffer, 0, cursor_position + 6)
+                continue
+            st_buffer.add(cursor_position + 1)
+            tac_state.st_set(st_buffer, 0, cursor_position + 5)
+            continue
+        if tac_state.tk_at(kinds, cursor_position) == 59:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_count + 1), cursor_position + 1) != 0:
+                tac_state.st_set(st_buffer, 3, 92)
+                break
+            mut vp := cursor_position + 5
+            while tac_state.tk_at(kinds, vp) == 10:
+                if tac_state.tk_at(kinds, vp + 1) == 20:
+                    vp = vp + 5
+                else:
+                    vp = vp + 2
+            st_buffer.add(cursor_position + 1)
+            tac_state.st_set(st_buffer, 0, vp + 1)
+            continue
+        if tac_state.tk_at(kinds, cursor_position) == 58:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_count + 1), cursor_position + 1) != 0:
+                tac_state.st_set(st_buffer, 3, 92)
+                break
+            mut field := cursor_position + 5
+            while tac_state.tk_at(kinds, field) == 10:
+                field = field + 4
+            st_buffer.add(cursor_position + 1)
+            tac_state.st_set(st_buffer, 0, field + 1)
+            continue
+        if tac_state.tk_at(kinds, cursor_position) == 64:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_count + 1), cursor_position + 1) != 0:
+                tac_state.st_set(st_buffer, 3, 92)
+                break
+            st_buffer.add(cursor_position + 1)
+            tac_state.st_set(st_buffer, 0, cursor_position + 7)
+            continue
+        if tac_state.tk_at(kinds, cursor_position) == 67:
+            after := after_import(kinds, cursor_position)
+            if after == 0:
+                tac_state.st_set(st_buffer, 3, 92)
+                break
+            tac_state.st_set(st_buffer, 0, after)
+            continue
+        if tac_state.tk_at(kinds, cursor_position) != 2 or is_fn_name_token(tac_state.tk_at(kinds, cursor_position + 1)) == 0:
+            tac_state.st_set(st_buffer, 3, 92)
+            break
+        fid := resolve_function(source, kinds, sts, lens, function_names, modules, cursor_position + 1)
+        if fid == 999999:
+            tac_state.st_set(st_buffer, 3, 92)
+            break
+        mut pp := tac_state.st_get(st_buffer, signature_offset(fid))
+        while tac_state.tk_at(kinds, pp) == 90:
+            pp = pp + 1
+        if tac_state.tk_at(kinds, pp) != 91:
+            tac_state.st_set(st_buffer, 3, 93)
+            break
+        end_tok := find_fn_body_end(kinds, pp)
+        if end_tok > pp:
+            bhash := hash_fn_tokens(source, kinds, vals, sts, lens, pp, end_tok)
+            rec_off := idx_by_fid.get(fid).or(0)
+            if rec_off != 0 and cache_in.get(rec_off + 1).or(0) == bhash:
+                lbl0 := tac_state.st_get(st_buffer, 2)
+                ldelta := splice_fn_cache_record(cache_in, rec_off, lbl0, ops, dsts, a1s, a2s, tys)
+                tac_state.st_set(st_buffer, 2, lbl0 + ldelta)
+                tac_state.st_set(st_buffer, 0, end_tok + 1)
+                append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops.len() - cache_in.get(rec_off + 3).or(0))
+                out_entries = out_entries + 1
+                hits = hits + 1
+                continue
+            ops0 := ops.len()
+            lbl0 := tac_state.st_get(st_buffer, 2)
+            txt0 := text_offs.len()
+            lower_one_function(source, kinds, vals, sts, lens, function_names, modules, fid, pp, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+            misses = misses + 1
+            if tac_state.st_get(st_buffer, 3) == 0:
+                if text_offs.len() == txt0:
+                    ldelta := tac_state.st_get(st_buffer, 2) - lbl0
+                    append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops0)
+                    out_entries = out_entries + 1
+                else:
+                    skipped_str = skipped_str + 1
+        else:
+            lower_one_function(source, kinds, vals, sts, lens, function_names, modules, fid, pp, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+            misses = misses + 1
+    cache_out.set(1, out_entries)
+    cache_stats.add(hits)
+    cache_stats.add(misses)
+    cache_stats.add(skipped_str)
+    cache_stats.add(sig_digest)
+    idx_by_fid.free()
+    error_code := tac_state.st_get(st_buffer, 3)
+    if error_code == 0:
+        mut issue: List<u64> := []
+        verified := tac.verify_with_location(ops, dsts, a1s, a2s, tys, issue)
+        failed := issue.get(0).or(0)
+        issue.free()
+        if verified != 0:
+            if failed > 0 and failed <= fn_count:
+                name_token := function_names.get(failed - 1).or(0)
+                out_entry.add(sts.get(name_token).or(0))
+            return 95
+        out_entry.add(tac_state.st_get(st_buffer, 4))
+    else:
+        mut cursor := tac_state.st_get(st_buffer, 0)
+        while cursor > 0 and (tac_state.tk_at(kinds, cursor) == 90 or tac_state.tk_at(kinds, cursor) == 91 or tac_state.tk_at(kinds, cursor) == 92 or tac_state.tk_at(kinds, cursor) == 99):
+            cursor = cursor - 1
+        out_entry.add(sts.get(cursor).or(str.len(source)))
+    function_names.free()
+    st_buffer.free()
+    return error_code
+
 ## Compute a deterministic digest of all declared function names for LRT3 cache validation (#12).
 pub fn compute_sig_digest(source: string, sts: List<u64>, lens: List<u64>, function_names: List<u64>) -> u64:
     count := fn_ht_base(function_names)
-    mut h := 14695981039346656037
-    h = (h ^ count) * 1099511628211
+    mut h := 5381
+    h = mix_hash_u64(h, count)
     mut i := 0
     while i < count:
         tok := function_names.get(i).or(0)
         st := sts.get(tok).or(0)
         ln := lens.get(tok).or(0)
         nh := consts.hash_span(source, st, ln)
-        h = (h ^ nh) * 1099511628211
-        h = (h ^ ln) * 1099511628211
+        h = mix_hash_u64(h, nh)
+        h = mix_hash_u64(h, ln)
         i = i + 1
     return h
 
