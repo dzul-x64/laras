@@ -1,0 +1,116 @@
+#! Verify pgo_profile v2 dynamic header/trailer format, legacy v1 compatibility, and corruption rejection.
+use:
+    alloc.list
+    pgo_profile
+
+fn append_u64_le(mut out: List<u64>, value: u64):
+    mut s := 0
+    while s < 64:
+        out.add((value >> s) & 255)
+        s = s + 8
+
+fn main() -> u64:
+    if pgo_profile.magic_v2() != 1346850866 or pgo_profile.version_v2() != 2:
+        println("PGO_FMT: FAIL constants")
+        return 1
+
+    # 1. v2 roundtrip with 70 branch sites (> legacy 63-site cap)
+    mut visits: List<u64> := []
+    mut falls: List<u64> := []
+    mut i := 0
+    while i < 70:
+        visits.add(200)
+        falls.add(150)
+        i = i + 1
+
+    mut raw_v2: List<u64> := []
+    if pgo_profile.encode_v2(visits, falls, 12345, 67890, raw_v2) != 0:
+        println("PGO_FMT: FAIL encode_v2")
+        return 2
+    # 24B header + 70*16B pairs + 16B PMU = 1160B
+    if raw_v2.len() != 1160:
+        println("PGO_FMT: FAIL raw_v2 len=\(raw_v2.len())")
+        return 3
+
+    mut prof_v2 := [1]
+    mut meta_v2: List<u64> := []
+    if pgo_profile.decode_trailer(raw_v2, prof_v2, meta_v2) != 0:
+        println("PGO_FMT: FAIL decode v2")
+        return 4
+    if meta_v2.get(0).or(0) != 2 or meta_v2.get(1).or(0) != 70 or meta_v2.get(2).or(0) != 14000 or meta_v2.get(3).or(0) != 3500:
+        println("PGO_FMT: FAIL meta v2")
+        return 5
+    if meta_v2.get(4).or(0) != 12345 or meta_v2.get(5).or(0) != 67890:
+        println("PGO_FMT: FAIL pmu v2")
+        return 6
+
+    # 2. Legacy v1 1024-byte trailer (63 pairs + cycles + instructions)
+    mut raw_v1: List<u64> := []
+    i = 0
+    while i < 63:
+        append_u64_le(raw_v1, 10)
+        append_u64_le(raw_v1, 6)
+        i = i + 1
+    append_u64_le(raw_v1, 999)
+    append_u64_le(raw_v1, 1111)
+    mut prof_v1 := [1]
+    mut meta_v1: List<u64> := []
+    if pgo_profile.decode_trailer(raw_v1, prof_v1, meta_v1) != 0:
+        println("PGO_FMT: FAIL decode v1")
+        return 7
+    if meta_v1.get(0).or(0) != 1 or meta_v1.get(1).or(0) != 63 or meta_v1.get(2).or(0) != 630 or meta_v1.get(3).or(0) != 252:
+        println("PGO_FMT: FAIL meta v1")
+        return 8
+
+    # 3. Negative: truncated v2 trailer
+    mut trunc: List<u64> := []
+    i = 0
+    while i < 100:
+        trunc.add(raw_v2.get(i).or(0))
+        i = i + 1
+    mut dummy_p := [1]
+    mut dummy_m: List<u64> := []
+    if pgo_profile.decode_trailer(trunc, dummy_p, dummy_m) == 0:
+        println("PGO_FMT: FAIL accepted truncated v2")
+        return 9
+
+    # 4. Negative: bad version
+    saved_ver := raw_v2.get(8).or(0)
+    raw_v2.set(8, 99)
+    if pgo_profile.decode_trailer(raw_v2, dummy_p, dummy_m) == 0:
+        println("PGO_FMT: FAIL accepted bad version")
+        return 10
+    raw_v2.set(8, saved_ver)
+
+    # 5. Negative: fall > visits
+    mut bad_v := [10]
+    mut bad_f := [20]
+    mut bad_raw: List<u64> := []
+    _ := pgo_profile.encode_v2(bad_v, bad_f, 0, 0, bad_raw)
+    if pgo_profile.decode_trailer(bad_raw, dummy_p, dummy_m) == 0:
+        println("PGO_FMT: FAIL accepted fall > visits")
+        return 11
+
+    # 6. Negative: empty trailer
+    mut empty: List<u64> := []
+    if pgo_profile.decode_trailer(empty, dummy_p, dummy_m) == 0:
+        println("PGO_FMT: FAIL accepted empty")
+        return 12
+
+    visits.free()
+    falls.free()
+    raw_v2.free()
+    prof_v2.free()
+    meta_v2.free()
+    raw_v1.free()
+    prof_v1.free()
+    meta_v1.free()
+    trunc.free()
+    dummy_p.free()
+    dummy_m.free()
+    bad_v.free()
+    bad_f.free()
+    bad_raw.free()
+    empty.free()
+    println("PGO_FMT: PASS (12/12 checks)")
+    return 0

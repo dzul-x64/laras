@@ -1,0 +1,116 @@
+#! Versioned PGO profile trailer encoder/decoder.
+#! Supports:
+#!   v2 (dynamic): [magic=1346850866, version=2, site_count, (visits, falls)*site_count, cycles, instructions]
+#!   v1 (legacy):  1024 bytes = [63*(visits, falls), cycles, instructions]
+use:
+    alloc.list
+
+pub fn magic_v2() -> u64:
+    return 1346850866
+
+pub fn version_v2() -> u64:
+    return 2
+
+fn append_u64_le(mut out: List<u64>, value: u64):
+    mut shift := 0
+    while shift < 64:
+        out.add((value >> shift) & 255)
+        shift = shift + 8
+
+fn read_u64_le(buf: List<u64>, offset: u64) -> u64:
+    mut word := 0
+    mut shift := 0
+    mut i := 0
+    while i < 8:
+        word = word | ((buf.get(offset + i).or(0) & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    return word
+
+## Encode a variable-length v2 profile trailer (0 = ok, nonzero = invalid input).
+pub fn encode_v2(visits: List<u64>, falls: List<u64>, cycles: u64, instructions: u64, mut out_bytes: List<u64>) -> u64:
+    n := visits.len()
+    if falls.len() != n or n > 4096:
+        return 1
+    append_u64_le(out_bytes, magic_v2())
+    append_u64_le(out_bytes, version_v2())
+    append_u64_le(out_bytes, n)
+    mut i := 0
+    while i < n:
+        append_u64_le(out_bytes, visits.get(i).or(0))
+        append_u64_le(out_bytes, falls.get(i).or(0))
+        i = i + 1
+    append_u64_le(out_bytes, cycles)
+    append_u64_le(out_bytes, instructions)
+    return 0
+
+## Decode either a v2 headered trailer or a legacy 1024-byte v1 trailer.
+## Appends (visits, falls)*site_count + cycles + instructions to out_profile.
+## Appends [format_version, site_count, total_branches, total_taken, cycles, instructions] to out_meta.
+## Returns 0 on success, nonzero on malformed/truncated/inconsistent input.
+pub fn decode_trailer(trailer: List<u64>, mut out_profile: List<u64>, mut out_meta: List<u64>) -> u64:
+    if trailer.len() >= 24 and read_u64_le(trailer, 0) == magic_v2():
+        ver := read_u64_le(trailer, 8)
+        if ver != version_v2():
+            return 2
+        site_count := read_u64_le(trailer, 16)
+        if site_count > 4096:
+            return 3
+        expected_len := 24 + site_count * 16 + 16
+        if trailer.len() != expected_len:
+            return 4
+        mut total := 0
+        mut taken := 0
+        mut i := 0
+        while i < site_count:
+            off := 24 + i * 16
+            v := read_u64_le(trailer, off)
+            f := read_u64_le(trailer, off + 8)
+            if f > v:
+                return 5
+            total = total + v
+            taken = taken + (v - f)
+            out_profile.add(v)
+            out_profile.add(f)
+            i = i + 1
+        pmu_off := 24 + site_count * 16
+        cycles := read_u64_le(trailer, pmu_off)
+        instructions := read_u64_le(trailer, pmu_off + 8)
+        out_profile.add(cycles)
+        out_profile.add(instructions)
+        out_meta.add(2)
+        out_meta.add(site_count)
+        out_meta.add(total)
+        out_meta.add(taken)
+        out_meta.add(cycles)
+        out_meta.add(instructions)
+        return 0
+
+    if trailer.len() == 1024:
+        mut total := 0
+        mut taken := 0
+        mut i := 0
+        while i < 63:
+            off := i * 16
+            v := read_u64_le(trailer, off)
+            f := read_u64_le(trailer, off + 8)
+            if f > v:
+                return 6
+            total = total + v
+            taken = taken + (v - f)
+            out_profile.add(v)
+            out_profile.add(f)
+            i = i + 1
+        cycles := read_u64_le(trailer, 1008)
+        instructions := read_u64_le(trailer, 1016)
+        out_profile.add(cycles)
+        out_profile.add(instructions)
+        out_meta.add(1)
+        out_meta.add(63)
+        out_meta.add(total)
+        out_meta.add(taken)
+        out_meta.add(cycles)
+        out_meta.add(instructions)
+        return 0
+
+    return 1
