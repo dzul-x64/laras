@@ -3157,6 +3157,8 @@ fn bump_weight(mut scores: List<u64>, vreg: u64, weight: u64) -> u64:
     return 0
 
 fn opcode_uses_stack_slots(opcode: u64) -> u64:
+    if opcode == tac.op_list_get() or opcode == tac.op_list_length() or opcode == tac.op_list_set() or opcode == tac.op_string_length() or opcode == tac.op_string_at():
+        return 0
     if opcode >= tac.op_print_string():
         return 1
     if opcode == tac.op_stack_bytes() or opcode == tac.op_stack_words() or opcode == tac.op_tail_view() or opcode == tac.op_word_tail():
@@ -5399,10 +5401,10 @@ fn emit_operation_list_add(mut code: List<u64>, mut p_position: List<u64>, mut p
     b_u8(code, 64)
     return 0
 
-fn emit_operation_list_get(mut code: List<u64>, digit_value: u64, a1: u64, a2: u64) -> u64:
+fn emit_operation_list_get(mut code: List<u64>, rv_vregs: List<u64>, digit_value: u64, a1: u64, a2: u64) -> u64:
     # dst = (a2 < len) ? ptr[a2] : 0
-    emit_mov_rax_slot(code, a1)
-    emit_mov_rcx_slot(code, a2)
+    emit_load_rax_v(code, rv_vregs, a1)
+    emit_load_rcx_v(code, rv_vregs, a2)
     b_u8(code, 72)
     b_u8(code, 139)
     b_u8(code, 80)
@@ -5423,7 +5425,7 @@ fn emit_operation_list_get(mut code: List<u64>, digit_value: u64, a1: u64, a2: u
     b_u8(code, 139)
     b_u8(code, 4)
     b_u8(code, 207)
-    emit_mov_slot_rax(code, digit_value)
+    emit_store_v_rax(code, rv_vregs, digit_value)
     return 0
 
 # SSE2 is part of x86-64. Match the scalar wrapping add and leave up to three elements to it.
@@ -5558,10 +5560,10 @@ fn emit_operation_list_free(mut code: List<u64>, mut p_position: List<u64>, mut 
     b_u8(code, 64)
     return 0
 
-fn emit_operation_string_at(mut code: List<u64>, digit_value: u64, a1: u64, a2: u64) -> u64:
+fn emit_operation_string_at(mut code: List<u64>, rv_vregs: List<u64>, digit_value: u64, a1: u64, a2: u64) -> u64:
     # dst = (a2 < [a1+8]) ? byte([a1][a2]) : 0
-    emit_mov_rax_slot(code, a1)
-    emit_mov_rcx_slot(code, a2)
+    emit_load_rax_v(code, rv_vregs, a1)
+    emit_load_rcx_v(code, rv_vregs, a2)
     b_u8(code, 72)
     b_u8(code, 139)
     b_u8(code, 80)
@@ -5582,7 +5584,7 @@ fn emit_operation_string_at(mut code: List<u64>, digit_value: u64, a1: u64, a2: 
     b_u8(code, 182)
     b_u8(code, 4)
     b_u8(code, 15)
-    emit_mov_slot_rax(code, digit_value)
+    emit_store_v_rax(code, rv_vregs, digit_value)
     return 0
 
 fn emit_operation_alloc(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, is_linux: u64, digit_value: u64, a1: u64) -> u64:
@@ -7131,10 +7133,10 @@ fn emit_operation_string_mod_path(mut code: List<u64>, mut p_position: List<u64>
     emit_mov_slot_rax(code, digit_value)
     return 0
 
-fn emit_x64_list_set(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, a1: u64, a2: u64, digit_value: u64) -> u64:
+fn emit_x64_list_set(mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, a1: u64, a2: u64, digit_value: u64) -> u64:
     # Guard the index before dereferencing the backing allocation.
-    emit_mov_rax_slot(code, digit_value)
-    emit_mov_rcx_slot(code, a1)
+    emit_load_rax_v(code, rv_vregs, digit_value)
+    emit_load_rcx_v(code, rv_vregs, a1)
     b_u8(code, 72)
     b_u8(code, 59)
     b_u8(code, 72)
@@ -7146,7 +7148,7 @@ fn emit_x64_list_set(mut code: List<u64>, mut p_position: List<u64>, mut p_kind:
     b_u8(code, 72)
     b_u8(code, 139)
     b_u8(code, 16)
-    emit_mov_rax_slot(code, a2)
+    emit_load_rax_v(code, rv_vregs, a2)
     b_u8(code, 72)
     b_u8(code, 137)
     b_u8(code, 4)
@@ -8801,27 +8803,27 @@ fn emit_slice_view(mut code: List<u64>, mut p_position: List<u64>, mut p_kind: L
         return 1
     return 0
 
-fn emit_list_operations(level: u64, is_linux: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
+fn emit_list_operations(level: u64, is_linux: u64, mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
     if opcode == tac.op_list_add():
         emit_operation_list_add(code, p_position, p_kind, p_tgt, is_linux, digit_value, a1)
         return 1
 
     if opcode == tac.op_list_length():
         # dst = [a1 + 8]
-        emit_mov_rax_slot(code, a1)
+        emit_load_rax_v(code, rv_vregs, a1)
         b_u8(code, 72)
         b_u8(code, 139)
         b_u8(code, 64)
         b_u8(code, 8)
-        emit_mov_slot_rax(code, digit_value)
+        emit_store_v_rax(code, rv_vregs, digit_value)
         return 1
 
     if opcode == tac.op_list_set():
-        emit_x64_list_set(code, p_position, p_kind, p_tgt, a1, a2, digit_value)
+        emit_x64_list_set(code, rv_vregs, p_position, p_kind, p_tgt, a1, a2, digit_value)
         return 1
 
     if opcode == tac.op_list_get():
-        emit_operation_list_get(code, digit_value, a1, a2)
+        emit_operation_list_get(code, rv_vregs, digit_value, a1, a2)
         return 1
 
     if opcode == tac.op_list_sum():
@@ -8833,7 +8835,7 @@ fn emit_list_operations(level: u64, is_linux: u64, mut code: List<u64>, mut p_po
         return 1
     return 0
 
-fn emit_memory_operations(text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
+fn emit_memory_operations(text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
     if opcode == tac.op_string_lit():
         if emit_x64_string_lit(text_offs, text_lens, is_linux, code, p_position, p_kind, p_tgt, a1, digit_value) != 0:
             return 70
@@ -8841,16 +8843,16 @@ fn emit_memory_operations(text_offs: List<u64>, text_lens: List<u64>, is_linux: 
 
     if opcode == tac.op_string_length():
         # dst = [a1 + 8]
-        emit_mov_rax_slot(code, a1)
+        emit_load_rax_v(code, rv_vregs, a1)
         b_u8(code, 72)
         b_u8(code, 139)
         b_u8(code, 64)
         b_u8(code, 8)
-        emit_mov_slot_rax(code, digit_value)
+        emit_store_v_rax(code, rv_vregs, digit_value)
         return 1
 
     if opcode == tac.op_string_at():
-        emit_operation_string_at(code, digit_value, a1, a2)
+        emit_operation_string_at(code, rv_vregs, digit_value, a1, a2)
         return 1
 
     if opcode == tac.op_alloc():
@@ -9209,7 +9211,7 @@ fn emit_direct_call(mut code: List<u64>, mut pending_source: List<u64>, rv_vregs
     emit_store_v_rax(code, rv_vregs, digit_value)
     return 0
 
-fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, view_slot: u64, has_arguments: u64, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
+fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, mut code: List<u64>, rv_vregs: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, view_slot: u64, has_arguments: u64, opcode: u64, a1: u64, a2: u64, digit_value: u64) -> u64:
     if opcode == tac.op_print_u64():
         emit_operation_print_u64(code, p_position, p_kind, p_tgt, is_linux, a1)
         return 1
@@ -9221,10 +9223,10 @@ fn emit_extension(level: u64, text_offs: List<u64>, text_lens: List<u64>, is_lin
     if emit_list_creation(is_linux, code, p_position, p_kind, p_tgt, view_slot, opcode, digit_value) == 1:
         return 1
 
-    if emit_list_operations(level, is_linux, code, p_position, p_kind, p_tgt, opcode, a1, a2, digit_value) == 1:
+    if emit_list_operations(level, is_linux, code, rv_vregs, p_position, p_kind, p_tgt, opcode, a1, a2, digit_value) == 1:
         return 1
 
-    emit_memory_operations_status := emit_memory_operations(text_offs, text_lens, is_linux, code, p_position, p_kind, p_tgt, opcode, a1, a2, digit_value)
+    emit_memory_operations_status := emit_memory_operations(text_offs, text_lens, is_linux, code, rv_vregs, p_position, p_kind, p_tgt, opcode, a1, a2, digit_value)
     if emit_memory_operations_status != 0:
         return emit_memory_operations_status
 
@@ -9547,7 +9549,7 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
             index = index + 1
             continue
 
-        status := emit_extension(opt_level, text_offs, text_lens, is_linux, code, p_position, p_kind, p_tgt, view_slot, has_arguments, opcode, a1, a2, digit_value)
+        status := emit_extension(opt_level, text_offs, text_lens, is_linux, code, rv_vregs, p_position, p_kind, p_tgt, view_slot, has_arguments, opcode, a1, a2, digit_value)
         if status != 1:
             result = status
             break

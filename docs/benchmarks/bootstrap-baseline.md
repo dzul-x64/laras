@@ -147,3 +147,35 @@ Verifikasi:
 - `laras verify std`: `PASS`
 - `laras doctor`: `42`
 - `LSP_VERIFY: PASS (13/13, frames=6)`
+
+---
+
+## 7. Hasil General Per-Function Register Allocation (Tahap A + B)
+
+Spec: [docs/superpowers/specs/2027-01-02-general-ra-design.md](../superpowers/specs/2027-01-02-general-ra-design.md)
+Plan: [docs/superpowers/plans/2027-01-02-general-ra.md](../superpowers/plans/2027-01-02-general-ra.md)
+
+- **Tahap A (`838308b`):** bitmask `allowed_regs` per-fungsi (`rbx`/`r12`/`r13`/`r14`/`r15`), `blocked_vregs` untuk opcode non-`rv_vregs`-aware, sentinel `4294967295` dilewati pada save/restore, `rbx` dikecualikan di non-leaf jika `has_extension_ops == 1` (ABI-safe).
+- **Tahap B:** upgrade 5 op panas (`list_get`, `list_length`, `list_set`, `string_length`, `string_at`) ke `emit_load_rax_v` / `emit_load_rcx_v` / `emit_store_v_rax`.
+
+### Perbandingan `perf stat` & `--timing` (`laras-native` self-compile)
+
+| Metrik | Baseline (`ab8276a`) | List Pool (`648bfa1`) | Tahap A (`838308b`) | **Tahap B (Terbaru)** |
+|---|---:|---:|---:|---:|
+| **`-O0 total_ns`** | 4.359 ms | 3.782,2 ms | 3.569,0 ms | **3.514,7 ms** (**5,07× vs awal 17.811 ms**) |
+| **`-O0 lower_ns`** | — | 3.489,7 ms | 3.313,7 ms | **3.274,4 ms** |
+| **`-O0 codegen_ns`** | 355,8 ms | 148,4 ms | 133,2 ms | **125,2 ms** |
+| **`-O0 cycles`** | 8,70 B | 7,16 B | 6,75 B | **6,54 B** |
+| **`-O0 instructions`** | 14,25 B | 13,73 B | 13,18 B | **13,28 B** |
+| **`-O0 IPC`** | 1,64 | 1,92 | 1,95 | **2,03** |
+| **`-O2 cycles`** | — | — | 9,47 B | **8,63 B** |
+| **`-O2 IPC`** | — | — | 1,71 | **1,89** |
+| **`-O2 opt_ns`** | 788,3 ms | 624,5 ms | 610,8 ms | **590,0 ms** |
+| **`-O2 total_ns`** | 5.439 ms | 4.487,8 ms | 5.202,7 ms | **4.703,7 ms** (warm G2: **3.911,6 ms**) |
+
+Verifikasi Tahap B:
+- Fixed point **`G2 == G3` byte-identical**: `a43648ae68eb892f3189108407bb7c923ad204f2552a2ba1a66273f6ec8fbf77`
+- `lto_verify.laras` `-O0` & `-O2`: `PASS result=48 banner=LTO_SHARED_LITERAL_CHECK`
+- `laras verify std`: `PASS`
+- `laras doctor`: `42`
+- `LSP_VERIFY: PASS (13/13, frames=6)`
