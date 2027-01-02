@@ -1,0 +1,57 @@
+#! Verify fn_cache disk write, read hit, wrong-key miss, missing-file miss, and cleanup.
+use:
+    alloc.list
+    linux
+    fn_cache
+
+fn main() -> u64:
+    path := "/tmp/laras_fn_cache_io_test.bin"
+    missing := "/tmp/laras_fn_cache_io_missing.bin"
+    mut ops := [11, 22, 33]
+    mut dsts := [1, 2, 3]
+    mut a1s := [4, 5, 6]
+    mut a2s := [7, 8, 9]
+    mut tys := [50, 51, 52]
+    key := fn_cache.compute_key(7, 111, 222, 333, 1, 9001, 3)
+
+    if fn_cache.write_record_file(path, key, ops, dsts, a1s, a2s, tys) != 0:
+        println("FN_CACHE_IO: FAIL write_record_file")
+        return 1
+
+    mut d_ops: List<u64> := []
+    mut d_dsts: List<u64> := []
+    mut d_a1s: List<u64> := []
+    mut d_a2s: List<u64> := []
+    mut d_tys: List<u64> := []
+
+    if fn_cache.read_record_file(path, key, d_ops, d_dsts, d_a1s, d_a2s, d_tys) != 0:
+        println("FN_CACHE_IO: FAIL read_record_file hit")
+        return 2
+    if d_ops.len() != 3 or d_ops.get(2).or(0) != 33 or d_tys.get(1).or(0) != 51:
+        println("FN_CACHE_IO: FAIL payload mismatch")
+        return 3
+    if fn_cache.read_record_file(path, key ^ 1, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_IO: FAIL accepted wrong key")
+        return 4
+    if fn_cache.read_record_file(missing, key, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("FN_CACHE_IO: FAIL accepted missing file")
+        return 5
+
+    match linux.unlink_at(path):
+        ok(removed):
+            d_ops.free()
+            d_dsts.free()
+            d_a1s.free()
+            d_a2s.free()
+            d_tys.free()
+            ops.free()
+            dsts.free()
+            a1s.free()
+            a2s.free()
+            tys.free()
+            println("FN_CACHE_IO: PASS (5/5 checks)")
+            return 0
+        err(e):
+            println("FN_CACHE_IO: FAIL cleanup")
+            return 6
+    return 6
