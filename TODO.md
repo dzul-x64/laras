@@ -52,8 +52,12 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   `.laras-ir` (target, ABI hash, simbol ekspor/impor, checksum) tersedia di
   [ir_unit.laras](compiler/backend/ir_unit.laras) dan lulus
   [ir_unit_verify.laras](compiler/laras_native/ir_unit_verify.laras) (`10/10`).
-  Tersisa: resolver/linker antarunit yang dikompilasi terpisah sambil
-  mempertahankan simbol ekspor, ABI, dan target panggilan tidak langsung.
+  Resolver/linker multi-unit transaksional (tolak duplikat ekspor, impor belum
+  terpenuhi, entry hilang, beda target/ABI, checksum rusak) tersedia di
+  [ir_linker.laras](compiler/backend/ir_linker.laras) dan lulus
+  [ir_linker_verify.laras](compiler/laras_native/ir_linker_verify.laras)
+  (`9/9`). Tersisa: integrasi otomatis `ir_unit`/`ir_linker` ke driver CLI untuk
+  kompilasi terpisah.
 - [ ] **Kompilasi inkremental.** Perubahan profil memakai ulang TAC terverifikasi.
   Cache layer menyimpan hasil pengujian. Logika kunci cache & invalidasi 10 kasus
   diverifikasi lewat
@@ -61,11 +65,13 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   (`0691969`). Encoder/decoder + checksum
   ([fn_cache.laras](compiler/backend/fn_cache.laras), `583cf0c`, `17/17`), I/O
   disk aman (`8b6027a`, `5/5`), serta integrasi opt-in
-  `native_image.prepare_program_cached` (`54df353`) telah lulus paritas byte
+  `native_image.prepare_program_cached` (`54df353`) dan
+  `native_image.build_image_opt_cached` telah lulus paritas byte
   clean/cold/warm/corrupt di
   [fn_cache_parity_verify.laras](compiler/laras_native/fn_cache_parity_verify.laras)
-  (`bytes=7834 hits=0/0/1/0`). Tersisa: pengaktifan default per fungsi di driver
-  CLI dan uji NTFS Windows. Dua tes web tetap berjalan sampai dependensi lengkap.
+  (`bytes=7834 hits=0/0/1/0`). Tersisa: pengaktifan flag default di
+  `compiler/driver/native_cc.laras` dan uji NTFS Windows. Dua tes web tetap
+  berjalan sampai dependensi lengkap.
 - [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns`,
   `p95_ns`, `tac_saved`, dan `FRAME O3` (`fns`, `max_frame_bytes`, `vreg_slots`,
   `stack_ops` via `native_image.frame_metrics`) bersama median, Q1/Q3, RSS, minor
