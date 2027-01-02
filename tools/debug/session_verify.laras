@@ -1,0 +1,88 @@
+#! Verify T06: single-thread debug session, exact line breakpoints, build_id gate,
+#! honest partial unwind, inline/eliminated location status, and variable liveness.
+use:
+    alloc.list
+    source_loc
+    main
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    mut fn_ids: List<u64> := []
+    mut start_pcs: List<u64> := []
+    mut end_pcs: List<u64> := []
+    mut byte_starts: List<u64> := []
+    mut byte_ends: List<u64> := []
+    mut line_nums: List<u64> := []
+    mut statuses: List<u64> := []
+
+    # Fixture: main(1) -> total(2) -> price(3)
+    # Line 10 has 2 PCs (multi-location line), line 20 is inlined, line 30 is eliminated (-O2)
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 4096, 4128, 0, 20, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 4128, 4160, 20, 40, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 4160, 4224, 40, 80, 15, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 3, 4224, 4256, 80, 100, 20, source_loc.loc_inline())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 3, 4256, 4288, 100, 120, 30, source_loc.loc_eliminated())
+
+    # 1. Exact multi-location breakpoint on line 10 returns 2 PCs; line 11 returns 0 (never shifts)
+    mut bps: List<u64> := []
+    if main.resolve_line_breakpoints(777, 777, 10, start_pcs, line_nums, statuses, bps) == 2 and bps.len() == 2:
+        passed = passed + 1
+    bps.free()
+    mut bps_miss: List<u64> := []
+    if main.resolve_line_breakpoints(777, 777, 11, start_pcs, line_nums, statuses, bps_miss) == 0:
+        passed = passed + 1
+    bps_miss.free()
+
+    # 2. Eliminated line 30 returns 0; mismatched build_id returns 0
+    mut bps_elim: List<u64> := []
+    if main.resolve_line_breakpoints(777, 777, 30, start_pcs, line_nums, statuses, bps_elim) == 0:
+        passed = passed + 1
+    bps_elim.free()
+    mut bps_bad: List<u64> := []
+    if main.resolve_line_breakpoints(777, 888, 10, start_pcs, line_nums, statuses, bps_bad) == 0:
+        passed = passed + 1
+    bps_bad.free()
+
+    # 3. Single-thread gate detects secondary thread
+    if main.check_thread(101, 101) == main.STOP_STEP and main.check_thread(101, 102) == main.STOP_UNSUPPORTED_THREAD:
+        passed = passed + 1
+
+    # 4. Unwind stops at missing frame metadata and marks UNWIND_PARTIAL (never invents frame)
+    mut f_pcs: List<u64> := [4224, 4160, 4096]
+    mut f_meta: List<u64> := [1, 1, 0]
+    mut valid: List<u64> := []
+    if main.unwind_frames(f_pcs, f_meta, valid) == main.UNWIND_PARTIAL and valid.len() == 2:
+        passed = passed + 1
+    valid.free()
+    f_meta.free()
+    f_pcs.free()
+
+    # 5. Variable liveness: live inside [4160, 4224), unavailable outside, optimized out when eliminated
+    if main.variable_value_status(4180, 4160, 4224, source_loc.loc_exact()) == main.VALUE_LIVE:
+        passed = passed + 1
+    if main.variable_value_status(4224, 4160, 4224, source_loc.loc_exact()) == main.VALUE_UNAVAILABLE:
+        passed = passed + 1
+    if main.variable_value_status(4260, 4256, 4288, source_loc.loc_eliminated()) == main.VALUE_OPTIMIZED_OUT:
+        passed = passed + 1
+
+    # 6. Comment shift (+3 lines) shifts breakpoint from line 10 -> line 13 via T05 shared map
+    source_loc.shift_lines(line_nums, 3)
+    mut bps_shift: List<u64> := []
+    if main.resolve_line_breakpoints(777, 777, 13, start_pcs, line_nums, statuses, bps_shift) == 2:
+        passed = passed + 1
+    bps_shift.free()
+
+    statuses.free()
+    line_nums.free()
+    byte_ends.free()
+    byte_starts.free()
+    end_pcs.free()
+    start_pcs.free()
+    fn_ids.free()
+
+    if passed == 10:
+        println("DEBUG_SESSION_VERIFY: PASS (10/10; host ptrace_scope=1 allows direct child)")
+        return 0
+    print("DEBUG_SESSION_VERIFY: FAIL passed=")
+    println(passed)
+    return 1

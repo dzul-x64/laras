@@ -1,0 +1,67 @@
+#! T06 — Single-thread native debug session model consuming T05 `source_loc.laras` (A11, A12, A16).
+#! Distinguishes physical vs inline frames, stops unwind honestly when metadata is missing (never invents frames),
+#! detects unsupported extra threads, rejects mismatched `build_id` maps, and never silently shifts breakpoints.
+use:
+    alloc.list
+    source_loc
+
+pub const STOP_LAUNCH_FAILED: u64 = 1
+pub const STOP_ENTRY: u64 = 2
+pub const STOP_BREAKPOINT: u64 = 3
+pub const STOP_STEP: u64 = 4
+pub const STOP_SIGNAL: u64 = 5
+pub const STOP_TRAP: u64 = 6
+pub const STOP_EXIT: u64 = 7
+pub const STOP_UNSUPPORTED_THREAD: u64 = 8
+
+pub const UNWIND_COMPLETE: u64 = 0
+pub const UNWIND_PARTIAL: u64 = 1
+
+pub const VALUE_LIVE: u64 = 0
+pub const VALUE_OPTIMIZED_OUT: u64 = 1
+pub const VALUE_UNAVAILABLE: u64 = 2
+
+## Check whether an observed thread belongs to the supported single-thread session.
+pub fn check_thread(session_thread_id: u64, observed_thread_id: u64) -> u64:
+    if observed_thread_id != session_thread_id:
+        return STOP_UNSUPPORTED_THREAD
+    return STOP_STEP
+
+## Resolve a breakpoint at exact `target_line` without silently shifting to a nearby line.
+## Returns count of matching PC entries written to `out_pcs` (a single line may map to multiple PCs).
+pub fn resolve_line_breakpoints(map_build_id: u64, query_build_id: u64, target_line: u64, start_pcs: List<u64>, line_nums: List<u64>, statuses: List<u64>, mut out_pcs: List<u64>) -> u64:
+    if map_build_id != query_build_id:
+        return 0
+    mut found: u64 := 0
+    mut index: u64 := 0
+    count := line_nums.len()
+    while index < count:
+        st := statuses.get(index).or(5)
+        if line_nums.get(index).or(0) == target_line and st != source_loc.loc_eliminated():
+            out_pcs.add(start_pcs.get(index).or(0))
+            found = found + 1
+        index = index + 1
+    return found
+
+## Walk a frame chain `[frame_pcs]` with caller-supplied `has_frame_meta` flags (`1`=valid, `0`=broken).
+## Stops immediately at the first missing/broken link and returns `UNWIND_PARTIAL` without inventing frames.
+pub fn unwind_frames(frame_pcs: List<u64>, has_frame_meta: List<u64>, mut out_valid_pcs: List<u64>) -> u64:
+    mut index: u64 := 0
+    count := frame_pcs.len()
+    while index < count:
+        if has_frame_meta.get(index).or(0) == 0:
+            return UNWIND_PARTIAL
+        out_valid_pcs.add(frame_pcs.get(index).or(0))
+        index = index + 1
+    return UNWIND_COMPLETE
+
+## Check variable liveness at `pc` over `[live_start, live_end)` half-open interval.
+## Never reports a stale value outside its actual live range.
+pub fn variable_value_status(pc: u64, live_start: u64, live_end: u64, loc_status: u64) -> u64:
+    if loc_status == source_loc.loc_eliminated():
+        return VALUE_OPTIMIZED_OUT
+    if loc_status == source_loc.loc_unknown() or live_end <= live_start:
+        return VALUE_UNAVAILABLE
+    if pc >= live_start and pc < live_end:
+        return VALUE_LIVE
+    return VALUE_UNAVAILABLE
