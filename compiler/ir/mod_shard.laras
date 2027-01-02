@@ -319,3 +319,65 @@ pub fn decode_tac_shard(buf: slice<mut u8>, buf_len: u64, expected_key: u64, fid
         out_text_bytes.add((buf[pos + ti] as u64) & 255)
         ti = ti + 1
     return 0
+
+## Write a v2 lowered-TAC shard file atomically via linux.create_file + write_all.
+pub fn write_tac_shard_file(path: slice<mut u8>, content_key: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, text_bytes: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    total := tac_shard_encoded_size(ops.len(), text_bytes.len())
+    if linux.len(scratch) < total:
+        return 1
+    enc := encode_tac_shard(content_key, ops, dsts, a1s, a2s, tys, text_bytes, scratch)
+    if enc != 0:
+        return 2
+    match linux.unlink_at(path):
+        ok(u):
+            mut u_ok := 0
+        err(ue):
+            mut u_err := 0
+    mut status := 3
+    match linux.create_file(path):
+        ok(wf):
+            match linux.write_all(wf, slice(scratch, 0, total)):
+                ok(wn):
+                    if wn == total:
+                        status = 0
+                    else:
+                        status = 4
+                err(we):
+                    status = 4
+            match linux.close(wf):
+                ok(c):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+        err(oe):
+            status = 3
+    return status
+
+## Read and verify a v2 lowered-TAC shard file, relocating fn_begin/string_lit by fid_base/text_base.
+pub fn read_tac_shard_file(path: slice<mut u8>, expected_key: u64, fid_base: u64, text_base: u64, op_fn_begin_code: u64, op_string_lit_code: u64, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>, mut out_text_bytes: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 48:
+        return 1
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            mut pos := 0
+            status = 0
+            while status == 0 and pos < cap:
+                match linux.read(rf, slice(scratch, pos, cap - pos)):
+                    ok(n):
+                        if n == 0:
+                            break
+                        pos = pos + n
+                    err(re):
+                        status = 3
+            match linux.close(rf):
+                ok(c):
+                    mut c_ok := 0
+                err(ce):
+                    status = 4
+            if status == 0:
+                status = decode_tac_shard(scratch, pos, expected_key, fid_base, text_base, op_fn_begin_code, op_string_lit_code, out_ops, out_dsts, out_a1s, out_a2s, out_tys, out_text_bytes)
+        err(oe):
+            status = 2
+    return status

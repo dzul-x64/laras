@@ -282,6 +282,179 @@ fn build_unique_module_starts(modules: List<u64>, slen: u64, mut starts: List<u6
 ## Spawn up to req_jobs (max 8) workers to lex module-aligned slices of source in parallel.
 ## Merges verified token shards in strict canonical order 0..W-1, stripping intermediate EOF tokens.
 ## Always reaps all spawned PIDs and removes all temp files before returning.
+fn format_opt_path(tag: u64, idx: u64, is_out: u64, mut out: slice<mut u8>) -> u64:
+    mut p := append_bytes_str(out, 0, "/tmp/laras-op-")
+    p = append_u64_dec(out, p, tag)
+    p = append_bytes_str(out, p, "-")
+    p = append_u64_dec(out, p, idx)
+    if is_out == 1:
+        p = append_bytes_str(out, p, ".out")
+    else:
+        p = append_bytes_str(out, p, ".in")
+    return p
+
+fn run_opt_slice_worker(in_path: string, out_path: string, opt_level: u64, key: u64) -> u64:
+    mut ibuf: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut obuf: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    il := append_bytes_str(slice(ibuf, 0, 64), 0, in_path)
+    ol := append_bytes_str(slice(obuf, 0, 64), 0, out_path)
+    cap := 16777216
+    mut rc := 2
+    owner := pace.pace_open(cap)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, cap, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            mut ops: List<u64> := []
+            mut dsts: List<u64> := []
+            mut a1s: List<u64> := []
+            mut a2s: List<u64> := []
+            mut tys: List<u64> := []
+            mut txt: List<u64> := []
+            rrc := mod_shard.read_tac_shard_file(slice(ibuf, 0, il), key, 0, 0, tac.op_fn_begin(), tac.op_string_lit(), ops, dsts, a1s, a2s, tys, txt, scratch)
+            if rrc == 0:
+                _oc := tac.optimize_tac(ops, dsts, a1s, a2s, tys, opt_level)
+                rc = mod_shard.write_tac_shard_file(slice(obuf, 0, ol), key, ops, dsts, a1s, a2s, tys, txt, scratch)
+            else:
+                rc = 10 + rrc
+            txt.free()
+            tac.clear_ir(ops, dsts, a1s, a2s, tys)
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 8
+        if pace.pace_close(owner) != 0:
+            rc = 9
+    return rc
+
+fn parallel_opt_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, opt_level: u64, req_jobs: u64, mut out_ops: List<u64>, mut out_dsts: List<u64>, mut out_a1s: List<u64>, mut out_a2s: List<u64>, mut out_tys: List<u64>) -> u64:
+    exe := linux.arg(0)
+    if str.len(exe) == 0 or str.len(exe) > 200 or ops.len() < 16384:
+        return 1
+    mut starts: List<u64> := []
+    mut ends: List<u64> := []
+    workers := native_image.partition_fn_ranges(ops, req_jobs, starts, ends)
+    if workers <= 1:
+        starts.free()
+        ends.free()
+        return 2
+    tag := native_image.clock_ns() & 16777215
+    cap := 16777216
+    mut rc := 3
+    owner := pace.pace_open(cap)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, cap, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            mut empty_txt: List<u64> := []
+            mut pids: List<u64> := []
+            mut ipbuf: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut opbuf: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut abuf: [u8; 400] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut write_err := 0
+            mut w := 0
+            while w < workers and write_err == 0:
+                mut sops: List<u64> := []
+                mut sdsts: List<u64> := []
+                mut sa1s: List<u64> := []
+                mut sa2s: List<u64> := []
+                mut stys: List<u64> := []
+                mut i := starts.get(w).or(0)
+                e := ends.get(w).or(0)
+                while i < e:
+                    sops.add(ops.get(i).or(0))
+                    sdsts.add(dsts.get(i).or(0))
+                    sa1s.add(a1s.get(i).or(0))
+                    sa2s.add(a2s.get(i).or(0))
+                    stys.add(tys.get(i).or(0))
+                    i = i + 1
+                ipl := format_opt_path(tag, w, 0, slice(ipbuf, 0, 64))
+                opl := format_opt_path(tag, w, 1, slice(opbuf, 0, 64))
+                wrc := mod_shard.write_tac_shard_file(slice(ipbuf, 0, ipl), w + 1, sops, sdsts, sa1s, sa2s, stys, empty_txt, scratch)
+                tac.clear_ir(sops, sdsts, sa1s, sa2s, stys)
+                if wrc != 0:
+                    write_err = 10 + wrc
+                else:
+                    mut ap := append_bytes_str(slice(abuf, 0, 400), 0, "--opt-slice")
+                    abuf[ap] = 0
+                    ap = ap + 1
+                    mut ci := 0
+                    while ci < ipl:
+                        abuf[ap] = ipbuf[ci]
+                        ap = ap + 1
+                        ci = ci + 1
+                    abuf[ap] = 0
+                    ap = ap + 1
+                    ci = 0
+                    while ci < opl:
+                        abuf[ap] = opbuf[ci]
+                        ap = ap + 1
+                        ci = ci + 1
+                    abuf[ap] = 0
+                    ap = ap + 1
+                    ap = append_u64_dec(slice(abuf, 0, 400), ap, opt_level)
+                    abuf[ap] = 0
+                    ap = ap + 1
+                    ap = append_u64_dec(slice(abuf, 0, 400), ap, w + 1)
+                    abuf[ap] = 0
+                    ap = ap + 1
+                    child_pid := linux.spawn_argv(exe, slice(abuf, 0, ap))
+                    if child_pid == 0 or child_pid >= 18446744073709547520:
+                        write_err = 30
+                    else:
+                        pids.add(child_pid)
+                w = w + 1
+            mut wait_err := 0
+            mut wi := 0
+            while wi < pids.len():
+                exp_pid := pids.get(wi).or(0)
+                wret := linux.wait_pid(exp_pid)
+                if wret != exp_pid:
+                    wait_err = 40
+                wi = wi + 1
+            if write_err != 0:
+                rc = write_err
+            elif wait_err != 0 or pids.len() != workers:
+                rc = wait_err
+                if rc == 0:
+                    rc = 42
+            else:
+                rc = 0
+                w = 0
+                while w < workers and rc == 0:
+                    opl := format_opt_path(tag, w, 1, slice(opbuf, 0, 64))
+                    rrc := mod_shard.read_tac_shard_file(slice(opbuf, 0, opl), w + 1, 0, 0, tac.op_fn_begin(), tac.op_string_lit(), out_ops, out_dsts, out_a1s, out_a2s, out_tys, empty_txt, scratch)
+                    if rrc != 0:
+                        rc = 50 + rrc
+                    w = w + 1
+            mut ui := 0
+            while ui < workers:
+                ipl := format_opt_path(tag, ui, 0, slice(ipbuf, 0, 64))
+                opl := format_opt_path(tag, ui, 1, slice(opbuf, 0, 64))
+                match linux.unlink_at(slice(ipbuf, 0, ipl)):
+                    ok(z):
+                        mut ok1 := 0
+                    err(e):
+                        mut e1 := 0
+                match linux.unlink_at(slice(opbuf, 0, opl)):
+                    ok(z):
+                        mut ok2 := 0
+                    err(e):
+                        mut e2 := 0
+                ui = ui + 1
+            pids.free()
+            empty_txt.free()
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 4
+        if pace.pace_close(owner) != 0:
+            rc = 5
+    starts.free()
+    ends.free()
+    return rc
+
+fn format_opt_dummy() -> u64:
+    return 0
+
 fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut out_kinds: List<u64>, mut out_vals: List<u64>, mut out_sts: List<u64>, mut out_lens: List<u64>) -> u64:
     slen := str.len(source)
     if slen < 1024 or modules.len() < 16 or req_jobs < 2:
@@ -823,24 +996,50 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
             built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
         elif emit_timing == 1:
             mut empty_profile: List<u64> := []
-            if is_linux == 1 and jobs > 1 and modules.len() >= 16:
-                mut pk: List<u64> := []
-                mut pv: List<u64> := []
-                mut ps: List<u64> := []
-                mut pl: List<u64> := []
-                t_lex0 := native_image.clock_ns()
-                plex_rc := parallel_lex_source(source, modules, jobs, pk, pv, ps, pl)
-                lex_ns := native_image.clock_ns() - t_lex0
-                plex_status = 100 + plex_rc
-                if plex_rc == 0:
-                    plex_status = 1
-                    built = native_image.build_measured_timed_prelexed(is_linux, source, modules, pk, pv, ps, pl, bin, structured, opt_level, timings, empty_profile, lex_ns)
+            if is_linux == 1 and jobs > 1 and opt_level >= 1 and opt_level <= 2:
+                mut ent_p: List<u64> := []
+                mut ops_p: List<u64> := []
+                mut dst_p: List<u64> := []
+                mut a1_p: List<u64> := []
+                mut a2_p: List<u64> := []
+                mut ty_p: List<u64> := []
+                mut tb_p: List<u64> := []
+                mut to_p: List<u64> := []
+                mut tl_p: List<u64> := []
+                mut lns_p: List<u64> := []
+                lrc := native_image.lower_only_timed(source, modules, ent_p, ops_p, dst_p, a1_p, a2_p, ty_p, tb_p, to_p, tl_p, lns_p)
+                if lrc == 0:
+                    tac_in_p := ops_p.len()
+                    mut m_ops: List<u64> := []
+                    mut m_dst: List<u64> := []
+                    mut m_a1: List<u64> := []
+                    mut m_a2: List<u64> := []
+                    mut m_ty: List<u64> := []
+                    t_po0 := native_image.clock_ns()
+                    porc := parallel_opt_verify(ops_p, dst_p, a1_p, a2_p, ty_p, opt_level, jobs, m_ops, m_dst, m_a1, m_a2, m_ty)
+                    po_ns := native_image.clock_ns() - t_po0
+                    if porc == 0:
+                        t_ver0 := native_image.clock_ns()
+                        verdict := tac.tac_verify(m_ops, m_dst, m_a1, m_a2, m_ty)
+                        ver_ns := native_image.clock_ns() - t_ver0
+                        if verdict == 0:
+                            plex_status = 2
+                            built = native_image.emit_verified_timed(is_linux, bin, structured, opt_level, empty_profile, ent_p, m_ops, m_dst, m_a1, m_a2, tb_p, to_p, tl_p, timings, tac_in_p, lns_p.get(0).or(0), po_ns, ver_ns)
+                        else:
+                            plex_status = 299
+                            built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                    else:
+                        plex_status = 200 + porc
+                        built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                    tac.clear_ir(m_ops, m_dst, m_a1, m_a2, m_ty)
                 else:
                     built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
-                pk.free()
-                pv.free()
-                ps.free()
-                pl.free()
+                lns_p.free()
+                tl_p.free()
+                to_p.free()
+                tb_p.free()
+                ent_p.free()
+                tac.clear_ir(ops_p, dst_p, a1_p, a2_p, ty_p)
             else:
                 built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
             empty_profile.free()
@@ -911,6 +1110,8 @@ fn parse_opt_flag(argument: string) -> u64:
 
 ## Lower the source entry and write the requested target image to a fresh path.
 pub fn main() -> u64:
+    if linux.argc() == 6 and eq_argument(linux.arg(1), "--opt-slice") == 1:
+        return run_opt_slice_worker(linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)), parse_u64_decimal(linux.arg(5)))
     if linux.argc() == 5 and eq_argument(linux.arg(1), "--shard-module") == 1:
         return run_shard_worker(linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
     if linux.argc() == 7 and eq_argument(linux.arg(1), "--shard-slice") == 1:
