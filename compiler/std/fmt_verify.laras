@@ -1,7 +1,7 @@
 #! Verify fmt.laras functions.
 
 use:
-    linux
+    gpmdi
     fmt
 
 fn run_format(buffer: slice<mut u8>) -> u64:
@@ -21,16 +21,24 @@ fn run_format(buffer: slice<mut u8>) -> u64:
     return cursor
 
 fn main() -> u64:
-    match linux.alloc(32):
-        ok(h):
-            buffer := linux.bytes(h)
-            passed := run_format(buffer)
-            match linux.free(h):
-                ok(z):
-                    if passed == 4:
-                        return 0
-                    return 1
-                err(e):
-                    return 2
-        err(e):
-            return 3
+    store := gpmdi.open_store(32)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, 32, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 3
+    buffer := gpmdi.bytes(handle)
+    passed := run_format(buffer)
+    release_status := gpmdi.release_region(store, region)
+    close_status := gpmdi.close_store(store)
+    if release_status != 0 or close_status != 0:
+        return 2
+    if passed == 4:
+        return 0
+    return 1

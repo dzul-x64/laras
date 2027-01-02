@@ -4,6 +4,7 @@ use:
     alloc.list
     std.fs
     linux
+    gpmdi
     lexer
     consts
 
@@ -80,74 +81,81 @@ fn try_read_in_directory(directory: string, data_length: u64, text: string, star
     # Returns 0 if loaded, 9 if not found, 97 if buffer overflow.
     if data_length == 0 or data_length + size + 7 > 511:
         return 9
-    match linux.alloc(4608):
-        ok(buf):
-            pm := linux.bytes(buf)
-            mut output_offset := 0
-            while output_offset < data_length:
-                pm[output_offset] = str.at(directory, output_offset) as u8
-                output_offset = output_offset + 1
-            mut inner_index := 0
-            while inner_index < size:
-                character := str.at(text, start + inner_index)
-                if character == 46:
-                    pm[output_offset] = 47
-                else:
-                    pm[output_offset] = character as u8
-                output_offset = output_offset + 1
-                inner_index = inner_index + 1
-            pm[output_offset] = 46
-            pm[output_offset + 1] = 108
-            pm[output_offset + 2] = 97
-            pm[output_offset + 3] = 114
-            pm[output_offset + 4] = 97
-            pm[output_offset + 5] = 115
-            output_offset = output_offset + 6
-            pm[output_offset] = 0
-            mut status := 9
-            match linux.open_path(slice(pm, 0, output_offset)):
-                ok(fd):
-                    base := sb.len()
-                    if base > 4194302:
-                        status = 97
-                    else:
-                        modules.set(index + 2, base)
-                        mut done := 0
-                        status = 0
-                        while done == 0 and status == 0:
-                            match linux.read(fd, slice(pm, 512, 4096)):
-                                ok(n):
-                                    if n == 0:
-                                        done = 1
-                                    elif sb.len() + n > 4194302:
-                                        status = 97
-                                    else:
-                                        mut key_item := 0
-                                        while key_item < n:
-                                            sb.byte(pm[512 + key_item] as u64)
-                                            key_item = key_item + 1
-                                err(re):
-                                    status = 9
-                        if status == 0:
-                            sb.byte(10)
-                            status = collect_edges(modules, index)
-                            if status == 0 and log_on == 1:
-                                log_slice_path(path_log, pm, output_offset)
-                    match linux.close(fd):
-                        ok(cd):
-                            status = status
-                        err(ce):
-                            status = status
-                err(oe):
-                    status = 9
-            match linux.free(buf):
-                ok(z):
-                    return status
-                err(fe):
-                    return status
-        err(ae):
-            return 97
-    return 9
+    store := gpmdi.open_store(4608)
+    if store == 0:
+        return 97
+    region := gpmdi.acquire_region(store, 4608, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 97
+    buf := gpmdi.borrow_region(store, region)
+    if buf == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 97
+    pm := gpmdi.bytes(buf)
+    mut output_offset := 0
+    while output_offset < data_length:
+        pm[output_offset] = str.at(directory, output_offset) as u8
+        output_offset = output_offset + 1
+    mut inner_index := 0
+    while inner_index < size:
+        character := str.at(text, start + inner_index)
+        if character == 46:
+            pm[output_offset] = 47
+        else:
+            pm[output_offset] = character as u8
+        output_offset = output_offset + 1
+        inner_index = inner_index + 1
+    pm[output_offset] = 46
+    pm[output_offset + 1] = 108
+    pm[output_offset + 2] = 97
+    pm[output_offset + 3] = 114
+    pm[output_offset + 4] = 97
+    pm[output_offset + 5] = 115
+    output_offset = output_offset + 6
+    pm[output_offset] = 0
+    mut status := 9
+    match linux.open_path(slice(pm, 0, output_offset)):
+        ok(fd):
+            base := sb.len()
+            if base > 4194302:
+                status = 97
+            else:
+                modules.set(index + 2, base)
+                mut done := 0
+                status = 0
+                while done == 0 and status == 0:
+                    match linux.read(fd, slice(pm, 512, 4096)):
+                        ok(n):
+                            if n == 0:
+                                done = 1
+                            elif sb.len() + n > 4194302:
+                                status = 97
+                            else:
+                                mut key_item := 0
+                                while key_item < n:
+                                    sb.byte(pm[512 + key_item] as u64)
+                                    key_item = key_item + 1
+                        err(re):
+                            status = 9
+                if status == 0:
+                    sb.byte(10)
+                    status = collect_edges(modules, index)
+                    if status == 0 and log_on == 1:
+                        log_slice_path(path_log, pm, output_offset)
+            match linux.close(fd):
+                ok(cd):
+                    status = status
+                err(ce):
+                    status = status
+        err(oe):
+            status = 9
+    rel_rc := gpmdi.release_region(store, region)
+    cls_rc := gpmdi.close_store(store)
+    if rel_rc != 0 or cls_rc != 0:
+        return status
+    return status
 
 fn load_sibling(root_path: string, root_data_length: u64, text: string, start: u64, size: u64, mut modules: List<u64>, index: u64, log_on: u64, mut path_log: List<u64>) -> u64:
     if size > 4 and consts.string_eq(text, start, 4, "pkg.") == 1:
