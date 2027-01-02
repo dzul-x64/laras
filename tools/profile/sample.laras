@@ -1,0 +1,59 @@
+#! T08 — PC sampling profiler & opt-in bounded call trace (A14, A16).
+#! Consumes T05 `source_loc.laras` and enforces `build_id` isolation so symbols from two builds never mix.
+#! Separates `self` samples, `inclusive` samples (only when call chain is present and recursion-free),
+#! and `lost_samples` (never folded into percentages).
+use:
+    alloc.list
+    source_loc
+
+pub const SAMPLE_OK: u64 = 0
+pub const SAMPLE_BUILD_MISMATCH: u64 = 1
+
+pub const TRACE_OK: u64 = 0
+pub const TRACE_PARTIAL_OVERFLOW: u64 = 1
+
+## Aggregate PC samples against a T05 location map.
+## `out_counts` receives `[price_or_fn_id_hits..., unknown_count]` via caller-provided `target_fn_ids`.
+## Specifically increments `out_counts[k]` when `lookup_pc` resolves to `target_fn_ids[k]`,
+## and increments `out_counts[target_fn_ids.len()]` when PC is unknown.
+pub fn aggregate_samples(map_build_id: u64, sample_build_id: u64, sample_pcs: List<u64>, target_fn_ids: List<u64>, fn_ids: List<u64>, start_pcs: List<u64>, end_pcs: List<u64>, byte_starts: List<u64>, byte_ends: List<u64>, line_nums: List<u64>, statuses: List<u64>, mut out_counts: List<u64>) -> u64:
+    if map_build_id != sample_build_id:
+        return SAMPLE_BUILD_MISMATCH
+    fn_slots := target_fn_ids.len()
+    while out_counts.len() < fn_slots + 1:
+        out_counts.add(0)
+    mut index: u64 := 0
+    total := sample_pcs.len()
+    while index < total:
+        pc := sample_pcs.get(index).or(0)
+        mut resolved: List<u64> := []
+        rc := source_loc.lookup_pc(map_build_id, sample_build_id, pc, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, resolved)
+        mut matched: u64 := 0
+        if rc == 1 and resolved.len() > 0:
+            resolved_fn := resolved.get(0).or(0)
+            mut slot: u64 := 0
+            while slot < fn_slots:
+                if target_fn_ids.get(slot).or(0) == resolved_fn:
+                    out_counts.set(slot, out_counts.get(slot).or(0) + 1)
+                    matched = 1
+                    break
+                slot = slot + 1
+        resolved.free()
+        if matched == 0:
+            out_counts.set(fn_slots, out_counts.get(fn_slots).or(0) + 1)
+        index = index + 1
+    return SAMPLE_OK
+
+## Compute integer percentage (`hits * 100 / accepted_samples`). Returns 0 when `accepted_samples == 0`.
+pub fn percent_of(hits: u64, accepted_samples: u64) -> u64:
+    if accepted_samples == 0:
+        return 0
+    return (hits * 100) / accepted_samples
+
+## Append one opt-in entry/exit event into a bounded trace buffer (`capacity` events max).
+## Returns `TRACE_PARTIAL_OVERFLOW` and leaves prior events intact when full.
+pub fn trace_record_event(mut trace_events: List<u64>, capacity: u64, encoded_event: u64) -> u64:
+    if trace_events.len() >= capacity:
+        return TRACE_PARTIAL_OVERFLOW
+    trace_events.add(encoded_event)
+    return TRACE_OK

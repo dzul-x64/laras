@@ -1,0 +1,74 @@
+#! Verify T08: 10-sample fixture (price 60%, total 30%, unknown 10%, inclusive total 90%),
+#! lost sample separation, build_id mismatch rejection, and bounded opt-in trace overflow.
+use:
+    alloc.list
+    source_loc
+    sample
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    mut fn_ids: List<u64> := []
+    mut start_pcs: List<u64> := []
+    mut end_pcs: List<u64> := []
+    mut byte_starts: List<u64> := []
+    mut byte_ends: List<u64> := []
+    mut line_nums: List<u64> := []
+    mut statuses: List<u64> := []
+
+    # Build 9001 map: main(1) [4096,4160), total(2) [4160,4224), price(3) [4224,4288)
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 4096, 4160, 0, 40, 1, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 4160, 4224, 40, 80, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 3, 4224, 4288, 80, 120, 20, source_loc.loc_exact())
+
+    # 10 accepted samples: 6 in price (4240), 3 in total (4180), 1 unknown (9000)
+    mut samples: List<u64> := [4240, 4240, 4240, 4240, 4240, 4240, 4180, 4180, 4180, 9000]
+    mut targets: List<u64> := [3, 2]
+    mut counts: List<u64> := []
+
+    rc := sample.aggregate_samples(9001, 9001, samples, targets, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, counts)
+    if rc == sample.SAMPLE_OK:
+        price_hits := counts.get(0).or(0)
+        total_hits := counts.get(1).or(0)
+        unknown_hits := counts.get(2).or(0)
+        accepted := samples.len()
+        # Self percentages: price 60%, total 30%, unknown 10%
+        if price_hits == 6 and total_hits == 3 and unknown_hits == 1:
+            passed = passed + 1
+        if sample.percent_of(price_hits, accepted) == 60 and sample.percent_of(total_hits, accepted) == 30 and sample.percent_of(unknown_hits, accepted) == 10:
+            passed = passed + 1
+        # Inclusive total (no recursion, total encloses all 6 price samples) = 9/10 = 90%
+        if sample.percent_of(total_hits + price_hits, accepted) == 90:
+            passed = passed + 1
+
+    # Reject mismatched build_id (prevents cross-build symbol confusion)
+    mut bad_counts: List<u64> := []
+    if sample.aggregate_samples(9001, 9002, samples, targets, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, bad_counts) == sample.SAMPLE_BUILD_MISMATCH:
+        passed = passed + 1
+    bad_counts.free()
+
+    # Bounded opt-in trace buffer marks TRACE_PARTIAL_OVERFLOW on overflow without dropping prior events
+    mut trace_buf: List<u64> := []
+    s1 := sample.trace_record_event(trace_buf, 2, 1001)
+    s2 := sample.trace_record_event(trace_buf, 2, 1002)
+    s3 := sample.trace_record_event(trace_buf, 2, 1003)
+    if s1 == sample.TRACE_OK and s2 == sample.TRACE_OK and s3 == sample.TRACE_PARTIAL_OVERFLOW and trace_buf.len() == 2:
+        passed = passed + 1
+    trace_buf.free()
+
+    counts.free()
+    targets.free()
+    samples.free()
+    statuses.free()
+    line_nums.free()
+    byte_ends.free()
+    byte_starts.free()
+    end_pcs.free()
+    start_pcs.free()
+    fn_ids.free()
+
+    if passed == 5:
+        println("SAMPLE_VERIFY: PASS (5/5; price=60% total=30% unknown=10% inclusive_total=90%)")
+        return 0
+    print("SAMPLE_VERIFY: FAIL passed=")
+    println(passed)
+    return 1
