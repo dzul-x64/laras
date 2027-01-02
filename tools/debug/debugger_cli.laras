@@ -61,6 +61,33 @@ fn print_cleanup_err(rc: u64):
         print(" cleanup_err=")
         print(rc)
 
+fn print_insn_mnemonic(b0: u64, b1: u64, b2: u64):
+    if b0 == 85:
+        print("push rbp")
+    elif b0 == 93:
+        print("pop rbp")
+    elif b0 == 195:
+        print("ret")
+    elif b0 == 144:
+        print("nop")
+    elif b0 == 204:
+        print("int3")
+    elif b0 == 232:
+        print("call rel32")
+    elif b0 == 233:
+        print("jmp rel32")
+    elif b0 == 72 and b1 == 137 and b2 == 229:
+        print("mov rbp, rsp")
+    elif b0 == 72 and b1 == 137 and b2 == 236:
+        print("mov rsp, rbp")
+    elif b0 == 72 and b1 == 131 and b2 == 236:
+        print("sub rsp, imm8")
+    elif b0 == 72 and b1 == 129 and b2 == 236:
+        print("sub rsp, imm32")
+    else:
+        print("op_")
+        print(b0)
+
 pub fn main() -> u64:
     if linux.argc() < 2:
         println("usage: debugger_cli <binary_path> [bp_addr_decimal]")
@@ -181,6 +208,20 @@ pub fn main() -> u64:
         return 5
     orig_word := gpmdi.read_u64(word_buf, 0)
     orig_byte := orig_word & 255
+    orig_b1 := (orig_word >> 8) & 255
+    orig_b2 := (orig_word >> 16) & 255
+    # I04: Show original decoded instruction bytes before patching with 0xCC
+    print("DISASM addr=")
+    print(bp_addr)
+    print(" bytes=")
+    print(orig_byte)
+    print(",")
+    print(orig_b1)
+    print(",")
+    print(orig_b2)
+    print(" insn=")
+    print_insn_mnemonic(orig_byte, orig_b1, orig_b2)
+    println("")
     # Replace low byte with 0xCC (204)
     patched_word := (orig_word & 18446744073709551360) | 204
     po_rc := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, patched_word)
@@ -260,6 +301,36 @@ pub fn main() -> u64:
     print(frame_idx)
     print(" partial=")
     println(bt_status)
+
+    # D06: Step out (finish) when inside a non-root frame by planting a temporary 0xCC at [hit_rbp+8]
+    if bp_matched == 1 and hit_rbp != 0 and (hit_rbp & 7) == 0:
+        fo_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, hit_rbp + 8, 0)
+        if is_kernel_err(fo_rc) == 0:
+            ret_addr := gpmdi.read_u64(word_buf, 0)
+            rp_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, ret_addr, 0)
+            if is_kernel_err(rp_rc) == 0:
+                ret_orig := gpmdi.read_u64(word_buf, 0)
+                ret_patch := (ret_orig & 18446744073709551360) | 204
+                if is_kernel_err(ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, ret_addr, ret_patch)) == 0:
+                    _fc := ptrace_op(pt_args, empty_buf, PTRACE_CONT, pid, 0, 0)
+                    f_st := linux.wait_pid_status(pid)
+                    _fgr := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+                    f_rip := gpmdi.read_u64(regs, REG_RIP)
+                    f_rax := gpmdi.read_u64(regs, REG_RAX)
+                    _fr := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, ret_addr, ret_orig)
+                    mut f_ok: u64 := 0
+                    if (f_st & 255) == 127 and ((f_st >> 8) & 255) == 5 and f_rip == ret_addr + 1:
+                        f_ok = 1
+                        gpmdi.write_u64(regs, REG_RIP, ret_addr)
+                        _fsr := ptrace_op(pt_args, regs, PTRACE_SETREGS, pid, 0, 0)
+                    print("STEP_OUT target=")
+                    print(ret_addr)
+                    print(" rip=")
+                    print(f_rip)
+                    print(" ret_rax=")
+                    print(f_rax)
+                    print(" matched=")
+                    println(f_ok)
 
     # D02: Detach cleanly so target continues with original byte restored and exits naturally
     det_rc := ptrace_op(pt_args, empty_buf, PTRACE_DETACH, pid, 0, 0)

@@ -1,0 +1,292 @@
+#! Live T05/T09 Native ELF64 & Proc-Maps Inspector CLI (S01, S03, S04, S08, S09, I04).
+#! Pure Laras + direct Linux file syscalls. Zero dependency on readelf/objdump/nm/Python/C.
+#! Read-only: validates ELF64 magic, class, endianness, machine, truncation, and bounds
+#! before reading headers. Also inspects `/proc/<pid>/maps` for live PIE/ASLR normalization.
+#! Usage:
+#!   inspect_cli elf <binary_path>
+#!   inspect_cli maps <pid>
+use:
+    gpmdi
+    linux
+
+const MAX_READ_BYTES: u64 = 16384
+
+fn read_u16_le(b: slice<mut u8>, off: u64) -> u64:
+    return (b[off] as u64) | ((b[off + 1] as u64) << 8)
+
+fn read_u32_le(b: slice<mut u8>, off: u64) -> u64:
+    return (b[off] as u64) | ((b[off + 1] as u64) << 8) | ((b[off + 2] as u64) << 16) | ((b[off + 3] as u64) << 24)
+
+fn eq_str(a: string, b: string) -> u64:
+    if str.len(a) != str.len(b):
+        return 0
+    mut i: u64 := 0
+    while i < str.len(a):
+        if str.at(a, i) != str.at(b, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn print_elf_type(et: u64):
+    if et == 1:
+        print("ET_REL")
+    elif et == 2:
+        print("ET_EXEC")
+    elif et == 3:
+        print("ET_DYN_PIE")
+    elif et == 4:
+        print("ET_CORE")
+    else:
+        print("ET_OTHER_")
+        print(et)
+
+fn print_machine(em: u64):
+    if em == 62:
+        print("x86_64")
+    elif em == 183:
+        print("aarch64")
+    elif em == 3:
+        print("x86")
+    else:
+        print("EM_")
+        print(em)
+
+fn inspect_elf(path: string) -> u64:
+    store := gpmdi.try_open_store(MAX_READ_BYTES)
+    if store == 0:
+        println("INSPECT_CLI: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, MAX_READ_BYTES, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        println("INSPECT_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("INSPECT_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        return 3
+
+    buf := gpmdi.bytes(handle)
+    mut fd: u64 := 0
+    mut open_ok: u64 := 0
+    match linux.open_path(path):
+        ok(f):
+            fd = f
+            open_ok = 1
+        err(e):
+            open_ok = 0
+    if open_ok == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("INSPECT_CLI: status=error reason=open_failed")
+        return 4
+
+    mut n: u64 := 0
+    match linux.read(fd, slice(buf, 0, MAX_READ_BYTES)):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    mut close_err: u64 := 0
+    match linux.close(fd):
+        ok(z):
+            close_err = 0
+        err(e):
+            close_err = 1
+
+    if n < 64:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("INSPECT_CLI: status=invalid reason=truncated bytes=")
+        println(n)
+        return 5
+    if buf[0] != 127 or buf[1] != 69 or buf[2] != 76 or buf[3] != 70:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("INSPECT_CLI: status=invalid reason=bad_elf_magic")
+        return 5
+    if buf[4] != 2 or buf[5] != 1:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("INSPECT_CLI: status=unsupported reason=not_elf64_le")
+        return 5
+
+    et := read_u16_le(buf, 16)
+    em := read_u16_le(buf, 18)
+    e_entry := gpmdi.read_u64(buf, 24)
+    e_phoff := gpmdi.read_u64(buf, 32)
+    e_shoff := gpmdi.read_u64(buf, 40)
+    e_phentsize := read_u16_le(buf, 54)
+    e_phnum := read_u16_le(buf, 56)
+    e_shentsize := read_u16_le(buf, 58)
+    e_shnum := read_u16_le(buf, 60)
+
+    print("ELF64 type=")
+    print_elf_type(et)
+    print(" machine=")
+    print_machine(em)
+    print(" entry=")
+    print(e_entry)
+    print(" phnum=")
+    print(e_phnum)
+    print(" shnum=")
+    print(e_shnum)
+    print(" read_bytes=")
+    println(n)
+
+    # Walk PT_LOAD program headers within bounds of read buffer
+    mut load_segs: u64 := 0
+    mut min_vaddr: u64 := 18446744073709551615
+    mut i: u64 := 0
+    while i < e_phnum and e_phentsize >= 56:
+        off := e_phoff + i * e_phentsize
+        if off + 56 > n:
+            break
+        p_type := read_u32_le(buf, off)
+        if p_type == 1:
+            p_flags := read_u32_le(buf, off + 4)
+            p_offset := gpmdi.read_u64(buf, off + 8)
+            p_vaddr := gpmdi.read_u64(buf, off + 16)
+            p_filesz := gpmdi.read_u64(buf, off + 32)
+            p_memsz := gpmdi.read_u64(buf, off + 40)
+            if p_vaddr < min_vaddr:
+                min_vaddr = p_vaddr
+            print("PHDR PT_LOAD idx=")
+            print(i)
+            print(" flags=")
+            print(p_flags)
+            print(" offset=")
+            print(p_offset)
+            print(" vaddr=")
+            print(p_vaddr)
+            print(" filesz=")
+            print(p_filesz)
+            print(" memsz=")
+            println(p_memsz)
+            load_segs = load_segs + 1
+        i = i + 1
+
+    # Compute deterministic FNV-1a 32-bit fingerprint over first min(n, 4096) bytes (S01 identity check)
+    mut hash: u64 := 2166136261
+    mut hi: u64 := 0
+    mut hlim := n
+    if hlim > 4096:
+        hlim = 4096
+    while hi < hlim:
+        hash = (((hash ^ (buf[hi] as u64)) & 4294967295) * 16777619) & 4294967295
+        hi = hi + 1
+
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    print("INSPECT_CLI: status=ok load_segs=")
+    print(load_segs)
+    print(" base_vaddr=")
+    if load_segs > 0:
+        print(min_vaddr)
+    else:
+        print(0)
+    print(" header_fnv64=")
+    print(hash)
+    print(" shoff=")
+    print(e_shoff)
+    print(" shentsize=")
+    print(e_shentsize)
+    if close_err != 0:
+        print(" close_err=1")
+    println("")
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    return 0
+
+fn inspect_maps(pid_str: string) -> u64:
+    # Build "/proc/<pid>/maps" safely
+    if str.len(pid_str) == 0 or str.len(pid_str) > 16:
+        println("INSPECT_CLI: status=invalid reason=bad_pid")
+        return 2
+    mut i: u64 := 0
+    while i < str.len(pid_str):
+        ch := str.at(pid_str, i)
+        if ch < 48 or ch > 57:
+            println("INSPECT_CLI: status=invalid reason=non_numeric_pid")
+            return 2
+        i = i + 1
+    sb.reset()
+    sb.str("/proc/")
+    sb.str(pid_str)
+    sb.str("/maps")
+    maps_path := sb.as_str()
+
+    store := gpmdi.try_open_store(MAX_READ_BYTES)
+    if store == 0:
+        println("INSPECT_CLI: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, MAX_READ_BYTES, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    buf := gpmdi.bytes(handle)
+
+    mut fd: u64 := 0
+    mut open_ok: u64 := 0
+    match linux.open_path(maps_path):
+        ok(f):
+            fd = f
+            open_ok = 1
+        err(e):
+            open_ok = 0
+    if open_ok == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("INSPECT_CLI: status=error reason=maps_open_failed")
+        return 4
+    mut n: u64 := 0
+    match linux.read(fd, slice(buf, 0, MAX_READ_BYTES)):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    match linux.close(fd):
+        ok(z):
+            mut c_ok: u64 := 0
+        err(e):
+            mut c_err: u64 := 1
+
+    # Count mapping lines and print up to 16 entries
+    mut lines: u64 := 0
+    mut pos: u64 := 0
+    while pos < n:
+        mut end := pos
+        while end < n and buf[end] != 10:
+            end = end + 1
+        if lines < 16 and end > pos:
+            sb.reset()
+            sb.str("MAP ")
+            mut k := pos
+            while k < end:
+                sb.byte(buf[k] as u64)
+                k = k + 1
+            println(sb.as_str())
+        lines = lines + 1
+        pos = end + 1
+
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    println("")
+    print("INSPECT_CLI: status=ok maps_lines=")
+    print(lines)
+    print(" bytes=")
+    println(n)
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    return 0
+
+pub fn main() -> u64:
+    if linux.argc() < 3:
+        println("usage: inspect_cli elf <binary_path> | inspect_cli maps <pid>")
+        return 2
+    cmd := linux.arg(1)
+    arg := linux.arg(2)
+    if eq_str(cmd, "elf") == 1:
+        return inspect_elf(arg)
+    if eq_str(cmd, "maps") == 1:
+        return inspect_maps(arg)
+    println("usage: inspect_cli elf <binary_path> | inspect_cli maps <pid>")
+    return 2

@@ -212,7 +212,7 @@ pub fn main() -> u64:
     pt_args := slice(buf, 160, 32)
     empty_data := slice(buf, 192, 0)
     empty_argv := slice(buf, 192, 0)
-    out_vals := slice(buf, 200, 240)
+    out_vals := slice(buf, 200, 288)
 
     t_start := native_image.clock_ns()
     pid := linux.spawn_traced(exe, empty_argv)
@@ -240,6 +240,8 @@ pub fn main() -> u64:
     fd_inst := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 1, pid, group_fd, exclude_kernel)
     fd_branches := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 4, pid, NEG_ERRNO_HIGH, exclude_kernel)
     fd_branch_miss := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 5, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_cache_ref := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 2, pid, NEG_ERRNO_HIGH, exclude_kernel)
+    fd_cache_miss := open_perf_event(attr, pe_args, PERF_TYPE_HARDWARE, 3, pid, NEG_ERRNO_HIGH, exclude_kernel)
     fd_task_clk := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 1, pid, NEG_ERRNO_HIGH, exclude_kernel)
     fd_page_faults := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 2, pid, NEG_ERRNO_HIGH, exclude_kernel)
     fd_ctx_sw := open_perf_event(attr, pe_args, PERF_TYPE_SOFTWARE, 3, pid, NEG_ERRNO_HIGH, exclude_kernel)
@@ -256,6 +258,8 @@ pub fn main() -> u64:
         close_if_open(fd_ctx_sw)
         close_if_open(fd_page_faults)
         close_if_open(fd_task_clk)
+        close_if_open(fd_cache_miss)
+        close_if_open(fd_cache_ref)
         close_if_open(fd_branch_miss)
         close_if_open(fd_branches)
         close_if_open(fd_inst)
@@ -282,6 +286,10 @@ pub fn main() -> u64:
         pmu_ok = pmu_ok + 1
     if read_and_print_event("hw.branch_misses", fd_branch_miss, out_vals, 72) == 0:
         pmu_ok = pmu_ok + 1
+    if read_and_print_event("hw.cache_references", fd_cache_ref, out_vals, 192) == 0:
+        pmu_ok = pmu_ok + 1
+    if read_and_print_event("hw.cache_misses", fd_cache_miss, out_vals, 216) == 0:
+        pmu_ok = pmu_ok + 1
     if read_and_print_event("sw.task_clock_ns", fd_task_clk, out_vals, 96) == 0:
         pmu_ok = pmu_ok + 1
     if read_and_print_event("sw.page_faults", fd_page_faults, out_vals, 120) == 0:
@@ -295,6 +303,8 @@ pub fn main() -> u64:
     cycles_run := gpmdi.read_u64(out_vals, 16)
     inst_val := gpmdi.read_u64(out_vals, 24)
     inst_run := gpmdi.read_u64(out_vals, 40)
+    cref_val := gpmdi.read_u64(out_vals, 192)
+    cmiss_val := gpmdi.read_u64(out_vals, 216)
     mut min_run := cycles_run
     if inst_run < min_run:
         min_run = inst_run
@@ -326,6 +336,9 @@ pub fn main() -> u64:
         else:
             print(" ipc_status=")
             print(ipc_st)
+        if cref_val > 0:
+            print(" cache_miss_milli=")
+            print((cmiss_val * 1000) / cref_val)
         print_cleanup_status(cleanup_rc)
         println("")
         if cleanup_rc != gpmdi.ALLOC_OK:

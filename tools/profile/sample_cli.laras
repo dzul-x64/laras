@@ -1,7 +1,21 @@
-#! Live T08 Native PC Sampling CLI (R01, R02, R04, R05).
-#! Pure Laras + direct Linux syscalls (`spawn_traced`, `ptrace_raw`, `kill_pid`, `sleep_ms`, `wait_pid_status`).
-#! Samples REAL live instruction pointers (RIP) of an executing target via periodic SIGSTOP + PTRACE_GETREGS,
-#! aggregates hit counts in a bounded GPMDI-owned table, reports unknown/overflow separately, and exits cleanly.
+#! Live T08 Native PC Sampling CLI + Versioned LRPS v1 Session Save/Read (R01, R02, R03, R04, R05, S08).
+#! Pure Laras + direct Linux syscalls. Zero dependency on perf, Python, Bash, or C.
+#! Usage:
+#!   sample_cli <binary_path>                 (live sample + report)
+#!   sample_cli --out <session_file> <bin>    (live sample + save LRPS v1 session)
+#!   sample_cli --read <session_file>         (offline read with truncation/version checks)
+#!
+#! LRPS v1 binary format (little-endian):
+#!   Header (40 bytes):
+#!     [0..4]   magic "LRPS" (76, 82, 80, 83)
+#!     [4..8]   version = 1 (u32 LE)
+#!     [8..16]  target_fnv32 (u64 LE)
+#!     [16..24] accepted_samples (u64 LE)
+#!     [24..32] lost_overflow (u64 LE)
+#!     [32..40] bucket_count (u64 LE)
+#!   Records (16 bytes each):
+#!     [0..8]   pc_bucket (u64 LE)
+#!     [8..16]  hits (u64 LE)
 use:
     gpmdi
     linux
@@ -14,11 +28,41 @@ const REG_RIP: u64 = 128
 const MAX_BUCKETS: u64 = 64
 const MAX_SAMPLES: u64 = 200
 const SAMPLE_INTERVAL_MS: u64 = 1
+const LRPS_VERSION: u64 = 1
+const LRPS_HEADER_BYTES: u64 = 40
+const LRPS_RECORD_BYTES: u64 = 16
 
 fn is_kernel_err(val: u64) -> u64:
     if (val >> 63) == 1:
         return 1
     return 0
+
+fn eq_str(a: string, b: string) -> u64:
+    if str.len(a) != str.len(b):
+        return 0
+    mut i: u64 := 0
+    while i < str.len(a):
+        if str.at(a, i) != str.at(b, i):
+            return 0
+        i = i + 1
+    return 1
+
+fn fnv32_str(s: string) -> u64:
+    mut h: u64 := 2166136261
+    mut i: u64 := 0
+    while i < str.len(s):
+        h = (((h ^ (str.at(s, i) & 255)) & 4294967295) * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+fn read_u32_le(b: slice<mut u8>, off: u64) -> u64:
+    return (b[off] as u64) | ((b[off + 1] as u64) << 8) | ((b[off + 2] as u64) << 16) | ((b[off + 3] as u64) << 24)
+
+fn write_u32_le(b: slice<mut u8>, off: u64, val: u64):
+    b[off] = (val & 255) as u8
+    b[off + 1] = ((val >> 8) & 255) as u8
+    b[off + 2] = ((val >> 16) & 255) as u8
+    b[off + 3] = ((val >> 24) & 255) as u8
 
 fn ptrace_op(pt_args: slice<mut u8>, data_buf: slice<mut u8>, req: u64, pid: u64, addr: u64, data_word: u64) -> u64:
     gpmdi.write_u64(pt_args, 0, req)
@@ -27,18 +71,182 @@ fn ptrace_op(pt_args: slice<mut u8>, data_buf: slice<mut u8>, req: u64, pid: u64
     gpmdi.write_u64(pt_args, 24, data_word)
     return linux.ptrace_raw(pt_args, data_buf)
 
+fn write_lrps_session(path: string, target_hash: u64, accepted: u64, lost_overflow: u64, bucket_count: u64, bucket_pcs: slice<mut u8>, bucket_cnts: slice<mut u8>, io_buf: slice<mut u8>) -> u64:
+    io_buf[0] = 76
+    io_buf[1] = 82
+    io_buf[2] = 80
+    io_buf[3] = 83
+    write_u32_le(io_buf, 4, LRPS_VERSION)
+    gpmdi.write_u64(io_buf, 8, target_hash)
+    gpmdi.write_u64(io_buf, 16, accepted)
+    gpmdi.write_u64(io_buf, 24, lost_overflow)
+    gpmdi.write_u64(io_buf, 32, bucket_count)
+    mut i: u64 := 0
+    while i < bucket_count:
+        off := LRPS_HEADER_BYTES + i * LRPS_RECORD_BYTES
+        gpmdi.write_u64(io_buf, off, gpmdi.read_u64(bucket_pcs, i * 8))
+        gpmdi.write_u64(io_buf, off + 8, gpmdi.read_u64(bucket_cnts, i * 8))
+        i = i + 1
+    total_bytes := LRPS_HEADER_BYTES + bucket_count * LRPS_RECORD_BYTES
+    mut fd: u64 := 0
+    mut open_ok: u64 := 0
+    match linux.create_file(path):
+        ok(f):
+            fd = f
+            open_ok = 1
+        err(e):
+            open_ok = 0
+    if open_ok == 0:
+        return 1
+    mut written: u64 := 0
+    match linux.write_all(fd, slice(io_buf, 0, total_bytes)):
+        ok(w):
+            written = w
+        err(e):
+            written = 0
+    mut close_err: u64 := 0
+    match linux.close(fd):
+        ok(z):
+            close_err = 0
+        err(e):
+            close_err = 1
+    if written != total_bytes or close_err != 0:
+        return 2
+    return 0
+
+fn read_lrps_session(path: string) -> u64:
+    max_sz := LRPS_HEADER_BYTES + MAX_BUCKETS * LRPS_RECORD_BYTES
+    store := gpmdi.try_open_store(max_sz)
+    if store == 0:
+        println("SAMPLE_READ: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, max_sz, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    io_buf := gpmdi.bytes(handle)
+
+    mut fd: u64 := 0
+    mut open_ok: u64 := 0
+    match linux.open_path(path):
+        ok(f):
+            fd = f
+            open_ok = 1
+        err(e):
+            open_ok = 0
+    if open_ok == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_READ: status=error reason=open_failed")
+        return 4
+    mut n: u64 := 0
+    match linux.read(fd, slice(io_buf, 0, max_sz)):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    match linux.close(fd):
+        ok(z):
+            mut c_ok: u64 := 0
+        err(e):
+            mut c_err: u64 := 1
+
+    if n < LRPS_HEADER_BYTES:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("SAMPLE_READ: status=invalid reason=truncated_header bytes=")
+        println(n)
+        return 5
+    if io_buf[0] != 76 or io_buf[1] != 82 or io_buf[2] != 80 or io_buf[3] != 83:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_READ: status=invalid reason=bad_magic")
+        return 5
+    ver := read_u32_le(io_buf, 4)
+    if ver != LRPS_VERSION:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("SAMPLE_READ: status=invalid reason=bad_version version=")
+        println(ver)
+        return 5
+
+    target_hash := gpmdi.read_u64(io_buf, 8)
+    accepted := gpmdi.read_u64(io_buf, 16)
+    lost_overflow := gpmdi.read_u64(io_buf, 24)
+    declared_buckets := gpmdi.read_u64(io_buf, 32)
+    avail_records := (n - LRPS_HEADER_BYTES) / LRPS_RECORD_BYTES
+    mut valid_records := declared_buckets
+    mut partial: u64 := 0
+    if avail_records < valid_records:
+        valid_records = avail_records
+        partial = 1
+    if valid_records > MAX_BUCKETS:
+        valid_records = MAX_BUCKETS
+        partial = 1
+
+    mut i: u64 := 0
+    while i < valid_records:
+        off := LRPS_HEADER_BYTES + i * LRPS_RECORD_BYTES
+        bpc := gpmdi.read_u64(io_buf, off)
+        bcnt := gpmdi.read_u64(io_buf, off + 8)
+        mut pct: u64 := 0
+        if accepted > 0:
+            pct = (bcnt * 100) / accepted
+        print("HOTSPOT pc_bucket=")
+        print(bpc)
+        print(" hits=")
+        print(bcnt)
+        print(" pct=")
+        println(pct)
+        i = i + 1
+
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    print("SAMPLE_READ: status=ok version=")
+    print(ver)
+    print(" target_fnv32=")
+    print(target_hash)
+    print(" accepted=")
+    print(accepted)
+    print(" buckets=")
+    print(valid_records)
+    print(" declared=")
+    print(declared_buckets)
+    print(" lost_overflow=")
+    print(lost_overflow)
+    print(" partial=")
+    println(partial)
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    return 0
+
 pub fn main() -> u64:
     if linux.argc() < 2:
-        println("usage: sample_cli <binary_path>")
+        println("usage: sample_cli [--out <session_file>] <binary_path> | sample_cli --read <session_file>")
         return 2
-    exe := linux.arg(1)
+    first := linux.arg(1)
+    if eq_str(first, "--read") == 1:
+        if linux.argc() < 3:
+            println("usage: sample_cli --read <session_file>")
+            return 2
+        return read_lrps_session(linux.arg(2))
 
-    # GPMDI layout: pt_args(32) + regs(216) + bucket_pcs(512) + bucket_cnts(512) = 1280 bytes
-    store := gpmdi.try_open_store(2048)
+    mut out_path := ""
+    mut exe := first
+    mut has_out: u64 := 0
+    if eq_str(first, "--out") == 1:
+        if linux.argc() < 4:
+            println("usage: sample_cli --out <session_file> <binary_path>")
+            return 2
+        out_path = linux.arg(2)
+        exe = linux.arg(3)
+        has_out = 1
+
+    # GPMDI layout: pt_args(32) + regs(216) + bucket_pcs(512) + bucket_cnts(512) + io_buf(1064) = 2352B
+    store := gpmdi.try_open_store(4096)
     if store == 0:
         println("SAMPLE_CLI: status=unavailable reason=gpmdi_open_failed")
         return 3
-    region := gpmdi.acquire_region(store, 2048, 8)
+    region := gpmdi.acquire_region(store, 4096, 8)
     if region == 0:
         _c := gpmdi.close_store(store)
         println("SAMPLE_CLI: status=unavailable reason=gpmdi_acquire_failed")
@@ -55,6 +263,7 @@ pub fn main() -> u64:
     empty_buf := slice(buf, 256, 0)
     bucket_pcs := slice(buf, 264, 512)
     bucket_cnts := slice(buf, 776, 512)
+    io_buf := slice(buf, 1288, 1064)
     mut bi: u64 := 0
     while bi < 1024:
         buf[264 + bi] = 0
@@ -98,7 +307,6 @@ pub fn main() -> u64:
         if is_kernel_err(gr) == 0:
             pc := gpmdi.read_u64(regs, REG_RIP)
             accepted = accepted + 1
-            # Group by 16-byte instruction cacheline bucket
             bkey := pc & 18446744073709551600
             mut found: u64 := 0
             mut j: u64 := 0
@@ -123,6 +331,10 @@ pub fn main() -> u64:
         if (est & 127) == 0:
             exit_code = (est >> 8) & 255
 
+    mut save_rc: u64 := 0
+    if has_out == 1:
+        save_rc = write_lrps_session(out_path, fnv32_str(exe), accepted, lost_overflow, used_buckets, bucket_pcs, bucket_cnts, io_buf)
+
     mut j: u64 := 0
     while j < used_buckets:
         bpc := gpmdi.read_u64(bucket_pcs, j * 8)
@@ -137,6 +349,7 @@ pub fn main() -> u64:
         print(" pct=")
         println(pct)
         j = j + 1
+
     cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
     print("SAMPLE_CLI: status=ok accepted=")
     print(accepted)
@@ -145,7 +358,16 @@ pub fn main() -> u64:
     print(" lost_overflow=")
     print(lost_overflow)
     print(" exit_code=")
-    println(exit_code)
+    print(exit_code)
+    if has_out == 1:
+        print(" saved=")
+        if save_rc == 0:
+            print("ok")
+        else:
+            print("err")
+    println("")
     if cleanup_rc != gpmdi.ALLOC_OK:
         return 6
+    if save_rc != 0:
+        return 7
     return 0

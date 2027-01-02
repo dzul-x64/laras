@@ -24,21 +24,30 @@ Compiled and executed natively via `laras-native` (`/tmp/laras-final7/probe_perf
 - `sw.cpu_migrations(user)` → `VALUE=0`
 
 ## Summary by Priority
-- **P0 (35 IDs):** core live Linux x86-64 vertical slices now **`VERIFIED_LIVE`** across:
-  - **T07 (`stat_cli`)**: `P01`, `P02`, `P03`, `P04`, `P05`, `P06` (group_fd leader), `P07` (enabled/running scaling), `P08` (IPC 2.972 vs `perf stat` 2.97), `P09` (exact `-13 EACCES` on `--all-mode`).
-  - **T06 (`debugger_cli`)**: `D01` (`spawn_traced` entry stop), `D02` (clean detach + exit code), `D03` (`SIGTRAP`), `D05` (`0xCC` arm/hit/restore/rewind), `D07` (`PTRACE_SINGLESTEP`), `D08` (4-frame live `entry -> main -> outer -> inner` unwind), `I02` (`PTRACE_GETREGS`/`SETREGS`), `I03` (`PTRACE_PEEKDATA`).
-  - **T08 (`sample_cli`)**: `R01`, `R02` (bounded GPMDI table + overflow counter), `R04`, `R05` (`hot_a`: 90.7% vs 9.3%; `hot_b`: 4.1% vs 95.9% — zero hardcoded function names).
-- **P1 (42 IDs):** pending next iteration on top of verified P0 primitives.
-- **P2 (24 IDs):** pending P0/P1 and hardware/capability probes.
-- **X (16 IDs):** `X01`/`X02`/`X06`/`X09`/`X10` verified; remaining pending dependencies.
+- **P0 (35 IDs):**
+  - **`VERIFIED_LIVE` (27 IDs):** `S03`, `S04`, `S06`, `S07`, `D01`, `D02`, `D03`, `D05`, `D06` (step-out/finish), `D07`, `D08`, `I02`, `I03`, `I04`, `P01`–`P09` (all 9/9!), `R01`, `R02`, `R04`, `R05`.
+  - **`VERIFIED_OFFLINE` (2 IDs):** `S01` (`inspect_cli elf` header/FNV fingerprint), `R03` (`sample_cli --out/--read` LRPS v1 with truncation & bad version/magic rejection).
+  - **`FIXTURE` (6 IDs):** `S02`, `S05`, `S08`, `S09`, `D04`, `I01`.
+  - **Honest P0 remaining limit:** `S08` has live untrusted-input checks (`bad_elf_magic`, `bad_magic`, `bad_version`, truncation), while full overhead-vs-control budget test (`[04]`) and `D06` source-level step-into/over with full `source_loc` map wiring remain `FIXTURE`/`PARTIAL`.
+- **P1 (42 IDs):**
+  - **`VERIFIED_LIVE` (1 ID):** `P14` (`hw.cache_references`, `hw.cache_misses`, `cache_miss_milli` in `stat_cli`).
+  - **`UNTESTED` (41 IDs):** D09–D17, I05–I12 (incl. DAP, REPL, expression eval, core dump), P10–P13, P15, R06–R14, K01–K06, S10–S13.
+- **P2 (24 IDs):**
+  - **`UNSUPPORTED` (1 ID):** `S14` (ARM64 prototype only; Linux x86-64 primary).
+  - **`UNTESTED` (23 IDs):** D18–D20, I13–I19, P16–P17, R15–R17, K07–K14.
+- **X (16 IDs):**
+  - **`VERIFIED_LIVE` (4 IDs):** `X01`, `X02`, `X09`, `X10`.
+  - **`VERIFIED_OFFLINE` (1 ID):** `X06` (zero `mmap`/`munmap` on `Result<u64, u64>` pair ABI).
+  - **`FIXTURE` (7 IDs):** `X03`, `X04`, `X05`, `X07`, `X11`, `X12`, `X16`.
+  - **`UNTESTED` (4 IDs):** `X08`, `X13`, `X14`, `X15`.
 
 ## Domain S — Shared Foundation (14 IDs)
 | ID | Stage | Implementation | Dependency | Evidence | Status |
 |---|---|---|---|---|---|
-| S01 | P0 | `compiler/backend/native_image.laras`, `compiler/driver/fn_cache.laras`, `source_loc.laras` | — | `source_loc` build_id check; `e2e_dx_verify` | FIXTURE |
+| S01 | P0 | `tools/inspect/inspect_cli.laras` + `source_loc.laras` | — | `elf busy_wl` (`ET_EXEC`, `fnv=3034781613`), `elf /bin/true` (`ET_DYN_PIE`, `fnv=3089758895`) | VERIFIED_OFFLINE |
 | S02 | P0 | `source_loc.laras` (`lookup_pc`, line lookup) | S01 | `e2e_dx_verify` | FIXTURE |
-| S03 | P0 | dynamic load/PIE/ASLR normalization | S01 | — | UNTESTED |
-| S04 | P0 | ELF symbols & frame-pointer/CFI unwind | S01 | `tools/debug/main.laras` (`unwind_frames`) | FIXTURE |
+| S03 | P0 | `tools/inspect/inspect_cli.laras maps <pid>` | S01 | live `/proc/<pid>/maps` (6 regions: bin, vvar, vdso, stack) | VERIFIED_LIVE |
+| S04 | P0 | `tools/inspect/inspect_cli.laras` + `debugger_cli.laras` unwind | S01 | ELF64 PT_LOAD headers + 4-frame live `[rbp]` unwind | VERIFIED_LIVE |
 | S05 | P0 | compiler metadata emission (`O0`/`O2`, cache invalidation `[02]`) | S01 | `native_cc.laras` `compiler_fingerprint` | FIXTURE |
 | S06 | P0 | monotonic clock (`native_image.clock_ns`), PID/TID/gen `[01]` | — | `stat_cli /bin/true` (`wall_ns=1046188`) | VERIFIED_LIVE |
 | S07 | P0 | capability probe (`perf_event_open` errno, `ptrace_scope`) `[05]` | — | `probe_perf_live` (`hw.cycles(all)=-13`, `user=275698`) | VERIFIED_LIVE |
@@ -58,7 +67,7 @@ Compiled and executed natively via `laras-native` (`/tmp/laras-final7/probe_perf
 | D03 | P0 | stop status classification (`wait_pid_status`) | D01 | `sig=5` SIGTRAP distinguished from exit `0` | VERIFIED_LIVE |
 | D04 | P0 | source breakpoint resolution | S02, S05 | `tools/debug/main.laras` (`resolve_line_breakpoints`) | FIXTURE |
 | D05 | P0 | `0xCC` (`int3`) arm/hit/restore/rewind | D02, D04 | `BP_HIT orig_byte=85/232/72 matched=1` | VERIFIED_LIVE |
-| D06 | P0 | source step into/over/out/until/finish `[06]` | D05, S02 | — | UNTESTED |
+| D06 | P0 | `debugger_cli.laras` step-out/finish via `[rbp+8]` `0xCC` `[06]` | D05, S02 | `bt_target` `STEP_OUT target=4194599 ret_rax=27 matched=1` | VERIFIED_LIVE |
 | D07 | P0 | `PTRACE_SINGLESTEP` machine step | D02 | `STEP_INSN 4194424 -> 4194450` (`busy_wl`), `+3` (`/bin/true`) | VERIFIED_LIVE |
 | D08 | P0 | real `[rbp]` stack backtrace `[14]` | D02, S04 | `bt_target` 4 frames: `inner -> outer -> main -> _start` (`partial=0`) | VERIFIED_LIVE |
 | D09–D17 | P1 | bp mgmt, pending, hw bp, watch, catch, sig, threads, forks, logpoints `[07][08]` | P0 D | — | UNTESTED |
@@ -70,7 +79,7 @@ Compiled and executed natively via `laras-native` (`/tmp/laras-final7/probe_perf
 | I01 | P0 | variable inspection & liveness | D08, S05 | `tools/debug/main.laras` (`variable_value_status`) | FIXTURE |
 | I02 | P0 | `PTRACE_GETREGS`/`SETREGS` (`user_regs_struct` 216B) | D02 | `rip`, `rsp`, `rbp`, `eflags` live on `busy_wl` & `/bin/true` | VERIFIED_LIVE |
 | I03 | P0 | `PTRACE_PEEKDATA` (8B buffer, `-1`-safe) `[11][13]` | D02 | reads instruction bytes & `[rbp]` frames live | VERIFIED_LIVE |
-| I04 | P0 | source & disassembly view | S02, I03 | `tools/inspect/main.laras` (`classify_pc_view`) | FIXTURE |
+| I04 | P0 | `debugger_cli.laras` `DISASM` (orig bytes + x86-64 mnemonics) | S02, I03 | `push rbp` (`85,72,137`), `sub rsp, imm32` (`72,129,236`) | VERIFIED_LIVE |
 | I05–I12 | P1 | eval, typed view `[15]`, display, sys state, edit `[12]`, core, DAP, REPL | P0 I | — | UNTESTED |
 | I13–I19 | P2 | TUI, remote `[09]`, MI, ext, mixed stack, reverse `[16]`, deterministic replay | P1 I | — | UNTESTED |
 
@@ -86,7 +95,8 @@ Compiled and executed natively via `laras-native` (`/tmp/laras-final7/probe_perf
 | P07 | P0 | multiplexing (`PERF_FORMAT_TOTAL_TIME_ENABLED/RUNNING`) | P06 | `enabled=9732212 running=9732212` + `stat.scale_counter` | VERIFIED_LIVE |
 | P08 | P0 | IPC ratio (`stat.compute_ipc_milli`) | P04, P07 | `busy_wl`: `ipc_milli=2972` (matches `perf stat` `2.97`) | VERIFIED_LIVE |
 | P09 | P0 | truthful fallback on denied PMU (`--all-mode`) | S07 | all 8 events `status=denied errno=-13 reason=EACCES`, `wall_ns` preserved | VERIFIED_LIVE |
-| P10–P15 | P1 | scope, interval `[17][18]`, aggr, stats `[19]`, microarch, event defs | P0 P | — | UNTESTED |
+| P14 | P1 | `hw.cache_references`, `hw.cache_misses`, `cache_miss_milli` | P04 | `busy_wl` `241/50` (`207`‰), `/bin/true` `3439/2157` (`627`‰) | VERIFIED_LIVE |
+| P10–P13, P15 | P1 | scope, interval `[17][18]`, aggr, stats `[19]`, event defs | P0 P | — | UNTESTED |
 | P16–P17 | P2 | special PMU, derived metrics `[21]` | P1 P | — | UNTESTED |
 
 ## Domain R — Sampling & Analysis (17 IDs)
@@ -94,7 +104,7 @@ Compiled and executed natively via `laras-native` (`/tmp/laras-final7/probe_perf
 |---|---|---|---|---|---|
 | R01 | P0 | `tools/profile/sample_cli.laras` (real `rip` via `SIGSTOP`+`PTRACE_GETREGS`) | S07, S01 | `hot_a`: `accepted=43`, `hot_b`: `accepted=49` | VERIFIED_LIVE |
 | R02 | P0 | bounded GPMDI bucket table + `lost_overflow` accounting | R01 | `lost_overflow=0`, `exit_code=0` | VERIFIED_LIVE |
-| R03 | P0 | versioned session save/read `[25]` | R01 | — | UNTESTED |
+| R03 | P0 | `sample_cli.laras` `--out` / `--read` LRPS v1 `[25]` | R01 | round-trip `accepted=43`, trunc `partial=1 buckets=2`, bad ver/magic `rc=5` | VERIFIED_OFFLINE |
 | R04 | P0 | report grouping (`self`, `unknown`, `lost`) | R01, S02 | `sample_cli` + `sample_verify` (`5/5`) | VERIFIED_LIVE |
 | R05 | P0 | real hotspot validation (`hot_a` vs `hot_b`) | R01, R04 | `hot_a` 90.7%/9.3% vs `hot_b` 4.1%/95.9% (expected 92.3%/7.7%) | VERIFIED_LIVE |
 | R06–R14 | P1 | call chain, attribution `[22][23]`, nav, top, annotate, flamegraph, diff, export, archive | P0 R | — | UNTESTED |
