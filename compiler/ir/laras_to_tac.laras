@@ -19,8 +19,8 @@ use:
 #   st_buf[6] = structured `with` stack base (0 = none)
 #   st_buf[7] = deterministic cleanup stack base (0 = none), followed by signatures
 
-## Resolve a type written at the current token to its semantic kind.
-pub fn resolve_type_annotation(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, cursor: u64) -> u64:
+## Resolve a type written at the current token using precomputed type/enum presence flags.
+fn resolve_type_annotation_flags(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, cursor: u64, type_enum_flags: u64) -> u64:
     if token_word_eq(source, sts, lens, cursor, "u64") == 1:
         return rules.type_u64()
     if token_word_eq(source, sts, lens, cursor, "u8") == 1:
@@ -51,52 +51,55 @@ pub fn resolve_type_annotation(source: string, kinds: List<u64>, sts: List<u64>,
         return rules.type_write_handle()
     if token_word_eq(source, sts, lens, cursor, "HeapOwner") == 1 or token_word_eq(source, sts, lens, cursor, "ReadHandle") == 1 or token_word_eq(source, sts, lens, cursor, "OwnedWriteFile") == 1:
         return rules.type_u64()
+    if type_enum_flags == 0:
+        return 999
     # Resolve top-level `type Alias = Target` and `type Name = distinct Base` declarations.
-    mut current_p := cursor
-    mut hops := 0
-    while hops < 8:
-        mut found := 0
-        mut depth := 0
-        mut key_item := 0
-        while key_item < kinds.len():
-            tk := tac_state.tk_at(kinds, key_item)
-            if tk == 91:
-                depth = depth + 1
-            elif tk == 92 and depth > 0:
-                depth = depth - 1
-            elif depth == 0 and tk == 10 and tac_state.tk_at(kinds, key_item + 1) == 10 and tac_state.tk_at(kinds, key_item + 2) == 25:
-                if token_word_eq(source, sts, lens, key_item, "type") == 1 and same_name(source, sts, lens, key_item + 1, current_p) == 1:
-                    if tac_state.tk_at(kinds, key_item + 3) == 10 and token_word_eq(source, sts, lens, key_item + 3, "distinct") == 1 and tac_state.tk_at(kinds, key_item + 5) == 90:
-                        if key_item + 1000 < 65000:
-                            return 1000 + key_item
-                        return 999
-                    if tac_state.tk_at(kinds, key_item + 4) == 90:
-                        tgt := key_item + 3
-                        if token_word_eq(source, sts, lens, tgt, "u64") == 1:
-                            return rules.type_u64()
-                        if token_word_eq(source, sts, lens, tgt, "u8") == 1:
-                            return rules.type_u8()
-                        if token_word_eq(source, sts, lens, tgt, "i8") == 1:
-                            return rules.type_i8()
-                        if token_word_eq(source, sts, lens, tgt, "i64") == 1:
-                            return rules.type_i64()
-                        if token_word_eq(source, sts, lens, tgt, "bool") == 1:
-                            return rules.type_bool()
-                        if token_word_eq(source, sts, lens, tgt, "string") == 1:
-                            return rules.type_string()
-                        if token_word_eq(source, sts, lens, tgt, "WriteHandle") == 1:
-                            return rules.type_write_handle()
-                        if token_word_eq(source, sts, lens, tgt, "HeapOwner") == 1 or token_word_eq(source, sts, lens, tgt, "ReadHandle") == 1 or token_word_eq(source, sts, lens, tgt, "OwnedWriteFile") == 1:
-                            return rules.type_u64()
-                        current_p = tgt
-                        found = 1
-                        break
-            key_item = key_item + 1
-        if found == 0:
-            break
-        hops = hops + 1
+    if (type_enum_flags & 1) != 0:
+        mut current_p := cursor
+        mut hops := 0
+        while hops < 8:
+            mut found := 0
+            mut depth := 0
+            mut key_item := 0
+            while key_item < kinds.len():
+                tk := tac_state.tk_at(kinds, key_item)
+                if tk == 91:
+                    depth = depth + 1
+                elif tk == 92 and depth > 0:
+                    depth = depth - 1
+                elif depth == 0 and tk == 10 and tac_state.tk_at(kinds, key_item + 1) == 10 and tac_state.tk_at(kinds, key_item + 2) == 25:
+                    if token_word_eq(source, sts, lens, key_item, "type") == 1 and same_name(source, sts, lens, key_item + 1, current_p) == 1:
+                        if tac_state.tk_at(kinds, key_item + 3) == 10 and token_word_eq(source, sts, lens, key_item + 3, "distinct") == 1 and tac_state.tk_at(kinds, key_item + 5) == 90:
+                            if key_item + 1000 < 65000:
+                                return 1000 + key_item
+                            return 999
+                        if tac_state.tk_at(kinds, key_item + 4) == 90:
+                            tgt := key_item + 3
+                            if token_word_eq(source, sts, lens, tgt, "u64") == 1:
+                                return rules.type_u64()
+                            if token_word_eq(source, sts, lens, tgt, "u8") == 1:
+                                return rules.type_u8()
+                            if token_word_eq(source, sts, lens, tgt, "i8") == 1:
+                                return rules.type_i8()
+                            if token_word_eq(source, sts, lens, tgt, "i64") == 1:
+                                return rules.type_i64()
+                            if token_word_eq(source, sts, lens, tgt, "bool") == 1:
+                                return rules.type_bool()
+                            if token_word_eq(source, sts, lens, tgt, "string") == 1:
+                                return rules.type_string()
+                            if token_word_eq(source, sts, lens, tgt, "WriteHandle") == 1:
+                                return rules.type_write_handle()
+                            if token_word_eq(source, sts, lens, tgt, "HeapOwner") == 1 or token_word_eq(source, sts, lens, tgt, "ReadHandle") == 1 or token_word_eq(source, sts, lens, tgt, "OwnedWriteFile") == 1:
+                                return rules.type_u64()
+                            current_p = tgt
+                            found = 1
+                            break
+                key_item = key_item + 1
+            if found == 0:
+                break
+            hops = hops + 1
     # Resolve enum declaration names as boxed-handle types.
-    if tac_state.tk_at(kinds, cursor) == 10:
+    if (type_enum_flags & 2) != 0 and tac_state.tk_at(kinds, cursor) == 10:
         mut key_item := 0
         while key_item < kinds.len():
             if tac_state.tk_at(kinds, key_item) == 59 and tac_state.tk_at(kinds, key_item + 1) == 10:
@@ -105,6 +108,24 @@ pub fn resolve_type_annotation(source: string, kinds: List<u64>, sts: List<u64>,
             key_item = key_item + 1
     # Unknown type names must never fall back to integer slots.
     return 999
+
+## Resolve a type written at the current token to its semantic kind.
+pub fn resolve_type_annotation(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, cursor: u64) -> u64:
+    return resolve_type_annotation_flags(source, kinds, sts, lens, cursor, 3)
+
+fn scan_type_enum_flags(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>) -> u64:
+    mut flags: u64 := 0
+    mut i: u64 := 0
+    while i < kinds.len():
+        tk := tac_state.tk_at(kinds, i)
+        if tk == 59:
+            flags = flags | 2
+        elif tk == 10 and token_word_eq(source, sts, lens, i, "type") == 1 and tac_state.tk_at(kinds, i + 1) == 10 and tac_state.tk_at(kinds, i + 2) == 25:
+            flags = flags | 1
+        if flags == 3:
+            return 3
+        i = i + 1
+    return flags
 
 fn nominal_base_type_kind(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, type_kind: u64) -> u64:
     if type_kind < 1000:
@@ -200,7 +221,7 @@ fn skip_signature_layout(kinds: List<u64>, cursor: u64) -> u64:
         index = index + 1
     return index
 
-fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start: u64, mut state: List<u64>) -> u64:
+fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, start: u64, mut state: List<u64>, type_enum_flags: u64) -> u64:
     if tac_state.tk_at(kinds, start) != 20:
         return 93
     base := state.len()
@@ -226,7 +247,7 @@ fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u
                 return 93
             inner_index = inner_index + 1
         cursor = cursor + 2
-        mut type_kind := resolve_type_annotation(source, kinds, sts, lens, cursor)
+        mut type_kind := 999
         if token_word_eq(source, sts, lens, cursor, "slice") == 1 and tac_state.tk_at(kinds, cursor + 1) == 42:
             cursor = cursor + 2
             type_kind = rules.type_bytes()
@@ -243,6 +264,8 @@ fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u
             if tac_state.tk_at(kinds, cursor + 1) != 44:
                 return 93
             cursor = cursor + 1
+        else:
+            type_kind = resolve_type_annotation_flags(source, kinds, sts, lens, cursor, type_enum_flags)
         if type_kind == rules.type_list() and writable == 1:
             type_kind = rules.type_mut_list()
         if type_kind == rules.type_set() and writable == 1:
@@ -293,7 +316,7 @@ fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u
         ret_end = ret_end + 1
     if ret_end >= kinds.len() or tac_state.tk_at(kinds, ret_end) != 22:
         return 93
-    mut result := resolve_type_annotation(source, kinds, sts, lens, cursor + 2)
+    mut result := 999
     if token_word_eq(source, sts, lens, cursor + 2, "slice") == 1 and tac_state.tk_at(kinds, cursor + 3) == 42:
         mut rpos := cursor + 4
         result = rules.type_bytes()
@@ -309,6 +332,8 @@ fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u
             return 93
         if tac_state.tk_at(kinds, rpos + 1) != 44:
             return 93
+    else:
+        result = resolve_type_annotation_flags(source, kinds, sts, lens, cursor + 2, type_enum_flags)
     if result == 999:
         return 93
     state.set(base, ret_end + 1)
@@ -380,6 +405,42 @@ fn imported_source(source: string, modules: List<u64>, offset: u64, length: u64)
     base := source_start(modules, offset)
     return imported_source_in(source, modules, base, offset, length)
 
+const FN_HT_MAGIC: u64 = 12345678901234567
+
+fn fn_ht_base(names: List<u64>) -> u64:
+    ln := names.len()
+    if ln >= 3 and names.get(ln - 1).or(0) == FN_HT_MAGIC:
+        return names.get(ln - 2).or(0)
+    return ln
+
+fn fn_ht_cap(names: List<u64>) -> u64:
+    ln := names.len()
+    if ln >= 3 and names.get(ln - 1).or(0) == FN_HT_MAGIC:
+        return names.get(ln - 3).or(0)
+    return 0
+
+fn fn_name_hash(source: string, st: u64, ln: u64, base: u64) -> u64:
+    return (consts.hash_span(source, st, ln) & 72057594037927935) ^ ((base & 4294967295) * 2654435761)
+
+fn fn_ht_lookup(source: string, sts: List<u64>, lens: List<u64>, names: List<u64>, modules: List<u64>, base: u64, target_start: u64, target_size: u64, target_first: u64, ht: List<u64>, ht_off: u64, cap: u64) -> u64:
+    mask := cap - 1
+    mut slot := fn_name_hash(source, target_start, target_size, base) & mask
+    mut probes := 0
+    while probes < cap:
+        fid := ht.get(ht_off + slot).or(0)
+        if fid == 0:
+            return 999999
+        declaration := names.get(fid - 1).or(0)
+        size := lens.get(declaration).or(0)
+        if size == target_size:
+            start := sts.get(declaration).or(0)
+            if str.at(source, start) == target_first and consts.span_eq(source, start, target_start, size) == 1:
+                if source_start(modules, start) == base:
+                    return fid
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return 999999
+
 fn resolve_function(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>, names: List<u64>, modules: List<u64>, position: u64) -> u64:
     offset := sts.get(position).or(0)
     mut base := source_start(modules, offset)
@@ -392,8 +453,19 @@ fn resolve_function(source: string, kinds: List<u64>, sts: List<u64>, lens: List
     target_start := sts.get(name).or(0)
     target_size := lens.get(name).or(0)
     target_first := str.at(source, target_start)
+    cap := fn_ht_cap(names)
+    if cap > 0:
+        ht_off := fn_ht_base(names)
+        fid := fn_ht_lookup(source, sts, lens, names, modules, base, target_start, target_size, target_first, names, ht_off, cap)
+        if fid == 999999:
+            return 999999
+        declaration := names.get(fid - 1).or(0)
+        if name != position and (declaration < 2 or tac_state.tk_at(kinds, declaration - 2) != 1):
+            return 999999
+        return fid
+    count := fn_ht_base(names)
     mut index := 0
-    while index < names.len():
+    while index < count:
         declaration := names.get(index).or(0)
         size := lens.get(declaration).or(0)
         if size == target_size:
@@ -450,6 +522,13 @@ fn is_fn_name_token(token_kind: u64) -> u64:
 
 ## Collect function signatures before lowering bodies so forward calls resolve.
 pub fn prescan_fns(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut function_names: List<u64>, modules: List<u64>, mut st_buffer: List<u64>) -> u64:
+    type_enum_flags := scan_type_enum_flags(source, kinds, sts, lens)
+    mut ht_cap: u64 := 4096
+    mut ht: List<u64> := []
+    mut hi: u64 := 0
+    while hi < ht_cap:
+        ht.add(0)
+        hi = hi + 1
     mut next_id := 1
     mut index := 0
     while index < kinds.len():
@@ -457,18 +536,60 @@ pub fn prescan_fns(source: string, kinds: List<u64>, vals: List<u64>, sts: List<
             tac_state.st_set(st_buffer, 0, index + 1)
             ns := sts.get(index + 1).or(0)
             nl := lens.get(index + 1).or(0)
-            if resolve_function(source, kinds, sts, lens, function_names, modules, index + 1) != 999999:
+            base := source_start(modules, ns)
+            nf := str.at(source, ns)
+            if next_id * 2 >= ht_cap:
+                new_cap := ht_cap * 2
+                mut ni: u64 := 0
+                while ni < ht_cap:
+                    ht.set(ni, 0)
+                    ni = ni + 1
+                while ht.len() < new_cap:
+                    ht.add(0)
+                new_mask := new_cap - 1
+                mut ri: u64 := 0
+                while ri < function_names.len():
+                    rdecl := function_names.get(ri).or(0)
+                    rs := sts.get(rdecl).or(0)
+                    rl := lens.get(rdecl).or(0)
+                    rb := source_start(modules, rs)
+                    mut rs_slot := fn_name_hash(source, rs, rl, rb) & new_mask
+                    while ht.get(rs_slot).or(0) != 0:
+                        rs_slot = (rs_slot + 1) & new_mask
+                    ht.set(rs_slot, ri + 1)
+                    ri = ri + 1
+                ht_cap = new_cap
+            if fn_ht_lookup(source, sts, lens, function_names, modules, base, ns, nl, nf, ht, 0, ht_cap) != 999999:
+                ht.free()
                 return 93
-            if scan_signature(source, kinds, vals, sts, lens, index + 2, st_buffer) != 0:
+            if scan_signature(source, kinds, vals, sts, lens, index + 2, st_buffer, type_enum_flags) != 0:
+                ht.free()
                 return 93
             function_names.add(index + 1)
+            mask := ht_cap - 1
+            mut ins_slot := fn_name_hash(source, ns, nl, base) & mask
+            while ht.get(ins_slot).or(0) != 0:
+                ins_slot = (ins_slot + 1) & mask
+            ht.set(ins_slot, next_id)
             # Check exact name "main"
-            if source_start(modules, ns) == 0 and nl == 4 and str.at(source, ns) == 109 and str.at(source, ns + 1) == 97 and str.at(source, ns + 2) == 105 and str.at(source, ns + 3) == 110:
+            if base == 0 and nl == 4 and nf == 109 and str.at(source, ns + 1) == 97 and str.at(source, ns + 2) == 105 and str.at(source, ns + 3) == 110:
                 if tac_state.st_get(st_buffer, signature_offset(next_id) + 2) != 0:
+                    ht.free()
                     return 93
                 tac_state.st_set(st_buffer, 4, next_id)
             next_id = next_id + 1
         index = index + 1
+    # Attach open-addressing hash table trailer directly to function_names:
+    # [0..N-1]=decls, [N..N+cap-1]=slots, [N+cap]=cap, [N+cap+1]=N, [N+cap+2]=FN_HT_MAGIC
+    fn_total := function_names.len()
+    mut ci: u64 := 0
+    while ci < ht_cap:
+        function_names.add(ht.get(ci).or(0))
+        ci = ci + 1
+    function_names.add(ht_cap)
+    function_names.add(fn_total)
+    function_names.add(FN_HT_MAGIC)
+    ht.free()
     return 0
 
 ## Rank operators from logical or at 1 through multiplication, division and remainder at 9.
@@ -638,8 +759,19 @@ fn resolve_function_span(source: string, kinds: List<u64>, sts: List<u64>, lens:
         if base == 0:
             return 999999
     target_first := str.at(source, name_s)
+    cap := fn_ht_cap(names)
+    if cap > 0:
+        ht_off := fn_ht_base(names)
+        fid := fn_ht_lookup(source, sts, lens, names, modules, base, name_s, name_l, target_first, names, ht_off, cap)
+        if fid == 999999:
+            return 999999
+        declaration := names.get(fid - 1).or(0)
+        if mod_l > 0 and (declaration < 2 or tac_state.tk_at(kinds, declaration - 2) != 1):
+            return 999999
+        return fid
+    count := fn_ht_base(names)
     mut index := 0
-    while index < names.len():
+    while index < count:
         declaration := names.get(index).or(0)
         size := lens.get(declaration).or(0)
         if size == name_l:
@@ -980,7 +1112,7 @@ fn find_imported_constant_value(source: string, kinds: List<u64>, vals: List<u64
 # supply a pointer argument. The service is selected statically at lowering.
 fn parse_service(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, function_names: List<u64>, modules: List<u64>, sym_h: List<u64>, sym_v: List<u64>, result: u64, mut st_buffer: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
     position := tac_state.st_get(st_buffer, 0)
-    declaration := find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), position)
+    declaration := find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), position)
     if declaration == 0 or tac_state.tk_at(kinds, declaration - 1) != 64:
         return 83
     service := vals.get(declaration + 4).or(0)
@@ -1196,7 +1328,7 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
 
     mut shape := 0
     if tk == 10 and tac_state.tk_at(kinds, cursor + 1) == 27:
-        shape = find_constant(source_text, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor)
+        shape = find_constant(source_text, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor)
     if shape != 0 and tac_state.tk_at(kinds, shape - 1) == 59:
         lhs_v = construct_enum(source_text, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, shape - 1, cursor, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
     elif tk == 10 and (token_word_eq(source_text, sts, lens, cursor, "true") == 1 or token_word_eq(source_text, sts, lens, cursor, "false") == 1):
@@ -1607,7 +1739,7 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                     mut sv := find_sym_vreg(sym_h, sym_v, nh)
                                     mut resolved_imported_const := 0
                                     if sv == 999999:
-                                        constant := find_constant(source_text, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor)
+                                        constant := find_constant(source_text, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor)
                                         if constant != 0 and tac_state.tk_at(kinds, constant - 1) == 64:
                                             sv = tac_state.fresh_vreg(st_buffer)
                                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_iconst(), sv, vals.get(constant + 4).or(0), 0, rules.type_u64())
@@ -2230,7 +2362,7 @@ fn parse_enum_match(source: string, kinds: List<u64>, vals: List<u64>, sts: List
         if slot == 0:
             return 42
         name := declaration + 7 + (slot - 1) * 4
-        shape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), name)
+        shape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), name)
         if shape == 0 or tac_state.tk_at(kinds, shape - 1) != 59:
             return 40
         declaration = shape - 1
@@ -3303,7 +3435,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                 tac_state.st_set(st_buffer, 3, status)
                 continue
             if tac_state.tk_at(kinds, np + 1) == 24 and tac_state.tk_at(kinds, np + 2) == 10 and tac_state.tk_at(kinds, np + 3) == 20:
-                shape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), np + 2)
+                shape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), np + 2)
                 if shape != 0 and tac_state.tk_at(kinds, shape - 1) == 58:
                     record_status := construct_record(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, shape - 1, np, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
                     if record_status == 0:
@@ -3317,7 +3449,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac_state.st_set(st_buffer, 3, record_status)
                     continue
             if tac_state.tk_at(kinds, np + 1) == 24 and tac_state.tk_at(kinds, np + 2) == 10 and tac_state.tk_at(kinds, np + 3) == 27:
-                eshape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), np + 2)
+                eshape := find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), np + 2)
                 if eshape != 0 and tac_state.tk_at(kinds, eshape - 1) == 59:
                     box := construct_enum(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, eshape - 1, np + 2, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
                     if tac_state.st_get(st_buffer, 3) != 0:
@@ -4884,7 +5016,7 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         if tac_state.tk_at(kinds, cursor_position) == 10 and token_word_eq(source, sts, lens, cursor_position, "type") == 1:
             if tac_state.tk_at(kinds, cursor_position + 1) != 10 or tac_state.tk_at(kinds, cursor_position + 2) != 25:
                 return 92
-            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor_position + 1) != 0:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor_position + 1) != 0:
                 return 92
             if tac_state.tk_at(kinds, cursor_position + 3) == 10 and token_word_eq(source, sts, lens, cursor_position + 3, "distinct") == 1:
                 if tac_state.tk_at(kinds, cursor_position + 5) != 90:
@@ -4905,7 +5037,7 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         if tac_state.tk_at(kinds, cursor_position) == 59:
             if tac_state.tk_at(kinds, cursor_position + 1) != 10 or tac_state.tk_at(kinds, cursor_position + 2) != 22 or tac_state.tk_at(kinds, cursor_position + 3) != 90 or tac_state.tk_at(kinds, cursor_position + 4) != 91:
                 return 92
-            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor_position + 1) != 0:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor_position + 1) != 0:
                 return 92
             mut vp := cursor_position + 5
             mut vidx := 0
@@ -4932,7 +5064,7 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         if tac_state.tk_at(kinds, cursor_position) == 58:
             if tac_state.tk_at(kinds, cursor_position + 1) != 10 or tac_state.tk_at(kinds, cursor_position + 2) != 22 or tac_state.tk_at(kinds, cursor_position + 3) != 90 or tac_state.tk_at(kinds, cursor_position + 4) != 91:
                 return 92
-            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor_position + 1) != 0:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor_position + 1) != 0:
                 return 92
             mut field := cursor_position + 5
             while tac_state.tk_at(kinds, field) == 10:
@@ -4956,7 +5088,7 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
             if tac_state.tk_at(kinds, cursor_position + 4) != 25 or tac_state.tk_at(kinds, cursor_position + 5) != 11 or tac_state.tk_at(kinds, cursor_position + 6) != 90:
                 tac_state.st_set(st_buffer, 0, cursor_position + 4)
                 return 92
-            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(function_names.len() + 1), cursor_position + 1) != 0:
+            if find_constant(source, sts, lens, modules, st_buffer, signature_offset(fn_ht_base(function_names) + 1), cursor_position + 1) != 0:
                 tac_state.st_set(st_buffer, 0, cursor_position + 1)
                 return 92
             st_buffer.add(cursor_position + 1)
@@ -5025,7 +5157,7 @@ fn lower_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mu
         failed := issue.get(0).or(0)
         issue.free()
         if verified != 0:
-            if failed > 0 and failed <= function_names.len():
+            if failed > 0 and failed <= fn_ht_base(function_names):
                 name_token := function_names.get(failed - 1).or(0)
                 out_entry.add(sts.get(name_token).or(0))
             return 95
