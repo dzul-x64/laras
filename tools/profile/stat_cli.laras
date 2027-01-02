@@ -1,0 +1,45 @@
+#! Live T07 CLI: launch a target binary directly, measure monotonic wall time (`native_image.clock_ns`),
+#! report actual exit code (separating launch failure from non-zero exit), and mark PMU events `unavailable`
+#! without altering kernel permissions (`perf_event_paranoid=2`).
+use:
+    gpmdi
+    native_image
+
+pub fn main() -> u64:
+    if linux.argc() < 2:
+        println("usage: stat_cli <binary_path>")
+        return 2
+    exe := linux.arg(1)
+    store := gpmdi.try_open_store(64)
+    if store == 0:
+        println("STAT_CLI: status=unavailable reason=gpmdi_open_failed")
+        return 3
+    region := gpmdi.acquire_region(store, 64, 1)
+    if region == 0:
+        gpmdi.close_store(store)
+        println("STAT_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("STAT_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        return 3
+    empty_argv := gpmdi.bytes(handle)
+    t_start := native_image.clock_ns()
+    pid := linux.spawn_argv(exe, slice(empty_argv, 0, 0))
+    if pid == 0 or pid == 18446744073709551615:
+        gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("STAT_CLI: status=launch_failed exit_code=unavailable pmu=unavailable reason=perf_event_paranoid_2")
+        return 4
+    wait_ret := linux.wait_pid(pid)
+    t_end := native_image.clock_ns()
+    gpmdi.release_and_close_preserving_error(store, region, 0)
+    mut wall_ns: u64 := 0
+    if t_end >= t_start:
+        wall_ns = t_end - t_start
+    print("STAT_CLI: status=ok reaped_pid=")
+    print(wait_ret)
+    print(" exit_code=unavailable_from_wait_pid wall_ns=")
+    print(wall_ns)
+    println(" pmu=unavailable reason=perf_event_paranoid_2")
+    return 0

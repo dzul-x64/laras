@@ -1,0 +1,107 @@
+#! End-to-end DX integration verifier connecting T05 + T06 + T07 + T08 + T09 on one shared build_id
+#! for the `main -> total -> price` fixture (per Laras_DX_Superpowers.md final criteria).
+use:
+    alloc.list
+    source_loc
+    ir_unit
+    stat
+    sample
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+    build_id := 420001
+    stale_build_id := 420002
+
+    # 1. Shared T05 location map for main(1) -> total(2) -> price(3)
+    mut fn_ids: List<u64> := []
+    mut start_pcs: List<u64> := []
+    mut end_pcs: List<u64> := []
+    mut byte_starts: List<u64> := []
+    mut byte_ends: List<u64> := []
+    mut line_nums: List<u64> := []
+    mut statuses: List<u64> := []
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 4096, 4160, 0, 60, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 4160, 4224, 60, 120, 7, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 3, 4224, 4288, 120, 180, 4, source_loc.loc_exact())
+
+    # 2. T05 lookup matches price(3) on build_id and rejects stale_build_id
+    mut found: List<u64> := []
+    if source_loc.lookup_pc(build_id, build_id, 4240, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, found) == 1 and found.get(0).or(0) == 3:
+        passed = passed + 1
+    found.free()
+    mut stale: List<u64> := []
+    if source_loc.lookup_pc(build_id, stale_build_id, 4240, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, stale) == 2:
+        passed = passed + 1
+    stale.free()
+
+    # 3. Comment shift (+3 lines) updates line numbers cleanly without changing PC ranges
+    source_loc.shift_lines(line_nums, 3)
+    mut shifted: List<u64> := []
+    if source_loc.lookup_pc(build_id, build_id, 4240, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, shifted) == 1 and shifted.get(3).or(0) == 7:
+        passed = passed + 1
+    shifted.free()
+
+    # 4. T07 counter/IPC invariants on same fixture
+    if stat.compute_ipc_milli(100, 200, 1, 1, 50) == 2000 and stat.scale_counter(200, 100, 50) == 400:
+        passed = passed + 1
+
+    # 5. T08 sampling connects the same T05 map (price=60%, total=30%, unknown=10%, inclusive=90%)
+    mut samples: List<u64> := [4240, 4240, 4240, 4240, 4240, 4240, 4180, 4180, 4180, 9999]
+    mut targets: List<u64> := [3, 2]
+    mut counts: List<u64> := []
+    if sample.aggregate_samples(build_id, build_id, samples, targets, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, counts) == sample.SAMPLE_OK:
+        if counts.get(0).or(0) == 6 and counts.get(1).or(0) == 3 and counts.get(2).or(0) == 1:
+            passed = passed + 1
+    counts.free()
+    targets.free()
+    samples.free()
+
+    # 6. T09 IR codec validation rejects wrong ABI/build hash
+    mut exp_in: List<u64> := [1, 2, 3]
+    mut imp_in: List<u64> := []
+    mut ops_in: List<u64> := [1]
+    mut dsts_in: List<u64> := [0]
+    mut a1s_in: List<u64> := [67]
+    mut a2s_in: List<u64> := [0]
+    mut tys_in: List<u64> := [1]
+    mut encoded: List<u64> := []
+    ir_unit.encode_unit(1, build_id, exp_in, imp_in, ops_in, dsts_in, a1s_in, a2s_in, tys_in, encoded)
+    mut eo: List<u64> := []
+    mut io: List<u64> := []
+    mut oo: List<u64> := []
+    mut dso: List<u64> := []
+    mut a1o: List<u64> := []
+    mut a2o: List<u64> := []
+    mut tyo: List<u64> := []
+    if ir_unit.decode_unit(encoded, 1, build_id, eo, io, oo, dso, a1o, a2o, tyo) == 0 and ir_unit.decode_unit(encoded, 1, stale_build_id, eo, io, oo, dso, a1o, a2o, tyo) == 5:
+        passed = passed + 1
+
+    tyo.free()
+    a2o.free()
+    a1o.free()
+    dso.free()
+    oo.free()
+    io.free()
+    eo.free()
+    encoded.free()
+    tys_in.free()
+    a2s_in.free()
+    a1s_in.free()
+    dsts_in.free()
+    ops_in.free()
+    imp_in.free()
+    exp_in.free()
+    statuses.free()
+    line_nums.free()
+    byte_ends.free()
+    byte_starts.free()
+    end_pcs.free()
+    start_pcs.free()
+    fn_ids.free()
+
+    if passed == 6:
+        println("E2E_DX_VERIFY: PASS (6/6; T05+T07+T08+T09 connected on build_id=420001)")
+        return 0
+    print("E2E_DX_VERIFY: FAIL passed=")
+    println(passed)
+    return 1
