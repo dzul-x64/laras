@@ -199,6 +199,33 @@ pub fn prepare_program(source: string, modules: List<u64>, structured: u64, opt_
 
     return 0
 
+## Summarize function stack frame pressure and stack-allocation ops from verified TAC.
+## Appends fns, max_frame_bytes, total_vreg_slots and stack_alloc_ops to out_metrics.
+pub fn frame_metrics(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, mut out_metrics: List<u64>) -> u64:
+    mut fns := 0
+    mut max_frame := 0
+    mut total_slots := 0
+    mut stack_ops := 0
+    mut i := 0
+    while i < ops.len():
+        op := ops.get(i).or(0)
+        if op == tac.op_fn_begin():
+            fns = fns + 1
+            mx := tac_x64.fn_max_vreg(ops, dsts, a1s, a2s, i)
+            slots := mx + 1
+            frame_bytes := (((slots * 8 + 192) + 15) / 16) * 16
+            if frame_bytes > max_frame:
+                max_frame = frame_bytes
+            total_slots = total_slots + slots
+        elif op == tac.op_stack_words() or op == tac.op_stack_bytes():
+            stack_ops = stack_ops + 1
+        i = i + 1
+    out_metrics.add(fns)
+    out_metrics.add(max_frame)
+    out_metrics.add(total_slots)
+    out_metrics.add(stack_ops)
+    return 0
+
 ## Emit from a prepared graph without repeating lowering or changing the verified instructions.
 pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>, entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
     mut need_io := text_lens.len()

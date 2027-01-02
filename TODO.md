@@ -31,10 +31,12 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   (`9162930`) dan lulus `O0–O3`. Tersisa: perluasan operasi vektor hanya jika
   dependensi, overflow, urutan efek dan sisa iterasi terbukti aman.
 - [ ] **PGO.** Kapasitas tabel profil sudah diperluas dari 31 pasang / 512 byte
-  menjadi 63 pasang / 1024 byte (`2b20be3`), dan diuji pada
+  menjadi 63 pasang / 1024 byte (`2b20be3`), diuji di
   [pgo_hot_sites_verify.laras](compiler/laras_native/pgo_hot_sites_verify.laras)
-  (`ddf0b1a`, `PGO branches=10053 taken=1290`). Tersisa: format dinamis tanpa batas
-  tetap, profil tidak lengkap, build langsung, dan dukungan Windows.
+  (`ddf0b1a`, `PGO branches=10053 taken=1290`), dan uji saturasi 70 lokasi di
+  [pgo_overflow_sites_verify.laras](compiler/laras_native/pgo_overflow_sites_verify.laras)
+  (`PGO branches=63 taken=63`, `O0–O3` identik tanpa korup frame). Tersisa:
+  format dinamis tanpa batas tetap, build langsung, dan dukungan Windows.
 - [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
   diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
   bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG
@@ -51,12 +53,14 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   driver kompiler beserta perbandingan hasil terhadap build bersih. Dua tes web
   tetap berjalan sampai dependensi lengkap.
 - [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns`,
-  `p95_ns`, dan `tac_saved` bersama median, Q1/Q3, RSS, minor faults, ukuran
-  kode dan payload IR (`70962a2`, `0691969`). Regresi `O0–O3` terverifikasi pada
-  `benchmark_workload`, `enum_aggregate_verify`, `simd_matrix_verify`,
-  `pgo_hot_sites_verify`, `lto_verify`, `sccp_mem_verify`, `sroa_multi_verify`,
-  `sroa_safety_verify` dan `incremental_key_verify`. Tersisa: jumlah sampel lebih
-  besar dan metrik akses stack/frame/spill.
+  `p95_ns`, `tac_saved`, dan `FRAME O3` (`fns`, `max_frame_bytes`, `vreg_slots`,
+  `stack_ops` via `native_image.frame_metrics`) bersama median, Q1/Q3, RSS, minor
+  faults, ukuran kode dan payload IR (`70962a2`, `0691969`). Regresi `O0–O3`
+  terverifikasi pada `benchmark_workload`, `enum_aggregate_verify`,
+  `simd_matrix_verify`, `pgo_hot_sites_verify`, `pgo_overflow_sites_verify`,
+  `lto_verify`, `sccp_mem_verify`, `sroa_multi_verify`, `sroa_safety_verify` dan
+  `incremental_key_verify`. Tersisa: jumlah sampel lebih besar dan penghitung
+  akses spill dinamis runtime.
 
 ## Verifikasi lingkungan eksternal
 
