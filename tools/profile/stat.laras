@@ -1,0 +1,67 @@
+#! T07 — Native statistics model (perf stat equivalent without invoking external `perf`).
+#! Tracks monotonic wall/CPU/PMU counter scaling, IPC validity, GPMDI payload peaks, and actual partial I/O bytes.
+#! Does NOT alter kernel permissions; unavailable PMU events report explicit status while preserving wall time & exit code.
+use:
+    gpmdi
+
+pub const STAT_OK: u64 = 0
+pub const STAT_UNAVAILABLE: u64 = 1
+pub const STAT_LAUNCH_FAILED: u64 = 2
+pub const STAT_SIGNALED: u64 = 3
+pub const STAT_ZERO_CYCLES: u64 = 4
+pub const STAT_SCOPE_MISMATCH: u64 = 5
+pub const STAT_NOT_RUNNING: u64 = 6
+
+## Scale a multiplexed counter (`raw_count * time_enabled / time_running`).
+## Returns 0 if `time_running == 0` (caller must check `scale_status` to distinguish valid zero from missing data).
+pub fn scale_counter(raw_count: u64, time_enabled: u64, time_running: u64) -> u64:
+    if time_running == 0:
+        return 0
+    return (raw_count * time_enabled) / time_running
+
+## Return `STAT_OK` when multiplexing scaling is well-defined, else `STAT_NOT_RUNNING`.
+pub fn scale_status(time_running: u64) -> u64:
+    if time_running == 0:
+        return STAT_NOT_RUNNING
+    return STAT_OK
+
+## Compute milli-IPC (`scaled_instructions * 1000 / scaled_cycles`).
+## Returns `STAT_OK` and writes result to `out_ipc_milli` only when scope matches, `time_running > 0`, and `cycles > 0`.
+pub fn compute_ipc_status(cycles: u64, instructions: u64, scope_cycles: u64, scope_inst: u64, time_running: u64) -> u64:
+    if time_running == 0:
+        return STAT_NOT_RUNNING
+    if scope_cycles != scope_inst:
+        return STAT_SCOPE_MISMATCH
+    if cycles == 0:
+        return STAT_ZERO_CYCLES
+    return STAT_OK
+
+pub fn compute_ipc_milli(cycles: u64, instructions: u64, scope_cycles: u64, scope_inst: u64, time_running: u64) -> u64:
+    if compute_ipc_status(cycles, instructions, scope_cycles, scope_inst, time_running) != STAT_OK:
+        return 0
+    return (instructions * 1000) / cycles
+
+## Record a GPMDI payload allocation inside a 4-slot stats array `[active, peak, alloc_count, release_count]`.
+## Layout is flat caller-owned `slice<mut u8>` of 32 bytes (zero hidden allocation).
+pub fn gpmdi_stat_alloc(stats: slice<mut u8>, bytes_added: u64):
+    active := gpmdi.read_u64(stats, 0) + bytes_added
+    peak := gpmdi.read_u64(stats, 8)
+    count := gpmdi.read_u64(stats, 16) + 1
+    gpmdi.write_u64(stats, 0, active)
+    if active > peak:
+        gpmdi.write_u64(stats, 8, active)
+    gpmdi.write_u64(stats, 16, count)
+
+pub fn gpmdi_stat_release(stats: slice<mut u8>, bytes_freed: u64):
+    active := gpmdi.read_u64(stats, 0)
+    if bytes_freed <= active:
+        gpmdi.write_u64(stats, 0, active - bytes_freed)
+    else:
+        gpmdi.write_u64(stats, 0, 0)
+    gpmdi.write_u64(stats, 24, gpmdi.read_u64(stats, 24) + 1)
+
+## Record actual bytes transferred (e.g. partial I/O 3 of 8 records 3, never 8).
+pub fn record_partial_io(requested_bytes: u64, actual_bytes: u64) -> u64:
+    if actual_bytes > requested_bytes:
+        return requested_bytes
+    return actual_bytes
