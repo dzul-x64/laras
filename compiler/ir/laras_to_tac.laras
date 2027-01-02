@@ -1859,8 +1859,10 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                             tac_state.st_set(st_buffer, 0, cursor + 3)
                                     else:
                                         if tac_state.tk_at(kinds, cursor + 1) == 75:
-                                            tac_state.st_set(st_buffer, 3, 40)
-                                            return 0
+                                            try_sv_type := register_type(st_buffer, ops, dsts, tys, sv)
+                                            if try_sv_type != rules.type_result() and try_sv_type != rules.type_option():
+                                                tac_state.st_set(st_buffer, 3, 40)
+                                                return 0
                                         if tac_state.tk_at(kinds, cursor + 1) == 27:
                                             receiver_type_kind := register_type(st_buffer, ops, dsts, tys, sv)
                                             if receiver_type_kind != rules.type_list() and receiver_type_kind != rules.type_mut_list() and receiver_type_kind != rules.type_set() and receiver_type_kind != rules.type_mut_set() and receiver_type_kind != rules.type_map() and receiver_type_kind != rules.type_mut_map():
@@ -1912,13 +1914,58 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                             lhs_v = sv
                                             tac_state.st_set(st_buffer, 0, cursor + 1)
                     else:
-                        tac_state.st_set(st_buffer, 3, 80)
-                        return 0
+                        if (tk == 51 or tk == 52) and tac_state.tk_at(kinds, cursor + 1) == 20:
+                            tac_state.st_set(st_buffer, 0, cursor + 2)
+                            payload_v := parse_expr(source_text, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, 1, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+                            if tac_state.st_get(st_buffer, 3) != 0:
+                                return 0
+                            if tac_state.tk_at(kinds, tac_state.st_get(st_buffer, 0)) != 21:
+                                tac_state.st_set(st_buffer, 3, 81)
+                                return 0
+                            tac_state.st_set(st_buffer, 0, tac_state.st_get(st_buffer, 0) + 1)
+                            mut res_tag_num: u64 := 0
+                            if tk == 52:
+                                res_tag_num = 1
+                            res_tag_r := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, res_tag_num)
+                            res_size := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 16)
+                            res_w0 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
+                            res_w1 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 1)
+                            res_box := tac_state.fresh_vreg(st_buffer)
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_alloc(), res_box, res_size, 0, rules.type_result())
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w0, res_tag_r, rules.type_u64())
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w1, payload_v, rules.type_u64())
+                            lhs_v = res_box
+                        else:
+                            tac_state.st_set(st_buffer, 3, 80)
+                            return 0
 
     while tac_state.st_get(st_buffer, 3) == 0:
         cp := tac_state.st_get(st_buffer, 0)
         opcode_tk := tac_state.tk_at(kinds, cp)
         if opcode_tk == 75:
+            lhs_try_type := register_type(st_buffer, ops, dsts, tys, lhs_v)
+            if lhs_try_type == rules.type_result() or lhs_try_type == rules.type_option():
+                enclosing_ret_type := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
+                if enclosing_ret_type != lhs_try_type:
+                    tac_state.st_set(st_buffer, 3, 40)
+                    return 0
+                try_tag := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, lhs_v, 0, rules.type_u64())
+                try_val := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, lhs_v, 1, rules.type_u64())
+                try_ok_k := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
+                try_cmp := tac_state.fresh_vreg(st_buffer)
+                try_l_err := tac_state.fresh_label(st_buffer)
+                try_l_ok := tac_state.fresh_label(st_buffer)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_cmp_eq(), try_cmp, try_tag, try_ok_k, rules.type_bool())
+                tac.emit_br_false_checked(ops, dsts, a1s, a2s, tys, try_l_err, try_cmp, rules.type_bool())
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_jmp(), try_l_ok, 0, 0, 0)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), try_l_err, 0, 0, 0)
+                emit_with_frees(st_buffer, ops, dsts, a1s, a2s, tys, 0, 0)
+                emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, lhs_v, 0, enclosing_ret_type)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), try_l_ok, 0, 0, 0)
+                lhs_v = try_val
+                tac_state.st_set(st_buffer, 0, cp + 1)
+                continue
             tac_state.st_set(st_buffer, 3, 40)
             return 0
         if opcode_tk == 46:

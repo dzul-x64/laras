@@ -31,6 +31,22 @@ fn unwrap_maybe(flag: u64) -> u64:
     val := item?
     return val + 1
 
+fn make_res(flag: u64) -> Result<u64, u64>:
+    if flag == 0:
+        return err(99)
+    return ok(42)
+
+fn chain_res_call(flag: u64, mut seen: List<u64>) -> Result<u64, u64>:
+    v := make_res(flag)?
+    seen.add(v + 1)
+    return ok(v + 1)
+
+fn chain_res_local(flag: u64, mut seen: List<u64>) -> Result<u64, u64>:
+    r := make_res(flag)
+    v := r?
+    seen.add(v + 10)
+    return ok(v + 10)
+
 fn check_rejected(source: string, expect_rc: u64) -> u64:
     mut modules: List<u64> := []
     mut entry: List<u64> := []
@@ -77,8 +93,31 @@ pub fn main() -> u64:
     # 5. Negative: ? on Option-shaped enum inside bool-returning fn rejected (40)
     passed = passed + check_rejected("enum Opt:\n    Some(u64)\n    None\nfn f() -> bool:\n    o := Opt.None\n    v := o?\n    return v == 1\npub fn main() -> u64:\n    return 0\n", 40)
 
-    if passed == 7:
-        println("QMARK_OPERATOR_VERIFY: PASS (7/7)")
+    # 6. Builtin Result<u64, u64> ok()/err() + ? on call result & local binding
+    mut seen_call: List<u64> := []
+    _r1 := chain_res_call(1, seen_call)
+    if seen_call.len() == 1 and seen_call.get(0).or(0) == 43:
+        passed = passed + 1
+    _r2 := chain_res_call(0, seen_call)
+    if seen_call.len() == 1:
+        passed = passed + 1
+    seen_call.free()
+
+    mut seen_local: List<u64> := []
+    _r3 := chain_res_local(1, seen_local)
+    if seen_local.len() == 1 and seen_local.get(0).or(0) == 52:
+        passed = passed + 1
+    _r4 := chain_res_local(0, seen_local)
+    if seen_local.len() == 1:
+        passed = passed + 1
+    seen_local.free()
+
+    # 7. Negative: Result<u64, u64>? inside u64 fn or Option<u64> fn rejected (40)
+    passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(1)\nfn g() -> u64:\n    v := f()?\n    return v\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(1)\nfn g() -> Option<u64>:\n    v := f()?\n    return ok(v)\npub fn main() -> u64:\n    return 0\n", 40)
+
+    if passed == 13:
+        println("QMARK_OPERATOR_VERIFY: PASS (13/13)")
         return 0
     print("QMARK_OPERATOR_VERIFY: FAIL passed=")
     println(passed)
