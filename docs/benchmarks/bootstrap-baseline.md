@@ -413,3 +413,16 @@ Plan: [docs/superpowers/plans/2027-01-02-cold-warm-compile-next.md](../superpowe
 - `laras verify std`: **PASS**
 - `laras doctor`: **`42`** (`LSP_VERIFY: PASS (13/13, frames=6)`)
 - *Sisa arsitektural (di luar perubahan minimal aman ini):* Koordinator multi-proses penuh untuk merge *lowered TAC* lintas 204 modul yang saling mengimpor dan worker paralel per rentang fungsi di `tac_x64` tetap pekerjaan arsitektural lanjutan; `--jobs 1` tetap default karena jujur masih paling cepat untuk cold compile saat ini.
+
+---
+
+## 14. Hasil Tier-3 #11, #12, dan #13 (2027-01-02)
+
+Diuji pada Linux x64 (`main`, binary terpasang `/tmp/laras-v3-dir/laras-native` = **`1.743.232 B`**, `source_bytes=1.104.516`, `modules=204`, `tac_in=131.550`, `tac_out=129.256`, **`tac_verify` tetap selalu aktif**):
+
+| Item | Commit | Verifikasi | Hasil Terukur |
+|---|---|---|---|
+| **#11 — Paralel `opt` (`--opt-slice`)** | `31f996e` | `plex=2`, `j1 == j2 == j4`, error parity (`rc=83`), `NO_LEAKED_TEMP_FILES: PASS`, `G2 == G3` (`1.704.605 B`) | `jobs=1`: `opt=339,2 ms`, `total=1.829,2 ms` • `jobs=2`: `opt=743,2 ms`, `total=2.239,1 ms` • `jobs=4`: `opt=729,9 ms`, `total=2.186,1 ms`. **`--jobs 1` tetap default** karena overhead baca/tulis shard (~21 MB) + spawn. `tac_verify` penuh dijalankan di parent setelah semua slice digabung agar panggilan lintas-slice tetap terverifikasi. |
+| **#12 — Format `LRT3` v3 + Relokasi Label + Simpan Aman** | `95e7934` | `MOD_SHARD_VERIFY: PASS (15/15 checks)` | Header 56 B (`magic=1279353395`, `version=3`, `content_key`, `sig_digest`, `op_count`, `text_len`, `chk`), `compute_dep_digest`, relokasi label (`op_label`/`op_jmp`/`op_br_false`), `write_tac_shard_v3_atomic` (`.tmp` + `rename_at`), serta penolakan `sig_digest` salah dan 1-bit rusak. Catatan jujur: `laras_to_tac.laras:lower_from_tokens` masih 1 loop besar lintas semua modul, sehingga *re-lower* 1 modul saja membutuhkan pemecahan loop tersebut. |
+| **#13 — Lexer Streaming (`next_token`) + `--stream-fe`** | `d934ce4` | `STREAM_LEXER_VERIFY: PASS (5/5 samples)`, `STREAM_FE_FULL_PARITY PASS 1.743.232 B` (`plex=3`), `G2 == G3` (`1.743.232 B`) | Flag opsional `--stream-fe` menghasilkan binary **100% sama persis byte demi byte** pada seluruh `1.104.516 B` / `204` modul (`total=1.945,6 ms` vs `1.902,9–2.047,7 ms` jalur lama). |
+| **Cek Cache Hangat (stat manifest)** | `d934ce4` | `WARM_STAT_PARITY_O2: PASS 1.743.232 B` | Cold `-O2`: `read=44,8 ms`, `total=1.887,7 ms` • Warm `-O2`: **`read=0,156 ms`, `total=30,7 ms`** (`cache_hit=1`). |
