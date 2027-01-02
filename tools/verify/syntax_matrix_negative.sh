@@ -72,6 +72,7 @@ run_expect_fail "qmark_not_active_yet" 80 $'fn f() -> Result<u64, u64>:\n    ret
 
 # --- Known divergences (G1 target = reject, current parser accepts) ---
 run_divergence "trailing_after_break" $'pub fn main() -> u64:\n    while true:\n        break\n        println("dead")\n    return 0'
+run_divergence "trailing_after_continue" $'pub fn main() -> u64:\n    while true:\n        continue\n        println("dead")\n    return 0'
 run_divergence "trailing_after_return" $'pub fn main() -> u64:\n    return 0\n    println("dead")'
 run_divergence "reversed_bare_ident_a02" $'fn p(owner: u64, ticket: u64) -> u64:\n    return owner + ticket\npub fn main() -> u64:\n    owner := 1\n    ticket := 2\n    return p(ticket, owner)'
 
