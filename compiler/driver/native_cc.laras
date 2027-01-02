@@ -17,6 +17,7 @@ use:
     tac_x64
     laras_to_tac
     fn_cache
+    mod_shard
     native_image
     pgo_profile
 
@@ -82,9 +83,61 @@ fn is_option_flag(argument: string) -> u64:
         return 1
     if eq_argument(argument, "-O0") == 1 or eq_argument(argument, "-O1") == 1 or eq_argument(argument, "-O2") == 1 or eq_argument(argument, "-O3") == 1:
         return 1
-    if eq_argument(argument, "--fn-cache") == 1 or eq_argument(argument, "--pgo-profile") == 1:
+    if eq_argument(argument, "--fn-cache") == 1 or eq_argument(argument, "--pgo-profile") == 1 or eq_argument(argument, "--jobs") == 1:
         return 1
     return 0
+
+fn parse_u64_decimal(text: string) -> u64:
+    if str.len(text) == 0:
+        return 0
+    mut value := 0
+    mut i := 0
+    while i < str.len(text):
+        c := str.at(text, i)
+        if c < 48 or c > 57:
+            return 0
+        value = value * 10 + (c - 48)
+        i = i + 1
+    return value
+
+## Worker entrypoint: lex a single module file and write a verified token shard.
+fn run_shard_worker(in_path: string, out_path: string, mod_id: u64) -> u64:
+    mut modules: List<u64> := []
+    mut status := source_graph.read_modules(in_path, modules)
+    modules.free()
+    if status != 0:
+        return status
+    mut kinds: List<u64> := []
+    mut vals: List<u64> := []
+    mut sts: List<u64> := []
+    mut lens: List<u64> := []
+    mut indent: List<u64> := []
+    lex_rc := lexer.tokenize_lines(sb.as_str(), kinds, vals, sts, lens, indent, 0)
+    indent.free()
+    if lex_rc != 0:
+        kinds.free()
+        vals.free()
+        sts.free()
+        lens.free()
+        return 90
+    total := mod_shard.encoded_size(kinds.len())
+    mut wrc := 1
+    owner := pace.pace_open(total)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, total, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            wrc = mod_shard.write_shard_file(out_path, mod_id, kinds, vals, sts, lens, scratch)
+            if pace.pace_drop(owner, ticket) != 0:
+                wrc = 2
+        if pace.pace_close(owner) != 0:
+            wrc = 3
+    kinds.free()
+    vals.free()
+    sts.free()
+    lens.free()
+    return wrc
 
 fn compiler_fingerprint() -> u64:
     exe := linux.arg(0)
@@ -381,14 +434,17 @@ fn parse_opt_flag(argument: string) -> u64:
 
 ## Lower the source entry and write the requested target image to a fresh path.
 pub fn main() -> u64:
-    if linux.argc() < 3 or linux.argc() > 12:
-        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>] [--no-cache] [--timing]")
+    if linux.argc() == 5 and eq_argument(linux.arg(1), "--shard-module") == 1:
+        return run_shard_worker(linux.arg(2), linux.arg(3), parse_u64_decimal(linux.arg(4)))
+    if linux.argc() < 3 or linux.argc() > 14:
+        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>] [--jobs <N>] [--no-cache] [--timing]")
         return 1
     mut opt_level := 0
     mut cache_path := ""
     mut profile_path := ""
     mut emit_timing := 0
     mut no_cache := 0
+    mut jobs := 1
     mut eff_argc := linux.argc()
     while eff_argc > 3:
         tail := linux.arg(eff_argc - 1)
@@ -402,6 +458,11 @@ pub fn main() -> u64:
         elif eq_argument(tail, "--no-cache") == 1:
             no_cache = 1
             eff_argc = eff_argc - 1
+        elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--jobs") == 1:
+            parsed_jobs := parse_u64_decimal(tail)
+            if parsed_jobs > 0:
+                jobs = parsed_jobs
+            eff_argc = eff_argc - 2
         elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--fn-cache") == 1:
             cache_path = tail
             eff_argc = eff_argc - 2

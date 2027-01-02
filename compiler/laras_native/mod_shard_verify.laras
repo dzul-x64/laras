@@ -1,0 +1,104 @@
+#! Verify mod_shard round-trip encoding/decoding, base_offset relocation,
+#! mod_id mismatch rejection, and corruption/truncation rejection.
+use:
+    alloc.list
+    linux
+    pace
+    fn_cache
+    mod_shard
+
+fn main() -> u64:
+    mut kinds: List<u64> := [2, 10, 20, 21, 99]
+    mut vals: List<u64> := [0, 0, 0, 0, 0]
+    mut sts: List<u64> := [0, 3, 7, 8, 9]
+    mut lens: List<u64> := [2, 4, 1, 1, 0]
+
+    owner := pace.pace_open(4096)
+    if owner == 0:
+        println("MOD_SHARD_VERIFY: FAIL pace_open")
+        return 1
+    ticket := pace.pace_acquire(owner, 4096, 1)
+    payload := pace.pace_borrow(owner, ticket)
+    if payload == 0:
+        println("MOD_SHARD_VERIFY: FAIL pace_borrow")
+        return 2
+    buf := linux.bytes(payload)
+    total := mod_shard.encoded_size(kinds.len())
+
+    if mod_shard.encode_shard(7, kinds, vals, sts, lens, buf) != 0:
+        println("MOD_SHARD_VERIFY: FAIL encode")
+        return 3
+
+    # Positive decode with base_offset = 100
+    mut dk: List<u64> := []
+    mut dv: List<u64> := []
+    mut ds: List<u64> := []
+    mut dl: List<u64> := []
+    if mod_shard.decode_shard(buf, total, 7, 100, dk, dv, ds, dl) != 0:
+        println("MOD_SHARD_VERIFY: FAIL decode")
+        return 4
+    if dk.len() != 5 or dk.get(1).or(0) != 10 or ds.get(1).or(0) != 103:
+        println("MOD_SHARD_VERIFY: FAIL relocated values")
+        return 5
+
+    # Negative 1: wrong mod_id
+    mut ek: List<u64> := []
+    mut ev: List<u64> := []
+    mut es: List<u64> := []
+    mut el: List<u64> := []
+    if mod_shard.decode_shard(buf, total, 8, 0, ek, ev, es, el) == 0:
+        println("MOD_SHARD_VERIFY: FAIL wrong mod_id accepted")
+        return 6
+
+    # Negative 2: truncated buffer
+    if mod_shard.decode_shard(buf, total - 8, 7, 0, ek, ev, es, el) == 0:
+        println("MOD_SHARD_VERIFY: FAIL truncated accepted")
+        return 7
+
+    # Negative 3: 1-bit corruption in payload
+    buf[48] = (buf[48] as u64 ^ 1) as u8
+    if mod_shard.decode_shard(buf, total, 7, 0, ek, ev, es, el) == 0:
+        println("MOD_SHARD_VERIFY: FAIL corrupt payload accepted")
+        return 8
+
+    # File round-trip
+    shard_path := "/tmp/laras_mod_shard_verify.shard"
+    if mod_shard.write_shard_file(shard_path, 42, kinds, vals, sts, lens, buf) != 0:
+        println("MOD_SHARD_VERIFY: FAIL write_shard_file")
+        return 9
+    mut fk: List<u64> := []
+    mut fv: List<u64> := []
+    mut fsts: List<u64> := []
+    mut fl: List<u64> := []
+    if mod_shard.read_shard_file(shard_path, 42, 200, fk, fv, fsts, fl, buf) != 0:
+        println("MOD_SHARD_VERIFY: FAIL read_shard_file")
+        return 10
+    if fk.len() != 5 or fsts.get(2).or(0) != 207:
+        println("MOD_SHARD_VERIFY: FAIL file relocated values")
+        return 11
+    match linux.unlink_at(shard_path):
+        ok(u):
+            mut u_ok := 0
+        err(ue):
+            mut u_err := 0
+
+    fk.free()
+    fv.free()
+    fsts.free()
+    fl.free()
+    ek.free()
+    ev.free()
+    es.free()
+    el.free()
+    dk.free()
+    dv.free()
+    ds.free()
+    dl.free()
+    kinds.free()
+    vals.free()
+    sts.free()
+    lens.free()
+    _d := pace.pace_drop(owner, ticket)
+    _c := pace.pace_close(owner)
+    println("MOD_SHARD_VERIFY: PASS (6/6 checks)")
+    return 0

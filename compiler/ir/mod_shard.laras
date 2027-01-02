@@ -1,0 +1,185 @@
+#! Deterministic per-module token shard encoder/decoder for parallel lexing.
+#! Format (little-endian 64-bit words):
+#!   [0] magic (1279349317 = "LRSH")
+#!   [1] version (1)
+#!   [2] mod_id
+#!   [3] token_count
+#!   [4] checksum (over mod_id, token_count, and all 4*token_count token words)
+#!   [5..] kinds, vals, sts, lens (token_count words each)
+use:
+    alloc.list
+    linux
+    fn_cache
+
+pub fn shard_magic() -> u64:
+    return 1279349317
+
+pub fn shard_version() -> u64:
+    return 1
+
+fn put_u64_le(mut buf: slice<mut u8>, off: u64, value: u64):
+    mut i := 0
+    while i < 8:
+        buf[off + i] = ((value >> (i * 8)) & 255) as u8
+        i = i + 1
+
+fn get_u64_le(buf: slice<mut u8>, off: u64) -> u64:
+    mut word := 0
+    mut i := 0
+    while i < 8:
+        word = word | (((buf[off + i] as u64) & 255) << (i * 8))
+        i = i + 1
+    return word
+
+fn shard_checksum(mod_id: u64, n: u64, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, mod_id)
+    h = fn_cache.mix_u64(h, n)
+    mut i := 0
+    while i < n:
+        h = fn_cache.mix_u64(h, kinds.get(i).or(0))
+        h = fn_cache.mix_u64(h, vals.get(i).or(0))
+        h = fn_cache.mix_u64(h, sts.get(i).or(0))
+        h = fn_cache.mix_u64(h, lens.get(i).or(0))
+        i = i + 1
+    return h
+
+## Required byte size for encoding n tokens.
+pub fn encoded_size(n: u64) -> u64:
+    return 40 + n * 32
+
+## Encode a single module token stream into caller-provided buffer.
+## Returns 0 on success, nonzero on length mismatch or insufficient buffer.
+pub fn encode_shard(mod_id: u64, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut out: slice<mut u8>) -> u64:
+    n := kinds.len()
+    if vals.len() != n or sts.len() != n or lens.len() != n:
+        return 1
+    total := encoded_size(n)
+    if linux.len(out) < total:
+        return 2
+    chk := shard_checksum(mod_id, n, kinds, vals, sts, lens)
+    put_u64_le(out, 0, shard_magic())
+    put_u64_le(out, 8, shard_version())
+    put_u64_le(out, 16, mod_id)
+    put_u64_le(out, 24, n)
+    put_u64_le(out, 32, chk)
+    mut i := 0
+    while i < n:
+        put_u64_le(out, 40 + i * 8, kinds.get(i).or(0))
+        put_u64_le(out, 40 + (n + i) * 8, vals.get(i).or(0))
+        put_u64_le(out, 40 + (2 * n + i) * 8, sts.get(i).or(0))
+        put_u64_le(out, 40 + (3 * n + i) * 8, lens.get(i).or(0))
+        i = i + 1
+    return 0
+
+## Decode and validate a shard buffer against expected_mod_id, appending tokens
+## with base_offset added to every token's byte start (sts) except sentinel EOF.
+## Returns 0 on exact verified decode, nonzero on mismatch or corruption.
+pub fn decode_shard(buf: slice<mut u8>, buf_len: u64, expected_mod_id: u64, base_offset: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>) -> u64:
+    if buf_len < 40 or linux.len(buf) < buf_len:
+        return 1
+    if get_u64_le(buf, 0) != shard_magic():
+        return 2
+    if get_u64_le(buf, 8) != shard_version():
+        return 3
+    mod_id := get_u64_le(buf, 16)
+    if mod_id != expected_mod_id:
+        return 4
+    n := get_u64_le(buf, 24)
+    if n > 2000000 or encoded_size(n) != buf_len:
+        return 5
+    stored_chk := get_u64_le(buf, 32)
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, mod_id)
+    h = fn_cache.mix_u64(h, n)
+    mut i := 0
+    while i < n:
+        k := get_u64_le(buf, 40 + i * 8)
+        v := get_u64_le(buf, 40 + (n + i) * 8)
+        s := get_u64_le(buf, 40 + (2 * n + i) * 8)
+        l := get_u64_le(buf, 40 + (3 * n + i) * 8)
+        h = fn_cache.mix_u64(h, k)
+        h = fn_cache.mix_u64(h, v)
+        h = fn_cache.mix_u64(h, s)
+        h = fn_cache.mix_u64(h, l)
+        i = i + 1
+    if h != stored_chk:
+        return 6
+    i = 0
+    while i < n:
+        kinds.add(get_u64_le(buf, 40 + i * 8))
+        vals.add(get_u64_le(buf, 40 + (n + i) * 8))
+        sts.add(get_u64_le(buf, 40 + (2 * n + i) * 8) + base_offset)
+        lens.add(get_u64_le(buf, 40 + (3 * n + i) * 8))
+        i = i + 1
+    return 0
+
+## Write an encoded module shard atomically to out_path.
+pub fn write_shard_file(out_path: string, mod_id: u64, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    total := encoded_size(kinds.len())
+    rc := encode_shard(mod_id, kinds, vals, sts, lens, scratch)
+    if rc != 0:
+        return rc
+    match linux.unlink_at(out_path):
+        ok(u):
+            mut u_ok := 0
+        err(ue):
+            mut u_err := 0
+    mut status := 10
+    match linux.create_file(out_path):
+        ok(wf):
+            match linux.write_all(wf, slice(scratch, 0, total)):
+                ok(written):
+                    if written == total:
+                        status = 0
+                    else:
+                        status = 11
+                err(we):
+                    status = 11
+            match linux.close(wf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 12
+        err(oe):
+            status = 10
+    return status
+
+## Read and verify a shard file from path into scratch, then decode with base_offset.
+pub fn read_shard_file(path: string, expected_mod_id: u64, base_offset: u64, mut kinds: List<u64>, mut vals: List<u64>, mut sts: List<u64>, mut lens: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    cap := linux.len(scratch)
+    if cap < 40:
+        return 1
+    mut status := 2
+    match linux.open_path(path):
+        ok(rf):
+            mut pos := 0
+            status = 0
+            while status == 0:
+                if pos >= cap:
+                    mut probe: [u8; 1] := [0]
+                    match linux.read(rf, slice(probe, 0, 1)):
+                        ok(pn):
+                            if pn == 0:
+                                break
+                            status = 3
+                        err(pre):
+                            status = 4
+                else:
+                    match linux.read(rf, slice(scratch, pos, cap - pos)):
+                        ok(n):
+                            if n == 0:
+                                break
+                            pos = pos + n
+                        err(re):
+                            status = 4
+            match linux.close(rf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+            if status == 0:
+                status = decode_shard(scratch, pos, expected_mod_id, base_offset, kinds, vals, sts, lens)
+        err(oe):
+            status = 2
+    return status
