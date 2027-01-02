@@ -452,6 +452,132 @@ fn parallel_opt_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: Lis
     ends.free()
     return rc
 
+fn write_u64_cache_atomic(tmp_path: slice<mut u8>, final_path: slice<mut u8>, table: List<u64>) -> u64:
+    count := table.len()
+    total := 24 + count * 8
+    mut rc := 1
+    owner := pace.pace_open(total)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, total, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            buf := linux.bytes(payload)
+            mut chk := 5381
+            mut i := 0
+            while i < count:
+                v := table.get(i).or(0)
+                chk = fn_cache.mix_u64(chk, v)
+                off := 24 + i * 8
+                mut b := 0
+                while b < 8:
+                    buf[off + b] = ((v >> (b * 8)) & 255) as u8
+                    b = b + 1
+                i = i + 1
+            mut hb := 0
+            while hb < 8:
+                buf[hb] = ((1279353396 >> (hb * 8)) & 255) as u8
+                buf[8 + hb] = ((count >> (hb * 8)) & 255) as u8
+                buf[16 + hb] = ((chk >> (hb * 8)) & 255) as u8
+                hb = hb + 1
+            match linux.unlink_at(tmp_path):
+                ok(u):
+                    mut u_ok := 0
+                err(ue):
+                    mut u_err := 0
+            rc = 2
+            match linux.create_file(tmp_path):
+                ok(wf):
+                    match linux.write_all(wf, slice(buf, 0, total)):
+                        ok(wn):
+                            if wn == total:
+                                rc = 0
+                            else:
+                                rc = 3
+                        err(we):
+                            rc = 3
+                    match linux.close(wf):
+                        ok(c):
+                            mut c_ok := 0
+                        err(ce):
+                            rc = 4
+                err(oe):
+                    rc = 2
+            if rc == 0:
+                match linux.rename_at(tmp_path, final_path):
+                    ok(r):
+                        mut r_ok := 0
+                    err(re):
+                        rc = 5
+            if rc != 0:
+                match linux.unlink_at(tmp_path):
+                    ok(cu):
+                        mut cu_ok := 0
+                    err(ce):
+                        mut cu_err := 0
+            _d := pace.pace_drop(owner, ticket)
+        _c := pace.pace_close(owner)
+    return rc
+
+fn read_u64_cache_file(path: slice<mut u8>, mut out_table: List<u64>) -> u64:
+    cap := 16777216
+    mut rc := 1
+    owner := pace.pace_open(cap)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, cap, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            buf := linux.bytes(payload)
+            match linux.open_path(path):
+                ok(rf):
+                    mut pos := 0
+                    rc = 0
+                    while rc == 0 and pos < cap:
+                        match linux.read(rf, slice(buf, pos, cap - pos)):
+                            ok(n):
+                                if n == 0:
+                                    break
+                                pos = pos + n
+                            err(re):
+                                rc = 2
+                    match linux.close(rf):
+                        ok(c):
+                            mut c_ok := 0
+                        err(ce):
+                            rc = 3
+                    if rc == 0 and pos >= 24:
+                        mut h0 := 0
+                        mut h1 := 0
+                        mut h2 := 0
+                        mut hb := 0
+                        while hb < 8:
+                            h0 = h0 | (((buf[hb] as u64) & 255) << (hb * 8))
+                            h1 = h1 | (((buf[8 + hb] as u64) & 255) << (hb * 8))
+                            h2 = h2 | (((buf[16 + hb] as u64) & 255) << (hb * 8))
+                            hb = hb + 1
+                        if h0 == 1279353396 and pos == 24 + h1 * 8:
+                            mut chk := 5381
+                            mut i := 0
+                            while i < h1:
+                                mut v := 0
+                                mut b := 0
+                                while b < 8:
+                                    v = v | (((buf[24 + i * 8 + b] as u64) & 255) << (b * 8))
+                                    b = b + 1
+                                chk = fn_cache.mix_u64(chk, v)
+                                out_table.add(v)
+                                i = i + 1
+                            if chk != h2:
+                                rc = 4
+                        else:
+                            rc = 5
+                    elif rc == 0:
+                        rc = 6
+                err(oe):
+                    rc = 7
+            _d := pace.pace_drop(owner, ticket)
+        _c := pace.pace_close(owner)
+    return rc
+
 fn format_opt_dummy() -> u64:
     return 0
 
@@ -936,7 +1062,7 @@ fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_co
     sb.u64(total_ns)
     println(sb.as_str())
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, path_log: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, stream_fe: u64, read_ns: u64, t_total0: u64) -> u64:
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, path_log: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, jobs: u64, stream_fe: u64, lrt3_cache: u64, read_ns: u64, t_total0: u64) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -996,7 +1122,78 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
             built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
         elif emit_timing == 1:
             mut empty_profile: List<u64> := []
-            if stream_fe == 1 and str.len(profile_path) == 0:
+            if lrt3_cache == 1 and str.len(profile_path) == 0 and is_linux == 1:
+                mut lk: List<u64> := []
+                mut lv: List<u64> := []
+                mut ls: List<u64> := []
+                mut ll: List<u64> := []
+                mut li: List<u64> := []
+                t_ll0 := native_image.clock_ns()
+                lrc_lex := lexer.tokenize_lines(source, lk, lv, ls, ll, li, 0)
+                li.free()
+                if lrc_lex == 0:
+                    mut pbuf_f: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    mut pbuf_t: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    pf_len := append_bytes_str(slice(pbuf_f, 0, 40), 0, ".laras-cache/lrt3-fns.bin")
+                    pt_len := append_bytes_str(slice(pbuf_t, 0, 40), 0, ".laras-cache/lrt3-fns.tmp")
+                    mut fn_cin: List<u64> := []
+                    _rrc := read_u64_cache_file(slice(pbuf_f, 0, pf_len), fn_cin)
+                    if _rrc != 0 and fn_cin.len() > 0:
+                        fn_cin.set(0, 0)
+                    mut fn_cout: List<u64> := []
+                    mut fn_st: List<u64> := []
+                    mut ent_l: List<u64> := []
+                    mut ops_l: List<u64> := []
+                    mut dst_l: List<u64> := []
+                    mut a1_l: List<u64> := []
+                    mut a2_l: List<u64> := []
+                    mut ty_l: List<u64> := []
+                    mut tb_l: List<u64> := []
+                    mut to_l: List<u64> := []
+                    mut tl_l: List<u64> := []
+                    lrc_c := laras_to_tac.lower_unit_prelexed_cached(source, modules, lk, lv, ls, ll, ent_l, ops_l, dst_l, a1_l, a2_l, ty_l, tb_l, to_l, tl_l, 1, fn_cin, fn_cout, fn_st)
+                    low_ns_l := native_image.clock_ns() - t_ll0
+                    if lrc_c == 0:
+                        match linux.make_dir(".laras-cache"):
+                            ok(z):
+                                mut mk_ok := 0
+                            err(e):
+                                mut mk_err := 0
+                        _wrc := write_u64_cache_atomic(slice(pbuf_t, 0, pt_len), slice(pbuf_f, 0, pf_len), fn_cout)
+                        plex_status = 4
+                        tac_in_l := ops_l.len()
+                        t_opt0 := native_image.clock_ns()
+                        mut opt_ch := 0
+                        if opt_level >= 1:
+                            opt_ch = tac.optimize_tac(ops_l, dst_l, a1_l, a2_l, ty_l, opt_level)
+                        opt_ns_l := native_image.clock_ns() - t_opt0
+                        mut ver_ns_l := 0
+                        mut verdict_l := 0
+                        if opt_ch > 0 or opt_level >= 3:
+                            t_v0 := native_image.clock_ns()
+                            verdict_l = tac.tac_verify(ops_l, dst_l, a1_l, a2_l, ty_l)
+                            ver_ns_l = native_image.clock_ns() - t_v0
+                        if verdict_l == 0:
+                            built = native_image.emit_verified_timed(is_linux, bin, structured, opt_level, empty_profile, ent_l, ops_l, dst_l, a1_l, a2_l, tb_l, to_l, tl_l, timings, tac_in_l, low_ns_l, opt_ns_l, ver_ns_l)
+                        else:
+                            built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                    else:
+                        built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                    tl_l.free()
+                    to_l.free()
+                    tb_l.free()
+                    ent_l.free()
+                    tac.clear_ir(ops_l, dst_l, a1_l, a2_l, ty_l)
+                    fn_st.free()
+                    fn_cout.free()
+                    fn_cin.free()
+                else:
+                    built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+                ll.free()
+                ls.free()
+                lv.free()
+                lk.free()
+            elif stream_fe == 1 and str.len(profile_path) == 0:
                 mut sk: List<u64> := []
                 mut sv: List<u64> := []
                 mut ss: List<u64> := []
@@ -1143,6 +1340,7 @@ pub fn main() -> u64:
     mut no_cache := 0
     mut jobs := 1
     mut stream_fe := 0
+    mut lrt3_cache := 0
     mut eff_argc := linux.argc()
     while eff_argc > 3:
         tail := linux.arg(eff_argc - 1)
@@ -1158,6 +1356,9 @@ pub fn main() -> u64:
             eff_argc = eff_argc - 1
         elif eq_argument(tail, "--stream-fe") == 1:
             stream_fe = 1
+            eff_argc = eff_argc - 1
+        elif eq_argument(tail, "--lrt3-cache") == 1:
+            lrt3_cache = 1
             eff_argc = eff_argc - 1
         elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--jobs") == 1:
             parsed_jobs := parse_u64_decimal(tail)
@@ -1200,7 +1401,7 @@ pub fn main() -> u64:
         if eff_argc >= 4 and str.len(out_arg) == 0 and eff_argc < 5:
             status = 2
         if status == 0:
-            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, path_log, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, stream_fe, read_ns, t_total0)
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, path_log, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, jobs, stream_fe, lrt3_cache, read_ns, t_total0)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
     path_log.free()
