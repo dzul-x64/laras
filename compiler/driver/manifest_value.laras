@@ -1,0 +1,188 @@
+#! Pure bounded evaluator for `Project(...)` manifest values (A03, A04).
+#! Uses the compiler lexer only — never executes arbitrary project code or I/O.
+use:
+    alloc.list
+    lexer
+    consts
+
+fn span_matches(source: string, start: u64, length: u64, pattern: string) -> u64:
+    if length != str.len(pattern):
+        return 0
+    mut index := 0
+    while index < length:
+        if str.at(source, start + index) != str.at(pattern, index):
+            return 0
+        index = index + 1
+    return 1
+
+fn mix_u64(hash: u64, value: u64) -> u64:
+    x := hash ^ value
+    lo := x & 4294967295
+    vlo := value & 65535
+    vhi := (value >> 16) & 65535
+    mut h := ((lo << 5) + lo) ^ (x >> 17)
+    h = h ^ (vlo * 131 + vhi * 257 + 17)
+    return h
+
+fn skip_newlines(kinds: List<u64>, cursor_in: u64) -> u64:
+    mut cursor := cursor_in
+    while cursor < kinds.len() and kinds.get(cursor).or(99) == 90:
+        cursor = cursor + 1
+    return cursor
+
+## Parse one pure `Project(key: "literal", ...)` call starting at `cursor`.
+## Returns next cursor on success, or 0 on any disallowed expression (calls, I/O, cycles).
+fn parse_project_call(source: string, kinds: List<u64>, starts: List<u64>, lengths: List<u64>, cursor_in: u64, mut fp_out: List<u64>) -> u64:
+    mut cursor := cursor_in
+    if kinds.get(cursor).or(99) != 10:
+        return 0
+    if span_matches(source, starts.get(cursor).or(0), lengths.get(cursor).or(0), "Project") == 0:
+        return 0
+    cursor = cursor + 1
+    if kinds.get(cursor).or(99) != 20:
+        return 0
+    cursor = cursor + 1
+    mut h := 14695981039346656037
+    h = mix_u64(h, 7)
+    mut fields := 0
+    while cursor < kinds.len() and kinds.get(cursor).or(99) != 21:
+        if fields >= 32:
+            return 0
+        # Require `label: <string_or_int_literal>` — reject nested calls / I/O
+        if kinds.get(cursor).or(99) != 10 or kinds.get(cursor + 1).or(99) != 22:
+            return 0
+        k_st := starts.get(cursor).or(0)
+        k_len := lengths.get(cursor).or(0)
+        cursor = cursor + 2
+        vk := kinds.get(cursor).or(99)
+        if vk != 60 and vk != 11 and vk != 12 and vk != 1:
+            return 0
+        v_st := starts.get(cursor).or(0)
+        v_len := lengths.get(cursor).or(0)
+        h = mix_u64(h, k_len)
+        mut ki := 0
+        while ki < k_len:
+            h = mix_u64(h, str.at(source, k_st + ki))
+            ki = ki + 1
+        h = mix_u64(h, vk)
+        h = mix_u64(h, v_len)
+        mut vi := 0
+        while vi < v_len:
+            h = mix_u64(h, str.at(source, v_st + vi))
+            vi = vi + 1
+        fields = fields + 1
+        cursor = cursor + 1
+        sep := kinds.get(cursor).or(99)
+        if sep == 26:
+            cursor = cursor + 1
+        elif sep != 21:
+            return 0
+    if kinds.get(cursor).or(99) != 21:
+        return 0
+    fp_out.add(h)
+    return cursor + 1
+
+fn eval_internal(source: string, mut fp_out: List<u64>) -> u64:
+    mut kinds: List<u64> := []
+    mut vals: List<u64> := []
+    mut sts: List<u64> := []
+    mut lens: List<u64> := []
+    mut lines: List<u64> := []
+    lines.add(0)
+    lrc := lexer.tokenize_lines(source, kinds, vals, sts, lens, lines, 0)
+    lines.free()
+    vals.free()
+    if lrc != 0:
+        lens.free()
+        sts.free()
+        kinds.free()
+        return 1
+    mut b_sts: List<u64> := []
+    mut b_lens: List<u64> := []
+    mut b_fps: List<u64> := []
+    mut cursor := 0
+    mut final_fp := 0
+    mut has_final := 0
+    mut bad := 0
+    while cursor < kinds.len() and bad == 0:
+        cursor = skip_newlines(kinds, cursor)
+        tk := kinds.get(cursor).or(99)
+        if tk == 99:
+            break
+        # Case A: binding `<name> := Project(...)`
+        if tk == 10 and kinds.get(cursor + 1).or(99) == 24:
+            b_st := sts.get(cursor).or(0)
+            b_len := lens.get(cursor).or(0)
+            mut tmp_fp: List<u64> := []
+            next_c := parse_project_call(source, kinds, sts, lens, cursor + 2, tmp_fp)
+            if next_c == 0 or tmp_fp.len() != 1:
+                bad = 1
+            else:
+                b_sts.add(b_st)
+                b_lens.add(b_len)
+                b_fps.add(tmp_fp.get(0).or(0))
+                cursor = next_c
+                has_final = 0
+            tmp_fp.free()
+        # Case B: direct `Project(...)` final expression
+        elif tk == 10 and span_matches(source, sts.get(cursor).or(0), lens.get(cursor).or(0), "Project") == 1:
+            mut tmp_fp2: List<u64> := []
+            next_c2 := parse_project_call(source, kinds, sts, lens, cursor, tmp_fp2)
+            if next_c2 == 0 or tmp_fp2.len() != 1 or has_final == 1:
+                bad = 1
+            else:
+                final_fp = tmp_fp2.get(0).or(0)
+                has_final = 1
+                cursor = next_c2
+            tmp_fp2.free()
+        # Case C: final identifier selecting an earlier binding
+        elif tk == 10:
+            id_st := sts.get(cursor).or(0)
+            id_len := lens.get(cursor).or(0)
+            mut found := 0
+            mut bi := b_sts.len()
+            while bi > 0 and found == 0:
+                bi = bi - 1
+                if b_lens.get(bi).or(0) == id_len:
+                    if consts.span_eq(source, b_sts.get(bi).or(0), id_st, id_len) == 1:
+                        final_fp = b_fps.get(bi).or(0)
+                        has_final = 1
+                        found = 1
+            if found == 0:
+                bad = 1
+            cursor = cursor + 1
+        else:
+            bad = 1
+    b_fps.free()
+    b_lens.free()
+    b_sts.free()
+    lens.free()
+    sts.free()
+    kinds.free()
+    if bad != 0 or has_final == 0:
+        return 1
+    fp_out.add(final_fp)
+    return 0
+
+## Validate a pure `Project(...)` manifest. Returns 0 when valid, 1 when rejected.
+pub fn eval_project_manifest(source: string) -> u64:
+    mut fp: List<u64> := []
+    rc := eval_internal(source, fp)
+    fp.free()
+    return rc
+
+## Compute deterministic effective fingerprint for a valid `Project(...)` manifest (0 if invalid).
+pub fn manifest_fingerprint(source: string) -> u64:
+    mut fp: List<u64> := []
+    rc := eval_internal(source, fp)
+    mut result := 0
+    if rc == 0 and fp.len() == 1:
+        result = fp.get(0).or(0)
+    fp.free()
+    return result
+
+## Map a 1-based line number from a synthetic wrapper back to the user script's line number.
+pub fn map_wrapper_line(reported_line: u64, header_lines: u64) -> u64:
+    if reported_line <= header_lines:
+        return 1
+    return reported_line - header_lines

@@ -1,0 +1,42 @@
+#! T04 verification: pure Project(...) manifest evaluator (A03, A04) and script line mapping.
+use:
+    manifest_value
+
+pub fn main() -> u64:
+    mut failures := 0
+    # 1. Minimal Project(...) expression
+    if manifest_value.eval_project_manifest("Project(name: \"inventory\")\n") != 0:
+        println("T04_FAIL minimal_project")
+        failures = failures + 1
+    # 2. Binding followed by final expression `project` (equivalent to #1)
+    if manifest_value.eval_project_manifest("project := Project(name: \"inventory\")\nproject\n") != 0:
+        println("T04_FAIL binding_with_final_expr")
+        failures = failures + 1
+    # 3. Same effective fingerprint for both spellings
+    fp1 := manifest_value.manifest_fingerprint("Project(name: \"inventory\")\n")
+    fp2 := manifest_value.manifest_fingerprint("project := Project(name: \"inventory\")\nproject\n")
+    if fp1 == 0 or fp1 != fp2:
+        println("T04_FAIL fingerprint_parity")
+        failures = failures + 1
+    # 4. Declaration-only module MUST fail (no implicit last binding)
+    if manifest_value.eval_project_manifest("project := Project(name: \"inventory\")\n") == 0:
+        println("T04_FAIL decl_only_must_reject")
+        failures = failures + 1
+    # 5. Two bindings where final expression selects one
+    if manifest_value.eval_project_manifest("a := Project(name: \"first\")\nb := Project(name: \"second\")\nb\n") != 0:
+        println("T04_FAIL two_bindings_select_final")
+        failures = failures + 1
+    # 6. Disallowed I/O or arbitrary call inside Project(...) MUST be rejected
+    if manifest_value.eval_project_manifest("Project(name: read_file(\"x\"))\n") == 0:
+        println("T04_FAIL impure_call_must_reject")
+        failures = failures + 1
+    # 7. Synthetic wrapper line offset mapping (1-line header subtracted cleanly)
+    if manifest_value.map_wrapper_line(2, 1) != 1 or manifest_value.map_wrapper_line(1, 1) != 1:
+        println("T04_FAIL wrapper_line_map")
+        failures = failures + 1
+    if failures != 0:
+        print("PROJECT_VALUE_VERIFY: FAIL count=")
+        println(failures)
+        return 1
+    println("PROJECT_VALUE_VERIFY: PASS (7/7 A03/A04 checks)")
+    return 0
