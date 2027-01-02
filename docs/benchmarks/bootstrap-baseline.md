@@ -308,3 +308,40 @@ Verifikasi:
 - `laras doctor`: `42` (`LSP_VERIFY: PASS (13/13, frames=6)`)
 - `git diff --check`: bersih
 - Catatan: Task 7 (default `fn_cache` inkremental, paralelisasi *per-module lowering*, *AST-free streaming*, dan opsi `g1 -O0` untuk fast `install`) memerlukan persetujuan owner sebelum diimplementasikan.
+
+---
+
+## 11. Hasil Task 7 Horizon Plan (`7b8fa69`, `5b0e115`, `d6d0d97`, `f0a5dbd`)
+
+Plan: [docs/superpowers/plans/2027-01-02-task7-horizon-plan.md](../superpowers/plans/2027-01-02-task7-horizon-plan.md)
+
+### Ringkasan Perubahan
+- **Task 1 (`7b8fa69` — Point 4):** Fast `install` di `tools/bootstrap/laras_bootstrap.laras` memakai `g1 -O0` (`BOOT_FAST_MS`: `2.801 ms → 2.711 ms` setelah tambahan `mod_shard`/`fn_cache` image cache; `install --verify` tetap `-O2` `G2 == G3` byte-identical dengan `--no-cache`: **`5.054 ms`**).
+- **Task 2 (`d6d0d97` — Point 1):** Source-keyed zero-copy default image cache di `compiler/backend/fn_cache.laras` + `compiler/driver/native_cc.laras` (`.laras-cache/img-<hash>.bin`, atomic `.tmp` + `rename_at`, validasi magic `LRSC`, versi, full source-byte key + compiler fingerprint + `opt_level`, checksum, direct PACE `write_raw_file`, flag opt-out `--no-cache`).
+  - Memperbaiki pembacaan `st_size` `linux.stat_path` di `native_cc.laras` ke offset `48` (sesuai layout `tac_x64.laras`).
+  - Semua 5 uji kontrak lulus: cold write, warm hit byte-identical, 1-byte edit invalidates, `-O0 ↔ -O2` invalidates, corrupt/truncated fallback bersih.
+- **Task 3 (`f0a5dbd` — Point 2, fondasi shard):** Menambah `compiler/ir/mod_shard.laras` (`LRSH`, checksum, relokasi `base_offset`), `compiler/laras_native/mod_shard_verify.laras` (`PASS (6/6 checks)`), mode worker `--shard-module <in.laras> <out.shard> <mod_id>`, dan flag `--jobs <N>` (`--jobs 1 == --jobs 2 == --jobs 4` byte-identical). Merge *parallel lowering* penuh dengan remapping `fid`/`text_offs` kanonik tetap pekerjaan lanjutan karena `lower_tokens` masih tunggal/monolitik.
+- **Task 4a (`5b0e115` — Point 3):** Hoist `klen := kinds.len()` dan `kinds.get(i).or(99)` di `scan_type_enum_flags` dan `prescan_fns` (`-O0`: `1.095,1 ms → 1.083,6 ms`, `-O2`: `1.632,0 ms → 1.575,2 ms` sebelum penambahan kode `fn_cache`/`mod_shard`).
+  - *Eksperimen yang dibatalkan:* Mass inline 554 panggilan `tac_state.tk_at(kinds, ...)` di `laras_to_tac.laras` diukur **net-negative** (`tac_in`: `123.704 → 127.028`, `+54 KB` binary, `-O0` `1.275 ms`, `-O2` `1.767 ms`) karena bloat I-cache, lalu langsung di-*revert*.
+
+### Pengukuran Akhir (`f0a5dbd`, 204 modul edges, 1.028.170 B, 123.704 TAC ops)
+
+| Metrik | Cold `-O0` (`--no-cache`) | Warm `-O0` (cache hit) | Cold `-O2` (`--no-cache`) | Warm `-O2` (cache hit) |
+|---|---:|---:|---:|---:|
+| **Waktu total (`perf` / `total_ns`)** | **1.168,0 ms** | **101,1 ms** | **1.643,0 ms** | **71,8 ms (`perf`) / 99,5 ms (`TIMING`)** |
+| **`read_ns` / `write_ns`** | 28,8 / 17,1 ms | 30,2 / 1,5 ms | 44,9 / 18,9 ms | 25,6 / 1,4 ms |
+| **`cycles`** | 2,23 B | — | 3,12 B | **139,0 M** (`d6d0d97` `perf`) |
+| **`instructions`** | 4,44 B | — | 6,65 B | **312,4 M** (`d6d0d97` `perf`) |
+| **`IPC` / `branch-misses`** | 1,99 / 0,33% | — | 2,13 / 0,35% | **2,25 / 0,19%** |
+| **Percepatan vs Baseline Awal** | **15,25×** | **176×** | **10,98×** | **251×** (`perf` vs 18.046 ms) |
+
+### Verifikasi Akhir
+- `G3 == G4` byte-identical (`--no-cache`, `f0a5dbd`): **PASS** (`1.609.007 B`)
+- `WARM_O0_PARITY` & `WARM_O2_PARITY`: **PASS**
+- `MOD_SHARD_VERIFY`: **PASS (6/6 checks)**; `JOBS_PARITY` (`--jobs 1/2/4`): **PASS**
+- `FN_CACHE_RT`: **PASS (17/17 checks)**; `FN_CACHE_IO`: **PASS (5/5 checks)**
+- `lto_verify.laras` (`-O0` & `-O2`): **PASS** (`result=48 banner=LTO_SHARED_LITERAL_CHECK`)
+- `laras verify std`: **PASS**
+- `laras doctor`: **42** (`LSP_VERIFY: PASS (13/13, frames=6)`)
+- `BOOT_FAST_MS` (`install`): **2.711,4 ms** (`BOOTSTRAP_INSTALL: PASS (fast G1 -O0)`)
+- `BOOT_VERIFY_MS` (`install --verify`): **5.054,2 ms** (`BOOTSTRAP_INSTALL: PASS (G2 == G3 byte-identical)`)
