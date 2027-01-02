@@ -1936,14 +1936,33 @@ fn opt_simplify_config(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u6
         if opcode == op_fn_begin():
             map_clear(f_lbls, f_tgts)
             # Scan this function for trivial forwarding labels: label L; jmp T
+            # Also detect branchless straight-line functions to skip BFS allocation.
             mut fn_end := index + 1
+            mut has_branch := 0
+            mut early_ret := 0
             while fn_end < ops.len() and ops.get(fn_end).or(0) != op_fn_end():
-                if fn_end + 1 < ops.len() and ops.get(fn_end).or(0) == op_label() and ops.get(fn_end + 1).or(0) == op_jmp():
+                fop := ops.get(fn_end).or(0)
+                if fop == op_jmp() or fop == op_br_false():
+                    has_branch = 1
+                elif fop == op_ret() and fn_end + 1 < ops.len() and ops.get(fn_end + 1).or(0) != op_fn_end():
+                    early_ret = 1
+                if fn_end + 1 < ops.len() and fop == op_label() and ops.get(fn_end + 1).or(0) == op_jmp():
                     lid := dsts.get(fn_end).or(0)
                     tid := dsts.get(fn_end + 1).or(0)
                     if lid != tid:
                         map_set(f_lbls, f_tgts, lid, tid)
                 fn_end = fn_end + 1
+            if has_branch == 0 and early_ret == 0:
+                mut si := index
+                while si <= fn_end and si < ops.len():
+                    out_types.add(tys.get(si).or(0))
+                    out_ops.add(ops.get(si).or(0))
+                    out_dsts.add(dsts.get(si).or(0))
+                    out_a1s.add(a1s.get(si).or(0))
+                    out_a2s.add(a2s.get(si).or(0))
+                    si = si + 1
+                index = fn_end + 1
+                continue
             # Mark instructions reachable from function entry so dead self-loops
             # (e.g. formatting loops after a folded branch) are dropped whole.
             mut reach: List<u64> := []
