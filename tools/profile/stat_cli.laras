@@ -1,9 +1,16 @@
 #! Live T07 CLI: launch a target binary directly, measure monotonic wall time (`native_image.clock_ns`),
-#! report actual exit code (separating launch failure from non-zero exit), and mark PMU events `unavailable`
-#! without altering kernel permissions (`perf_event_paranoid=2`).
+#! report actual exit code (separating launch failure from non-zero exit), and report PMU truthfully
+#! as `not_attempted` (this CLI does not open hardware PMU events).
+#! Preserves secondary GPMDI cleanup errors alongside primary launch/wait status.
 use:
     gpmdi
     native_image
+
+fn print_cleanup_status(cleanup_rc: u64) -> u64:
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        print(" cleanup_err=")
+        print(cleanup_rc)
+    return 0
 
 pub fn main() -> u64:
     if linux.argc() < 2:
@@ -16,31 +23,39 @@ pub fn main() -> u64:
         return 3
     region := gpmdi.acquire_region(store, 64, 1)
     if region == 0:
-        gpmdi.close_store(store)
-        println("STAT_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        close_rc := gpmdi.close_store(store)
+        print("STAT_CLI: status=unavailable reason=gpmdi_acquire_failed")
+        print_cleanup_status(close_rc)
+        println("")
         return 3
     handle := gpmdi.borrow_region(store, region)
     if handle == 0:
-        gpmdi.release_and_close_preserving_error(store, region, 0)
-        println("STAT_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("STAT_CLI: status=unavailable reason=gpmdi_borrow_failed")
+        print_cleanup_status(cleanup_rc)
+        println("")
         return 3
     empty_argv := gpmdi.bytes(handle)
     t_start := native_image.clock_ns()
     pid := linux.spawn_argv(exe, slice(empty_argv, 0, 0))
     if pid == 0 or pid == 18446744073709551615:
-        gpmdi.release_and_close_preserving_error(store, region, 0)
-        println("STAT_CLI: status=launch_failed exit_code=unavailable pmu=unavailable reason=perf_event_paranoid_2")
+        cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        print("STAT_CLI: status=launch_failed exit_code=unavailable pmu=not_attempted reason=wall_clock_only")
+        print_cleanup_status(cleanup_rc)
+        println("")
         return 4
     wstatus := linux.wait_pid_status(pid)
     t_end := native_image.clock_ns()
-    gpmdi.release_and_close_preserving_error(store, region, 0)
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
     mut wall_ns: u64 := 0
     if t_end >= t_start:
         wall_ns = t_end - t_start
     if wstatus == 4294967295:
         print("STAT_CLI: status=wait_failed wall_ns=")
         print(wall_ns)
-        println(" pmu=unavailable reason=perf_event_paranoid_2")
+        print(" pmu=not_attempted reason=wall_clock_only")
+        print_cleanup_status(cleanup_rc)
+        println("")
         return 5
     term_sig := wstatus & 127
     if term_sig == 0:
@@ -49,11 +64,19 @@ pub fn main() -> u64:
         print(exit_code)
         print(" wall_ns=")
         print(wall_ns)
-        println(" pmu=unavailable reason=perf_event_paranoid_2")
+        print(" pmu=not_attempted reason=wall_clock_only")
+        print_cleanup_status(cleanup_rc)
+        println("")
+        if cleanup_rc != gpmdi.ALLOC_OK:
+            return 6
         return 0
     print("STAT_CLI: status=signaled signal=")
     print(term_sig)
     print(" wall_ns=")
     print(wall_ns)
-    println(" pmu=unavailable reason=perf_event_paranoid_2")
+    print(" pmu=not_attempted reason=wall_clock_only")
+    print_cleanup_status(cleanup_rc)
+    println("")
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
     return 0

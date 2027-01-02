@@ -1,4 +1,5 @@
-#! Verify live Linux x64 syscalls: linux.ptrace and linux.perf_event_open (read-only/non-destructive).
+#! Syscall probe ONLY: verify linux.ptrace and linux.perf_event_open syscall wiring (non-destructive).
+#! Does NOT verify interactive debugging, hardware PMU event reading, or production readiness.
 use:
     linux
     gpmdi
@@ -27,19 +28,29 @@ pub fn main() -> u64:
                 attr[4] = 128
                 pe_ret := linux.perf_event_open(attr, 0)
                 if (pe_ret >> 63) == 1:
-                    println("SYSCALL_PROBE: perf_event_open returned kernel errno (expected under perf_event_paranoid=2)")
+                    println("SYSCALL_PROBE_ONLY: perf_event_open returned kernel errno")
                     passed = passed + 1
                 else:
-                    println("SYSCALL_PROBE: perf_event_open returned live fd")
+                    println("SYSCALL_PROBE_ONLY: perf_event_open returned live fd")
                     match linux.close(pe_ret):
                         ok(_z):
                             passed = passed + 1
                         err(_e):
-                            passed = passed + 1
-            gpmdi.release_and_close_preserving_error(store, region, 0)
+                            println("SYSCALL_PROBE_ONLY: close(pe_ret) failed")
+            cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+            if cleanup_rc != gpmdi.ALLOC_OK:
+                print("SYSCALL_PROBE_ONLY: gpmdi cleanup failed rc=")
+                println(cleanup_rc)
+                return 1
+        else:
+            close_rc := gpmdi.close_store(store)
+            if close_rc != gpmdi.ALLOC_OK:
+                print("SYSCALL_PROBE_ONLY: gpmdi close_store failed rc=")
+                println(close_rc)
+                return 1
 
     if passed == 2:
-        println("SYSCALL_PROBE_VERIFY: PASS (2/2)")
+        println("SYSCALL_PROBE_VERIFY: PASS (2/2; syscall wiring only, not PMU/debugger)")
         return 0
     print("SYSCALL_PROBE_VERIFY: FAIL passed=")
     println(passed)

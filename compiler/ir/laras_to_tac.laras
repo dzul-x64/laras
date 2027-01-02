@@ -44,9 +44,16 @@ fn resolve_type_annotation_flags(source: string, kinds: List<u64>, sts: List<u64
         name_st := sts.get(cursor).or(0)
         name_line := lens.get(cursor).or(0)
         if consts.string_eq(source, name_st, name_line, "Result") == 1:
-            return rules.type_result()
+            if tac_state.tk_at(kinds, cursor + 3) != 26 or tac_state.tk_at(kinds, cursor + 5) != 44:
+                return 999
+            ok_type := resolve_type_annotation_flags(source, kinds, sts, lens, cursor + 2, type_enum_flags)
+            err_type := resolve_type_annotation_flags(source, kinds, sts, lens, cursor + 4, type_enum_flags)
+            return rules.encode_result_type(ok_type, err_type)
         if consts.string_eq(source, name_st, name_line, "Option") == 1:
-            return rules.type_option()
+            if tac_state.tk_at(kinds, cursor + 3) != 44:
+                return 999
+            inner_type := resolve_type_annotation_flags(source, kinds, sts, lens, cursor + 2, type_enum_flags)
+            return rules.encode_option_type(inner_type)
     if token_word_eq(source, sts, lens, cursor, "WriteHandle") == 1:
         return rules.type_write_handle()
     if token_word_eq(source, sts, lens, cursor, "HeapOwner") == 1 or token_word_eq(source, sts, lens, cursor, "ReadHandle") == 1 or token_word_eq(source, sts, lens, cursor, "OwnedWriteFile") == 1:
@@ -1860,7 +1867,7 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                     else:
                                         if tac_state.tk_at(kinds, cursor + 1) == 75:
                                             try_sv_type := register_type(st_buffer, ops, dsts, tys, sv)
-                                            if try_sv_type != rules.type_result() and try_sv_type != rules.type_option():
+                                            if rules.is_result_type(try_sv_type) != 1 and rules.is_option_type(try_sv_type) != 1:
                                                 tac_state.st_set(st_buffer, 3, 40)
                                                 return 0
                                         if tac_state.tk_at(kinds, cursor + 1) == 27:
@@ -1915,6 +1922,10 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                             tac_state.st_set(st_buffer, 0, cursor + 1)
                     else:
                         if (tk == 51 or tk == 52) and tac_state.tk_at(kinds, cursor + 1) == 20:
+                            enclosing_ctor_ret := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
+                            if rules.is_result_type(enclosing_ctor_ret) != 1:
+                                tac_state.st_set(st_buffer, 3, rules.error_type_mismatch())
+                                return 0
                             tac_state.st_set(st_buffer, 0, cursor + 2)
                             payload_v := parse_expr(source_text, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, 1, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
                             if tac_state.st_get(st_buffer, 3) != 0:
@@ -1923,17 +1934,23 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                                 tac_state.st_set(st_buffer, 3, 81)
                                 return 0
                             tac_state.st_set(st_buffer, 0, tac_state.st_get(st_buffer, 0) + 1)
+                            mut expected_payload := rules.result_ok_type(enclosing_ctor_ret)
                             mut res_tag_num: u64 := 0
                             if tk == 52:
+                                expected_payload = rules.result_err_type(enclosing_ctor_ret)
                                 res_tag_num = 1
+                            payload_rc := check_value(st_buffer, ops, dsts, a1s, tys, payload_v, expected_payload)
+                            if payload_rc != 0:
+                                tac_state.st_set(st_buffer, 3, payload_rc)
+                                return 0
                             res_tag_r := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, res_tag_num)
                             res_size := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 16)
                             res_w0 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
                             res_w1 := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 1)
                             res_box := tac_state.fresh_vreg(st_buffer)
-                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_alloc(), res_box, res_size, 0, rules.type_result())
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_alloc(), res_box, res_size, 0, enclosing_ctor_ret)
                             tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w0, res_tag_r, rules.type_u64())
-                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w1, payload_v, rules.type_u64())
+                            tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_word_set(), res_box, res_w1, payload_v, expected_payload)
                             lhs_v = res_box
                         else:
                             tac_state.st_set(st_buffer, 3, 80)
@@ -1944,13 +1961,24 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
         opcode_tk := tac_state.tk_at(kinds, cp)
         if opcode_tk == 75:
             lhs_try_type := register_type(st_buffer, ops, dsts, tys, lhs_v)
-            if lhs_try_type == rules.type_result() or lhs_try_type == rules.type_option():
+            if rules.is_result_type(lhs_try_type) == 1 or rules.is_option_type(lhs_try_type) == 1:
                 enclosing_ret_type := tac_state.st_get(st_buffer, tac_state.st_get(st_buffer, 5) + 1)
-                if enclosing_ret_type != lhs_try_type:
-                    tac_state.st_set(st_buffer, 3, 40)
-                    return 0
+                mut try_ok_type := rules.type_u64()
+                if rules.is_result_type(lhs_try_type) == 1:
+                    if rules.is_result_type(enclosing_ret_type) != 1:
+                        tac_state.st_set(st_buffer, 3, 40)
+                        return 0
+                    if rules.result_err_type(enclosing_ret_type) != rules.result_err_type(lhs_try_type):
+                        tac_state.st_set(st_buffer, 3, 40)
+                        return 0
+                    try_ok_type = rules.result_ok_type(lhs_try_type)
+                else:
+                    if rules.is_option_type(enclosing_ret_type) != 1:
+                        tac_state.st_set(st_buffer, 3, 40)
+                        return 0
+                    try_ok_type = rules.option_inner_type(lhs_try_type)
                 try_tag := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, lhs_v, 0, rules.type_u64())
-                try_val := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, lhs_v, 1, rules.type_u64())
+                try_val := enum_word(st_buffer, ops, dsts, a1s, a2s, tys, lhs_v, 1, try_ok_type)
                 try_ok_k := enum_number(st_buffer, ops, dsts, a1s, a2s, tys, 0)
                 try_cmp := tac_state.fresh_vreg(st_buffer)
                 try_l_err := tac_state.fresh_label(st_buffer)
@@ -1963,6 +1991,8 @@ pub fn parse_expr(source_text: string, kinds: List<u64>, vals: List<u64>, sts: L
                 emit_cleanup_frees(st_buffer, sym_v, ops, dsts, a1s, a2s, tys, 0, 0)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_ret(), 0, lhs_v, 0, enclosing_ret_type)
                 tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_label(), try_l_ok, 0, 0, 0)
+                try_rel_r := tac_state.fresh_vreg(st_buffer)
+                tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_release(), try_rel_r, lhs_v, 0, rules.type_u64())
                 lhs_v = try_val
                 tac_state.st_set(st_buffer, 0, cp + 1)
                 continue
