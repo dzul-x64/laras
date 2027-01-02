@@ -8218,13 +8218,14 @@ fn emit_process_entry(entry_function_id: u64, is_linux: u64, mut code: List<u64>
         b_u8(code, 70)
         b_u8(code, 16)
         b_u32(code, 256)
-    # Training frame below R15: perf_event_attr, 63 branch pairs, cycles and instructions.
+    # Training frame below R15: perf_event_attr, 127 branch pairs, cycles and instructions.
+    # Emits a v2 headered trailer (24B header + 2048B payload = 2072B) via [rsp+0x68..rsp+0x87f].
     # Count user mode only. Kernel errors remain negative in the two result slots.
     if training == 1:
-        host_x64.emit(code, "4881ec80040000")  # sub    rsp,0x480
+        host_x64.emit(code, "4881ec80080000")  # sub    rsp,0x880
         host_x64.emit(code, "4889e7")  # mov    rdi,rsp
         host_x64.emit(code, "31c0")  # xor    eax,eax
-        host_x64.emit(code, "b990000000")  # mov    ecx,0x90
+        host_x64.emit(code, "b910010000")  # mov    ecx,0x110
         host_x64.emit(code, "f348ab")  # rep stos QWORD PTR es:[rdi],rax
         host_x64.emit(code, "c744240480000000")  # mov    DWORD PTR [rsp+0x4],0x80
         host_x64.emit(code, "c744242860000000")  # mov    DWORD PTR [rsp+0x28],0x60
@@ -8237,7 +8238,7 @@ fn emit_process_entry(entry_function_id: u64, is_linux: u64, mut code: List<u64>
         host_x64.emit(code, "41b808000000")  # mov    r8d,0x8
         host_x64.emit(code, "b82a010000")  # mov    eax,0x12a
         host_x64.emit(code, "0f05")  # syscall
-        host_x64.emit(code, "488984dc70040000")  # mov    QWORD PTR [rsp+rbx*8+0x470],rax
+        host_x64.emit(code, "488984dc70080000")  # mov    QWORD PTR [rsp+rbx*8+0x870],rax
         host_x64.emit(code, "ffc3")  # inc    ebx
         host_x64.emit(code, "83fb02")  # cmp    ebx,0x2
         host_x64.emit(code, "72cf")  # jb     26 <open_event>
@@ -8245,27 +8246,30 @@ fn emit_process_entry(entry_function_id: u64, is_linux: u64, mut code: List<u64>
     b_u8(code, 232)
     emit_rel32_patch(code, p_position, p_kind, p_tgt, 2, entry_function_id)
     if is_linux == 1:
-        # Append counters to the captured stream after normal return.
+        # Append v2 header + counters to the captured stream after normal return.
         if training == 1:
             host_x64.emit(code, "4989c4")  # mov    r12,rax
             host_x64.emit(code, "31db")  # xor    ebx,ebx
-            host_x64.emit(code, "488bbcdc70040000")  # mov    rdi,QWORD PTR [rsp+rbx*8+0x470]
+            host_x64.emit(code, "488bbcdc70080000")  # mov    rdi,QWORD PTR [rsp+rbx*8+0x870]
             host_x64.emit(code, "4885ff")  # test   rdi,rdi
             host_x64.emit(code, "7823")  # js     35 <next>
-            host_x64.emit(code, "488db4dc70040000")  # lea    rsi,[rsp+rbx*8+0x470]
+            host_x64.emit(code, "488db4dc70080000")  # lea    rsi,[rsp+rbx*8+0x870]
             host_x64.emit(code, "ba08000000")  # mov    edx,0x8
             host_x64.emit(code, "31c0")  # xor    eax,eax
             host_x64.emit(code, "0f05")  # syscall
             host_x64.emit(code, "4883f808")  # cmp    rax,0x8
             host_x64.emit(code, "740c")  # je     35 <next>
-            host_x64.emit(code, "48c784dc70040000ffffffff")  # mov    QWORD PTR [rsp+rbx*8+0x470],0xffffffffffffffff
+            host_x64.emit(code, "48c784dc70080000ffffffff")  # mov    QWORD PTR [rsp+rbx*8+0x870],0xffffffffffffffff
             host_x64.emit(code, "ffc3")  # inc    ebx
             host_x64.emit(code, "83fb02")  # cmp    ebx,0x2
             host_x64.emit(code, "72c9")  # jb     5 <event>
+            host_x64.emit(code, "48c744246832504750")  # mov QWORD PTR [rsp+0x68], 0x50475032 (magic_v2)
+            host_x64.emit(code, "48c744247002000000")  # mov QWORD PTR [rsp+0x70], 2 (version_v2)
+            host_x64.emit(code, "48c74424787f000000")  # mov QWORD PTR [rsp+0x78], 127 (site_count)
             host_x64.emit(code, "b801000000")  # mov    eax,0x1
             host_x64.emit(code, "bf01000000")  # mov    edi,0x1
-            host_x64.emit(code, "488db42480000000")  # lea    rsi,[rsp+0x80]
-            host_x64.emit(code, "ba00040000")  # mov    edx,0x400
+            host_x64.emit(code, "488d742468")  # lea    rsi,[rsp+0x68]
+            host_x64.emit(code, "ba18080000")  # mov    edx,0x818 (2072B)
             host_x64.emit(code, "0f05")  # syscall
             host_x64.emit(code, "4c89e0")  # mov    rax,r12
         # mov edi, eax; mov eax, 60; syscall
@@ -9180,9 +9184,9 @@ fn vector_prefix(ops: List<u64>, dst: List<u64>, lhs: List<u64>, rhs: List<u64>,
 
 # Slots are indexed in emission order. The second edge falls through.
 fn count_edge(mut code: List<u64>, slot: u64, training: u64):
-    if training == 1 and slot < 126:
+    if training == 1 and slot < 254:
         host_x64.emit(code, "9c49ff87")
-        b_u32(code, 4294966272 + slot * 8)
+        b_u32(code, 4294965248 + slot * 8)
         b_u8(code, 157)
 
 fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_offs: List<u64>, text_lens: List<u64>, is_linux: u64, options: u64, mut code: List<u64>, mut p_position: List<u64>, mut p_kind: List<u64>, mut p_tgt: List<u64>, mut function_keys: List<u64>, mut function_offs: List<u64>, mut label_fns: List<u64>, mut label_ids: List<u64>, mut label_offs: List<u64>, mut p_label_fns: List<u64>, mut p_label_ids: List<u64>, profile: List<u64>) -> u64:
@@ -9283,7 +9287,7 @@ fn emit_instruction_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s:
                 count_edge(code, slot, training)
                 total := profile.get(slot + 1).or(0)
                 fall := profile.get(slot + 2).or(0)
-                if slot < 126 and total >= 128 and fall > total / 2:
+                if slot < 254 and total >= 128 and fall > total / 2:
                     # ELF text begins at offset 120. Preserve the comparison flags.
                     while (120 + code.len() + 6) % 16 != 0:
                         b_u8(code, 144)
