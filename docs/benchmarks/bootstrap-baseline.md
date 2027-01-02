@@ -62,4 +62,19 @@ O2_WARM: TIMING target=linux-x64 opt=O2 source_bytes=975561 modules=192 tac_in=1
 
 ## 4. Pengukuran Sesudah Phase 1
 
-*(Akan dilengkapi di Task 5 setelah Task 3 & Task 4 selesai.)*
+| Jalur | Sebelum (Baseline / `--verify`) | Sesudah (Default Cepat) | Percepatan | Bukti |
+|---|---:|---:|---:|---|
+| `bootstrap/C/bootstrap.sh` | 27.242 ms (`gcc -O2`, double-build + sample) | **8.186 ms** (`clang -O0` auto-detect, single `native1`) | **3,33× (−69,9%)** | `C_BOOTSTRAP_FAST: PASS`, `native1` SHA `0edb4903...` identik |
+| `bootstrap/C/bootstrap.sh --verify` | 27.242 ms | 27.260 ms | 1,00× (tetap utuh) | `C_BOOTSTRAP: PASS` |
+| `laras_bootstrap install` (18-file closure) | 54.486 ms (`--verify`, `G1 -> G2 -> G3`) | **30.796 ms** (default fast `G1`) | **1,77× (−43,5%)** | `BOOTSTRAP_INSTALL: PASS (fast G1)` / `PASS (G2 == G3 byte-identical)` |
+| `bootstrap/C/bootstrap.sh --install` (tanpa E1) | *(tidak tersedia)* | **30.805 ms** | — | `ONESHOT_RC=0`, `laras` + `laras-native` + `laras-lsp` |
+| `bootstrap/C/bootstrap.sh --install` (seed kosong) | *(tidak tersedia)* | exit `2` | — | Error eksplisit, fallback E1 nonaktif |
+
+### Ringkasan Hotspot untuk Phase 2/3 (Menunggu Arahan Owner)
+
+- `laras-native` self-compile (`975.561` B, `117.722` TAC ops):
+  - **`lower_ns` (`laras_to_tac.compile_modules`):** **10.225–10.607 ms** (bottleneck #1; ~90–95% di `-O0` default, 56,6% di `-O2`).
+  - **`verify_ns` (`tac.tac_verify`):** **6.606–6.728 ms** (bottleneck #2; 36,6% di `-O2`).
+  - **`opt_ns` (`optimize_tac`):** 753–756 ms di `-O2` (4,2%).
+  - **`codegen_ns` + `pack_ns` + `read_ns` + `write_ns`:** ~448 ms total (2,5%).
+- Exit Gate Phase 0 & Phase 1 terpenuhi. Revisi Phase 2/3 tetap ditunda sesuai keputusan owner sampai ditinjau.
