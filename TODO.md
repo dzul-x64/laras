@@ -11,7 +11,8 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
 - [ ] **SCCP dan GVN.** Batas state sementara sudah dinaikkan dari 256 register /
   65.536 slot → 512 / 131.072 (`70962a2`) → 1.024 register / 262.144 slot
   (`0691969`). `global_values` sudah mendukung `op_call`/`op_param` (`9904010`)
-  serta `op_byte_get`/`op_byte_set` dengan invalidasi konservatif (`0691969`).
+  serta `op_byte_get`/`op_byte_set` dengan cek non-escape lokal konservatif
+  terpisah dari `has_call` (`0691969` + batch B).
   Uji join-point, `op_call`, loop-late branch, dan mutasi byte ada di
   [sccp_mem_verify.laras](compiler/laras_native/sccp_mem_verify.laras) dan lulus
   `O0–O3` (`O2 tac_saved=10`, `O3 tac_saved=15`). Tersisa: perluasan efek memori
@@ -34,26 +35,25 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   sudah masuk ke [simd_matrix_verify.laras](compiler/laras_native/simd_matrix_verify.laras)
   (`9162930`) dan lulus `O0–O3`. Tersisa: perluasan operasi vektor hanya jika
   dependensi, overflow, urutan efek dan sisa iterasi terbukti aman.
-- [ ] **PGO.** Kapasitas tabel profil sudah diperluas dari 31 pasang / 512 byte
-  menjadi 63 pasang / 1024 byte (`2b20be3`), diuji di
-  [pgo_hot_sites_verify.laras](compiler/laras_native/pgo_hot_sites_verify.laras)
-  (`ddf0b1a`, `PGO branches=10053 taken=1290`), dan uji saturasi 70 lokasi di
+- [ ] **PGO.** Kapasitas tabel profil sudah diperluas 31/512B → 63/1024B
+  (`2b20be3`) → **127 pasang / trailer v2 2072B** di `tac_x64.laras`
+  (`emit_process_entry` + `count_edge`) melalui codec
+  [pgo_profile.laras](compiler/backend/pgo_profile.laras) (`cf95189`,
+  `pgo_format_verify` `12/12`) dan `decode_profile()` di
+  [benchmark.laras](tools/harness/benchmark.laras) (`f91eceb`).
   [pgo_overflow_sites_verify.laras](compiler/laras_native/pgo_overflow_sites_verify.laras)
-  (`aac2167`, `PGO branches=63 taken=63`). Codec trailer v2 dinamis kompatibel
-  mundur dengan v1 tersedia di
-  [pgo_profile.laras](compiler/backend/pgo_profile.laras) (`cf95189`) dan lulus
-  [pgo_format_verify.laras](compiler/laras_native/pgo_format_verify.laras)
-  (`12/12`), serta sudah dihubungkan ke `decode_profile()` di
-  [benchmark.laras](tools/harness/benchmark.laras) (`pgo_hot_sites_verify` &
-  `pgo_overflow_sites_verify` lulus). Tersisa: wiring tabel situs dinamis di
-  `tac_x64.laras` (`emit_process_entry`), build langsung, dan dukungan Windows.
+  kini menghitung penuh seluruh 70 lokasi + tail loop (`PGO branches=2085 taken=574`,
+  sebelumnya tersaturasi di `63`). Tersisa: build langsung dan dukungan Windows.
 - [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
   diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
   bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG
   `opt_simplify_config`) diperbaiki; `tac_out` turun `253 → 127` (−49,8%) dan
-  `artifact_bytes` turun `14.146 → 7.834` (−44,6%). Tersisa: optimasi antarunit
-  yang dikompilasi terpisah sambil mempertahankan simbol ekspor, ABI, dan target
-  panggilan tidak langsung.
+  `artifact_bytes` turun `14.146 → 7.834` (−44,6%). Skema & validator unit
+  `.laras-ir` (target, ABI hash, simbol ekspor/impor, checksum) tersedia di
+  [ir_unit.laras](compiler/backend/ir_unit.laras) dan lulus
+  [ir_unit_verify.laras](compiler/laras_native/ir_unit_verify.laras) (`10/10`).
+  Tersisa: resolver/linker antarunit yang dikompilasi terpisah sambil
+  mempertahankan simbol ekspor, ABI, dan target panggilan tidak langsung.
 - [ ] **Kompilasi inkremental.** Perubahan profil memakai ulang TAC terverifikasi.
   Cache layer menyimpan hasil pengujian. Logika kunci cache & invalidasi 10 kasus
   diverifikasi lewat

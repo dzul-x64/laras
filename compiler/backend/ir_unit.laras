@@ -1,0 +1,180 @@
+#! Versioned .laras-ir unit format & integrity validator (foundation for separate-unit LTO).
+#! Layout (little-endian 64-bit words):
+#!   [0] magic (1279871570)
+#!   [1] version (1)
+#!   [2] target_id
+#!   [3] abi_hash
+#!   [4] export_count
+#!   [5] import_count
+#!   [6] inst_count
+#!   [7] checksum (over words 2..6 + exports + imports + 5*inst_count TAC words)
+#!   [8..] exports, imports, ops, dsts, a1s, a2s, tys
+use:
+    alloc.list
+    fn_cache
+
+pub fn magic() -> u64:
+    return 1279871570
+
+pub fn version() -> u64:
+    return 1
+
+fn append_u64_le(mut out: List<u64>, value: u64):
+    mut shift := 0
+    while shift < 64:
+        out.add((value >> shift) & 255)
+        shift = shift + 8
+
+fn read_u64_le(buf: List<u64>, offset: u64) -> u64:
+    mut word := 0
+    mut shift := 0
+    mut i := 0
+    while i < 8:
+        word = word | ((buf.get(offset + i).or(0) & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    return word
+
+fn unit_checksum(target_id: u64, abi_hash: u64, exports: List<u64>, imports: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, target_id)
+    h = fn_cache.mix_u64(h, abi_hash)
+    h = fn_cache.mix_u64(h, exports.len())
+    h = fn_cache.mix_u64(h, imports.len())
+    h = fn_cache.mix_u64(h, ops.len())
+    mut i := 0
+    while i < exports.len():
+        h = fn_cache.mix_u64(h, exports.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < imports.len():
+        h = fn_cache.mix_u64(h, imports.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < ops.len():
+        h = fn_cache.mix_u64(h, ops.get(i).or(0))
+        h = fn_cache.mix_u64(h, dsts.get(i).or(0))
+        h = fn_cache.mix_u64(h, a1s.get(i).or(0))
+        h = fn_cache.mix_u64(h, a2s.get(i).or(0))
+        h = fn_cache.mix_u64(h, tys.get(i).or(0))
+        i = i + 1
+    return h
+
+## Encode a single typed TAC compilation unit with export/import symbol tables.
+pub fn encode_unit(target_id: u64, abi_hash: u64, exports: List<u64>, imports: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, mut out_bytes: List<u64>) -> u64:
+    n := ops.len()
+    if dsts.len() != n or a1s.len() != n or a2s.len() != n or tys.len() != n:
+        return 1
+    if exports.len() > 65536 or imports.len() > 65536 or n > 1000000:
+        return 2
+    chk := unit_checksum(target_id, abi_hash, exports, imports, ops, dsts, a1s, a2s, tys)
+    append_u64_le(out_bytes, magic())
+    append_u64_le(out_bytes, version())
+    append_u64_le(out_bytes, target_id)
+    append_u64_le(out_bytes, abi_hash)
+    append_u64_le(out_bytes, exports.len())
+    append_u64_le(out_bytes, imports.len())
+    append_u64_le(out_bytes, n)
+    append_u64_le(out_bytes, chk)
+    mut i := 0
+    while i < exports.len():
+        append_u64_le(out_bytes, exports.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < imports.len():
+        append_u64_le(out_bytes, imports.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, ops.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, dsts.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, a1s.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, a2s.get(i).or(0))
+        i = i + 1
+    i = 0
+    while i < n:
+        append_u64_le(out_bytes, tys.get(i).or(0))
+        i = i + 1
+    return 0
+
+## Decode and validate a .laras-ir unit against expected target_id and abi_hash.
+## Returns 0 on valid unit, nonzero on magic/version/target/ABI/length/checksum failure.
+pub fn decode_unit(raw: List<u64>, expected_target: u64, expected_abi: u64, mut exports: List<u64>, mut imports: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    if raw.len() < 64:
+        return 1
+    if read_u64_le(raw, 0) != magic():
+        return 2
+    if read_u64_le(raw, 8) != version():
+        return 3
+    target_id := read_u64_le(raw, 16)
+    if target_id != expected_target:
+        return 4
+    abi_hash := read_u64_le(raw, 24)
+    if abi_hash != expected_abi:
+        return 5
+    exp_n := read_u64_le(raw, 32)
+    imp_n := read_u64_le(raw, 40)
+    inst_n := read_u64_le(raw, 48)
+    if exp_n > 65536 or imp_n > 65536 or inst_n > 1000000:
+        return 6
+    expected_len := 64 + (exp_n + imp_n + inst_n * 5) * 8
+    if raw.len() != expected_len:
+        return 7
+    stored_chk := read_u64_le(raw, 56)
+
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, target_id)
+    h = fn_cache.mix_u64(h, abi_hash)
+    h = fn_cache.mix_u64(h, exp_n)
+    h = fn_cache.mix_u64(h, imp_n)
+    h = fn_cache.mix_u64(h, inst_n)
+
+    exp_off := 64
+    imp_off := exp_off + exp_n * 8
+    ir_off := imp_off + imp_n * 8
+
+    mut i := 0
+    while i < exp_n:
+        h = fn_cache.mix_u64(h, read_u64_le(raw, exp_off + i * 8))
+        i = i + 1
+    i = 0
+    while i < imp_n:
+        h = fn_cache.mix_u64(h, read_u64_le(raw, imp_off + i * 8))
+        i = i + 1
+    i = 0
+    while i < inst_n:
+        h = fn_cache.mix_u64(h, read_u64_le(raw, ir_off + i * 8))
+        h = fn_cache.mix_u64(h, read_u64_le(raw, ir_off + (inst_n + i) * 8))
+        h = fn_cache.mix_u64(h, read_u64_le(raw, ir_off + (2 * inst_n + i) * 8))
+        h = fn_cache.mix_u64(h, read_u64_le(raw, ir_off + (3 * inst_n + i) * 8))
+        h = fn_cache.mix_u64(h, read_u64_le(raw, ir_off + (4 * inst_n + i) * 8))
+        i = i + 1
+    if h != stored_chk:
+        return 8
+
+    i = 0
+    while i < exp_n:
+        exports.add(read_u64_le(raw, exp_off + i * 8))
+        i = i + 1
+    i = 0
+    while i < imp_n:
+        imports.add(read_u64_le(raw, imp_off + i * 8))
+        i = i + 1
+    i = 0
+    while i < inst_n:
+        ops.add(read_u64_le(raw, ir_off + i * 8))
+        dsts.add(read_u64_le(raw, ir_off + (inst_n + i) * 8))
+        a1s.add(read_u64_le(raw, ir_off + (2 * inst_n + i) * 8))
+        a2s.add(read_u64_le(raw, ir_off + (3 * inst_n + i) * 8))
+        tys.add(read_u64_le(raw, ir_off + (4 * inst_n + i) * 8))
+        i = i + 1
+    return 0

@@ -1,0 +1,96 @@
+#! Verify .laras-ir unit serialization, symbol export/import tables, and corruption/version rejection.
+use:
+    alloc.list
+    ir_unit
+
+fn main() -> u64:
+    if ir_unit.magic() != 1279871570 or ir_unit.version() != 1:
+        println("IR_UNIT: FAIL constants")
+        return 1
+
+    mut exports := [100, 102]
+    mut imports := [200]
+    mut ops := [10, 20, 30]
+    mut dsts := [1, 2, 3]
+    mut a1s := [4, 5, 6]
+    mut a2s := [7, 8, 9]
+    mut tys := [50, 51, 52]
+    mut raw: List<u64> := []
+
+    if ir_unit.encode_unit(1, 7777, exports, imports, ops, dsts, a1s, a2s, tys, raw) != 0:
+        println("IR_UNIT: FAIL encode")
+        return 2
+
+    mut d_exp: List<u64> := []
+    mut d_imp: List<u64> := []
+    mut d_ops: List<u64> := []
+    mut d_dsts: List<u64> := []
+    mut d_a1s: List<u64> := []
+    mut d_a2s: List<u64> := []
+    mut d_tys: List<u64> := []
+
+    if ir_unit.decode_unit(raw, 1, 7777, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) != 0:
+        println("IR_UNIT: FAIL decode valid unit")
+        return 3
+    if d_exp.len() != 2 or d_exp.get(1).or(0) != 102 or d_imp.len() != 1 or d_imp.get(0).or(0) != 200:
+        println("IR_UNIT: FAIL symbol table mismatch")
+        return 4
+    if d_ops.len() != 3 or d_ops.get(2).or(0) != 30 or d_tys.get(0).or(0) != 50:
+        println("IR_UNIT: FAIL ir payload mismatch")
+        return 5
+
+    # Reject target mismatch
+    if ir_unit.decode_unit(raw, 2, 7777, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_UNIT: FAIL accepted wrong target")
+        return 6
+
+    # Reject ABI mismatch
+    if ir_unit.decode_unit(raw, 1, 8888, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_UNIT: FAIL accepted wrong abi")
+        return 7
+
+    # Reject bad version
+    saved_ver := raw.get(8).or(0)
+    raw.set(8, saved_ver ^ 1)
+    if ir_unit.decode_unit(raw, 1, 7777, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_UNIT: FAIL accepted bad version")
+        return 8
+    raw.set(8, saved_ver)
+
+    # Reject corrupt payload (checksum mismatch)
+    last_idx := raw.len() - 1
+    saved_last := raw.get(last_idx).or(0)
+    raw.set(last_idx, saved_last ^ 1)
+    if ir_unit.decode_unit(raw, 1, 7777, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_UNIT: FAIL accepted corrupt checksum")
+        return 9
+    raw.set(last_idx, saved_last)
+
+    # Reject truncated buffer
+    mut trunc: List<u64> := []
+    mut i := 0
+    while i < 40:
+        trunc.add(raw.get(i).or(0))
+        i = i + 1
+    if ir_unit.decode_unit(trunc, 1, 7777, d_exp, d_imp, d_ops, d_dsts, d_a1s, d_a2s, d_tys) == 0:
+        println("IR_UNIT: FAIL accepted truncated unit")
+        return 10
+
+    trunc.free()
+    d_exp.free()
+    d_imp.free()
+    d_ops.free()
+    d_dsts.free()
+    d_a1s.free()
+    d_a2s.free()
+    d_tys.free()
+    raw.free()
+    exports.free()
+    imports.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+    println("IR_UNIT: PASS (10/10 checks)")
+    return 0
