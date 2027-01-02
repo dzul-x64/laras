@@ -128,19 +128,29 @@ StringLit       := '"' { Text | "\\(" Expr ")" } '"' ;                          
 | P2 short-circuit | `false and (1 / zero == 0)` | prints `sc_ok`, `rc=0` (no trap) | `implemented` |
 | P3 interpolation | `f"f={count}"` and `"s=\(count)"` | prints `f=7` and `s=7`, `rc=0` | `implemented` |
 | P4 operator `?` | `value := fail_test(0)?` | `LARAS_80` (and `laras_to_tac.laras:1885` rejects `75`) | `proposed` (not yet implemented) |
-| P5 after `return` | `return 0\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `unresolved` |
+| P5 after `return` | `return 0\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `known divergence` |
+| P6 after `break` | `break\nprintln("dead")` | compiles (`rc=0`) — not yet rejected | `known divergence` |
+| P7 `not (true or (1 / zero == 0))` | `-O0` vs `-O2` | `-O0` prints `OK` (`rc=0`); **`-O2` prints `BUG_O2` (`rc=1`)** | `known divergence` (real `-O2` optimizer bug caught by G2) |
 | Manifest `Project(...)` | `manifest_value.laras` (T04) | `PROJECT_VALUE_VERIFY: PASS (7/7 A03/A04)` | `implemented` (leaf evaluator; CLI wire pending) |
 | A02 shorthand | `pack_pair(ticket: 9, owner)` (T03) | `ARGUMENT_BINDING_VERIFY: PASS (3/3)`, neg `81/81/81` | `implemented` |
 
-### 2.5 Consolidated Open Owner Decisions (Before Freezing G1)
+### 2.5 Frozen Owner Decisions (G1 — 2027-01-02)
 
-1. **Trailing statements after `return`:** Reject as compile error (matching `break`/`continue`), warn as unreachable, or keep allowed?
-2. **Script exit code rule:** Confirm statement-only scripts always exit `0` when no trap/error occurs, and whether a trailing integer expression is rejected or printed (never silently used as exit code).
-3. **Implicit tail expression scope:** Approve exact rollout order for `fn`, closure, expression blocks, and module-as-value (`config.laras`).
-4. **Error propagation `?`:** Approve adding postfix `?` for `Result<T, E>` (and `Option<T>`) with no implicit error conversion.
-5. **Reversed bare identifiers before label:** Decide when to enable strict `LARAS_81` rejection for `foo(ticket, owner)` (currently deferred to avoid breaking legacy callers without migration).
-6. **`gpmdi` signature migration:** Approve when `gpmdi` operations transition from sentinel `u64` to typed `Result<..., AllocError>` alongside automatic LIFO cleanup (H9).
-7. **Default integer literal typing:** Keep `u64` default for unconstrained integer literals or expand full context-sensitive inference (`i64` for signed literals).
+Status: **FROZEN** on semantics; implementation status is tracked separately per item below.
+
+1. **Structurally unreachable statements (`return`, `break`, `continue`):** Compile-time error, independent of optimization level. *(Status: `break`/`continue` reject trailing statements; `return` is a **known divergence** — HEAD `2653403` returns `rc=0`, probe P5.)*
+2. **Script exit code:** A script that finishes normally exits `0`. A trailing integer expression never silently becomes the process exit code; non-zero exit codes require an explicit mechanism. *(Status: `approved target` — HEAD still requires `fn main` -> `LARAS_91`.)*
+3. **Implicit tail expression:** Unified rule across functions, closures, expression blocks, and module-as-value (`Project(...)`). Explicit `return` remains for early return. A declaration-only module never implicitly yields a value. *(Status: `manifest_value.laras` implemented; `fn`/closure/block is `approved target` — HEAD returns `LARAS_87`, probe P1.)*
+4. **Error propagation `?`:** Approved for `Result` and `Option`. Preserves error category/type, ownership, evaluation order, and deterministic cleanup. No implicit error conversion or silent `Option`/`Result` mixing. *(Status: `approved target` — HEAD rejects token `75` with code `40` at `laras_to_tac.laras:1885`.)*
+5. **Deterministic A02 binding:** Unprefixed bare local identifier acts as shorthand. Conflicting positional vs named mappings that change interpretation must be rejected. Migrate legacy callers before enforcing strict reversed-bare-ident rejection; never silently reorder. *(Status: shorthand after label `implemented` at `8a9d6db`; reversed-bare-ident strict rejection is `approved target` pending caller migration.)*
+6. **GPMDI priority migration:** Migrate `gpmdi` toward typed resource handles, `Result`, ownership, borrowing, and automatic H9 cleanup ahead of broad DX migration. `gpmdi` remains the sole managed-memory gate and `pace` stays private. Preserve primary error and cleanup failure info; add zero unnecessary heap allocation. *(Status: `approved target`.)*
+7. **Contextual integer literal inference:** When a unique type context exists and the mathematical value fits losslessly, infer that type. Unconstrained fallback is `u64` (non-negative) or `i64` (negative). Reject overflow, unproven narrowing, and ambiguity. *(Status: `approved target`.)*
+8. **Actual parser grammar vs ideal precedence (no silent freeze of bugs):** Do **not** freeze misleading precedence merely because `prec_of` currently implements it.
+   - **Risky combinations flagged for explicit parentheses:**
+     - Bitwise (`|`, `^`, `&` at `prec_of` levels `3..5`) mixed with comparison (`==..>=` at level `6`): e.g. `a & mask == 0` parses as `a & (mask == 0)` in current `laras_to_tac.laras:627-647` — **require explicit parentheses** `(a & mask) == 0`.
+     - Shift (`<<`, `>>` at level `7`) mixed with additive (`+`, `-` at level `8`): e.g. `1 << n + 1` parses as `1 << (n + 1)` — **require explicit parentheses** `(1 << n) + 1`.
+     - Cast (`as <Type>`) and index (`[...]`) bind tighter than binary ops in the postfix loop — keep parenthesized when casting a compound expression: `(x + y) as u8`.
+   - Any future change to `prec_of` must first report affected callers across the repo before flipping precedence.
 
 ### 2.6 Corrected Idiomatic Resource Example (`gpmdi` Doing Real Domain Work)
 

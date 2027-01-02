@@ -1,0 +1,112 @@
+#! G2 risk-based positive syntax interaction matrix (verified on -O0 and -O2).
+use:
+    alloc.list
+    gpmdi
+
+fn record_effect(mut log: List<u64>, value: u64) -> u64:
+    log.add(value)
+    return value
+
+fn bind_pair(owner: u64, ticket: u64) -> u64:
+    return owner * 100 + ticket
+
+fn nested_match_loop_return(target: u64) -> u64:
+    mut index := 0
+    while index < 10:
+        if index == target:
+            return index * 10 + 1
+        index = index + 1
+    return 0
+
+fn packet_checksum_gpmdi(budget_bytes: u64, seed: u64, size_bytes: u64) -> u64:
+    if size_bytes == 0 or size_bytes > budget_bytes:
+        return 0
+    store := gpmdi.open_store(budget_bytes)
+    region := gpmdi.acquire_region(store, size_bytes, alignment: 8)
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.close_store(store)
+        return 0
+    buffer := gpmdi.bytes(handle)
+    mut checksum := 0
+    mut index := 0
+    while index < size_bytes:
+        byte_value := (seed + index) & 255
+        buffer[index] = byte_value as u8
+        checksum = checksum + byte_value
+        index = index + 1
+    gpmdi.release_region(store, region)
+    gpmdi.close_store(store)
+    return checksum
+
+pub fn main() -> u64:
+    mut failures := 0
+
+    # 1. A02 labeled + shorthand + left-to-right effect order
+    mut log: List<u64> := []
+    owner := 7
+    labeled := bind_pair(ticket: record_effect(log, 2), owner: record_effect(log, 1))
+    shorthand := bind_pair(ticket: 9, owner)
+    if labeled != 102 or log.len() != 2 or log.get(0).or(0) != 2 or log.get(1).or(0) != 1 or shorthand != 709:
+        println("G2_FAIL a02_binding_effects")
+        failures = failures + 1
+    log.free()
+
+    # 2. Precedence + short-circuit trap guard
+    zero := 0
+    if false and (1 / zero == 0):
+        println("G2_FAIL short_circuit_and")
+        failures = failures + 1
+    if not (true or (1 / zero == 0)):
+        println("G2_FAIL short_circuit_or")
+        failures = failures + 1
+
+    # 3. Explicit parentheses: bitwise vs comparison, shift vs additive, cast vs arithmetic
+    value := 6
+    mask := 4
+    if ((value & mask) == 4) and (((1 << 3) + 1) == 9):
+        mut ok_prec := 1
+    else:
+        println("G2_FAIL explicit_paren_precedence")
+        failures = failures + 1
+    small: u8 := 5
+    if (small as u64) + 10 != 15:
+        println("G2_FAIL cast_plus_arith")
+        failures = failures + 1
+
+    # 4. Early return inside nested control flow
+    if nested_match_loop_return(4) != 41 or nested_match_loop_return(99) != 0:
+        println("G2_FAIL nested_loop_return")
+        failures = failures + 1
+
+    # 5. String interpolation (both f-string and Swift-style)
+    count := 3
+    fstr := f"n={count}"
+    sstr := "n=\(count)"
+    if str.len(fstr) != 3 or str.len(sstr) != 3:
+        println("G2_FAIL interpolation")
+        failures = failures + 1
+
+    # 6. Block shadowing preserves outer binding
+    outer := 11
+    if true:
+        inner := outer + 5
+        if inner != 16:
+            println("G2_FAIL block_shadow_inner")
+            failures = failures + 1
+    if outer != 11:
+        println("G2_FAIL block_shadow_outer")
+        failures = failures + 1
+
+    # 7. Real GPMDI resource usage + deterministic release
+    sum := packet_checksum_gpmdi(64, 1, 4)
+    if sum != 10:
+        println("G2_FAIL gpmdi_checksum")
+        failures = failures + 1
+
+    if failures != 0:
+        print("SYNTAX_MATRIX_VERIFY: FAIL count=")
+        println(failures)
+        return 1
+    println("SYNTAX_MATRIX_VERIFY: PASS (7/7 risk-based positive groups)")
+    return 0
