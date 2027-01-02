@@ -345,14 +345,16 @@ fn scan_signature(source: string, kinds: List<u64>, vals: List<u64>, sts: List<u
     state.set(base + 2, count)
     return 0
 
-fn register_type(state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64) -> u64:
-    index := last_def_index(ops, dsts, reg)
+fn register_type_from_def(state: List<u64>, tys: List<u64>, reg: u64, index: u64) -> u64:
     if index != 999999:
         return tys.get(index).or(999)
     base := tac_state.st_get(state, 5)
     if reg >= tac_state.st_get(state, base + 2):
         return 999
     return tac_state.st_get(state, base + 4 + reg * 2)
+
+fn register_type(state: List<u64>, ops: List<u64>, dsts: List<u64>, tys: List<u64>, reg: u64) -> u64:
+    return register_type_from_def(state, tys, reg, last_def_index(ops, dsts, reg))
 
 fn check_value(state: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, tys: List<u64>, reg: u64, expected: u64) -> u64:
     index := last_def_index(ops, dsts, reg)
@@ -3368,8 +3370,8 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                             tac_state.st_set(st_buffer, 3, 52)
                             with_lists_free(with_names, with_values, header_names)
                             return 0
-                    ev_type_kind := register_type(st_buffer, ops, dsts, tys, ev)
                     ev_def := last_def_index(ops, dsts, ev)
+                    ev_type_kind := register_type_from_def(st_buffer, tys, ev, ev_def)
                     if ev_type_kind != rules.type_mut_list() and ev_type_kind != rules.type_list():
                         if ev_def == 999999 or ops.get(ev_def).or(0) != tac.op_list_new():
                             tac_state.st_set(st_buffer, 3, rules.error_type_mismatch())
@@ -3883,7 +3885,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                             return 0
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                     continue
                 elif tac_state.tk_at(kinds, ap + 1) == 77:
                     # Dart-style brace literals:
@@ -3914,7 +3916,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                             tac_collections.emit_map_init(dv, st_buffer, ops, dsts, a1s, a2s, tys)
                         sym_h.add(nh)
                         bind_register(sym_v, dv, writable)
-                        cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                        cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                         tac_state.st_set(st_buffer, 0, ap + 3)
                         continue
                     dv := tac_state.fresh_vreg(st_buffer)
@@ -3982,7 +3984,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                             return 0
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                     continue
                 elif tac_state.tk_at(kinds, ap + 1) == 62:
                     mut after_set := 0
@@ -4004,7 +4006,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac_collections.emit_set_init(dv, st_buffer, ops, dsts, a1s, a2s, tys)
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                     tac_state.st_set(st_buffer, 0, after_set)
                     continue
                 elif tac_state.tk_at(kinds, ap + 1) == 63:
@@ -4027,7 +4029,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac_collections.emit_map_init(dv, st_buffer, ops, dsts, a1s, a2s, tys)
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                     tac_state.st_set(st_buffer, 0, after_map)
                     continue
                 elif tac_state.tk_at(kinds, ap + 1) == 54:
@@ -4046,7 +4048,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_new(), dv, 0, 0, rules.type_mut_list())
                     sym_h.add(nh)
                     bind_register(sym_v, dv, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, dv, brk_stk.len())
                     tac_state.st_set(st_buffer, 0, after_list)
                     continue
                 tac_state.st_set(st_buffer, 0, ap + 1)
@@ -4061,7 +4063,7 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                         return 0
                     sym_h.add(nh)
                     bind_register(sym_v, ev, writable)
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), ev, brk_stk.len())
+                    cleanup_push(st_buffer, sym_h.len() - 1, ev, brk_stk.len())
                     continue
                 mut source_type_kind := register_type(st_buffer, ops, dsts, tys, ev)
                 mut is_c := 0
@@ -4089,10 +4091,11 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                 # Only register owned list resources for list_free cleanup.
                 # Scalars, borrowed references and non-owning copies must not
                 # be registered (would emit spurious list_free on non-list data).
+                new_bi := sym_h.len() - 1
                 if ann_type_kind == rules.type_list() or ann_type_kind == rules.type_mut_list():
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, new_bi, dv, brk_stk.len())
                 if ann_type_kind == rules.type_enum():
-                    cleanup_push(st_buffer, binding_index(sym_h, nh), dv, brk_stk.len())
+                    cleanup_push(st_buffer, new_bi, dv, brk_stk.len())
                 continue
             if opcode_tk == 25:
                 # assignment =
@@ -4100,11 +4103,12 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                 ev := parse_expr(source, kinds, vals, sts, lens, function_names, modules, sym_h, sym_v, 1, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
                 if tac_state.st_get(st_buffer, 3) != 0:
                     return 0
-                sv := find_sym_vreg(sym_h, sym_v, nh)
-                if sv == 999999:
+                bi_asg := binding_index(sym_h, nh)
+                if bi_asg == 999999:
                     tac_state.st_set(st_buffer, 3, 83)
                     return 0
-                binding := sym_v.get(binding_index(sym_h, nh)).or(0)
+                binding := sym_v.get(bi_asg).or(0)
+                sv := binding / 4
                 if (binding & 1) == 0:
                     tac_state.st_set(st_buffer, 3, 49)
                     return 0
@@ -4117,13 +4121,12 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                 mut bflags := binding
                 if (destination_type_kind == rules.type_mut_list() or destination_type_kind == rules.type_list()) and (bflags & 2) == 0:
                     tac.emit_inst(ops, dsts, a1s, a2s, tys, tac.op_list_free(), 0, sv, 0, 0)
-                    sym_v.set(binding_index(sym_h, nh), bflags | 2)
+                    sym_v.set(bi_asg, bflags | 2)
                 d_idx2 := last_def_index(ops, dsts, ev)
-                mut source_ty2 := register_type(st_buffer, ops, dsts, tys, ev)
+                mut source_ty2 := register_type_from_def(st_buffer, tys, ev, d_idx2)
                 mut is_c2 := 0
                 mut c_val2 := 0
                 if d_idx2 != 999999:
-                    source_ty2 = tys.get(d_idx2).or(rules.type_u64())
                     if ops.get(d_idx2).or(0) == tac.op_iconst():
                         is_c2 = 1
                         c_val2 = a1s.get(d_idx2).or(0)
@@ -4139,16 +4142,17 @@ fn parse_statements(source: string, kinds: List<u64>, vals: List<u64>, sts: List
                     tac_state.st_set(st_buffer, 0, ap + 1)
                     tac_state.st_set(st_buffer, 3, crc2)
                     return 0
-                sym_v.set(binding_index(sym_h, nh), bflags - (bflags & 2))
+                sym_v.set(bi_asg, bflags - (bflags & 2))
                 continue
             if opcode_tk >= 30 and opcode_tk <= 34 and tac_state.tk_at(kinds, ap + 1) == 25:
                 # compound assignment: +=, -=, *=, /=, %=
                 tac_state.st_set(st_buffer, 0, ap + 2)
-                sv := find_sym_vreg(sym_h, sym_v, nh)
-                if sv == 999999:
+                bi_cmp := binding_index(sym_h, nh)
+                if bi_cmp == 999999:
                     tac_state.st_set(st_buffer, 3, 83)
                     return 0
-                binding := sym_v.get(binding_index(sym_h, nh)).or(0)
+                binding := sym_v.get(bi_cmp).or(0)
+                sv := binding / 4
                 if (binding & 1) == 0:
                     tac_state.st_set(st_buffer, 3, 49)
                     return 0
