@@ -221,3 +221,42 @@ Verifikasi Tahap C:
 - `laras verify std`: `PASS`
 - `laras doctor`: `42`
 - `LSP_VERIFY: PASS (13/13, frames=6)`
+
+---
+
+## 9. Hasil Optimasi `lower_ns` (O(1) `fn_ht`, `resolve_type_annotation_flags`, & `last_def_index` Fast-Reject)
+
+Perubahan di [compiler/ir/laras_to_tac.laras](../../compiler/ir/laras_to_tac.laras):
+- **`c359aed`:** open-addressing hash table O(1) untuk `resolve_function`, `resolve_function_span`, dan `prescan_fns` (trailer `FN_HT_MAGIC` di `function_names`, tanpa mengubah 163 *signature* fungsi); `resolve_type_annotation_flags` melewati pemindaian penuh `type`/`enum` saat flag = 0 (0 deklarasi `type`/`enum` di 18 modul kompiler); `slice<` dicek sebelum `resolve_type_annotation_flags` di `scan_signature`.
+- **Terbaru (`last_def_index` + `imported_source_in`):** cek `dsts.get(index).or(0) == vreg` **sebelum** 18 perbandingan opcode di `last_def_index` (**−7,05 B instruksi / −60% pada `-O0`!**); cek panjang nama modul terlebih dulu di `imported_source_in`.
+
+### Bootstrap Penuh (`laras_bootstrap install`)
+
+| Mode | Baseline Awal | Sesudah `#2` (`70b2056`) | **Terbaru (`last_def_index`)** | Percepatan vs Awal |
+|---|---:|---:|---:|---:|
+| **`install` (fast G1)** | 30.796 ms | 8.586 ms | **2.682 ms** | **11,48×** |
+| **`install --verify` (`G2 == G3`)** | 54.486 ms | 16.327 ms | **5.594 ms** | **9,74×** |
+
+### Self-Compile `laras-native` (`perf stat` + `--timing`, 192 modul, 1.001.655 B, 120.741 TAC ops)
+
+| Metrik | Baseline (`e0ea370`) | Tahap C (`c796dcd`) | `fn_ht` + `rta` (`c359aed`) | **Terbaru (`last_def_index`)** |
+|---|---:|---:|---:|---:|
+| **`-O0 total_ns`** | 17.811,2 ms | 3.298,3 ms | 3.109,6 ms | **1.215,0 ms (14,66×)** |
+| **`-O0 lower_ns`** | 10.607,1 ms | 3.048,7 ms | 2.858,1 ms | **947,0 ms (11,20×)** |
+| **`-O0 cycles`** | — | 6,02 B | 5,78 B | **2,31 B (-60,1%)** |
+| **`-O0 instructions`** | — | 13,36 B | 11,77 B | **4,72 B (-59,9%)** |
+| **`-O0 branches`** | — | 1,83 B | 1,63 B | **650,5 M (-60,2%)** |
+| **`-O0 branch-misses`** | — | 0,46% | 0,51% | **0,31%** |
+| **`-O2 total_ns`** | 18.046,1 ms | 3.984,7 ms | 3.784,4 ms | **2.001,5 ms (9,02×)** |
+| **`-O2 lower_ns`** | 10.212,0 ms | 3.025,6 ms | 2.776,3 ms | **940,8 ms (10,85×)** |
+| **`-O2 cycles`** | — | 7,37 B | 7,14 B | **3,83 B (-46,4%)** |
+| **`-O2 instructions`** | — | 16,56 B | 14,97 B | **7,92 B (-47,1%)** |
+| **`-O2 branches`** | — | 2,27 B | 2,07 B | **1,09 B (-47,4%)** |
+| **`-O2 branch-misses`** | — | 0,46% | 0,50% | **0,38%** |
+
+Verifikasi:
+- Fixed point **`G2 == G3` byte-identical**: `bfa8ef9a3254c8ae108b66d2e1b362dd1c985c7fd65718fbf69af00b5d189222`
+- `lto_verify.laras` `-O0` & `-O2`: `PASS result=48 banner=LTO_SHARED_LITERAL_CHECK`
+- `laras verify std`: `PASS`
+- `laras doctor`: `42` (`LSP_VERIFY: PASS (13/13, frames=6)`)
+- `git diff --check`: bersih
