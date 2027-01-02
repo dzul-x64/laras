@@ -5257,6 +5257,9 @@ pub fn lower_unit_prelexed_cached(source: string, modules: List<u64>, kinds: Lis
         return 93
     tac_state.st_set(st_buffer, 0, 0)
     if require_main == 1 and tac_state.st_get(st_buffer, 4) == 0:
+        if modules.len() <= 4 and has_top_level_script_stmt(source, kinds, sts, lens) == 1:
+            wrap_top_level_script(source)
+            return lower_unit(sb.as_str(), modules, out_entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens, require_main)
         return 91
     sig_digest := compute_decl_sig_digest(source, kinds, sts, lens, function_names)
     fn_count := fn_ht_base(function_names)
@@ -5466,6 +5469,66 @@ fn lower_one_function(source: string, kinds: List<u64>, vals: List<u64>, sts: Li
     sym_h.free()
     sym_v.free()
 
+fn has_top_level_script_stmt(source: string, kinds: List<u64>, sts: List<u64>, lens: List<u64>) -> u64:
+    mut cursor: u64 := 0
+    mut depth: u64 := 0
+    while cursor < kinds.len():
+        tk := tac_state.tk_at(kinds, cursor)
+        if tk == 99:
+            break
+        if tk == 91:
+            depth = depth + 1
+            cursor = cursor + 1
+            continue
+        if tk == 92:
+            if depth > 0:
+                depth = depth - 1
+            cursor = cursor + 1
+            continue
+        if tk == 90 or tk == 1:
+            cursor = cursor + 1
+            continue
+        if depth == 0:
+            # Declarations allowed without main: pub(1), fn(2), const(5), use(56), struct(58), enum(59), trait(68), impl(69), type(ident)
+            if tk == 2 or tk == 5 or tk == 56 or tk == 58 or tk == 59 or tk == 68 or tk == 69:
+                while cursor < kinds.len() and tac_state.tk_at(kinds, cursor) != 90 and tac_state.tk_at(kinds, cursor) != 99:
+                    cursor = cursor + 1
+                continue
+            if tk == 10 and token_word_eq(source, sts, lens, cursor, "type") == 1:
+                while cursor < kinds.len() and tac_state.tk_at(kinds, cursor) != 90 and tac_state.tk_at(kinds, cursor) != 99:
+                    cursor = cursor + 1
+                continue
+            return 1
+        cursor = cursor + 1
+    return 0
+
+fn wrap_top_level_script(source: string) -> u64:
+    # Copy source bytes before touching sb (native_cc passes sb.as_str() as source).
+    orig_length := str.len(source)
+    mut orig: List<u64> := []
+    mut ci := 0
+    while ci < orig_length:
+        orig.add(str.at(source, ci))
+        ci = ci + 1
+    sb.reset()
+    sb.str("pub fn main() -> u64:\n")
+    mut pos: u64 := 0
+    while pos < orig_length:
+        mut line_end := pos
+        while line_end < orig_length and orig.get(line_end).or(0) != 10:
+            line_end = line_end + 1
+        if line_end > pos:
+            sb.str("    ")
+            mut k := pos
+            while k < line_end:
+                sb.byte(orig.get(k).or(0))
+                k = k + 1
+            sb.byte(10)
+        pos = line_end + 1
+    sb.str("    return 0\n")
+    orig.free()
+    return 0
+
 fn lower_from_tokens(source: string, modules: List<u64>, mut out_entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>, require_main: u64, kinds: List<u64>, vals: List<u64>, sts: List<u64>, lens: List<u64>, mut st_buffer: List<u64>, mut function_names: List<u64>) -> u64:
     if modules.len() <= 4 and has_lambda(kinds) == 1:
         mut lam_rc: List<u64> := []
@@ -5496,6 +5559,9 @@ fn lower_from_tokens(source: string, modules: List<u64>, mut out_entry: List<u64
         return 93
     tac_state.st_set(st_buffer, 0, 0)
     if require_main == 1 and tac_state.st_get(st_buffer, 4) == 0:
+        if modules.len() <= 4 and has_top_level_script_stmt(source, kinds, sts, lens) == 1:
+            wrap_top_level_script(source)
+            return lower_unit(sb.as_str(), modules, out_entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens, require_main)
         return 91
 
     while tac_state.st_get(st_buffer, 3) == 0:
