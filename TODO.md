@@ -35,8 +35,12 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   [pgo_hot_sites_verify.laras](compiler/laras_native/pgo_hot_sites_verify.laras)
   (`ddf0b1a`, `PGO branches=10053 taken=1290`), dan uji saturasi 70 lokasi di
   [pgo_overflow_sites_verify.laras](compiler/laras_native/pgo_overflow_sites_verify.laras)
-  (`PGO branches=63 taken=63`, `O0–O3` identik tanpa korup frame). Tersisa:
-  format dinamis tanpa batas tetap, build langsung, dan dukungan Windows.
+  (`aac2167`, `PGO branches=63 taken=63`). Codec trailer v2 dinamis kompatibel
+  mundur dengan v1 tersedia di
+  [pgo_profile.laras](compiler/backend/pgo_profile.laras) (`cf95189`) dan lulus
+  [pgo_format_verify.laras](compiler/laras_native/pgo_format_verify.laras)
+  (`12/12`). Tersisa: wiring tabel situs dinamis di `tac_x64.laras`
+  (`emit_process_entry`), build langsung, dan dukungan Windows.
 - [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
   diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
   bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG
@@ -46,12 +50,16 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   panggilan tidak langsung.
 - [ ] **Kompilasi inkremental.** Perubahan profil memakai ulang TAC terverifikasi.
   Cache layer menyimpan hasil pengujian. Logika kunci cache & invalidasi 10 kasus
-  (hit tanpa perubahan, edit privat, edit dep, edit API, target, versi kompiler,
-  level opt, dep dihapus, magic salah, checksum rusak) diverifikasi lewat
+  diverifikasi lewat
   [incremental_key_verify.laras](compiler/laras_native/incremental_key_verify.laras)
-  (`0691969`, `O0–O3`). Tersisa: integrasi reuse persisten per fungsi ke disk di
-  driver kompiler beserta perbandingan hasil terhadap build bersih. Dua tes web
-  tetap berjalan sampai dependensi lengkap.
+  (`0691969`). Encoder/decoder + checksum
+  ([fn_cache.laras](compiler/backend/fn_cache.laras), `583cf0c`, `17/17`), I/O
+  disk aman (`8b6027a`, `5/5`), serta integrasi opt-in
+  `native_image.prepare_program_cached` (`54df353`) telah lulus paritas byte
+  clean/cold/warm/corrupt di
+  [fn_cache_parity_verify.laras](compiler/laras_native/fn_cache_parity_verify.laras)
+  (`bytes=7834 hits=0/0/1/0`). Tersisa: pengaktifan default per fungsi di driver
+  CLI dan uji NTFS Windows. Dua tes web tetap berjalan sampai dependensi lengkap.
 - [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns`,
   `p95_ns`, `tac_saved`, dan `FRAME O3` (`fns`, `max_frame_bytes`, `vreg_slots`,
   `stack_ops` via `native_image.frame_metrics`) bersama median, Q1/Q3, RSS, minor
