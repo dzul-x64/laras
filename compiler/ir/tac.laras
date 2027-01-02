@@ -2176,15 +2176,23 @@ fn opt_safe_dce_function(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
     mut out_a1s: List<u64> := []
     mut out_a2s: List<u64> := []
     mut used_gen: List<u64> := []
+    init_zeros(used_gen, 4096)
     mut fgen := 0
     mut changes := 0
+    olen := ops.len()
+    o_beg := op_fn_begin()
+    o_end := op_fn_end()
+    o_bs := op_byte_set()
+    o_ws := op_word_set()
+    o_ls := op_list_set()
+    o_ps := op_print_string()
 
     mut index := 0
-    while index < ops.len():
+    while index < olen:
         opcode := ops.get(index).or(0)
-        if opcode == op_fn_begin():
+        if opcode == o_beg:
             mut function_end := index + 1
-            while function_end < ops.len() and ops.get(function_end).or(0) != op_fn_end():
+            while function_end < olen and ops.get(function_end).or(0) != o_end:
                 function_end = function_end + 1
             fgen = fgen + 1
             # Mark all vregs read in [i, fn_end) in O(N)
@@ -2195,31 +2203,26 @@ fn opt_safe_dce_function(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                 if (fl & 8) != 0:
                     r1 := a1s.get(text_value).or(0)
                     if r1 < 4096:
-                        ensure_length(used_gen, r1 + 1)
-                        list_set_u64(used_gen, r1, fgen)
+                        used_gen.set(r1, fgen)
                 if (fl & 16) != 0:
                     r2 := a2s.get(text_value).or(0)
                     if r2 < 4096:
-                        ensure_length(used_gen, r2 + 1)
-                        list_set_u64(used_gen, r2, fgen)
-                if sop == op_byte_set() or sop == op_word_set() or sop == op_list_set():
+                        used_gen.set(r2, fgen)
+                if sop == o_bs or sop == o_ws or sop == o_ls:
                     owner := dsts.get(text_value).or(0)
                     if owner < 4096:
-                        ensure_length(used_gen, owner + 1)
-                        list_set_u64(used_gen, owner, fgen)
-                if sop >= op_print_string():
+                        used_gen.set(owner, fgen)
+                if sop >= o_ps:
                     r1 := a1s.get(text_value).or(0)
                     r2 := a2s.get(text_value).or(0)
                     if r1 < 4096:
-                        ensure_length(used_gen, r1 + 1)
-                        list_set_u64(used_gen, r1, fgen)
+                        used_gen.set(r1, fgen)
                     if r2 < 4096:
-                        ensure_length(used_gen, r2 + 1)
-                        list_set_u64(used_gen, r2, fgen)
+                        used_gen.set(r2, fgen)
                 text_value = text_value + 1
             # Copy fn_begin
             out_types.add(tys.get(index).or(0))
-            out_ops.add(ops.get(index).or(0))
+            out_ops.add(opcode)
             out_dsts.add(dsts.get(index).or(0))
             out_a1s.add(a1s.get(index).or(0))
             out_a2s.add(a2s.get(index).or(0))
@@ -2228,9 +2231,8 @@ fn opt_safe_dce_function(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                 sop := ops.get(text_value).or(0)
                 sd := dsts.get(text_value).or(0)
                 mut is_used := 1
-                if sd < 4096:
-                    if sd >= used_gen.len() or used_gen.get(sd).or(0) != fgen:
-                        is_used = 0
+                if sd < 4096 and used_gen.get(sd).or(0) != fgen:
+                    is_used = 0
                 if is_pure_nontrap_opcode(sop) == 1 and is_used == 0:
                     changes = changes + 1
                 else:
@@ -2240,7 +2242,7 @@ fn opt_safe_dce_function(mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<
                     out_a1s.add(a1s.get(text_value).or(0))
                     out_a2s.add(a2s.get(text_value).or(0))
                 text_value = text_value + 1
-            if function_end < ops.len():
+            if function_end < olen:
                 out_types.add(tys.get(function_end).or(0))
                 out_ops.add(ops.get(function_end).or(0))
                 out_dsts.add(dsts.get(function_end).or(0))
