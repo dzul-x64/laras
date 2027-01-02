@@ -1,0 +1,65 @@
+#! Verify native_image.frame_metrics reports deterministic spill_ops along with fns, max_frame_bytes, vreg_slots, stack_ops.
+use:
+    alloc.list
+    tac
+    native_image
+
+fn main() -> u64:
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+
+    # Minimal 1-function TAC: fn_begin, iconst r0=1, iconst r1=2, add r2=r0+r1, ret r2, fn_end
+    ops.add(tac.op_fn_begin())
+    dsts.add(0)
+    a1s.add(0)
+    a2s.add(0)
+
+    ops.add(tac.op_iconst())
+    dsts.add(0)
+    a1s.add(1)
+    a2s.add(0)
+
+    ops.add(tac.op_iconst())
+    dsts.add(1)
+    a1s.add(2)
+    a2s.add(0)
+
+    ops.add(tac.op_add())
+    dsts.add(2)
+    a1s.add(0)
+    a2s.add(1)
+
+    ops.add(tac.op_ret())
+    dsts.add(0)
+    a1s.add(2)
+    a2s.add(0)
+
+    ops.add(tac.op_fn_end())
+    dsts.add(0)
+    a1s.add(0)
+    a2s.add(0)
+
+    mut metrics: List<u64> := []
+    _ := native_image.frame_metrics(ops, dsts, a1s, a2s, metrics)
+    if metrics.len() < 5:
+        println("SPILL_METRICS: FAIL len=\(metrics.len())")
+        return 1
+    fns := metrics.get(0).or(0)
+    max_frame := metrics.get(1).or(0)
+    vreg_slots := metrics.get(2).or(0)
+    stack_ops := metrics.get(3).or(0)
+    spill_ops := metrics.get(4).or(0)
+    # 2 iconst (1 store each = 2) + 1 add (2 loads + 1 store = 3) + 1 ret (1 load = 1) = 6 spill_ops
+    if fns != 1 or max_frame == 0 or vreg_slots != 3 or stack_ops != 0 or spill_ops != 6:
+        println("SPILL_METRICS: FAIL fns=\(fns) frame=\(max_frame) slots=\(vreg_slots) stack=\(stack_ops) spill=\(spill_ops)")
+        return 2
+
+    metrics.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    println("SPILL_METRICS: PASS fns=\(fns) frame=\(max_frame) slots=\(vreg_slots) spill=\(spill_ops)")
+    return 0

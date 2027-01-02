@@ -314,13 +314,37 @@ pub fn build_image_opt_cached(cache_path: string, compiler_version: u64, is_linu
     text_lens.free()
     return status
 
-## Summarize function stack frame pressure and stack-allocation ops from verified TAC.
-## Appends fns, max_frame_bytes, total_vreg_slots and stack_alloc_ops to out_metrics.
+## Build an image with an explicit preloaded PGO profile (v1 or v2 decoded).
+pub fn build_image_opt_profile(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut text_bytes: List<u64> := []
+    mut text_offs: List<u64> := []
+    mut text_lens: List<u64> := []
+    mut samples: List<u64> := []
+    mut status := prepare_program(source, modules, structured, opt_level, samples, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    if status == 0:
+        status = emit_program(is_linux, bin, structured, opt_level, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens)
+    samples.free()
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    text_bytes.free()
+    text_offs.free()
+    text_lens.free()
+    return status
+
+## Summarize function stack frame pressure, stack-allocation ops, and estimated spill accesses from verified TAC.
+## Appends fns, max_frame_bytes, total_vreg_slots, stack_alloc_ops and spill_ops to out_metrics.
 pub fn frame_metrics(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, mut out_metrics: List<u64>) -> u64:
     mut fns := 0
     mut max_frame := 0
     mut total_slots := 0
     mut stack_ops := 0
+    mut spill_ops := 0
     mut i := 0
     while i < ops.len():
         op := ops.get(i).or(0)
@@ -334,11 +358,25 @@ pub fn frame_metrics(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
             total_slots = total_slots + slots
         elif op == tac.op_stack_words() or op == tac.op_stack_bytes():
             stack_ops = stack_ops + 1
+            spill_ops = spill_ops + 1
+        elif op == tac.op_iconst() or op == tac.op_string_lit() or op == tac.op_list_new() or op == tac.op_sb_length() or op == tac.op_sb_as_string():
+            spill_ops = spill_ops + 1
+        elif op == tac.op_copy() or op == tac.op_string_length() or op == tac.op_list_add() or op == tac.op_list_length() or op == tac.op_list_sum() or op == tac.op_fs_read():
+            spill_ops = spill_ops + 2
+        elif op == tac.op_br_false() or op == tac.op_param() or op == tac.op_ret() or op == tac.op_print_u64() or op == tac.op_print_string_value() or op == tac.op_list_free() or op == tac.op_sb_byte():
+            spill_ops = spill_ops + 1
+        elif op == tac.op_call():
+            spill_ops = spill_ops + 1
+        elif op == tac.op_label() or op == tac.op_jmp() or op == tac.op_fn_end() or op == tac.op_print_string() or op == tac.op_sb_reset() or op == tac.op_sb_flush():
+            mut ignored := 0
+        else:
+            spill_ops = spill_ops + 3
         i = i + 1
     out_metrics.add(fns)
     out_metrics.add(max_frame)
     out_metrics.add(total_slots)
     out_metrics.add(stack_ops)
+    out_metrics.add(spill_ops)
     return 0
 
 ## Emit from a prepared graph without repeating lowering or changing the verified instructions.

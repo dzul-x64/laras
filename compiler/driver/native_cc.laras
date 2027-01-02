@@ -17,6 +17,7 @@ use:
     tac_x64
     laras_to_tac
     native_image
+    pgo_profile
 
 fn copy_bin_to_buffer(bin: List<u64>, memory: slice<mut u8>, offset: u64) -> u64:
     mut index := 0
@@ -75,7 +76,16 @@ fn same_image(path: string, scratch: slice<mut u8>, image: List<u64>) -> u64:
             return 0
     return 0
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64) -> u64:
+fn is_option_flag(argument: string) -> u64:
+    if eq_argument(argument, "--json") == 1:
+        return 1
+    if eq_argument(argument, "-O0") == 1 or eq_argument(argument, "-O1") == 1 or eq_argument(argument, "-O2") == 1 or eq_argument(argument, "-O3") == 1:
+        return 1
+    if eq_argument(argument, "--fn-cache") == 1 or eq_argument(argument, "--pgo-profile") == 1:
+        return 1
+    return 0
+
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -88,9 +98,25 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
         return 6
 
     mut bin: List<u64> := []
-    built := native_image.build_image_opt(is_linux, source, modules, bin, structured, opt_level)
+    mut built := 0
+    if str.len(profile_path) > 0:
+        mut profile := [1]
+        mut meta: List<u64> := []
+        prc := pgo_profile.read_profile_file(profile_path, profile, meta)
+        meta.free()
+        if prc != 0:
+            profile.free()
+            bin.free()
+            println("NATIVE_CC_ERR: invalid or missing PGO profile")
+            return 7
+        built = native_image.build_image_opt_profile(is_linux, source, modules, bin, structured, opt_level, profile)
+        profile.free()
+    elif str.len(cache_path) > 0:
+        built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
+    else:
+        built = native_image.build_image_opt(is_linux, source, modules, bin, structured, opt_level)
     mut result := built
-    if built == 0 and (str.len(out_path) != 0 or (linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and eq_argument(linux.arg(4), "--json") == 0 and eq_argument(linux.arg(4), "-O0") == 0 and eq_argument(linux.arg(4), "-O1") == 0 and eq_argument(linux.arg(4), "-O2") == 0 and eq_argument(linux.arg(4), "-O3") == 0)):
+    if built == 0 and (str.len(out_path) != 0 or (linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and is_option_flag(linux.arg(4)) == 0)):
         result = publish(out_path, bin, is_linux, structured)
     bin.free()
     return result
@@ -105,7 +131,7 @@ fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> 
         if payload != 0:
             memory := linux.bytes(payload)
             mut unchanged := 0
-            if linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and eq_argument(linux.arg(4), "-O0") == 0 and eq_argument(linux.arg(4), "-O1") == 0 and eq_argument(linux.arg(4), "-O2") == 0 and eq_argument(linux.arg(4), "-O3") == 0:
+            if linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and is_option_flag(linux.arg(4)) == 0:
                 unchanged = same_image(linux.arg(4), memory, bin)
             if unchanged == 1:
                 wrc = 100
@@ -135,15 +161,27 @@ fn parse_opt_flag(argument: string) -> u64:
 
 ## Lower the source entry and write the requested target image to a fresh path.
 pub fn main() -> u64:
-    if linux.argc() < 3 or linux.argc() > 7:
-        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3]")
+    if linux.argc() < 3 or linux.argc() > 11:
+        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>]")
         return 1
     mut opt_level := 0
+    mut cache_path := ""
+    mut profile_path := ""
     mut eff_argc := linux.argc()
-    last_opt := parse_opt_flag(linux.arg(eff_argc - 1))
-    if last_opt != 99:
-        opt_level = last_opt
-        eff_argc = eff_argc - 1
+    while eff_argc > 3:
+        tail := linux.arg(eff_argc - 1)
+        last_opt := parse_opt_flag(tail)
+        if last_opt != 99:
+            opt_level = last_opt
+            eff_argc = eff_argc - 1
+        elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--fn-cache") == 1:
+            cache_path = tail
+            eff_argc = eff_argc - 2
+        elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--pgo-profile") == 1:
+            profile_path = tail
+            eff_argc = eff_argc - 2
+        else:
+            break
     if eff_argc < 3 or eff_argc > 6:
         return 1
     mut structured := 0
@@ -154,12 +192,13 @@ pub fn main() -> u64:
     mut modules: List<u64> := []
     mut status := source_graph.read_modules(linux.arg(1), modules)
     if status == 0:
-        if eff_argc == 3 or (eff_argc >= 5 and str.len(linux.arg(3)) == 0):
-            status = compile_and_write(linux.arg(2), "", sb.as_str(), modules, opt_level, structured)
-        elif str.len(linux.arg(3)) == 0:
+        mut out_arg := ""
+        if eff_argc >= 4 and str.len(linux.arg(3)) != 0:
+            out_arg = linux.arg(3)
+        elif eff_argc >= 4 and eff_argc < 5:
             status = 2
-        else:
-            status = compile_and_write(linux.arg(2), linux.arg(3), sb.as_str(), modules, opt_level, structured)
+        if status == 0:
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
     modules.free()
