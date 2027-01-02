@@ -54,9 +54,11 @@ if [ "$mode" = "install" ]; then
     exit 0
 fi
 
-# Auto-detect fastest available C compiler when CC is unset.
+# Auto-detect fastest compatible C compiler when CC is unset.
+# snapshot.c requires GNU C11 builtins (__builtin_*_overflow, __builtin_trap)
+# and 6-register inline syscall asm, which TinyCC 0.9.28rc does not support.
 if [ -z "${CC:-}" ]; then
-    for candidate in tcc clang gcc cc; do
+    for candidate in clang gcc cc; do
         if command -v "$candidate" >/dev/null 2>&1; then
             CC="$candidate"
             break
@@ -64,7 +66,7 @@ if [ -z "${CC:-}" ]; then
     done
 fi
 if [ -z "${CC:-}" ]; then
-    echo "BOOTSTRAP_ERROR: no C compiler found (tried tcc, clang, gcc, cc)" >&2
+    echo "BOOTSTRAP_ERROR: no C compiler found (tried clang, gcc, cc)" >&2
     exit 1
 fi
 
