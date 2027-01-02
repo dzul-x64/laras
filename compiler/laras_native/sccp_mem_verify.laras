@@ -1,0 +1,52 @@
+#! Verify SCCP/GVN safety with calls, join-point disagreement, loops,
+#! and byte/word memory mutations across O0-O3.
+
+fn bump(value: u64) -> u64:
+    return value * 2 + 1
+
+fn join_and_call(flag: u64, seed: u64) -> u64:
+    mut x := 10
+    if flag != 0:
+        x = 20
+    mut y := bump(seed)
+    mut z := x + 5
+    if flag == 0:
+        z = z + 1
+    return y + z
+
+fn byte_memory_roundtrip(a: u64, b: u64) -> u64:
+    mut buf: [u8; 4] := [0, 0, 0, 0]
+    buf[0] = (a & 255) as u8
+    first := buf[0] as u64
+    buf[0] = (b & 255) as u8
+    second := buf[0] as u64
+    return first * 10 + second
+
+fn loop_late_branch(limit: u64) -> u64:
+    mut acc := 0
+    mut mode := 0
+    mut i := 0
+    while i < limit:
+        if mode == 1:
+            acc = acc + 100
+        else:
+            acc = acc + 1
+        if i == 3:
+            mode = 1
+        i = i + 1
+    return acc
+
+fn main() -> u64:
+    # join_and_call(0, 4) = bump(4)=9 + (10+5+1)=16 => 25
+    # join_and_call(1, 4) = bump(4)=9 + (20+5)=25 => 34
+    j0 := join_and_call(0, 4)
+    j1 := join_and_call(1, 4)
+    # byte_memory_roundtrip(3, 7) => 37
+    bm := byte_memory_roundtrip(3, 7)
+    # loop_late_branch(6): i=0..3 mode=0 (+4), i=4..5 mode=1 (+200) => 204
+    ll := loop_late_branch(6)
+    if j0 != 25 or j1 != 34 or bm != 37 or ll != 204:
+        println("SCCP_MEM: FAIL j0=\(j0) j1=\(j1) bm=\(bm) ll=\(ll)")
+        return 1
+    println("SCCP_MEM: PASS j0=\(j0) j1=\(j1) bm=\(bm) ll=\(ll)")
+    return 0

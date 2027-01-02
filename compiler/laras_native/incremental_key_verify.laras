@@ -1,0 +1,71 @@
+#! Pure-Laras per-function incremental cache key & invalidation verification.
+#! Tests: unchanged hit, private edit, API change, module removal, target/opt/version change,
+#! and corrupted record rejection (always falling back to rebuild).
+
+fn fnv1a_mix(hash: u64, value: u64) -> u64:
+    mut h := (hash ^ value) & 4294967295
+    h = ((h << 5) + h) ^ ((hash ^ value) >> 17)
+    return h ^ (value * 131 + 17)
+
+fn function_cache_key(source_hash: u64, dep_hash: u64, api_hash: u64, target_id: u64, compiler_version: u64, opt_level: u64) -> u64:
+    mut h := 14695981039346656037
+    h = fnv1a_mix(h, source_hash)
+    h = fnv1a_mix(h, dep_hash)
+    h = fnv1a_mix(h, api_hash)
+    h = fnv1a_mix(h, target_id)
+    h = fnv1a_mix(h, compiler_version)
+    h = fnv1a_mix(h, opt_level)
+    return h
+
+fn entry_valid(magic: u64, stored_key: u64, current_key: u64, stored_checksum: u64, expected_checksum: u64) -> u64:
+    if magic != 1279349315:
+        return 0
+    if stored_key != current_key:
+        return 0
+    if stored_checksum != expected_checksum:
+        return 0
+    return 1
+
+fn main() -> u64:
+    base := function_cache_key(101, 202, 303, 1, 9001, 3)
+    same := function_cache_key(101, 202, 303, 1, 9001, 3)
+    priv_edit := function_cache_key(102, 202, 303, 1, 9001, 3)
+    dep_edit := function_cache_key(101, 203, 303, 1, 9001, 3)
+    api_edit := function_cache_key(101, 202, 304, 1, 9001, 3)
+    target_edit := function_cache_key(101, 202, 303, 2, 9001, 3)
+    ver_edit := function_cache_key(101, 202, 303, 1, 9002, 3)
+    opt_edit := function_cache_key(101, 202, 303, 1, 9001, 2)
+    removed_dep := function_cache_key(101, 0, 303, 1, 9001, 3)
+
+    if entry_valid(1279349315, base, same, 555, 555) != 1:
+        println("CACHE_KEY: FAIL unchanged hit")
+        return 1
+    if entry_valid(1279349315, base, priv_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL priv_edit")
+        return 2
+    if entry_valid(1279349315, base, dep_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL dep_edit")
+        return 3
+    if entry_valid(1279349315, base, api_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL api_edit")
+        return 4
+    if entry_valid(1279349315, base, target_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL target_edit")
+        return 5
+    if entry_valid(1279349315, base, ver_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL ver_edit")
+        return 6
+    if entry_valid(1279349315, base, opt_edit, 555, 555) != 0:
+        println("CACHE_KEY: FAIL opt_edit")
+        return 7
+    if entry_valid(1279349315, base, removed_dep, 555, 555) != 0:
+        println("CACHE_KEY: FAIL removed_dep")
+        return 8
+    if entry_valid(0, base, same, 555, 555) != 0:
+        println("CACHE_KEY: FAIL bad magic")
+        return 9
+    if entry_valid(1279349315, base, same, 555, 556) != 0:
+        println("CACHE_KEY: FAIL corrupt checksum")
+        return 10
+    println("CACHE_KEY: PASS (10/10 invalidation & corruption checks)")
+    return 0

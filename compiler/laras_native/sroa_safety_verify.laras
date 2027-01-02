@@ -1,0 +1,44 @@
+#! Verify SROA safety: struct field updates, slice-mutated word arrays,
+#! and dynamic index reads across O0-O3.
+
+struct Pair:
+    first: u64
+    second: u64
+
+fn mutate_via_slice(mut view: slice<mut u64>, index: u64, value: u64):
+    view[index] = value
+
+fn struct_roundtrip(a: u64, b: u64) -> u64:
+    mut p := Pair(first: a, second: b)
+    p.first = p.first + p.second
+    p.second = p.first * 2
+    return p.first + p.second
+
+fn slice_alias_check(idx: u64) -> u64:
+    mut data: [u64; 4] := [10, 20, 30, 40]
+    before := data[idx]
+    mutate_via_slice(slice(data, 0, 4), idx, 99)
+    after := data[idx]
+    return before * 100 + after
+
+fn dynamic_index_sum(count: u64) -> u64:
+    mut data: [u64; 8] := [1, 2, 3, 4, 5, 6, 7, 8]
+    mut total := 0
+    mut i := 0
+    while i < count:
+        total = total + data[i]
+        i = i + 1
+    return total
+
+fn main() -> u64:
+    # struct_roundtrip(3, 4): first=7, second=14 => 21
+    sr := struct_roundtrip(3, 4)
+    # slice_alias_check(2): before=30, after=99 => 3099
+    sa := slice_alias_check(2)
+    # dynamic_index_sum(5): 1+2+3+4+5 = 15
+    di := dynamic_index_sum(5)
+    if sr != 21 or sa != 3099 or di != 15:
+        println("SROA_SAFETY: FAIL sr=\(sr) sa=\(sa) di=\(di)")
+        return 1
+    println("SROA_SAFETY: PASS sr=\(sr) sa=\(sa) di=\(di)")
+    return 0
