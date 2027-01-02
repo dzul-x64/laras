@@ -32,6 +32,13 @@ fn diff_t_same_e(flag: u64) -> Result<bool, u64>:
     v := make_res(flag, 42)?
     return ok(v == 42)
 
+fn unwrap_or_sentinel(r: Result<u64, u64>, err_base: u64) -> u64:
+    match r:
+        ok(v):
+            return v
+        err(e):
+            return err_base + e
+
 fn unit_fallthrough(flag: u64, mut seen: List<u64>) -> Unit:
     if flag == 0:
         return
@@ -138,7 +145,13 @@ pub fn main() -> u64:
             if e == 42:
                 passed = passed + 1
 
-    # 5. Unit return type (bare return & fallthrough)
+    # 5. Result<u64, u64> passed as function parameter (ok & err)
+    if unwrap_or_sentinel(make_res(1, 55), 1000) == 55:
+        passed = passed + 1
+    if unwrap_or_sentinel(make_res(0, 7), 1000) == 1007:
+        passed = passed + 1
+
+    # 6. Unit return type (bare return & fallthrough)
     mut seen: List<u64> := []
     unit_fallthrough(0, seen)
     unit_fallthrough(1, seen)
@@ -146,16 +159,17 @@ pub fn main() -> u64:
         passed = passed + 1
     seen.free()
 
-    # 6. Negative compile-time checks (exhaustiveness, T/E, Unit, tuple)
+    # 7. Negative compile-time checks (exhaustiveness, T/E, param T/E, Unit, tuple)
     passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(1)\npub fn main() -> u64:\n    r := f()\n    match r:\n        ok(v):\n            return v\n    return 0\n", 84)
     passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return ok(true)\npub fn main() -> u64:\n    return 0\n", 40)
     passed = passed + check_rejected("fn f() -> Result<u64, u64>:\n    return err(true)\npub fn main() -> u64:\n    return 0\n", 40)
     passed = passed + check_rejected("fn a() -> Result<u64, bool>:\n    return err(true)\nfn b() -> Result<u64, u64>:\n    v := a()?\n    return ok(v)\npub fn main() -> u64:\n    return 0\n", 40)
+    passed = passed + check_rejected("fn bad() -> Result<u64, bool>:\n    return err(true)\nfn take(r: Result<u64, u64>) -> u64:\n    match r:\n        ok(v):\n            return v\n        err(e):\n            return e\npub fn main() -> u64:\n    return take(bad())\n", 40)
     passed = passed + check_rejected("fn u() -> Unit:\n    return 42\npub fn main() -> u64:\n    return 0\n", 40)
     passed = passed + check_rejected("fn f() -> Result<(u64, u64), u64>:\n    return ok(1)\npub fn main() -> u64:\n    return 0\n", 93)
 
-    if passed == 16:
-        println("RESULT_ABI_MATCH_VERIFY: PASS (16/16)")
+    if passed == 19:
+        println("RESULT_ABI_MATCH_VERIFY: PASS (19/19)")
         return 0
     print("RESULT_ABI_MATCH_VERIFY: FAIL passed=")
     println(passed)
