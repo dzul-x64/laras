@@ -5101,50 +5101,91 @@ fn compute_decl_sig_digest(source: string, kinds: List<u64>, sts: List<u64>, len
         i = i + 1
     return h
 
-## Append a freshly lowered string-free function record to cache_out with labels normalized to 0.
-fn append_fn_cache_record(mut cache_out: List<u64>, fid: u64, bhash: u64, lbl0: u64, lbl_delta: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, ops0: u64):
+## Append a freshly lowered function record (including local string pool) to cache_out.
+## Labels are normalized to 0, string IDs to txt_id0, and string byte offsets to txt_b0.
+fn append_fn_cache_record(mut cache_out: List<u64>, fid: u64, bhash: u64, lbl0: u64, lbl_delta: u64, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>, ops0: u64, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, txt_id0: u64, txt_b0: u64):
     op_cnt := ops.len() - ops0
+    txt_cnt := text_offs.len() - txt_id0
+    txt_blen := text_bytes.len() - txt_b0
     c_lbl := tac.op_label()
     c_jmp := tac.op_jmp()
     c_brf := tac.op_br_false()
+    c_slit := tac.op_string_lit()
+    c_ps := tac.op_print_string()
     cache_out.add(fid)
     cache_out.add(bhash)
     cache_out.add(lbl_delta)
     cache_out.add(op_cnt)
+    cache_out.add(txt_cnt)
+    cache_out.add(txt_blen)
     mut i := ops0
     while i < ops.len():
         op := ops.get(i).or(0)
         mut d := dsts.get(i).or(0)
+        mut a1 := a1s.get(i).or(0)
         if op == c_lbl or op == c_jmp or op == c_brf:
             d = d - lbl0
+        elif op == c_ps:
+            d = d - txt_id0
+        elif op == c_slit:
+            a1 = a1 - txt_id0
         cache_out.add(op)
         cache_out.add(d)
-        cache_out.add(a1s.get(i).or(0))
+        cache_out.add(a1)
         cache_out.add(a2s.get(i).or(0))
         cache_out.add(tys.get(i).or(0))
         i = i + 1
+    mut ti := txt_id0
+    while ti < text_offs.len():
+        cache_out.add(text_offs.get(ti).or(0) - txt_b0)
+        cache_out.add(text_lens.get(ti).or(0))
+        ti = ti + 1
+    mut bi := txt_b0
+    while bi < text_bytes.len():
+        cache_out.add(text_bytes.get(bi).or(0))
+        bi = bi + 1
 
-## Splice a cached function record into ops..tys, relocating labels by lbl0.
-fn splice_fn_cache_record(cache_in: List<u64>, rec_off: u64, lbl0: u64, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+## Splice a cached function record into ops..tys and text_*, relocating labels and string IDs/offsets.
+fn splice_fn_cache_record(cache_in: List<u64>, rec_off: u64, lbl0: u64, txt_id0: u64, txt_b0: u64, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
     lbl_delta := cache_in.get(rec_off + 2).or(0)
     op_cnt := cache_in.get(rec_off + 3).or(0)
+    txt_cnt := cache_in.get(rec_off + 4).or(0)
+    txt_blen := cache_in.get(rec_off + 5).or(0)
     c_lbl := tac.op_label()
     c_jmp := tac.op_jmp()
     c_brf := tac.op_br_false()
-    mut pos := rec_off + 4
+    c_slit := tac.op_string_lit()
+    c_ps := tac.op_print_string()
+    mut pos := rec_off + 6
     mut i := 0
     while i < op_cnt:
         op := cache_in.get(pos).or(0)
         mut d := cache_in.get(pos + 1).or(0)
+        mut a1 := cache_in.get(pos + 2).or(0)
         if op == c_lbl or op == c_jmp or op == c_brf:
             d = d + lbl0
+        elif op == c_ps:
+            d = d + txt_id0
+        elif op == c_slit:
+            a1 = a1 + txt_id0
         ops.add(op)
         dsts.add(d)
-        a1s.add(cache_in.get(pos + 2).or(0))
+        a1s.add(a1)
         a2s.add(cache_in.get(pos + 3).or(0))
         tys.add(cache_in.get(pos + 4).or(0))
         pos = pos + 5
         i = i + 1
+    mut ti := 0
+    while ti < txt_cnt:
+        text_offs.add(txt_b0 + cache_in.get(pos).or(0))
+        text_lens.add(cache_in.get(pos + 1).or(0))
+        pos = pos + 2
+        ti = ti + 1
+    mut bi := 0
+    while bi < txt_blen:
+        text_bytes.add(cache_in.get(pos).or(0))
+        pos = pos + 1
+        bi = bi + 1
     return lbl_delta
 
 ## Incremental per-function lowering backed by an in-memory LRT3 function cache table.
@@ -5175,10 +5216,12 @@ pub fn lower_unit_prelexed_cached(source: string, modules: List<u64>, kinds: Lis
         ent_cnt := cache_in.get(1).or(0)
         mut pos := 2
         mut ei := 0
-        while ei < ent_cnt and pos + 4 <= cache_in.len():
+        while ei < ent_cnt and pos + 6 <= cache_in.len():
             cfid := cache_in.get(pos).or(0)
             cop := cache_in.get(pos + 3).or(0)
-            next_pos := pos + 4 + cop * 5
+            ctxt := cache_in.get(pos + 4).or(0)
+            cbl := cache_in.get(pos + 5).or(0)
+            next_pos := pos + 6 + cop * 5 + ctxt * 2 + cbl
             if next_pos <= cache_in.len() and cfid > 0 and cfid <= fn_count:
                 idx_by_fid.set(cfid, pos)
             pos = next_pos
@@ -5264,26 +5307,27 @@ pub fn lower_unit_prelexed_cached(source: string, modules: List<u64>, kinds: Lis
             bhash := hash_fn_tokens(source, kinds, vals, sts, lens, pp, end_tok)
             rec_off := idx_by_fid.get(fid).or(0)
             if rec_off != 0 and cache_in.get(rec_off + 1).or(0) == bhash:
+                ops0 := ops.len()
                 lbl0 := tac_state.st_get(st_buffer, 2)
-                ldelta := splice_fn_cache_record(cache_in, rec_off, lbl0, ops, dsts, a1s, a2s, tys)
+                txt_id0 := text_offs.len()
+                txt_b0 := text_bytes.len()
+                ldelta := splice_fn_cache_record(cache_in, rec_off, lbl0, txt_id0, txt_b0, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
                 tac_state.st_set(st_buffer, 2, lbl0 + ldelta)
                 tac_state.st_set(st_buffer, 0, end_tok + 1)
-                append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops.len() - cache_in.get(rec_off + 3).or(0))
+                append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops0, text_bytes, text_offs, text_lens, txt_id0, txt_b0)
                 out_entries = out_entries + 1
                 hits = hits + 1
                 continue
             ops0 := ops.len()
             lbl0 := tac_state.st_get(st_buffer, 2)
-            txt0 := text_offs.len()
+            txt_id0 := text_offs.len()
+            txt_b0 := text_bytes.len()
             lower_one_function(source, kinds, vals, sts, lens, function_names, modules, fid, pp, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
             misses = misses + 1
             if tac_state.st_get(st_buffer, 3) == 0:
-                if text_offs.len() == txt0:
-                    ldelta := tac_state.st_get(st_buffer, 2) - lbl0
-                    append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops0)
-                    out_entries = out_entries + 1
-                else:
-                    skipped_str = skipped_str + 1
+                ldelta := tac_state.st_get(st_buffer, 2) - lbl0
+                append_fn_cache_record(cache_out, fid, bhash, lbl0, ldelta, ops, dsts, a1s, a2s, tys, ops0, text_bytes, text_offs, text_lens, txt_id0, txt_b0)
+                out_entries = out_entries + 1
         else:
             lower_one_function(source, kinds, vals, sts, lens, function_names, modules, fid, pp, st_buffer, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
             misses = misses + 1
