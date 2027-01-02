@@ -15,9 +15,13 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   terpisah dari `has_call` (`0691969` + batch B).
   Uji join-point, `op_call`, loop-late branch, dan mutasi byte ada di
   [sccp_mem_verify.laras](compiler/laras_native/sccp_mem_verify.laras) dan lulus
-  `O0–O3` (`O2 tac_saved=10`, `O3 tac_saved=15`). Tersisa: perluasan efek memori
-  umum beralias penuh dan uji fungsi >1.024 register. Pertahankan fallback bila
-  fakta tidak dapat dibuktikan.
+  `O0–O3` (`O2 tac_saved=10`, `O3 tac_saved=15`). Uji tekanan register tinggi
+  ([sccp_overflow_vreg_verify.laras](compiler/laras_native/sccp_overflow_vreg_verify.laras),
+  `O3 tac_saved=31`) dan identitas bitwise bebas-trap
+  ([bit_identity_verify.laras](compiler/laras_native/bit_identity_verify.laras),
+  `O2 tac_saved=17`, `O3 tac_saved=32`) lulus `O0–O3`. Tersisa: perluasan efek
+  memori umum beralias penuh. Pertahankan fallback bila fakta tidak dapat
+  dibuktikan.
 - [ ] **SROA dan penggunaan ulang bukti.** Kini mendukung beberapa agregat array
   lokal non-escape hingga 64 word (`302e470`), diuji di
   [sroa_multi_verify.laras](compiler/laras_native/sroa_multi_verify.laras)
@@ -43,7 +47,13 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   [benchmark.laras](tools/harness/benchmark.laras) (`f91eceb`).
   [pgo_overflow_sites_verify.laras](compiler/laras_native/pgo_overflow_sites_verify.laras)
   kini menghitung penuh seluruh 70 lokasi + tail loop (`PGO branches=2085 taken=574`,
-  sebelumnya tersaturasi di `63`). Tersisa: build langsung dan dukungan Windows.
+  sebelumnya tersaturasi di `63`). File I/O profil v2
+  (`write_profile_file`/`read_profile_file`,
+  [pgo_file_io_verify.laras](compiler/laras_native/pgo_file_io_verify.laras)
+  `5/5`) dan flag build langsung `--pgo-profile <path>` di
+  [native_cc.laras](compiler/driver/native_cc.laras)
+  (`native_image.build_image_opt_profile`) telah lulus (termasuk penolakan
+  eksplisit profil korup). Tersisa: dukungan PGO Windows.
 - [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
   diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
   bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG
@@ -65,17 +75,20 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   (`0691969`). Encoder/decoder + checksum
   ([fn_cache.laras](compiler/backend/fn_cache.laras), `583cf0c`, `17/17`), I/O
   disk aman (`8b6027a`, `5/5`), serta integrasi opt-in
-  `native_image.prepare_program_cached` (`54df353`) dan
-  `native_image.build_image_opt_cached` telah lulus paritas byte
-  clean/cold/warm/corrupt di
-  [fn_cache_parity_verify.laras](compiler/laras_native/fn_cache_parity_verify.laras)
-  (`bytes=7834 hits=0/0/1/0`). Tersisa: pengaktifan flag default di
-  `compiler/driver/native_cc.laras` dan uji NTFS Windows. Dua tes web tetap
-  berjalan sampai dependensi lengkap.
+  `native_image.prepare_program_cached` (`54df353`),
+  `native_image.build_image_opt_cached` (`c23bc77`), dan flag CLI
+  `--fn-cache <path>` di [native_cc.laras](compiler/driver/native_cc.laras)
+  telah lulus paritas byte 4-arah clean/cold/warm/corrupt
+  ([fn_cache_parity_verify.laras](compiler/laras_native/fn_cache_parity_verify.laras)
+  `bytes=7834 hits=0/0/1/0`; `TRACK1_CLI_CACHE_4WAY: PASS` SHA-256
+  `ebb6b432...`). Tersisa: uji NTFS Windows. Dua tes web tetap berjalan sampai
+  dependensi lengkap.
 - [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns`,
   `p95_ns`, `tac_saved`, dan `FRAME O3` (`fns`, `max_frame_bytes`, `vreg_slots`,
-  `stack_ops` via `native_image.frame_metrics`) bersama median, Q1/Q3, RSS, minor
-  faults, ukuran kode dan payload IR (`70962a2`, `0691969`). Regresi `O0–O3`
+  `stack_ops`, `spill_ops` via `native_image.frame_metrics`,
+  [spill_metrics_verify.laras](compiler/laras_native/spill_metrics_verify.laras)
+  `fns=1 frame=224 slots=3 spill=6`) bersama median, Q1/Q3, RSS, minor faults,
+  ukuran kode dan payload IR. Regresi `O0–O3`
   terverifikasi pada `benchmark_workload`, `enum_aggregate_verify`,
   `simd_matrix_verify`, `pgo_hot_sites_verify`, `pgo_overflow_sites_verify`,
   `lto_verify`, `sccp_mem_verify`, `sroa_multi_verify`, `sroa_safety_verify` dan
