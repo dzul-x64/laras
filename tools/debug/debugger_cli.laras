@@ -90,12 +90,15 @@ fn print_insn_mnemonic(b0: u64, b1: u64, b2: u64):
 
 pub fn main() -> u64:
     if linux.argc() < 2:
-        println("usage: debugger_cli <binary_path> [bp_addr_decimal]")
+        println("usage: debugger_cli <binary_path> [bp_addr_decimal] [ignore_count]")
         return 2
     exe := linux.arg(1)
     mut user_bp_addr: u64 := 0
     if linux.argc() >= 3:
         user_bp_addr = parse_u64(linux.arg(2))
+    mut bp_ignore: u64 := 0
+    if linux.argc() >= 4:
+        bp_ignore = parse_u64(linux.arg(3))
 
     store := gpmdi.try_open_store(512)
     if store == 0:
@@ -234,17 +237,35 @@ pub fn main() -> u64:
         println("")
         return 5
 
-    # Continue until breakpoint SIGTRAP
-    _c_rc := ptrace_op(pt_args, empty_buf, PTRACE_CONT, pid, 0, 0)
-    bp_st := linux.wait_pid_status(pid)
-    bp_sig := (bp_st >> 8) & 255
-    _gr2 := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
-    hit_rip := gpmdi.read_u64(regs, REG_RIP)
-    hit_rbp := gpmdi.read_u64(regs, REG_RBP)
-    hit_ok := 0
+    # D05/D09: Arm 0xCC and track hit_count / ignore_count
+    mut bp_hits: u64 := 0
     mut bp_matched: u64 := 0
-    if (bp_st & 255) == 127 and bp_sig == 5 and hit_rip == bp_addr + 1:
-        bp_matched = 1
+    mut hit_rip: u64 := 0
+    mut hit_rbp: u64 := 0
+    mut bp_sig: u64 := 0
+    mut loop_guard: u64 := 0
+    while loop_guard <= bp_ignore + 1:
+        _c_rc := ptrace_op(pt_args, empty_buf, PTRACE_CONT, pid, 0, 0)
+        bp_st := linux.wait_pid_status(pid)
+        bp_sig = (bp_st >> 8) & 255
+        _gr2 := ptrace_op(pt_args, regs, PTRACE_GETREGS, pid, 0, 0)
+        hit_rip = gpmdi.read_u64(regs, REG_RIP)
+        hit_rbp = gpmdi.read_u64(regs, REG_RBP)
+        if (bp_st & 255) == 127 and bp_sig == 5 and hit_rip == bp_addr + 1:
+            bp_hits = bp_hits + 1
+            if bp_hits > bp_ignore:
+                bp_matched = 1
+                break
+            # Ignore hit: restore, rewind, single-step original insn, re-arm 0xCC
+            _r0 := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, orig_word)
+            gpmdi.write_u64(regs, REG_RIP, bp_addr)
+            _s0 := ptrace_op(pt_args, regs, PTRACE_SETREGS, pid, 0, 0)
+            _ss0 := ptrace_op(pt_args, empty_buf, PTRACE_SINGLESTEP, pid, 0, 0)
+            _sw0 := linux.wait_pid_status(pid)
+            _a0 := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, patched_word)
+        else:
+            break
+        loop_guard = loop_guard + 1
     print("BP_HIT addr=")
     print(bp_addr)
     print(" rip=")
@@ -253,8 +274,23 @@ pub fn main() -> u64:
     print(orig_byte)
     print(" sig=")
     print(bp_sig)
+    print(" hits=")
+    print(bp_hits)
+    print(" ignore=")
+    print(bp_ignore)
     print(" matched=")
     println(bp_matched)
+
+    # I03: Partial-read-safe memory check (readable word + unreadable addr=0 boundary)
+    m_ok_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, bp_addr, 0)
+    m_bad_rc := ptrace_op(pt_args, word_buf, PTRACE_PEEKDATA, pid, 0, 0)
+    print("MEM_CHECK ok_rc=")
+    print(m_ok_rc)
+    print(" bad_addr_err=-")
+    if is_kernel_err(m_bad_rc) == 1:
+        println(neg_errno(m_bad_rc))
+    else:
+        println(0)
 
     # Restore original byte and rewind RIP before continuing/detaching
     rest_rc := ptrace_op(pt_args, empty_buf, PTRACE_POKEDATA, pid, bp_addr, orig_word)

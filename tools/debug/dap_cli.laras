@@ -1,0 +1,110 @@
+#! Minimal native DAP (Debug Adapter Protocol) stdio server (I11 foundation).
+#! Implements real `Content-Length: N\r\n\r\n<json>` framing over fd 0/1 in pure Laras.
+#! Supports: initialize, configurationDone, threads, disconnect (honest unsupported error otherwise).
+#! Note: Full Zed editor live-integration test remains pending until Zed runs against this binary.
+use:
+    gpmdi
+    linux
+
+const MAX_MSG_BYTES: u64 = 4096
+
+fn buf_contains(buf: slice<mut u8>, n: u64, needle: string) -> u64:
+    nl := str.len(needle)
+    if nl == 0 or nl > n:
+        return 0
+    mut i: u64 := 0
+    while i + nl <= n:
+        mut ok: u64 := 1
+        mut j: u64 := 0
+        while j < nl:
+            if (buf[i + j] as u64) != str.at(needle, j):
+                ok = 0
+                break
+            j = j + 1
+        if ok == 1:
+            return 1
+        i = i + 1
+    return 0
+
+fn send_dap_json(seq: u64, rest: string, out_buf: slice<mut u8>):
+    # Build body without touching stdout until complete, then emit exact Content-Length frame
+    sb.reset()
+    sb.str("{\"seq\":")
+    sb.u64(seq)
+    sb.str(rest)
+    body := sb.as_str()
+    blen := str.len(body)
+    mut pos: u64 := 0
+    mut i: u64 := 0
+    while i < blen and pos < 3584:
+        out_buf[pos] = str.at(body, i) as u8
+        pos = pos + 1
+        i = i + 1
+    sb.reset()
+    sb.str("Content-Length: ")
+    sb.u64(pos)
+    sb.str("\r\n\r\n")
+    hdr := sb.as_str()
+    mut hpos: u64 := 0
+    while hpos < str.len(hdr):
+        out_buf[3584 + hpos] = str.at(hdr, hpos) as u8
+        hpos = hpos + 1
+    match linux.write_all(1, slice(out_buf, 3584, hpos)):
+        ok(w):
+            mut hw: u64 := 0
+        err(e):
+            mut he: u64 := 1
+    match linux.write_all(1, slice(out_buf, 0, pos)):
+        ok(w2):
+            mut bw: u64 := 0
+        err(e2):
+            mut be: u64 := 1
+
+fn read_dap_message(buf: slice<mut u8>) -> u64:
+    # Read header + body chunk from stdin (fd=0)
+    mut n: u64 := 0
+    match linux.read(0, buf):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    return n
+
+pub fn main() -> u64:
+    store := gpmdi.try_open_store(MAX_MSG_BYTES)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, MAX_MSG_BYTES, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    buf := slice(gpmdi.bytes(handle), 0, 2048)
+    out_buf := slice(gpmdi.bytes(handle), 0, 4096)
+
+    mut running: u64 := 1
+    mut seq: u64 := 1
+    while running == 1:
+        n := read_dap_message(slice(out_buf, 0, 2048))
+        if n == 0:
+            break
+        if buf_contains(out_buf, n, "\"initialize\"") == 1:
+            send_dap_json(seq, ",\"type\":\"response\",\"command\":\"initialize\",\"success\":true,\"body\":{\"supportsConfigurationDoneRequest\":true}}", out_buf)
+        elif buf_contains(out_buf, n, "\"configurationDone\"") == 1:
+            send_dap_json(seq, ",\"type\":\"response\",\"command\":\"configurationDone\",\"success\":true}", out_buf)
+        elif buf_contains(out_buf, n, "\"threads\"") == 1:
+            send_dap_json(seq, ",\"type\":\"response\",\"command\":\"threads\",\"success\":true,\"body\":{\"threads\":[{\"id\":1,\"name\":\"main\"}]}}", out_buf)
+        elif buf_contains(out_buf, n, "\"disconnect\"") == 1:
+            send_dap_json(seq, ",\"type\":\"response\",\"command\":\"disconnect\",\"success\":true}", out_buf)
+            running = 0
+        else:
+            send_dap_json(seq, ",\"type\":\"response\",\"command\":\"unknown\",\"success\":false,\"message\":\"unsupported_dap_command\"}", out_buf)
+        seq = seq + 1
+
+    cleanup_rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    if cleanup_rc != gpmdi.ALLOC_OK:
+        return 6
+    return 0

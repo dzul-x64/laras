@@ -170,14 +170,80 @@ fn close_if_open(fd: u64):
             err(e):
                 mut err_flag: u64 := 1
 
+fn parse_u64(s: string) -> u64:
+    mut v: u64 := 0
+    mut i: u64 := 0
+    while i < str.len(s):
+        ch := str.at(s, i)
+        if ch < 48 or ch > 57:
+            return 0
+        v = v * 10 + (ch - 48)
+        i = i + 1
+    return v
+
+fn run_baseline(exe: string, repeats: u64) -> u64:
+    mut empty_argv: [u8; 8] := [0, 0, 0, 0, 0, 0, 0, 0]
+    mut min_ns: u64 := 18446744073709551615
+    mut max_ns: u64 := 0
+    mut sum_ns: u64 := 0
+    mut ok_runs: u64 := 0
+    mut r: u64 := 0
+    while r < repeats:
+        t0 := native_image.clock_ns()
+        pid := linux.spawn_argv(exe, slice(empty_argv, 0, 0))
+        if pid == 0 or is_kernel_err(pid) == 1:
+            println("STAT_BASELINE: status=launch_failed")
+            return 4
+        st := linux.wait_pid_status(pid)
+        t1 := native_image.clock_ns()
+        mut wns: u64 := 0
+        if t1 >= t0:
+            wns = t1 - t0
+        if wns < min_ns:
+            min_ns = wns
+        if wns > max_ns:
+            max_ns = wns
+        sum_ns = sum_ns + wns
+        ok_runs = ok_runs + 1
+        print("RUN idx=")
+        print(r)
+        print(" wall_ns=")
+        print(wns)
+        print(" exit_code=")
+        println((st >> 8) & 255)
+        r = r + 1
+    mut mean_ns: u64 := 0
+    if ok_runs > 0:
+        mean_ns = sum_ns / ok_runs
+    print("STAT_BASELINE: status=ok runs=")
+    print(ok_runs)
+    print(" min_ns=")
+    print(min_ns)
+    print(" max_ns=")
+    print(max_ns)
+    print(" mean_ns=")
+    print(mean_ns)
+    print(" spread_ns=")
+    println(max_ns - min_ns)
+    return 0
+
 pub fn main() -> u64:
     if linux.argc() < 2:
-        println("usage: stat_cli [--list] [--all-mode] <binary_path>")
+        println("usage: stat_cli [--list] [--all-mode] [--repeat <N>] <binary_path>")
         return 2
     first := linux.arg(1)
     if is_flag(first, "--list") == 1:
         print_event_list()
         return 0
+    if is_flag(first, "--repeat") == 1:
+        if linux.argc() < 4:
+            println("usage: stat_cli --repeat <N> <binary_path>")
+            return 2
+        n := parse_u64(linux.arg(2))
+        if n == 0 or n > 50:
+            println("STAT_BASELINE: status=invalid reason=repeat_range_1_50")
+            return 2
+        return run_baseline(linux.arg(3), n)
     mut exe := first
     mut exclude_kernel: u64 := 1
     if is_flag(first, "--all-mode") == 1:

@@ -219,9 +219,220 @@ fn read_lrps_session(path: string) -> u64:
         return 6
     return 0
 
+fn export_lrps_json(path: string) -> u64:
+    max_sz := LRPS_HEADER_BYTES + MAX_BUCKETS * LRPS_RECORD_BYTES
+    store := gpmdi.try_open_store(max_sz)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, max_sz, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    io_buf := gpmdi.bytes(handle)
+    mut fd: u64 := 0
+    mut open_ok: u64 := 0
+    match linux.open_path(path):
+        ok(f):
+            fd = f
+            open_ok = 1
+        err(e):
+            open_ok = 0
+    if open_ok == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 4
+    mut n: u64 := 0
+    match linux.read(fd, slice(io_buf, 0, max_sz)):
+        ok(r):
+            n = r
+        err(e):
+            n = 0
+    match linux.close(fd):
+        ok(z):
+            mut c_ok: u64 := 0
+        err(e):
+            mut c_err: u64 := 1
+    if n < LRPS_HEADER_BYTES or io_buf[0] != 76 or io_buf[1] != 82 or io_buf[2] != 80 or io_buf[3] != 83 or read_u32_le(io_buf, 4) != LRPS_VERSION:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("{\"status\":\"invalid\"}")
+        return 5
+    target_hash := gpmdi.read_u64(io_buf, 8)
+    accepted := gpmdi.read_u64(io_buf, 16)
+    lost_overflow := gpmdi.read_u64(io_buf, 24)
+    declared := gpmdi.read_u64(io_buf, 32)
+    avail := (n - LRPS_HEADER_BYTES) / LRPS_RECORD_BYTES
+    mut count := declared
+    mut partial: u64 := 0
+    if avail < count:
+        count = avail
+        partial = 1
+    if count > MAX_BUCKETS:
+        count = MAX_BUCKETS
+        partial = 1
+    print("{\"format\":\"LRPS\",\"version\":1,\"target_fnv32\":")
+    print(target_hash)
+    print(",\"accepted\":")
+    print(accepted)
+    print(",\"lost_overflow\":")
+    print(lost_overflow)
+    print(",\"partial\":")
+    print(partial)
+    print(",\"buckets\":[")
+    mut i: u64 := 0
+    while i < count:
+        if i > 0:
+            print(",")
+        off := LRPS_HEADER_BYTES + i * LRPS_RECORD_BYTES
+        print("{\"pc\":")
+        print(gpmdi.read_u64(io_buf, off))
+        print(",\"hits\":")
+        print(gpmdi.read_u64(io_buf, off + 8))
+        print("}")
+        i = i + 1
+    println("]}")
+    _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    return 0
+
+fn diff_lrps_sessions(base_path: string, new_path: string) -> u64:
+    max_sz := LRPS_HEADER_BYTES + MAX_BUCKETS * LRPS_RECORD_BYTES
+    store := gpmdi.try_open_store(max_sz * 2)
+    if store == 0:
+        return 3
+    region := gpmdi.acquire_region(store, max_sz * 2, 8)
+    if region == 0:
+        _c := gpmdi.close_store(store)
+        return 3
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        return 3
+    raw := gpmdi.bytes(handle)
+    b_buf := slice(raw, 0, max_sz)
+    n_buf := slice(raw, max_sz, max_sz)
+
+    mut fd1: u64 := 0
+    mut ok1: u64 := 0
+    match linux.open_path(base_path):
+        ok(f):
+            fd1 = f
+            ok1 = 1
+        err(e):
+            ok1 = 0
+    mut fd2: u64 := 0
+    mut ok2: u64 := 0
+    match linux.open_path(new_path):
+        ok(f):
+            fd2 = f
+            ok2 = 1
+        err(e):
+            ok2 = 0
+    if ok1 == 0 or ok2 == 0:
+        if ok1 == 1:
+            match linux.close(fd1):
+                ok(z):
+                    mut c1: u64 := 0
+                err(e):
+                    mut c1e: u64 := 1
+        if ok2 == 1:
+            match linux.close(fd2):
+                ok(z):
+                    mut c2: u64 := 0
+                err(e):
+                    mut c2e: u64 := 1
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_DIFF: status=error reason=open_failed")
+        return 4
+    mut n1: u64 := 0
+    match linux.read(fd1, b_buf):
+        ok(r):
+            n1 = r
+        err(e):
+            n1 = 0
+    mut n2: u64 := 0
+    match linux.read(fd2, n_buf):
+        ok(r):
+            n2 = r
+        err(e):
+            n2 = 0
+    match linux.close(fd1):
+        ok(z):
+            mut d1: u64 := 0
+        err(e):
+            mut d1e: u64 := 1
+    match linux.close(fd2):
+        ok(z):
+            mut d2: u64 := 0
+        err(e):
+            mut d2e: u64 := 1
+
+    if n1 < LRPS_HEADER_BYTES or n2 < LRPS_HEADER_BYTES or b_buf[0] != 76 or n_buf[0] != 76:
+        _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+        println("SAMPLE_DIFF: status=invalid reason=bad_session")
+        return 5
+    h1 := gpmdi.read_u64(b_buf, 8)
+    h2 := gpmdi.read_u64(n_buf, 8)
+    a1 := gpmdi.read_u64(b_buf, 16)
+    a2 := gpmdi.read_u64(n_buf, 16)
+    c1 := gpmdi.read_u64(b_buf, 32)
+    c2 := gpmdi.read_u64(n_buf, 32)
+    if h1 != h2:
+        println("SAMPLE_DIFF_WARN: target_mismatch=1")
+    mut matched_b: u64 := 0
+    mut added_b: u64 := 0
+    mut i: u64 := 0
+    while i < c2 and i < MAX_BUCKETS:
+        off2 := LRPS_HEADER_BYTES + i * LRPS_RECORD_BYTES
+        pc2 := gpmdi.read_u64(n_buf, off2)
+        hit2 := gpmdi.read_u64(n_buf, off2 + 8)
+        mut found: u64 := 0
+        mut j: u64 := 0
+        while j < c1 and j < MAX_BUCKETS:
+            off1 := LRPS_HEADER_BYTES + j * LRPS_RECORD_BYTES
+            if gpmdi.read_u64(b_buf, off1) == pc2:
+                hit1 := gpmdi.read_u64(b_buf, off1 + 8)
+                print("DIFF pc_bucket=")
+                print(pc2)
+                print(" base=")
+                print(hit1)
+                print(" new=")
+                print(hit2)
+                print(" delta=")
+                if hit2 >= hit1:
+                    print("+")
+                    println(hit2 - hit1)
+                else:
+                    print("-")
+                    println(hit1 - hit2)
+                found = 1
+                matched_b = matched_b + 1
+                break
+            j = j + 1
+        if found == 0:
+            print("DIFF pc_bucket=")
+            print(pc2)
+            print(" base=0 new=")
+            print(hit2)
+            print(" delta=+")
+            println(hit2)
+            added_b = added_b + 1
+        i = i + 1
+    _rc := gpmdi.release_and_close_preserving_error(store, region, 0)
+    print("SAMPLE_DIFF: status=ok base_accepted=")
+    print(a1)
+    print(" new_accepted=")
+    print(a2)
+    print(" matched_buckets=")
+    print(matched_b)
+    print(" new_buckets=")
+    println(added_b)
+    return 0
+
 pub fn main() -> u64:
     if linux.argc() < 2:
-        println("usage: sample_cli [--out <session_file>] <binary_path> | sample_cli --read <session_file>")
+        println("usage: sample_cli [--out <session>] <bin> | --read <session> | --export-json <session> | --diff <base> <new>")
         return 2
     first := linux.arg(1)
     if eq_str(first, "--read") == 1:
@@ -229,6 +440,16 @@ pub fn main() -> u64:
             println("usage: sample_cli --read <session_file>")
             return 2
         return read_lrps_session(linux.arg(2))
+    if eq_str(first, "--export-json") == 1:
+        if linux.argc() < 3:
+            println("usage: sample_cli --export-json <session_file>")
+            return 2
+        return export_lrps_json(linux.arg(2))
+    if eq_str(first, "--diff") == 1:
+        if linux.argc() < 4:
+            println("usage: sample_cli --diff <base.lrps> <new.lrps>")
+            return 2
+        return diff_lrps_sessions(linux.arg(2), linux.arg(3))
 
     mut out_path := ""
     mut exe := first
