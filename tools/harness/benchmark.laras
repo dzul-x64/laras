@@ -5,6 +5,7 @@ use:
     source_graph
     native_image
     architecture
+    pgo_profile
 
 const CLOCK_NS: u64 = 419
 const WINDOWS: u64 = 407
@@ -113,36 +114,29 @@ fn execute(memory: slice<mut u8>, bin: List<u64>, target: u64, mut reference: Li
 fn decode_profile(memory: slice<mut u8>, reference: List<u64>, mut profile: List<u64>) -> u64:
     size := reference.get(0).or(0)
     count := linux.host_op(READ_CAPTURE, linux.buf_addr(slice(memory, LIMIT, LIMIT + 1024)), LIMIT + 1024, 0)
-    if count != size + 1024:
+    if count <= size:
         return 2
     mut i := 0
     while i < size:
         if memory[i] != memory[LIMIT + i]:
             return 2
         i = i + 1
+    mut trailer: List<u64> := []
     while i < count:
-        mut word := 0
-        mut shift := 0
-        while shift < 64:
-            byte_value := memory[LIMIT + i] as u64
-            word = word | (byte_value << shift)
-            i = i + 1
-            shift = shift + 8
-        profile.add(word)
-    mut total := 0
-    mut taken := 0
-    i = 1
-    while i < 127:
-        visits := profile.get(i).or(0)
-        fall := profile.get(i + 1).or(0)
-        if fall > visits:
-            return 2
-        total = total + visits
-        taken = taken + (visits - fall)
-        i = i + 2
+        trailer.add(memory[LIMIT + i] as u64)
+        i = i + 1
+    mut meta: List<u64> := []
+    rc := pgo_profile.decode_trailer(trailer, profile, meta)
+    trailer.free()
+    if rc != 0 or meta.len() < 6:
+        meta.free()
+        return 2
+    total := meta.get(2).or(0)
+    taken := meta.get(3).or(0)
+    cycles := meta.get(4).or(0)
+    instructions := meta.get(5).or(0)
+    meta.free()
     println("PGO branches=\(total) taken=\(taken)")
-    cycles := profile.get(127).or(0)
-    instructions := profile.get(128).or(0)
     if cycles >> 63 != 0 or instructions >> 63 != 0:
         println("PERF unavailable")
     else:

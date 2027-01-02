@@ -23,7 +23,11 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   (`O2 tac_saved=53`, `O3 tac_saved=66`). Field struct, invalidasi alias mutasi
   slice, dan loop indeks dinamis diuji di
   [sroa_safety_verify.laras](compiler/laras_native/sroa_safety_verify.laras)
-  (`O2 tac_saved=7`, `O3 tac_saved=18`). Tersisa: promosi field struct lintas
+  (`O2 tac_saved=7`, `O3 tac_saved=18`). Uji adversarial alias/escape byte slice
+  ada di [alias_escape_verify.laras](compiler/laras_native/alias_escape_verify.laras)
+  (`O2 tac_saved=9`, `O3 tac_saved=9`) dan pelacakan field struct + call di
+  [struct_scalar_verify.laras](compiler/laras_native/struct_scalar_verify.laras)
+  (`O2 tac_saved=8`, `O3 tac_saved=27`). Tersisa: promosi field struct lintas
   blok dan eliminasi cek rentang dinamis dengan bukti penuh.
 - [ ] **Vektorisasi.** Jalur aktif mencakup loop word in-place berlangkah satu
   dengan XOR, AND, atau OR konstan pada SSE2. Matriks 30 kasus SIMD + short-slice
@@ -39,8 +43,10 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
   mundur dengan v1 tersedia di
   [pgo_profile.laras](compiler/backend/pgo_profile.laras) (`cf95189`) dan lulus
   [pgo_format_verify.laras](compiler/laras_native/pgo_format_verify.laras)
-  (`12/12`). Tersisa: wiring tabel situs dinamis di `tac_x64.laras`
-  (`emit_process_entry`), build langsung, dan dukungan Windows.
+  (`12/12`), serta sudah dihubungkan ke `decode_profile()` di
+  [benchmark.laras](tools/harness/benchmark.laras) (`pgo_hot_sites_verify` &
+  `pgo_overflow_sites_verify` lulus). Tersisa: wiring tabel situs dinamis di
+  `tac_x64.laras` (`emit_process_entry`), build langsung, dan dukungan Windows.
 - [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
   diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
   bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG

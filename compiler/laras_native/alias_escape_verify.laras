@@ -1,0 +1,39 @@
+#! Adverse alias/escape test for SCCP/GVN byte buffer optimizations.
+#! Ensures writes through escaping slices or helper calls are never folded away.
+
+fn overwrite_first(mut s: slice<mut u8>, val: u8):
+    s[0] = val
+
+fn test_escaping_byte_slice(a: u64, b: u64) -> u64:
+    mut buf: [u8; 4] := [0, 0, 0, 0]
+    buf[0] = (a & 255) as u8
+    before := buf[0] as u64
+    overwrite_first(slice(buf, 0, 4), (b & 255) as u8)
+    after := buf[0] as u64
+    return before * 100 + after
+
+fn test_nonescaping_byte_buffer(seed: u64) -> u64:
+    mut buf: [u8; 4] := [0, 0, 0, 0]
+    buf[0] = (seed & 255) as u8
+    buf[1] = ((seed + 1) & 255) as u8
+    buf[2] = ((seed + 2) & 255) as u8
+    buf[3] = ((seed + 3) & 255) as u8
+    return (buf[0] as u64) + (buf[1] as u64) + (buf[2] as u64) + (buf[3] as u64)
+
+fn test_conditional_byte_write(flag: u64) -> u64:
+    mut buf: [u8; 2] := [5, 9]
+    if flag != 0:
+        buf[0] = 42
+    return (buf[0] as u64) + (buf[1] as u64)
+
+fn main() -> u64:
+    e := test_escaping_byte_slice(11, 77)
+    n := test_nonescaping_byte_buffer(10)
+    c0 := test_conditional_byte_write(0)
+    c1 := test_conditional_byte_write(1)
+    # e = 11*100 + 77 = 1177, n = 10+11+12+13 = 46, c0 = 14, c1 = 51
+    if e != 1177 or n != 46 or c0 != 14 or c1 != 51:
+        println("ALIAS_ESCAPE: FAIL e=\(e) n=\(n) c0=\(c0) c1=\(c1)")
+        return 1
+    println("ALIAS_ESCAPE: PASS e=\(e) n=\(n) c0=\(c0) c1=\(c1)")
+    return 0
