@@ -2,7 +2,7 @@
 use:
     alloc.list
     linux
-    pace
+    gpmdi
     tokens
     diag
     rules
@@ -124,16 +124,16 @@ fn run_shard_worker(in_path: string, out_path: string, mod_id: u64) -> u64:
         return 90
     total := mod_shard.encoded_size(kinds.len())
     mut wrc := 1
-    owner := pace.pace_open(total)
+    owner := gpmdi.open_store(total)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, total, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, total, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             wrc = mod_shard.write_shard_file(out_path, mod_id, kinds, vals, sts, lens, scratch)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 wrc = 2
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             wrc = 3
     kinds.free()
     vals.free()
@@ -147,10 +147,10 @@ fn run_shard_slice_worker(in_path: string, offset: u64, length: u64, out_path: s
     if length == 0 or total_read > 67108864:
         return 1
     mut rc := 2
-    owner := pace.pace_open(total_read)
+    owner := gpmdi.open_store(total_read)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, total_read, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, total_read, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             buf := linux.bytes(payload)
             match linux.open_path(in_path):
@@ -186,16 +186,16 @@ fn run_shard_slice_worker(in_path: string, offset: u64, length: u64, out_path: s
                         indent.free()
                         if lex_rc == 0:
                             stotal := mod_shard.encoded_size(kinds.len())
-                            sowner := pace.pace_open(stotal)
+                            sowner := gpmdi.open_store(stotal)
                             if sowner != 0:
-                                sticket := pace.pace_acquire(sowner, stotal, 1)
-                                spayload := pace.pace_borrow(sowner, sticket)
+                                sticket := gpmdi.acquire_region(sowner, stotal, 1)
+                                spayload := gpmdi.borrow_region(sowner, sticket)
                                 if spayload != 0:
                                     sbuf := linux.bytes(spayload)
                                     rc = mod_shard.write_shard_file(out_path, mod_id, kinds, vals, sts, lens, sbuf)
-                                    if pace.pace_drop(sowner, sticket) != 0:
+                                    if gpmdi.release_region(sowner, sticket) != 0:
                                         rc = 6
-                                if pace.pace_close(sowner) != 0:
+                                if gpmdi.close_store(sowner) != 0:
                                     rc = 7
                         else:
                             rc = 90
@@ -207,9 +207,9 @@ fn run_shard_slice_worker(in_path: string, offset: u64, length: u64, out_path: s
                         rc = rstat
                 err(oe):
                     rc = 2
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 8
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 9
     return rc
 
@@ -302,10 +302,10 @@ fn run_opt_slice_worker(in_path: string, out_path: string, opt_level: u64, key: 
     ol := append_bytes_str(slice(obuf, 0, 64), 0, out_path)
     cap := 16777216
     mut rc := 2
-    owner := pace.pace_open(cap)
+    owner := gpmdi.open_store(cap)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, cap, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, cap, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             mut ops: List<u64> := []
@@ -322,9 +322,9 @@ fn run_opt_slice_worker(in_path: string, out_path: string, opt_level: u64, key: 
                 rc = 10 + rrc
             txt.free()
             tac.clear_ir(ops, dsts, a1s, a2s, tys)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 8
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 9
     return rc
 
@@ -342,10 +342,10 @@ fn parallel_opt_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: Lis
     tag := native_image.clock_ns() & 16777215
     cap := 16777216
     mut rc := 3
-    owner := pace.pace_open(cap)
+    owner := gpmdi.open_store(cap)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, cap, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, cap, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             mut empty_txt: List<u64> := []
@@ -446,9 +446,9 @@ fn parallel_opt_verify(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: Lis
                 ui = ui + 1
             pids.free()
             empty_txt.free()
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 4
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 5
     starts.free()
     ends.free()
@@ -458,10 +458,10 @@ fn write_u64_cache_atomic(tmp_path: slice<mut u8>, final_path: slice<mut u8>, ta
     count := table.len()
     total := 24 + count * 8
     mut rc := 1
-    owner := pace.pace_open(total)
+    owner := gpmdi.open_store(total)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, total, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, total, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             buf := linux.bytes(payload)
             mut chk := 5381
@@ -516,17 +516,17 @@ fn write_u64_cache_atomic(tmp_path: slice<mut u8>, final_path: slice<mut u8>, ta
                         mut cu_ok := 0
                     err(ce):
                         mut cu_err := 0
-            _d := pace.pace_drop(owner, ticket)
-        _c := pace.pace_close(owner)
+            _d := gpmdi.release_region(owner, ticket)
+        _c := gpmdi.close_store(owner)
     return rc
 
 fn read_u64_cache_file(path: slice<mut u8>, mut out_table: List<u64>) -> u64:
     cap := 16777216
     mut rc := 1
-    owner := pace.pace_open(cap)
+    owner := gpmdi.open_store(cap)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, cap, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, cap, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             buf := linux.bytes(payload)
             match linux.open_path(path):
@@ -576,8 +576,8 @@ fn read_u64_cache_file(path: slice<mut u8>, mut out_table: List<u64>) -> u64:
                         rc = 6
                 err(oe):
                     rc = 7
-            _d := pace.pace_drop(owner, ticket)
-        _c := pace.pace_close(owner)
+            _d := gpmdi.release_region(owner, ticket)
+        _c := gpmdi.close_store(owner)
     return rc
 
 fn format_opt_dummy() -> u64:
@@ -641,10 +641,10 @@ fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut ou
 
     # Write concatenated source once to temp file
     mut src_rc := 2
-    s_owner := pace.pace_open(slen)
+    s_owner := gpmdi.open_store(slen)
     if s_owner != 0:
-        s_ticket := pace.pace_acquire(s_owner, slen, 1)
-        s_payload := pace.pace_borrow(s_owner, s_ticket)
+        s_ticket := gpmdi.acquire_region(s_owner, slen, 1)
+        s_payload := gpmdi.borrow_region(s_owner, s_ticket)
         if s_payload != 0:
             s_buf := linux.bytes(s_payload)
             mut si := 0
@@ -673,9 +673,9 @@ fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut ou
                             src_rc = 6
                 err(oe):
                     src_rc = 2
-            if pace.pace_drop(s_owner, s_ticket) != 0:
+            if gpmdi.release_region(s_owner, s_ticket) != 0:
                 src_rc = 3
-        if pace.pace_close(s_owner) != 0:
+        if gpmdi.close_store(s_owner) != 0:
             src_rc = 4
     mut spawned_any := 0
     mut pids: List<u64> := []
@@ -685,12 +685,12 @@ fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut ou
     mut sh_payload := 0
     mut wi := 0
     if src_rc == 0:
-        sh_owner = pace.pace_open(1024)
+        sh_owner = gpmdi.open_store(1024)
         if sh_owner == 0:
             spawn_err = 5
         if spawn_err == 0:
-            sh_ticket = pace.pace_acquire(sh_owner, 1024, 1)
-            sh_payload = pace.pace_borrow(sh_owner, sh_ticket)
+            sh_ticket = gpmdi.acquire_region(sh_owner, 1024, 1)
+            sh_payload = gpmdi.borrow_region(sh_owner, sh_ticket)
             if sh_payload == 0:
                 spawn_err = 5
     while wi < w and spawn_err == 0:
@@ -761,12 +761,12 @@ fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut ou
     mut rd_ticket := 0
     mut rd_payload := 0
     if merge_err == 0:
-        rd_owner = pace.pace_open(rd_cap)
+        rd_owner = gpmdi.open_store(rd_cap)
         if rd_owner == 0:
             merge_err = 8
         else:
-            rd_ticket = pace.pace_acquire(rd_owner, rd_cap, 1)
-            rd_payload = pace.pace_borrow(rd_owner, rd_ticket)
+            rd_ticket = gpmdi.acquire_region(rd_owner, rd_cap, 1)
+            rd_payload = gpmdi.borrow_region(rd_owner, rd_ticket)
             if rd_payload == 0:
                 merge_err = 9
     wi = 0
@@ -807,12 +807,12 @@ fn parallel_lex_source(source: string, modules: List<u64>, req_jobs: u64, mut ou
         wi = wi + 1
     if sh_owner != 0:
         if sh_ticket != 0:
-            _sd := pace.pace_drop(sh_owner, sh_ticket)
-        _sc := pace.pace_close(sh_owner)
+            _sd := gpmdi.release_region(sh_owner, sh_ticket)
+        _sc := gpmdi.close_store(sh_owner)
     if rd_owner != 0:
         if rd_ticket != 0:
-            _d := pace.pace_drop(rd_owner, rd_ticket)
-        _c := pace.pace_close(rd_owner)
+            _d := gpmdi.release_region(rd_owner, rd_ticket)
+        _c := gpmdi.close_store(rd_owner)
     cstarts.free()
     cends.free()
     return merge_err
@@ -906,16 +906,16 @@ fn try_write_stat_manifest(entry_path: string, is_linux: u64, opt_level: u64, ke
     stl := format_cache_path_prefix(entry_path, is_linux, opt_level, 1, 1, slice(stmp, 0, 40))
     cap := 65536
     mut rc := 2
-    owner := pace.pace_open(cap)
+    owner := gpmdi.open_store(cap)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, cap, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, cap, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             rc = fn_cache.write_stat_manifest(slice(sbin, 0, sbl), slice(stmp, 0, stl), key, compiler_fingerprint(), src_bytes, mod_count, path_log, scratch)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 3
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 4
     return rc
 
@@ -925,16 +925,16 @@ fn try_stat_cache_fast_path(entry_path: string, target: string, out_path: string
     mut meta: List<u64> := []
     mut ok := 1
     cap := 65536
-    owner := pace.pace_open(cap)
+    owner := gpmdi.open_store(cap)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, cap, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, cap, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             ok = fn_cache.check_stat_manifest(slice(sbin, 0, sbl), compiler_fingerprint(), meta, scratch)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 ok = 2
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             ok = 3
     if ok != 0 or meta.len() < 3:
         meta.free()
@@ -979,10 +979,10 @@ fn try_read_and_publish_default_cache(path: slice<mut u8>, key: u64, out_path: s
     if fsize < 40 or fsize > 67108864:
         return 2
     mut rc := 3
-    owner := pace.pace_open(fsize)
+    owner := gpmdi.open_store(fsize)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, fsize, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, fsize, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             blen := fn_cache.read_image_cache_len(path, key, scratch)
@@ -995,9 +995,9 @@ fn try_read_and_publish_default_cache(path: slice<mut u8>, key: u64, out_path: s
                     rc = 0
                 else:
                     rc = 10 + wrc
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 4
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 5
     return rc
 
@@ -1011,16 +1011,16 @@ fn try_write_default_cache(path: slice<mut u8>, tmp_path: slice<mut u8>, key: u6
         err(e):
             mut mk_err := 0
     mut rc := 2
-    owner := pace.pace_open(total)
+    owner := gpmdi.open_store(total)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, total, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, total, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             scratch := linux.bytes(payload)
             rc = fn_cache.write_image_cache(path, tmp_path, key, bin, scratch)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 rc = 3
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             rc = 4
     return rc
 
@@ -1304,10 +1304,10 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
 fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> u64:
     nbytes := bin.len()
     mut wrc := 88
-    owner := pace.pace_open(nbytes)
+    owner := gpmdi.open_store(nbytes)
     if owner != 0:
-        ticket := pace.pace_acquire(owner, nbytes, 1)
-        payload := pace.pace_borrow(owner, ticket)
+        ticket := gpmdi.acquire_region(owner, nbytes, 1)
+        payload := gpmdi.borrow_region(owner, ticket)
         if payload != 0:
             memory := linux.bytes(payload)
             mut unchanged := 0
@@ -1320,9 +1320,9 @@ fn publish(out_path: string, bin: List<u64>, is_linux: u64, structured: u64) -> 
             else:
                 copy_bin_to_buffer(bin, memory, 0)
                 wrc = native_image.write_raw_file(out_path, memory, nbytes, is_linux)
-            if pace.pace_drop(owner, ticket) != 0:
+            if gpmdi.release_region(owner, ticket) != 0:
                 wrc = 88
-        if pace.pace_close(owner) != 0:
+        if gpmdi.close_store(owner) != 0:
             wrc = 88
     if wrc != 0 and wrc != 100:
         return native_image.emit_diagnostic(wrc, 0, 0, 0, structured)
