@@ -55,10 +55,18 @@ Begin with **one concise sentence** stating observable behavior. Include only re
 | Owning conversion | `from_<src>` / `into_<dst>` | `String::from_utf8`, `into_bytes` |
 | Fallible conversion | `try_from` / `parse_<x>` returning `Result` | `parse_args`, `parse_target` |
 | Mutators | verb phrase on `&mut` | `push_sample`, `recover_to_newline` |
-| Constants | `UPPER_SNAKE_CASE` | `LSP_BODY_CAP` |
+| Constants | `UPPER_SNAKE_CASE` | `LSP_BODY_CAPACITY` |
 | Failure values | descriptive `PascalCase` enum variant | `DimensionMismatch`, `AliasOutput` |
 
 Avoid duplicate alias APIs expressing the same intent.
+
+### Allowed Acronyms, Units & Hint Candidates (A09)
+
+Single operational reference shared by `compiler/driver/policy_check.laras` and `tools/lsp/lsp_alloc.laras`:
+- **Allowed acronyms:** `id`, `url`, `uri`, `api`, `http`, `json`, `html`, `css`, `svg`, `utf8`, `wasm`, `lsp`, `pace`, `gpmdi`.
+- **Allowed units (in unit context):** `px`, `rem`, `em`, `ms`, `us`, `ns`, `kb`, `mb`. Trailing CSS unit `*_rem` (e.g. `padding_rem`, `font_size_rem`) is allowed; bare `rem` or `rem_*` is flagged as truncated `remaining`.
+- **Abbreviation hint candidates (`NAME_ABBR`):** `ctx`, `idx`, `len`, `val`, `tmp`, `res`, `cfg`, `mgr`, `ver`, `cur`, `err`, `num`, `str`, `buf`, `req`, `resp`, `no`, `eo`, `ps`, `pe`, and non-CSS `rem`.
+- **External boundaries:** preserve JSON keys, ABI symbols, protocol labels, and generated interoperability names verbatim; do not rename strings, comments, or external symbols by regex.
 
 ---
 

@@ -1,0 +1,73 @@
+#! T02 verification: CLI policy_check and LSP lsp_alloc agree on naming rules (A09).
+use:
+    gpmdi
+    policy_check
+    lsp_alloc
+
+fn copy_str(mut buf: slice<mut u8>, offset: u64, text: string) -> u64:
+    length := str.len(text)
+    mut index := 0
+    while index < length:
+        buf[offset + index] = str.at(text, index) as u8
+        index = index + 1
+    return length
+
+fn check_case(mut buf: slice<mut u8>, name: string, code: string, expect_hint: u64) -> u64:
+    mut z := 0
+    while z < 2048:
+        buf[z] = 0
+        z = z + 1
+    code_len := copy_str(buf, 0, code)
+    path_len := copy_str(buf, 512, "sample.laras")
+    cli_mask := policy_check.check_source_policies(buf, 0, code_len, 512, path_len)
+    cli_hint := (cli_mask & 4) / 4
+    lsp_count := lsp_alloc.emit_alloc_and_naming(buf, 0, code_len, 600, 0, 0, 1900)
+    mut lsp_hint := 0
+    if lsp_count > 0:
+        lsp_hint = 1
+    if cli_hint != expect_hint or lsp_hint != expect_hint:
+        print("T02_FAIL ")
+        println(name)
+        print("  expect=")
+        print(expect_hint)
+        print(" cli=")
+        print(cli_hint)
+        print(" lsp=")
+        println(lsp_hint)
+        return 1
+    return 0
+
+pub fn main() -> u64:
+    owner := gpmdi.open_store(4096)
+    ticket := gpmdi.acquire_region(owner, 4096, 8)
+    payload := gpmdi.borrow_region(owner, ticket)
+    if payload == 0:
+        println("T02_ERR: gpmdi borrow failed")
+        return 2
+    mut buf := gpmdi.bytes(payload)
+    mut failures := 0
+    # 1. Valid descriptive name with allowed acronym
+    failures = failures + check_case(buf, "base_url_valid", "base_url := \"https://example.com\"\n", 0)
+    # 2. Abbreviated local variable segment
+    failures = failures + check_case(buf, "request_len_hint", "request_len := 12\n", 1)
+    # 3. Abbreviated parameter segment
+    failures = failures + check_case(buf, "entry_idx_param_hint", "fn lookup(entry_idx: u64) -> u64:\n    return entry_idx\n", 1)
+    # 4. CSS unit rem suffix MUST NOT be flagged as truncated remaining
+    failures = failures + check_case(buf, "padding_rem_css_unit", "padding_rem := 2\n", 0)
+    failures = failures + check_case(buf, "font_size_rem_css_unit", "font_size_rem := 1\n", 0)
+    # 5. Bare rem local binding IS a truncated remaining hint
+    failures = failures + check_case(buf, "bare_rem_hint", "mut rem := 0\n", 1)
+    # 6. Extra A09 short candidates
+    failures = failures + check_case(buf, "ps_hint", "mut ps := 0\n", 1)
+    # 7. Comment lines ignored
+    failures = failures + check_case(buf, "comment_ignored", "# request_len := 1\n", 0)
+    # 8. String literal ignored
+    failures = failures + check_case(buf, "string_ignored", "label := \"request_len\"\n", 0)
+    _rel := gpmdi.release_region(owner, ticket)
+    _cls := gpmdi.close_store(owner)
+    if failures != 0:
+        print("NAMING_PARITY_VERIFY: FAIL count=")
+        println(failures)
+        return 1
+    println("NAMING_PARITY_VERIFY: PASS (9/9 cases, CLI == LSP)")
+    return 0

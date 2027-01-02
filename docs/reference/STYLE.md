@@ -1,6 +1,6 @@
 # Documentation style
 
-Keep the author's voice in the project introduction. Use direct, neutral English in guides, diagnostics, API contracts and security guidance. Give each fact one authoritative home. Link to it from other pages.
+Keep the author's voice in the project introduction. Use direct, neutral English in guides, diagnostics, API contracts and security guidance. Give each fact one authoritative home. Link to it from other pages. For identifier naming rules, allowed acronyms, units, and abbreviation hints, see [Laras_API_Guidelines.md](../spec/Laras_API_Guidelines.md#3-naming-convention).
 
 Use `#!` for module intent, `##` for declarations and `#` for a local invariant. Explain observable behavior first. Add parameters when their meaning is unclear, then include only relevant details about return values, failure, traps, ownership, invalidation, effects, allocation, complexity, safety and platform limits. State the conditions behind a complexity bound. Never infer a cost from an API name.
 
