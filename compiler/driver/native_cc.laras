@@ -16,6 +16,7 @@ use:
     host_x64
     tac_x64
     laras_to_tac
+    fn_cache
     native_image
     pgo_profile
 
@@ -77,7 +78,7 @@ fn same_image(path: string, scratch: slice<mut u8>, image: List<u64>) -> u64:
     return 0
 
 fn is_option_flag(argument: string) -> u64:
-    if eq_argument(argument, "--json") == 1 or eq_argument(argument, "--timing") == 1:
+    if eq_argument(argument, "--json") == 1 or eq_argument(argument, "--timing") == 1 or eq_argument(argument, "--no-cache") == 1:
         return 1
     if eq_argument(argument, "-O0") == 1 or eq_argument(argument, "-O1") == 1 or eq_argument(argument, "-O2") == 1 or eq_argument(argument, "-O3") == 1:
         return 1
@@ -85,7 +86,138 @@ fn is_option_flag(argument: string) -> u64:
         return 1
     return 0
 
-fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_count: u64, artifact_bytes: u64, read_ns: u64, write_ns: u64, total_ns: u64, timings: List<u64>):
+fn compiler_fingerprint() -> u64:
+    exe := linux.arg(0)
+    mut h := 9001
+    if str.len(exe) == 0 or str.len(exe) > 250:
+        return h
+    mut st: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    match linux.stat_path(exe, 1, slice(st, 0, 64)):
+        ok(z):
+            mut ino := 0
+            mut sz := 0
+            mut mt := 0
+            mut i := 0
+            while i < 8:
+                ino = ino | (((st[8 + i] as u64) & 255) << (i * 8))
+                sz = sz | (((st[48 + i] as u64) & 255) << (i * 8))
+                mt = mt | (((st[40 + i] as u64) & 255) << (i * 8))
+                i = i + 1
+            h = fn_cache.mix_u64(h, ino)
+            h = fn_cache.mix_u64(h, sz)
+            h = fn_cache.mix_u64(h, mt)
+        err(e):
+            h = 9001
+    return h
+
+fn format_cache_path(entry_path: string, is_linux: u64, opt_level: u64, is_tmp: u64, mut out: slice<mut u8>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, is_linux)
+    h = fn_cache.mix_u64(h, opt_level)
+    mut i := 0
+    while i < str.len(entry_path):
+        h = fn_cache.mix_u64(h, str.at(entry_path, i) & 255)
+        i = i + 1
+    # ".laras-cache/img-" (17) + 16 hex + ".bin"/".tmp" (4) = 37 bytes
+    out[0] = 46
+    out[1] = 108
+    out[2] = 97
+    out[3] = 114
+    out[4] = 97
+    out[5] = 115
+    out[6] = 45
+    out[7] = 99
+    out[8] = 97
+    out[9] = 99
+    out[10] = 104
+    out[11] = 101
+    out[12] = 47
+    out[13] = 105
+    out[14] = 109
+    out[15] = 103
+    out[16] = 45
+    mut pos := 17
+    mut shift := 60
+    while pos < 33:
+        nib := (h >> shift) & 15
+        if nib < 10:
+            out[pos] = (48 + nib) as u8
+        else:
+            out[pos] = (87 + nib) as u8
+        pos = pos + 1
+        if shift >= 4:
+            shift = shift - 4
+    out[33] = 46
+    if is_tmp == 1:
+        out[34] = 116
+        out[35] = 109
+        out[36] = 112
+    else:
+        out[34] = 98
+        out[35] = 105
+        out[36] = 110
+    return 37
+
+fn try_read_and_publish_default_cache(path: slice<mut u8>, key: u64, out_path: string, is_linux: u64, structured: u64, mut out_len: List<u64>, mut write_ns_out: List<u64>) -> u64:
+    mut st: [u8; 64] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut fsize := 0
+    match linux.stat_path(path, 1, slice(st, 0, 64)):
+        ok(z):
+            mut i := 0
+            while i < 8:
+                fsize = fsize | (((st[48 + i] as u64) & 255) << (i * 8))
+                i = i + 1
+        err(e):
+            return 1
+    if fsize < 40 or fsize > 67108864:
+        return 2
+    mut rc := 3
+    owner := pace.pace_open(fsize)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, fsize, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            blen := fn_cache.read_image_cache_len(path, key, scratch)
+            if blen > 0:
+                t_wr0 := native_image.clock_ns()
+                wrc := native_image.write_raw_file(out_path, slice(scratch, 40, blen), blen, is_linux)
+                write_ns_out.add(native_image.clock_ns() - t_wr0)
+                if wrc == 0:
+                    out_len.add(blen)
+                    rc = 0
+                else:
+                    rc = 10 + wrc
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 4
+        if pace.pace_close(owner) != 0:
+            rc = 5
+    return rc
+
+fn try_write_default_cache(path: slice<mut u8>, tmp_path: slice<mut u8>, key: u64, bin: List<u64>) -> u64:
+    total := 40 + bin.len()
+    if bin.len() == 0 or total > 67108864:
+        return 1
+    match linux.make_dir(".laras-cache"):
+        ok(z):
+            mut mk_ok := 0
+        err(e):
+            mut mk_err := 0
+    mut rc := 2
+    owner := pace.pace_open(total)
+    if owner != 0:
+        ticket := pace.pace_acquire(owner, total, 1)
+        payload := pace.pace_borrow(owner, ticket)
+        if payload != 0:
+            scratch := linux.bytes(payload)
+            rc = fn_cache.write_image_cache(path, tmp_path, key, bin, scratch)
+            if pace.pace_drop(owner, ticket) != 0:
+                rc = 3
+        if pace.pace_close(owner) != 0:
+            rc = 4
+    return rc
+
+fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_count: u64, artifact_bytes: u64, read_ns: u64, write_ns: u64, total_ns: u64, cache_hit: u64, timings: List<u64>):
     sb.reset()
     sb.str("TIMING target=")
     sb.str(target)
@@ -117,11 +249,13 @@ fn emit_timing_line(target: string, opt_level: u64, source_bytes: u64, module_co
     sb.u64(timings.get(7).or(0))
     sb.str(" write_ns=")
     sb.u64(write_ns)
+    sb.str(" cache_hit=")
+    sb.u64(cache_hit)
     sb.str(" total_ns=")
     sb.u64(total_ns)
     println(sb.as_str())
 
-fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, read_ns: u64, t_total0: u64) -> u64:
+fn compile_and_write(target: string, out_path: string, source: string, modules: List<u64>, opt_level: u64, structured: u64, cache_path: string, profile_path: string, emit_timing: u64, no_cache: u64, read_ns: u64, t_total0: u64) -> u64:
     mut is_linux := 9
     if eq_argument(target, "linux-x64") == 1:
         is_linux = 1
@@ -138,40 +272,71 @@ fn compile_and_write(target: string, out_path: string, source: string, modules: 
     mut bin: List<u64> := []
     mut timings: List<u64> := []
     mut built := 0
-    if str.len(profile_path) > 0:
-        mut profile := [1]
-        mut meta: List<u64> := []
-        prc := pgo_profile.read_profile_file(profile_path, profile, meta)
-        meta.free()
-        if prc != 0:
+    mut cache_hit := 0
+    mut use_default_cache := 0
+    mut default_key := 0
+    mut cache_bin_buf: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut cache_tmp_buf: [u8; 40] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut cached_len: List<u64> := []
+    mut cached_wns: List<u64> := []
+    mut has_compare := 0
+    if linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and is_option_flag(linux.arg(4)) == 0:
+        has_compare = 1
+    if no_cache == 0 and is_linux == 1 and str.len(cache_path) == 0 and str.len(profile_path) == 0 and str.len(out_path) > 0 and has_compare == 0:
+        use_default_cache = 1
+        default_key = fn_cache.compute_source_key(source, modules, is_linux, compiler_fingerprint(), opt_level)
+        bl := format_cache_path(linux.arg(1), is_linux, opt_level, 0, slice(cache_bin_buf, 0, 40))
+        if try_read_and_publish_default_cache(slice(cache_bin_buf, 0, bl), default_key, out_path, is_linux, structured, cached_len, cached_wns) == 0:
+            cache_hit = 1
+            built = 0
+            mut ti := 0
+            while ti < 8:
+                timings.add(0)
+                ti = ti + 1
+    if cache_hit == 0:
+        if str.len(profile_path) > 0:
+            mut profile := [1]
+            mut meta: List<u64> := []
+            prc := pgo_profile.read_profile_file(profile_path, profile, meta)
+            meta.free()
+            if prc != 0:
+                profile.free()
+                timings.free()
+                bin.free()
+                println("NATIVE_CC_ERR: invalid or missing PGO profile")
+                return 7
+            if emit_timing == 1:
+                built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, profile)
+            else:
+                built = native_image.build_image_opt_profile(is_linux, source, modules, bin, structured, opt_level, profile)
             profile.free()
-            timings.free()
-            bin.free()
-            println("NATIVE_CC_ERR: invalid or missing PGO profile")
-            return 7
-        if emit_timing == 1:
-            built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, profile)
+        elif str.len(cache_path) > 0:
+            built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
+        elif emit_timing == 1:
+            mut empty_profile: List<u64> := []
+            built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
+            empty_profile.free()
         else:
-            built = native_image.build_image_opt_profile(is_linux, source, modules, bin, structured, opt_level, profile)
-        profile.free()
-    elif str.len(cache_path) > 0:
-        built = native_image.build_image_opt_cached(cache_path, 9001, is_linux, source, modules, bin, structured, opt_level)
-    elif emit_timing == 1:
-        mut empty_profile: List<u64> := []
-        built = native_image.build_measured_timed(is_linux, source, modules, bin, structured, opt_level, timings, empty_profile)
-        empty_profile.free()
-    else:
-        built = native_image.build_image_opt(is_linux, source, modules, bin, structured, opt_level)
+            built = native_image.build_image_opt(is_linux, source, modules, bin, structured, opt_level)
+        if built == 0 and use_default_cache == 1:
+            bl2 := format_cache_path(linux.arg(1), is_linux, opt_level, 0, slice(cache_bin_buf, 0, 40))
+            tl2 := format_cache_path(linux.arg(1), is_linux, opt_level, 1, slice(cache_tmp_buf, 0, 40))
+            _wrc := try_write_default_cache(slice(cache_bin_buf, 0, bl2), slice(cache_tmp_buf, 0, tl2), default_key, bin)
     mut result := built
     mut write_ns := 0
-    artifact_bytes := bin.len()
-    if built == 0 and (str.len(out_path) != 0 or (linux.argc() >= 5 and str.len(linux.arg(4)) != 0 and is_option_flag(linux.arg(4)) == 0)):
+    mut artifact_bytes := bin.len()
+    if cache_hit == 1:
+        artifact_bytes = cached_len.get(0).or(0)
+        write_ns = cached_wns.get(0).or(0)
+    elif built == 0 and (str.len(out_path) != 0 or has_compare == 1):
         t_wr0 := native_image.clock_ns()
         result = publish(out_path, bin, is_linux, structured)
         write_ns = native_image.clock_ns() - t_wr0
     if emit_timing == 1 and result == 0 and timings.len() >= 8:
         total_ns := native_image.clock_ns() - t_total0
-        emit_timing_line(target, opt_level, source_bytes, module_count, artifact_bytes, read_ns, write_ns, total_ns, timings)
+        emit_timing_line(target, opt_level, source_bytes, module_count, artifact_bytes, read_ns, write_ns, total_ns, cache_hit, timings)
+    cached_wns.free()
+    cached_len.free()
     timings.free()
     bin.free()
     return result
@@ -217,12 +382,13 @@ fn parse_opt_flag(argument: string) -> u64:
 ## Lower the source entry and write the requested target image to a fresh path.
 pub fn main() -> u64:
     if linux.argc() < 3 or linux.argc() > 12:
-        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>] [--timing]")
+        println("usage: laras-native <input.laras> <linux-x64|windows-x64|freestanding-x64> [output_bin [compare_to [--json]]] [-O0|-O1|-O2|-O3] [--fn-cache <path>] [--pgo-profile <path>] [--no-cache] [--timing]")
         return 1
     mut opt_level := 0
     mut cache_path := ""
     mut profile_path := ""
     mut emit_timing := 0
+    mut no_cache := 0
     mut eff_argc := linux.argc()
     while eff_argc > 3:
         tail := linux.arg(eff_argc - 1)
@@ -232,6 +398,9 @@ pub fn main() -> u64:
             eff_argc = eff_argc - 1
         elif eq_argument(tail, "--timing") == 1:
             emit_timing = 1
+            eff_argc = eff_argc - 1
+        elif eq_argument(tail, "--no-cache") == 1:
+            no_cache = 1
             eff_argc = eff_argc - 1
         elif eff_argc > 4 and eq_argument(linux.arg(eff_argc - 2), "--fn-cache") == 1:
             cache_path = tail
@@ -259,7 +428,7 @@ pub fn main() -> u64:
         elif eff_argc >= 4 and eff_argc < 5:
             status = 2
         if status == 0:
-            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path, emit_timing, read_ns, t_total0)
+            status = compile_and_write(linux.arg(2), out_arg, sb.as_str(), modules, opt_level, structured, cache_path, profile_path, emit_timing, no_cache, read_ns, t_total0)
     else:
         native_image.emit_diagnostic(status, 0, 0, 0, structured)
     modules.free()

@@ -224,3 +224,177 @@ pub fn read_record_file(path: string, expected_key: u64, mut ops: List<u64>, mut
             status = 2
     raw.free()
     return status
+
+## Distinct magic for whole-image source-keyed cache files ("LRSC").
+pub fn image_cache_magic() -> u64:
+    return 1279349316
+
+pub fn image_cache_version() -> u64:
+    return 1
+
+## Compute a fast, collision-resistant source-level cache key over every source byte,
+## module offsets, target id, compiler fingerprint, and optimization level.
+pub fn compute_source_key(source: string, modules: List<u64>, target_id: u64, compiler_version: u64, opt_level: u64) -> u64:
+    mut h := 14695981039346656037
+    h = mix_u64(h, target_id)
+    h = mix_u64(h, compiler_version)
+    h = mix_u64(h, opt_level)
+    slen := str.len(source)
+    h = mix_u64(h, slen)
+    mlen := modules.len()
+    h = mix_u64(h, mlen)
+    mut mi := 0
+    while mi < mlen:
+        h = mix_u64(h, modules.get(mi).or(0))
+        mi = mi + 1
+    mut i := 0
+    while i < slen:
+        b := str.at(source, i) & 255
+        h = (h ^ b) & 18446744073709551615
+        lo := h & 4294967295
+        h = (((lo << 5) + lo) ^ (h >> 19) ^ (b * 131 + (i & 255) * 17)) & 18446744073709551615
+        i = i + 1
+    return h
+
+fn put_u64_le_slice(mut buf: slice<mut u8>, offset: u64, value: u64):
+    mut i := 0
+    while i < 8:
+        buf[offset + i] = ((value >> (i * 8)) & 255) as u8
+        i = i + 1
+
+fn get_u64_le_slice(buf: slice<mut u8>, offset: u64) -> u64:
+    mut word := 0
+    mut i := 0
+    while i < 8:
+        word = word | (((buf[offset + i] as u64) & 255) << (i * 8))
+        i = i + 1
+    return word
+
+fn image_bytes_checksum(key: u64, buf: slice<mut u8>, payload_off: u64, payload_len: u64) -> u64:
+    mut h := 14695981039346656037
+    h = mix_u64(h, key)
+    h = mix_u64(h, payload_len)
+    mut i := 0
+    while i + 8 <= payload_len:
+        h = mix_u64(h, get_u64_le_slice(buf, payload_off + i))
+        i = i + 8
+    while i < payload_len:
+        b := (buf[payload_off + i] as u64) & 255
+        h = mix_u64(h, b)
+        i = i + 1
+    return h
+
+## Write a source-keyed binary image cache entry atomically via tmp_path -> rename_at.
+## Caller provides a PACE-backed scratch buffer of length >= 40 + bin.len().
+pub fn write_image_cache(path: slice<mut u8>, tmp_path: slice<mut u8>, key: u64, bin: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    if linux.len(path) == 0 or linux.len(path) > 250 or linux.len(tmp_path) == 0 or linux.len(tmp_path) > 250:
+        return 1
+    blen := bin.len()
+    total := 40 + blen
+    if blen == 0 or linux.len(scratch) < total:
+        return 2
+    mut i := 0
+    while i < blen:
+        scratch[40 + i] = (bin.get(i).or(0) & 255) as u8
+        i = i + 1
+    chk := image_bytes_checksum(key, scratch, 40, blen)
+    put_u64_le_slice(scratch, 0, image_cache_magic())
+    put_u64_le_slice(scratch, 8, image_cache_version())
+    put_u64_le_slice(scratch, 16, key)
+    put_u64_le_slice(scratch, 24, blen)
+    put_u64_le_slice(scratch, 32, chk)
+    match linux.unlink_at(tmp_path):
+        ok(removed):
+            mut rm_ok := 0
+        err(re):
+            mut rm_err := 0
+    mut status := 3
+    match linux.create_file(tmp_path):
+        ok(wf):
+            match linux.write_all(wf, slice(scratch, 0, total)):
+                ok(written):
+                    if written == total:
+                        status = 0
+                    else:
+                        status = 4
+                err(we):
+                    status = 4
+            match linux.close(wf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 5
+            if status == 0:
+                match linux.rename_at(tmp_path, path):
+                    ok(rn):
+                        status = 0
+                    err(rne):
+                        status = 6
+            if status != 0:
+                match linux.unlink_at(tmp_path):
+                    ok(removed2):
+                        mut rm2_ok := 0
+                    err(re2):
+                        mut rm2_err := 0
+        err(oe):
+            status = 3
+    return status
+
+## Read and validate a source-keyed binary image cache entry into scratch[40..40+blen].
+## Returns blen (> 0) on exact verified hit, 0 on miss/mismatch/corruption.
+pub fn read_image_cache_len(path: slice<mut u8>, expected_key: u64, mut scratch: slice<mut u8>) -> u64:
+    if linux.len(path) == 0 or linux.len(path) > 250:
+        return 0
+    cap := linux.len(scratch)
+    if cap < 40:
+        return 0
+    mut blen_out := 0
+    match linux.open_path(path):
+        ok(rf):
+            mut pos := 0
+            mut status := 0
+            while status == 0:
+                if pos >= cap:
+                    mut probe: [u8; 1] := [0]
+                    match linux.read(rf, slice(probe, 0, 1)):
+                        ok(pn):
+                            if pn == 0:
+                                break
+                            status = 5
+                        err(pre):
+                            status = 7
+                else:
+                    match linux.read(rf, slice(scratch, pos, cap - pos)):
+                        ok(n):
+                            if n == 0:
+                                break
+                            pos = pos + n
+                        err(re):
+                            status = 7
+            match linux.close(rf):
+                ok(closed):
+                    mut c_ok := 0
+                err(ce):
+                    status = 8
+            fsize := pos
+            if status == 0 and fsize >= 40:
+                if get_u64_le_slice(scratch, 0) == image_cache_magic() and get_u64_le_slice(scratch, 8) == image_cache_version() and get_u64_le_slice(scratch, 16) == expected_key:
+                    blen := get_u64_le_slice(scratch, 24)
+                    if blen > 0 and 40 + blen == fsize:
+                        if image_bytes_checksum(expected_key, scratch, 40, blen) == get_u64_le_slice(scratch, 32):
+                            blen_out = blen
+        err(oe):
+            blen_out = 0
+    return blen_out
+
+## Read and validate a source-keyed binary image cache entry into bin.
+## Returns 0 on exact verified hit, nonzero on miss/mismatch/corruption.
+pub fn read_image_cache(path: slice<mut u8>, expected_key: u64, mut bin: List<u64>, mut scratch: slice<mut u8>) -> u64:
+    blen := read_image_cache_len(path, expected_key, scratch)
+    if blen == 0:
+        return 1
+    mut i := 0
+    while i < blen:
+        bin.add((scratch[40 + i] as u64) & 255)
+        i = i + 1
+    return 0
