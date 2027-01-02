@@ -1,0 +1,87 @@
+#! Shared optional source-to-PC location map (A07, A16).
+#! Used by compiler emission and future developer tools (T06 debug, T08 profile, T09 inspect).
+#! Keeps `code_key` independent of `loc_key` so comment shifts reuse code while updating line numbers.
+use:
+    alloc.list
+
+pub fn loc_exact() -> u64:
+    return 1
+
+pub fn loc_inline() -> u64:
+    return 2
+
+pub fn loc_synthetic() -> u64:
+    return 3
+
+pub fn loc_eliminated() -> u64:
+    return 4
+
+pub fn loc_unknown() -> u64:
+    return 5
+
+fn mix_u64(hash: u64, value: u64) -> u64:
+    x := hash ^ value
+    lo := x & 4294967295
+    vlo := value & 65535
+    vhi := (value >> 16) & 65535
+    mut h := ((lo << 5) + lo) ^ (x >> 17)
+    h = h ^ (vlo * 131 + vhi * 257 + 17)
+    return h
+
+## Code validity key — independent of comments and line numbers.
+pub fn compute_code_key(fn_id: u64, op_hash: u64, target_id: u64, opt_level: u64) -> u64:
+    mut h := 14695981039346656037
+    h = mix_u64(h, fn_id)
+    h = mix_u64(h, op_hash)
+    h = mix_u64(h, target_id)
+    h = mix_u64(h, opt_level)
+    return h
+
+## Location map key — invalidated when source revision or line offsets shift.
+pub fn compute_loc_key(code_key: u64, source_rev: u64, line_shift_hash: u64) -> u64:
+    mut h := 14695981039346656037
+    h = mix_u64(h, code_key)
+    h = mix_u64(h, source_rev)
+    h = mix_u64(h, line_shift_hash)
+    return h
+
+## Append one location record with half-open PC range `[start_pc, end_pc)`.
+pub fn add_entry(mut fn_ids: List<u64>, mut start_pcs: List<u64>, mut end_pcs: List<u64>, mut byte_starts: List<u64>, mut byte_ends: List<u64>, mut line_nums: List<u64>, mut statuses: List<u64>, fn_id: u64, start_pc: u64, end_pc: u64, byte_start: u64, byte_end: u64, line_num: u64, status: u64):
+    fn_ids.add(fn_id)
+    start_pcs.add(start_pc)
+    end_pcs.add(end_pc)
+    byte_starts.add(byte_start)
+    byte_ends.add(byte_end)
+    line_nums.add(line_num)
+    statuses.add(status)
+
+## Shift all mapped line numbers by `delta_lines` (e.g. after inserting comment lines while reusing cached code).
+pub fn shift_lines(mut line_nums: List<u64>, delta_lines: u64):
+    mut index := 0
+    while index < line_nums.len():
+        line_nums.set(index, line_nums.get(index).or(0) + delta_lines)
+        index = index + 1
+
+## Lookup `pc` against half-open `[start_pc, end_pc)` entries.
+## Returns:
+##   1 = found (appends `[fn_id, byte_start, byte_end, line_num, status]` to `out`)
+##   2 = rejected (`map_build_id != query_build_id`)
+##   0 = not found / unavailable
+pub fn lookup_pc(map_build_id: u64, query_build_id: u64, pc: u64, fn_ids: List<u64>, start_pcs: List<u64>, end_pcs: List<u64>, byte_starts: List<u64>, byte_ends: List<u64>, line_nums: List<u64>, statuses: List<u64>, mut out: List<u64>) -> u64:
+    if map_build_id != query_build_id:
+        return 2
+    mut index := 0
+    count := start_pcs.len()
+    while index < count:
+        st := statuses.get(index).or(5)
+        sp := start_pcs.get(index).or(0)
+        ep := end_pcs.get(index).or(0)
+        if st != 4 and ep > sp and pc >= sp and pc < ep:
+            out.add(fn_ids.get(index).or(0))
+            out.add(byte_starts.get(index).or(0))
+            out.add(byte_ends.get(index).or(0))
+            out.add(line_nums.get(index).or(0))
+            out.add(st)
+            return 1
+        index = index + 1
+    return 0

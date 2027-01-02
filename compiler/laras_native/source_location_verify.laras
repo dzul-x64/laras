@@ -1,0 +1,88 @@
+#! T05 verification: shared optional source-to-PC location map (A07, A16).
+use:
+    alloc.list
+    source_loc
+
+pub fn main() -> u64:
+    mut failures := 0
+    build_id := 42001
+    mut fn_ids: List<u64> := []
+    mut start_pcs: List<u64> := []
+    mut end_pcs: List<u64> := []
+    mut byte_starts: List<u64> := []
+    mut byte_ends: List<u64> := []
+    mut line_nums: List<u64> := []
+    mut statuses: List<u64> := []
+    # main -> total -> price + one eliminated branch
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 100, 120, 10, 30, 5, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 120, 150, 40, 80, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 150, 150, 81, 95, 11, source_loc.loc_eliminated())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 3, 150, 190, 100, 140, 15, source_loc.loc_inline())
+
+    mut out: List<u64> := []
+    # 1. Exact half-open boundary [100, 120): 100 hits fn 1, 120 hits fn 2 (not fn 1)
+    rc_start := source_loc.lookup_pc(build_id, build_id, 100, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out)
+    if rc_start != 1 or out.get(0).or(0) != 1 or out.get(3).or(0) != 5 or out.get(4).or(0) != source_loc.loc_exact():
+        println("T05_FAIL start_pc_boundary")
+        failures = failures + 1
+    out.free()
+    mut out2: List<u64> := []
+    rc_end := source_loc.lookup_pc(build_id, build_id, 120, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out2)
+    if rc_end != 1 or out2.get(0).or(0) != 2 or out2.get(3).or(0) != 10:
+        println("T05_FAIL end_pc_exclusive")
+        failures = failures + 1
+    out2.free()
+
+    # 2. Eliminated zero-width entry is never matched as a live PC breakpoint; pc=150 hits fn 3 (inline)
+    mut out3: List<u64> := []
+    rc_elim := source_loc.lookup_pc(build_id, build_id, 150, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out3)
+    if rc_elim != 1 or out3.get(0).or(0) != 3 or out3.get(4).or(0) != source_loc.loc_inline():
+        println("T05_FAIL eliminated_skipped_inline_hit")
+        failures = failures + 1
+    out3.free()
+
+    # 3. Separated code_key vs loc_key: 3-line comment shift preserves code_key, changes loc_key, shifts lines by +3
+    ck_before := source_loc.compute_code_key(2, 999111, 1, 2)
+    ck_after := source_loc.compute_code_key(2, 999111, 1, 2)
+    lk_before := source_loc.compute_loc_key(ck_before, 100, 10)
+    lk_after := source_loc.compute_loc_key(ck_after, 101, 13)
+    if ck_before != ck_after or lk_before == lk_after:
+        println("T05_FAIL code_vs_loc_key")
+        failures = failures + 1
+    source_loc.shift_lines(line_nums, 3)
+    mut out4: List<u64> := []
+    rc_shift := source_loc.lookup_pc(build_id, build_id, 120, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out4)
+    if rc_shift != 1 or out4.get(3).or(0) != 13:
+        println("T05_FAIL comment_line_shift")
+        failures = failures + 1
+    out4.free()
+
+    # 4. Mismatched build_id MUST be rejected (status 2)
+    mut out5: List<u64> := []
+    rc_bad := source_loc.lookup_pc(build_id, 99999, 100, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out5)
+    if rc_bad != 2:
+        println("T05_FAIL build_id_mismatch_must_reject")
+        failures = failures + 1
+    out5.free()
+
+    # 5. Disabled / out-of-range PC returns unavailable (0)
+    mut out6: List<u64> := []
+    rc_miss := source_loc.lookup_pc(build_id, build_id, 999, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, out6)
+    if rc_miss != 0:
+        println("T05_FAIL unknown_pc_unavailable")
+        failures = failures + 1
+    out6.free()
+
+    statuses.free()
+    line_nums.free()
+    byte_ends.free()
+    byte_starts.free()
+    end_pcs.free()
+    start_pcs.free()
+    fn_ids.free()
+    if failures != 0:
+        print("SOURCE_LOCATION_VERIFY: FAIL count=")
+        println(failures)
+        return 1
+    println("SOURCE_LOCATION_VERIFY: PASS (5/5 A07/A16 checks)")
+    return 0
