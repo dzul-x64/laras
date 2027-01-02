@@ -1,31 +1,30 @@
-#! Growable word lists backed by an exclusive PACE domain.
+#! Growable word lists backed by a GPMDI managed-memory store (PACE private).
 #! Retain the returned ticket after each successful push. Borrowed views
-#! expire on growth. Release the last ticket before closing the domain.
+#! expire on growth. Release the last ticket before closing the store.
 use:
-    linux
-    pace
+    gpmdi
     collections
 
-## Reserve a list in an empty domain. Zero indicates failure.
+## Reserve a list in an empty store. Zero indicates failure.
 pub fn list_begin(owner: u64, capacity: u64) -> u64:
     if capacity > 2305843009213693949:
         return 0
-    ticket := pace.pace_acquire(owner, 16 + capacity * 8, 8)
+    ticket := gpmdi.acquire_region(owner, 16 + capacity * 8, 8)
     if ticket == 0:
         return 0
-    buffer := linux.bytes(pace.pace_borrow(owner, ticket))
+    buffer := gpmdi.bytes(gpmdi.borrow_region(owner, ticket))
     if collections.list_init(buffer, capacity) != 0:
-        pace.pace_drop(owner, ticket)
+        gpmdi.release_region(owner, ticket)
         return 0
     return ticket
 
 ## Append one value, doubling capacity on demand. A zero result leaves the
 ## original ticket live. The caller's budget must cover the copy peak.
 pub fn list_append(owner: u64, ticket: u64, value: u64) -> u64:
-    handle := pace.pace_borrow(owner, ticket)
+    handle := gpmdi.borrow_region(owner, ticket)
     if handle == 0:
         return 0
-    buffer := linux.bytes(handle)
+    buffer := gpmdi.bytes(handle)
     if slice.len(buffer) < 16:
         return 0
     capacity := collections.collection_get(buffer, 1)
@@ -39,10 +38,10 @@ pub fn list_append(owner: u64, ticket: u64, value: u64) -> u64:
     mut next := capacity * 2
     if next == 0:
         next = 1
-    grown := pace.pace_grow(owner, ticket, 16 + next * 8)
+    grown := gpmdi.grow_region(owner, ticket, 16 + next * 8)
     if grown == 0:
         return 0
-    dest := linux.bytes(pace.pace_borrow(owner, grown))
+    dest := gpmdi.bytes(gpmdi.borrow_region(owner, grown))
     collections.collection_set(dest, 1, next)
     collections.collection_set(dest, 2 + capacity, value)
     collections.collection_set(dest, 0, capacity + 1)
