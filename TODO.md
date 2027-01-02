@@ -8,46 +8,53 @@ sebelum pemulihan aset. Jangan menerapkan patch v3 lagi pada checkout ini.
 
 ## Pekerjaan internal
 
-- [ ] **SCCP dan GVN.** Perluas analisis titik temu ke fungsi dengan efek memori dan
-  panggilan. Saat ini fungsi skalar dibatasi 256 register dan 65.536 slot analisis.
-  Uji jalur yang baru terjangkau setelah iterasi loop, nilai berbeda di dua cabang,
-  dan fungsi besar. Pertahankan fallback bila fakta tidak dapat dibuktikan.
+- [ ] **SCCP dan GVN.** Batas state sementara sudah dinaikkan dari 256 register /
+  65.536 slot menjadi 512 register / 131.072 slot (`70962a2`), dan `global_values`
+  sudah mendukung `op_call`/`op_param` dengan invalidasi konservatif (`9904010`).
+  Tersisa: perluasan efek memori umum, uji batas fungsi >512 register, dan kasus
+  jalur baru pasca-loop. Pertahankan fallback bila fakta tidak dapat dibuktikan.
 - [ ] **SROA dan penggunaan ulang bukti.** Saat ini satu array lokal hingga 32 word
   dengan indeks konstan dan akses yang terbukti aman. Tangani beberapa agregat,
   field struct, serta indeks dinamis dengan bukti rentang. Batalkan fakta saat
   nilai berubah, referensi keluar, atau alias dapat menulis. Uji batas, trap,
   mutasi melalui slice, dan urutan cleanup.
 - [ ] **Vektorisasi.** Jalur aktif mencakup loop word in-place berlangkah satu
-  dengan XOR, AND, atau OR konstan pada SSE2. Perluas hanya jika dependensi,
-  overflow, urutan efek dan sisa iterasi terbukti aman. Masukkan matriks 30 kasus
-  SIMD serta kasus slice terlalu pendek ke pengujian native yang dapat diulang.
-- [ ] **PGO.** Hilangkan batas 31 lokasi cabang pertama dan trailer tetap 512 byte.
-  Uji cabang panas setelah lokasi ke-31, profil tidak lengkap, dan biaya padding.
-  Saat ini hanya harness Linux x64 O3 yang melatih dan memakai profil untuk
-  alignment. Build langsung dan Windows masih memakai layout biasa.
-- [ ] **LTO.** Saat ini inlining dan eliminasi fungsi bekerja pada graf modul yang
-  diturunkan bersama dengan panggilan langsung. Lengkapi optimasi antarunit yang
-  dikompilasi terpisah. Pertahankan simbol ekspor, ABI dan target panggilan tidak
-  langsung. Bandingkan dengan build tanpa optimasi lintas unit.
+  dengan XOR, AND, atau OR konstan pada SSE2. Matriks 30 kasus SIMD + short-slice
+  sudah masuk ke [simd_matrix_verify.laras](compiler/laras_native/simd_matrix_verify.laras)
+  (`9162930`) dan lulus `O0–O3`. Tersisa: perluasan operasi vektor hanya jika
+  dependensi, overflow, urutan efek dan sisa iterasi terbukti aman.
+- [ ] **PGO.** Kapasitas tabel profil sudah diperluas dari 31 pasang / 512 byte
+  menjadi 63 pasang / 1024 byte (`2b20be3`), dan diuji pada
+  [pgo_hot_sites_verify.laras](compiler/laras_native/pgo_hot_sites_verify.laras)
+  (`ddf0b1a`, `PGO branches=10053 taken=1290`). Tersisa: format dinamis tanpa batas
+  tetap, profil tidak lengkap, build langsung, dan dukungan Windows.
+- [ ] **LTO.** Inlining, eliminasi fungsi mati dan dedup literal lintas modul
+  diuji lewat [lto_verify.laras](compiler/laras_native/lto_verify.laras) (`83a9fff`):
+  bug `LARAS_62` pada `-O3` (`op_sb_string` di `op_flags` & keterjangkauan CFG
+  `opt_simplify_config`) diperbaiki; `tac_out` turun `253 → 127` (−49,8%) dan
+  `artifact_bytes` turun `14.146 → 7.834` (−44,6%). Tersisa: optimasi antarunit
+  yang dikompilasi terpisah sambil mempertahankan simbol ekspor, ABI, dan target
+  panggilan tidak langsung.
 - [ ] **Kompilasi inkremental.** Perubahan profil memakai ulang TAC terverifikasi.
   Cache layer menyimpan hasil pengujian. Perubahan source masih membangun ulang
   entry terpilih. Tambahkan reuse persisten per fungsi beserta invalidasi atas
   perubahan dependensi, target, versi kompiler dan opsi. Uji tanpa perubahan,
   edit fungsi privat, perubahan API, penghapusan modul dan cache rusak. Bandingkan
   hasil dengan build bersih. Dua tes web tetap berjalan sampai dependensi lengkap.
-- [ ] **Benchmark dan regresi.** Pisahkan biaya instrumentasi dari pengukuran
-  executable akhir. Lengkapi minimum dan p95 dengan sampel yang memadai, ukuran
-  kode, RSS kompiler, akses stack, frame, spill, dan jumlah instruksi. Perluas
-  workload ke matriks mikro dan self-host pada [rencana optimasi](docs/internals/COMPILER_OPTIMIZATION_PLAN.md).
-  Simpan pengujian diferensial O0–O3 sebagai regresi native yang dapat diulang.
-  Periksa stdout, stderr, exit, trap dan cleanup. Hasil satu workload tidak
-  cukup untuk menyimpulkan percepatan umum.
+- [ ] **Benchmark dan regresi.** Harness `--bench` kini melaporkan `min_ns` dan
+  `p95_ns` bersama median, Q1/Q3, RSS, minor faults, ukuran kode dan payload IR
+  (`70962a2`). Regresi `O0–O3` terverifikasi pada `benchmark_workload`,
+  `enum_aggregate_verify`, `simd_matrix_verify`, `pgo_hot_sites_verify` dan
+  `lto_verify`. Tersisa: pemisahan biaya instrumentasi dari executable akhir,
+  jumlah sampel lebih besar, dan metrik akses stack/frame/spill.
 
 ## Verifikasi lingkungan eksternal
 
-- [ ] **PMU Linux x64.** Uji perf_event_open pada CPU dan kernel yang menyediakan
-  cycles dan retired instructions. Host sebelumnya mengembalikan ENOENT.
-  Periksa jalur berhasil serta penolakan akses. RSS dan minor faults diukur terpisah.
+- [x] **PMU Linux x64.** Terverifikasi aktif di host Linux x64 ini melalui
+  harness O3 (`PERF training_cycles=10185793 training_instructions=33999434`
+  pada `benchmark_workload`, serta pada `simd_matrix_verify`,
+  `pgo_hot_sites_verify` dan `lto_verify`). Jalur penolakan akses (`ENOENT`/
+  `EACCES`) tetap perlu diuji pada host tanpa akses PMU.
 - [ ] **ZED-UI / VSIX-PKG / WINDOWS-NATIVE.** Uji instalasi, pemuatan grammar,
   LSP, paket editor dan eksekusi PE di Windows x64. Periksa idle dan penutupan proses.
 - [ ] **BARE-METAL-BOARD.** Jalankan D09 OS kernel dan D10 embedded pada perangkat
