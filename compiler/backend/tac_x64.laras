@@ -3265,7 +3265,7 @@ fn ra_allowed_regs(ops: List<u64>, start_i: u64, is_linux: u64, training: u64, r
             uses_r14 = 1
         elif sop >= tac.op_print_string() and sop != tac.op_list_get() and sop != tac.op_list_length() and sop != tac.op_list_set() and sop != tac.op_string_length() and sop != tac.op_string_at():
             clobbers_rbx = 1
-        if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec():
+        if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec():
             uses_r15 = 1
         inner_index = inner_index + 1
     if training == 1:
@@ -7482,6 +7482,67 @@ fn emit_x64_kill_pid(is_linux: u64, mut code: List<u64>, a1: u64, a2: u64, digit
     emit_mov_slot_rax(code, digit_value)
     return 0
 
+fn emit_x64_wait_pid_status(is_linux: u64, mut code: List<u64>, a1: u64, digit_value: u64) -> u64:
+    if is_linux != 1:
+        return 70
+    emit_mov_rax_slot(code, a1)
+    # sub rsp, 16
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 236)
+    b_u8(code, 16)
+    # mov qword ptr [rsp], 0
+    b_u8(code, 72)
+    b_u8(code, 199)
+    b_u8(code, 4)
+    b_u8(code, 36)
+    b_u32(code, 0)
+    # mov rdi, rax (pid)
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 199)
+    # mov rsi, rsp (&wstatus)
+    b_u8(code, 72)
+    b_u8(code, 137)
+    b_u8(code, 230)
+    # xor edx, edx (options = 0)
+    b_u8(code, 49)
+    b_u8(code, 210)
+    # xor r10d, r10d (rusage = NULL)
+    b_u8(code, 69)
+    b_u8(code, 49)
+    b_u8(code, 210)
+    # mov eax, 61 (SYS_wait4)
+    b_u8(code, 184)
+    b_u32(code, 61)
+    # syscall
+    b_u8(code, 15)
+    b_u8(code, 5)
+    # test rax, rax
+    b_u8(code, 72)
+    b_u8(code, 133)
+    b_u8(code, 192)
+    # jg +7 (skip error load)
+    b_u8(code, 127)
+    b_u8(code, 7)
+    # mov eax, 0xFFFFFFFF (wait4 failed)
+    b_u8(code, 184)
+    b_u32(code, 4294967295)
+    # jmp +3 (skip wstatus load)
+    b_u8(code, 235)
+    b_u8(code, 3)
+    # mov eax, dword ptr [rsp]
+    b_u8(code, 139)
+    b_u8(code, 4)
+    b_u8(code, 36)
+    # add rsp, 16
+    b_u8(code, 72)
+    b_u8(code, 131)
+    b_u8(code, 196)
+    b_u8(code, 16)
+    emit_mov_slot_rax(code, digit_value)
+    return 0
+
 fn emit_x64_wait_pid(is_linux: u64, mut code: List<u64>, a1: u64, digit_value: u64) -> u64:
     if is_linux != 1:
         return 70
@@ -9033,6 +9094,10 @@ fn emit_process_operations(is_linux: u64, mut code: List<u64>, mut p_position: L
         if emit_x64_wait_pid(is_linux, code, a1, digit_value) != 0:
             return 70
         return 1
+    if opcode == tac.op_wait_pid_status():
+        if emit_x64_wait_pid_status(is_linux, code, a1, digit_value) != 0:
+            return 70
+        return 1
     if opcode == tac.op_getdents():
         if emit_x64_getdents(is_linux, code, p_position, p_kind, p_tgt, a1, a2, digit_value) != 0:
             return 70
@@ -9712,7 +9777,7 @@ pub fn compile_tac_to_x64_string_opt(ops: List<u64>, dsts: List<u64>, a1s: List<
         if sop >= tac.op_print_string():
             has_extension_ops = 1
         if is_linux == 2:
-            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
+            if tac.host_service(sop) == 1 or (sop >= tac.op_read() and sop <= tac.op_stat_path()) or sop == tac.op_stdin_ready() or sop == tac.op_sleep_ms() or sop == tac.op_kill_pid() or sop == tac.op_wait_pid() or sop == tac.op_wait_pid_status() or sop == tac.op_getdents() or sop == tac.op_spawn_path() or sop == tac.op_getrandom() or sop == tac.op_spawn_argv() or sop == tac.op_epoll_create() or sop == tac.op_epoll_ctl() or sop == tac.op_epoll_wait() or sop == tac.op_set_nonblock() or sop == tac.op_flock() or sop == tac.op_alloc() or sop == tac.op_release() or sop == tac.op_list_new() or sop == tac.op_print_u64() or sop == tac.op_print_string() or sop == tac.op_print_string_value() or sop == tac.op_string_lit() or sop == tac.op_argc() or sop == tac.op_arg() or sop == tac.op_fs_read() or sop == tac.op_fs_write() or sop == tac.op_write_exec() or (sop >= tac.op_sb_byte() and sop <= tac.op_sb_as_string()):
                 return 70
         if tac.host_service(sop) == 1:
             if is_linux != 1:
