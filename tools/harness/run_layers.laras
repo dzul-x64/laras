@@ -6,7 +6,7 @@
 
 use:
     linux
-    pace
+    gpmdi
     architecture
     benchmark
     source_graph
@@ -525,19 +525,19 @@ fn affected_sources(memory: slice<mut u8>, cache_path: slice<u8>) -> u64:
     return 0
 
 fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, impact_mode: u64, impact_token: string) -> u64:
-    pace_owner := pace.pace_open(TOTAL_ARENA_BYTES + 4096)
+    pace_owner := gpmdi.open_store(TOTAL_ARENA_BYTES + 4096)
     if pace_owner == 0:
         println("HARNESS_ERR: pace open failed")
         return 1
-    pace_ticket := pace.pace_acquire(pace_owner, TOTAL_ARENA_BYTES, 8)
+    pace_ticket := gpmdi.acquire_region(pace_owner, TOTAL_ARENA_BYTES, 8)
     if pace_ticket == 0:
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.close_store(pace_owner)
         println("HARNESS_ERR: pace acquire failed")
         return 1
-    memory_handle := pace.pace_borrow(pace_owner, pace_ticket)
+    memory_handle := gpmdi.borrow_region(pace_owner, pace_ticket)
     if memory_handle == 0:
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         println("HARNESS_ERR: pace borrow failed")
         return 1
     memory := linux.bytes(memory_handle)
@@ -555,8 +555,8 @@ fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, im
             result = benchmark.run(memory, linux.arg(2), linux.arg(3), "")
         elif linux.argc() == 5 and strings_equal(linux.arg(3), "--compare") == 1:
             result = benchmark.run(memory, linux.arg(2), "", linux.arg(4))
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         return result
     if reset_cache_mode == 2:
         path_end := put_text(memory, CACHE_PATH_OFFSET + cache_path_length, ".sources")
@@ -566,8 +566,8 @@ fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, im
         if start > 0 and stop > start:
             elapsed := stop - start
             println("BENCH incremental_scan_ns=\(elapsed)")
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         return result
     if reset_cache_mode == 1:
         match linux.unlink_at(cache_path_slice):
@@ -575,21 +575,21 @@ fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, im
                 println("LAYER_HARNESS_CACHE: CLEARED")
             err(unlink_error):
                 println("LAYER_HARNESS_CACHE: EMPTY")
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         return 0
 
     laras_binary_length := resolve_program(memory, "laras")
     if laras_binary_length == 0:
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         println("HARNESS_ERR: laras binary not found on PATH")
         return 1
 
     manifest_length := load_manifest(memory)
     if manifest_length == 0:
-        _ := pace.pace_drop(pace_owner, pace_ticket)
-        _ := pace.pace_close(pace_owner)
+        _ := gpmdi.release_region(pace_owner, pace_ticket)
+        _ := gpmdi.close_store(pace_owner)
         println("HARNESS_ERR: manifest missing or empty")
         return 1
     manifest_end := MANIFEST_OFFSET + manifest_length
@@ -717,8 +717,8 @@ fn run_layers(strict_mode: u64, incremental_mode: u64, reset_cache_mode: u64, im
             rebuilt := passed_count + simulated_count
             println("BENCH incremental_layers_ns=\(elapsed) rebuilt=\(rebuilt) reused=\(reused_count)")
 
-    _ := pace.pace_drop(pace_owner, pace_ticket)
-    _ := pace.pace_close(pace_owner)
+    _ := gpmdi.release_region(pace_owner, pace_ticket)
+    _ := gpmdi.close_store(pace_owner)
 
     if impact_mode == 1:
         if impact_selected == 0:
