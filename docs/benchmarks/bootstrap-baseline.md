@@ -101,3 +101,49 @@ Paritas biner `lto_verify.laras` tetap identik:
 - `-O2`: `f42003dec96f6287836847d462068f10dc9489d80aa0f0ec4b6c9de48d13ad37`
 
 Verifikasi: `laras verify std` (`PASS`), `laras doctor` (`42`), `LSP_VERIFY: PASS (13/13, frames=6)`.
+
+---
+
+## 6. Hasil `List<u64>` Slab + Freelist Pool (Linux x86-64 Runtime)
+
+Perubahan di [compiler/backend/tac_x64.laras](../../compiler/backend/tac_x64.laras):
+- `r14` dialokasikan `4096 B` saat `has_sb == 1 or (is_linux == 1 and has_lists == 1)`.
+- `[r14 + 0x18]` = `slab_cur`, `[r14 + 0x20]` = `slab_end`, `[r14 + 0x28 + c*8]` = 16 freelist kelas ukuran `64 << c` (`64 B` s.d. `2 MiB`).
+- Slab bump allocator `1 MiB` untuk buffer `<= 64 KiB`; buffer `> 2 MiB` fallback ke `SYS_mmap` / `SYS_munmap`.
+- Stub bersama `list_pool_alloc_stub` (relokasi `kind=64`) dan `list_pool_free_stub` (relokasi `kind=65`).
+
+### `perf stat` self-compile `laras-native -O0`
+
+| Metrik | Sebelum (`ab8276a`) | Sesudah (List Pool) | Perubahan |
+|---|---:|---:|---|
+| **`syscalls:sys_enter_mmap`** | 55.326 | **198** | **279,4× lebih sedikit (-99,64%)** |
+| **`syscalls:sys_enter_munmap`** | 55.254 | **98** | **563,8× lebih sedikit (-99,82%)** |
+| **`page-faults`** | 74.125 | **18.613** | **3,98× lebih sedikit** |
+| **Kernel `sys` time** | 1,002 s | **0,088 s** | **11,4× lebih cepat (-91,2%)** |
+| **IPC** | 1,64 | **1,92** | **+17,1%** |
+| **`cycles`** | 8,70 B | **7,16 B** | **-17,7%** |
+| **`branches`** | 2,09 B | **1,84 B** | **-11,9%** |
+| **`branch-misses`** | 0,52% | **0,48%** | lebih rendah |
+| **Ukuran biner `-O0`** | 1.659.386 B | **1.630.796 B** | **-28,6 KB** |
+
+### `--timing` self-compile `laras-native` (192 modul, 985.013 B, 118.533 TAC ops)
+
+| Fase | `-O0` (`ab8276a`) | `-O0` (List Pool) | `-O2` (`ab8276a`) | `-O2` (List Pool) |
+|---|---:|---:|---:|---:|
+| **`lower_ns`** | — | **3.489,7 ms** | — | **3.449,6 ms** |
+| **`opt_ns`** | 0,0 ms | **0,0 ms** | 788,3 ms | **624,5 ms** |
+| **`verify_ns`** | 0,0 ms\* | **0,0 ms\*** | 196,0 ms | **113,7 ms** |
+| **`codegen_ns`** | 355,8 ms | **148,4 ms** | 376,0 ms | **156,7 ms** |
+| **`pack_ns`** | 54,5 ms | **70,1 ms** | 50,5 ms | **62,9 ms** |
+| **`read_ns`** | 24,1 ms | **30,9 ms** | 22,7 ms | **37,5 ms** |
+| **`write_ns`** | 21,6 ms | **24,0 ms** | 18,8 ms | **24,9 ms** |
+| **`total_ns`** | **4.359 ms** | **3.782,2 ms** | **5.439 ms** | **4.487,8 ms** |
+
+\* Pada `-O0`, `tac_verify` tetap dijalankan sekali di dalam `lower_tokens`.
+
+Verifikasi:
+- Fixed point **`G2 == G3` byte-identical**: `09ea11b2fe70c164853e906951fca5f8abe876fe25787c23fbaf4e4305c066a1`
+- `lto_verify.laras` `-O0` & `-O2`: `PASS result=48 banner=LTO_SHARED_LITERAL_CHECK` (`rc=0`)
+- `laras verify std`: `PASS`
+- `laras doctor`: `42`
+- `LSP_VERIFY: PASS (13/13, frames=6)`
