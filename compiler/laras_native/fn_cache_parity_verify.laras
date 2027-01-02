@@ -1,0 +1,128 @@
+#! Verify clean vs cold-cached vs warm-cached vs corrupt-cache parity via native_image.prepare_program_cached.
+use:
+    alloc.list
+    linux
+    source_graph
+    native_image
+
+fn build_once(cache_path: string, mut bin: List<u64>, mut hit_out: List<u64>) -> u64:
+    mut modules: List<u64> := []
+    rc_src := source_graph.read_modules("compiler/laras_native/lto_verify.laras", modules)
+    if rc_src != 0:
+        modules.free()
+        return 10
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut text_bytes: List<u64> := []
+    mut text_offs: List<u64> := []
+    mut text_lens: List<u64> := []
+    mut samples := [1]
+    mut profile: List<u64> := []
+    mut status := native_image.prepare_program_cached(cache_path, 9001, sb.as_str(), modules, 0, 3, samples, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    if status == 0:
+        hit_out.add(samples.get(1).or(0))
+        status = native_image.emit_program(1, bin, 0, 3, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens)
+    profile.free()
+    samples.free()
+    modules.free()
+    entry.free()
+    ops.free()
+    dsts.free()
+    a1s.free()
+    a2s.free()
+    tys.free()
+    text_bytes.free()
+    text_offs.free()
+    text_lens.free()
+    return status
+
+fn same_bytes(a: List<u64>, b: List<u64>) -> u64:
+    if a.len() != b.len():
+        return 0
+    mut i := 0
+    while i < a.len():
+        if a.get(i).or(0) != b.get(i).or(0):
+            return 0
+        i = i + 1
+    return 1
+
+fn main() -> u64:
+    cache_path := "/tmp/laras_fn_cache_parity.bin"
+    match linux.unlink_at(cache_path):
+        ok(r):
+            mut d0 := 0
+        err(e):
+            mut d1 := 0
+
+    mut clean_bin: List<u64> := []
+    mut cold_bin: List<u64> := []
+    mut warm_bin: List<u64> := []
+    mut corrupt_bin: List<u64> := []
+    mut hits: List<u64> := []
+
+    if build_once("", clean_bin, hits) != 0:
+        println("FN_CACHE_PARITY: FAIL clean build")
+        return 1
+    if build_once(cache_path, cold_bin, hits) != 0:
+        println("FN_CACHE_PARITY: FAIL cold build")
+        return 2
+    if build_once(cache_path, warm_bin, hits) != 0:
+        println("FN_CACHE_PARITY: FAIL warm build")
+        return 3
+
+    # Corrupt cache file on disk, then verify clean fallback produces identical binary
+    match linux.unlink_at(cache_path):
+        ok(r2):
+            mut d2 := 0
+        err(e2):
+            mut d3 := 0
+    match linux.create_file(cache_path):
+        ok(wf):
+            mut junk: [u8; 8] := [1, 2, 3, 4, 5, 6, 7, 8]
+            match linux.write_all(wf, slice(junk, 0, 8)):
+                ok(wn):
+                    mut wd := 0
+                err(we):
+                    mut wde := 0
+            match linux.close(wf):
+                ok(cn):
+                    mut cd := 0
+                err(ce):
+                    mut cde := 0
+        err(oe):
+            println("FN_CACHE_PARITY: FAIL write junk")
+            return 4
+
+    if build_once(cache_path, corrupt_bin, hits) != 0:
+        println("FN_CACHE_PARITY: FAIL corrupt fallback build")
+        return 5
+
+    match linux.unlink_at(cache_path):
+        ok(r3):
+            mut d4 := 0
+        err(e3):
+            mut d5 := 0
+
+    h_clean := hits.get(0).or(9)
+    h_cold := hits.get(1).or(9)
+    h_warm := hits.get(2).or(9)
+    h_corrupt := hits.get(3).or(9)
+
+    if h_clean != 0 or h_cold != 0 or h_warm != 1 or h_corrupt != 0:
+        println("FN_CACHE_PARITY: FAIL hits clean=\(h_clean) cold=\(h_cold) warm=\(h_warm) corrupt=\(h_corrupt)")
+        return 6
+    if same_bytes(clean_bin, cold_bin) != 1 or same_bytes(clean_bin, warm_bin) != 1 or same_bytes(clean_bin, corrupt_bin) != 1:
+        println("FN_CACHE_PARITY: FAIL binary mismatch bytes=\(clean_bin.len())/\(cold_bin.len())/\(warm_bin.len())/\(corrupt_bin.len())")
+        return 7
+
+    println("FN_CACHE_PARITY: PASS bytes=\(clean_bin.len()) hits=0/0/1/0")
+    clean_bin.free()
+    cold_bin.free()
+    warm_bin.free()
+    corrupt_bin.free()
+    hits.free()
+    return 0

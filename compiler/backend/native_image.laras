@@ -11,6 +11,7 @@ use:
     tac
     tac_x64
     laras_to_tac
+    fn_cache
 
 # Report the parser cursor relative to its module. Columns count UTF-8 bytes.
 fn report_cursor(source: string, modules: List<u64>, offset: u64, code: u64, structured: u64) -> u64:
@@ -197,6 +198,95 @@ pub fn prepare_program(source: string, modules: List<u64>, structured: u64, opt_
     if opt_level >= 3:
         _dd := dedup_strings(text_bytes, text_offs, text_lens)
 
+    return 0
+
+fn hash_ir_stream(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, tys: List<u64>) -> u64:
+    mut h := 14695981039346656037
+    h = fn_cache.mix_u64(h, ops.len())
+    mut i := 0
+    while i < ops.len():
+        h = fn_cache.mix_u64(h, ops.get(i).or(0))
+        h = fn_cache.mix_u64(h, dsts.get(i).or(0))
+        h = fn_cache.mix_u64(h, a1s.get(i).or(0))
+        h = fn_cache.mix_u64(h, a2s.get(i).or(0))
+        h = fn_cache.mix_u64(h, tys.get(i).or(0))
+        i = i + 1
+    return h
+
+## Opt-in cached variant of prepare_program. Reads/writes verified optimized TAC at cache_path.
+## Any missing, mismatched, or corrupt record safely falls back to clean optimization + verification.
+## Records cache_hit=1 (hit) or 0 (miss/clean) in samples when samples is seeded.
+pub fn prepare_program_cached(cache_path: string, compiler_version: u64, source: string, modules: List<u64>, structured: u64, opt_level: u64, mut samples: List<u64>, mut entry: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>, mut text_bytes: List<u64>, mut text_offs: List<u64>, mut text_lens: List<u64>) -> u64:
+    mut raw_ops: List<u64> := []
+    mut raw_dsts: List<u64> := []
+    mut raw_a1s: List<u64> := []
+    mut raw_a2s: List<u64> := []
+    mut raw_tys: List<u64> := []
+    rc := laras_to_tac.compile_modules(source, modules, entry, raw_ops, raw_dsts, raw_a1s, raw_a2s, raw_tys, text_bytes, text_offs, text_lens)
+    if rc != 0:
+        tac.clear_ir(raw_ops, raw_dsts, raw_a1s, raw_a2s, raw_tys)
+        if entry.len() == 1:
+            return report_cursor(source, modules, entry.get(0).or(0), rc, structured)
+        return emit_diagnostic(rc, 0, 0, 0, structured)
+
+    body_hash := hash_ir_stream(raw_ops, raw_dsts, raw_a1s, raw_a2s, raw_tys)
+    key := fn_cache.compute_key(entry.get(0).or(0), body_hash, text_bytes.len(), modules.len(), 0, compiler_version, opt_level)
+
+    mut cache_hit := 0
+    if str.len(cache_path) > 0:
+        if fn_cache.read_record_file(cache_path, key, ops, dsts, a1s, a2s, tys) == 0:
+            if tac.tac_verify(ops, dsts, a1s, a2s, tys) == 0:
+                cache_hit = 1
+
+    if cache_hit == 0:
+        mut c_ops: List<u64> := []
+        mut c_dsts: List<u64> := []
+        mut c_a1s: List<u64> := []
+        mut c_a2s: List<u64> := []
+        mut c_tys: List<u64> := []
+        mut ri := 0
+        while ri < raw_ops.len():
+            c_ops.add(raw_ops.get(ri).or(0))
+            c_dsts.add(raw_dsts.get(ri).or(0))
+            c_a1s.add(raw_a1s.get(ri).or(0))
+            c_a2s.add(raw_a2s.get(ri).or(0))
+            c_tys.add(raw_tys.get(ri).or(0))
+            ri = ri + 1
+        tac.clear_ir(raw_ops, raw_dsts, raw_a1s, raw_a2s, raw_tys)
+        if opt_level > 0:
+            _opt_changes := tac.optimize_tac(c_ops, c_dsts, c_a1s, c_a2s, c_tys, opt_level)
+        if opt_level >= 3:
+            retained := tac.retain_program(c_ops, c_dsts, c_a1s, c_a2s, c_tys, entry.get(0).or(0))
+            if retained != 0:
+                tac.clear_ir(c_ops, c_dsts, c_a1s, c_a2s, c_tys)
+                return emit_diagnostic(retained, 0, 0, 0, structured)
+        verdict := tac.tac_verify(c_ops, c_dsts, c_a1s, c_a2s, c_tys)
+        if verdict != 0:
+            tac.clear_ir(c_ops, c_dsts, c_a1s, c_a2s, c_tys)
+            return emit_diagnostic(verdict, 0, 0, 0, structured)
+        if str.len(cache_path) > 0:
+            match linux.unlink_at(cache_path):
+                ok(rm_ok):
+                    mut dummy_ok := 0
+                err(rm_err):
+                    mut dummy_err := 0
+            _w := fn_cache.write_record_file(cache_path, key, c_ops, c_dsts, c_a1s, c_a2s, c_tys)
+        mut wi := 0
+        while wi < c_ops.len():
+            ops.add(c_ops.get(wi).or(0))
+            dsts.add(c_dsts.get(wi).or(0))
+            a1s.add(c_a1s.get(wi).or(0))
+            a2s.add(c_a2s.get(wi).or(0))
+            tys.add(c_tys.get(wi).or(0))
+            wi = wi + 1
+        tac.clear_ir(c_ops, c_dsts, c_a1s, c_a2s, c_tys)
+    else:
+        tac.clear_ir(raw_ops, raw_dsts, raw_a1s, raw_a2s, raw_tys)
+
+    if samples.len() != 0:
+        samples.add(cache_hit)
+    if opt_level >= 3:
+        _dd := dedup_strings(text_bytes, text_offs, text_lens)
     return 0
 
 ## Summarize function stack frame pressure and stack-allocation ops from verified TAC.
