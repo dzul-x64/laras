@@ -140,6 +140,10 @@ const CLOCK_NS: u64 = 419
 fn clock() -> u64:
     return linux.host_op(CLOCK_NS, 0, 0, 0)
 
+## Monotonic nanosecond timestamp from the native host clock.
+pub fn clock_ns() -> u64:
+    return clock()
+
 ## Seed samples with one word to record input/output instruction counts and phase times in ns.
 ## Empty samples disable instrumentation on ordinary builds.
 pub fn build_measured(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64, mut samples: List<u64>, profile: List<u64>) -> u64:
@@ -380,7 +384,8 @@ pub fn frame_metrics(ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<
     return 0
 
 ## Emit from a prepared graph without repeating lowering or changing the verified instructions.
-pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>, entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
+## When timing_out is seeded (or empty), appends codegen_ns and pack_ns if record_timing == 1.
+fn emit_program_timed(is_linux: u64, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>, entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>, mut timings: List<u64>, record_timing: u64) -> u64:
     mut need_io := text_lens.len()
     mut oi := 0
     while oi < ops.len():
@@ -391,14 +396,22 @@ pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_leve
 
     mut code: List<u64> := []
     mut crc := 0
+    mut t_cg0 := 0
+    if record_timing == 1:
+        t_cg0 = clock()
     if is_linux == 2 and (need_io > 0 or text_lens.len() > 0):
         crc = 70
     else:
         crc = tac_x64.compile_tac_to_x64_string_opt(ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, entry.get(0).or(0), is_linux, opt_level, code, profile)
+    if record_timing == 1:
+        timings.add(clock() - t_cg0)
     if crc != 0:
         code.free()
         return emit_diagnostic(crc, 0, 0, 0, structured)
 
+    mut t_pk0 := 0
+    if record_timing == 1:
+        t_pk0 = clock()
     if is_linux == 1:
         if need_io > 0:
             tac_x64.pack_elf64_rodata(code, text_bytes, bin)
@@ -414,9 +427,82 @@ pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_leve
             tac_x64.pack_pe32plus_rdata(code, text_bytes, bin)
         else:
             tac_x64.pack_pe32plus(code, bin)
+    if record_timing == 1:
+        timings.add(clock() - t_pk0)
     code.free()
 
     return 0
+
+## Build an image while recording 8 timing words in timings:
+## [tac_in_ops, compile_modules_ns, tac_out_ops, optimize_ns, verify_ns, dedup_ns, codegen_ns, pack_ns].
+## Keeps prepare_program/emit_program/samples unchanged for existing benchmark callers.
+pub fn build_measured_timed(is_linux: u64, source: string, modules: List<u64>, mut bin: List<u64>, structured: u64, opt_level: u64, mut timings: List<u64>, profile: List<u64>) -> u64:
+    mut entry: List<u64> := []
+    mut ops: List<u64> := []
+    mut dsts: List<u64> := []
+    mut a1s: List<u64> := []
+    mut a2s: List<u64> := []
+    mut tys: List<u64> := []
+    mut text_bytes: List<u64> := []
+    mut text_offs: List<u64> := []
+    mut text_lens: List<u64> := []
+
+    t_low0 := clock()
+    rc := laras_to_tac.compile_modules(source, modules, entry, ops, dsts, a1s, a2s, tys, text_bytes, text_offs, text_lens)
+    lower_ns := clock() - t_low0
+    mut status := 0
+    if rc != 0:
+        if entry.len() == 1:
+            status = report_cursor(source, modules, entry.get(0).or(0), rc, structured)
+        else:
+            status = emit_diagnostic(rc, 0, 0, 0, structured)
+    else:
+        tac_in := ops.len()
+        t_opt0 := clock()
+        if opt_level > 0:
+            _opt_changes := tac.optimize_tac(ops, dsts, a1s, a2s, tys, opt_level)
+        mut retained := 0
+        if opt_level >= 3:
+            retained = tac.retain_program(ops, dsts, a1s, a2s, tys, entry.get(0).or(0))
+        mut opt_ns := 0
+        if opt_level > 0:
+            opt_ns = clock() - t_opt0
+        tac_out := ops.len()
+        if retained != 0:
+            status = emit_diagnostic(retained, 0, 0, 0, structured)
+        else:
+            t_ver0 := clock()
+            verdict := tac.tac_verify(ops, dsts, a1s, a2s, tys)
+            verify_ns := clock() - t_ver0
+            if verdict != 0:
+                status = emit_diagnostic(verdict, 0, 0, 0, structured)
+            else:
+                mut dedup_ns := 0
+                if opt_level >= 3:
+                    t_dd0 := clock()
+                    _dd := dedup_strings(text_bytes, text_offs, text_lens)
+                    dedup_ns = clock() - t_dd0
+                timings.add(tac_in)
+                timings.add(lower_ns)
+                timings.add(tac_out)
+                timings.add(opt_ns)
+                timings.add(verify_ns)
+                timings.add(dedup_ns)
+                status = emit_program_timed(is_linux, bin, structured, opt_level, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, timings, 1)
+
+    tac.clear_ir(ops, dsts, a1s, a2s, tys)
+    entry.free()
+    text_bytes.free()
+    text_offs.free()
+    text_lens.free()
+    return status
+
+## Emit from a prepared graph without repeating lowering or changing the verified instructions.
+pub fn emit_program(is_linux: u64, mut bin: List<u64>, structured: u64, opt_level: u64, profile: List<u64>, entry: List<u64>, ops: List<u64>, dsts: List<u64>, a1s: List<u64>, a2s: List<u64>, text_bytes: List<u64>, text_offs: List<u64>, text_lens: List<u64>) -> u64:
+    mut ignored: List<u64> := []
+    rc := emit_program_timed(is_linux, bin, structured, opt_level, profile, entry, ops, dsts, a1s, a2s, text_bytes, text_offs, text_lens, ignored, 0)
+    ignored.free()
+    return rc
 
 ## Grant execution only to a completely written ELF image. Never reopen by name.
 pub fn write_raw_file(path: string, memory: slice<u8>, nbytes: u64, is_linux: u64) -> u64:
