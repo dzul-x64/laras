@@ -77,4 +77,27 @@ O2_WARM: TIMING target=linux-x64 opt=O2 source_bytes=975561 modules=192 tac_in=1
   - **`verify_ns` (`tac.tac_verify`):** **6.606–6.728 ms** (bottleneck #2; 36,6% di `-O2`).
   - **`opt_ns` (`optimize_tac`):** 753–756 ms di `-O2` (4,2%).
   - **`codegen_ns` + `pack_ns` + `read_ns` + `write_ns`:** ~448 ms total (2,5%).
-- Exit Gate Phase 0 & Phase 1 terpenuhi. Revisi Phase 2/3 tetap ditunda sesuai keputusan owner sampai ditinjau.
+- Exit Gate Phase 0 & Phase 1 terpenuhi.
+
+---
+
+## 5. Hasil Optimasi Wave 1–3 (`--timing`, 7 Fase Self-Compile)
+
+Commit akhir: `main` @ `845ffd3` (`tac_verify` **selalu aktif** di `-O0`–`-O3`).
+
+| Fase | Baseline `-O0` (ms) | Sesudah `-O0` (ms) | Baseline `-O2` (ms) | Sesudah `-O2` (ms) | Percepatan / Catatan |
+|---|---:|---:|---:|---:|---|
+| **`lower_ns`** | 10.607,1 | **3.530,0** | 10.212,0 | **3.655,6** | **~2,8–3,0×** (fast-reject `resolve_function`/`find_constant` + state CPU) |
+| **`verify_ns`** | 6.727,8 | **191,3** | 6.609,3 | **191,3** | **34,5×–35,2×** (O(1) hash map + gen-stamped sets) |
+| **`opt_ns`** | 0,0 | **0,0** | 753,1 | **788,3** | Early-exit fungsi branchless (`845ffd3`) |
+| **`codegen_ns`** | 354,0 | **355,8** | 365,1 | **376,0** | ~8,5% dari total `-O0` (stabil) |
+| **`pack_ns`** | 54,5 | **54,5** | 50,1 | **50,5** | ~1,3% dari total `-O0` (stabil; refactor `slice<mut u8>` ditunda demi minim diff) |
+| **`read_ns`** | 27,6 | **24,1** | 20,8 | **22,7** | Probe `library/*` diprioritaskan di `source_graph.laras` |
+| **`write_ns`** | 20,1 | **21,6** | 20,0 | **18,8** | ~0,5% dari total `-O0` (stabil) |
+| **`total_ns`** | **17.811,2** | **4.193,5** | **18.046,1** | **5.118,7** | **4,25× (`-O0`) / 3,53× (`-O2`)** |
+
+Paritas biner `lto_verify.laras` tetap identik:
+- `-O0`: `4f050af3686c0e9a534b9d6653da52851994c39bf4edab607c68d51d2f0de6e7`
+- `-O2`: `f42003dec96f6287836847d462068f10dc9489d80aa0f0ec4b6c9de48d13ad37`
+
+Verifikasi: `laras verify std` (`PASS`), `laras doctor` (`42`), `LSP_VERIFY: PASS (13/13, frames=6)`.
