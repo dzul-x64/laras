@@ -17,6 +17,7 @@
 
 use:
     linux
+    gpmdi
 
 const ARENA_SIZE: u64 = 65536
 const OUTPUT_OFFSET: u64 = 0
@@ -1788,60 +1789,65 @@ fn compile_source_to_bin(memory: slice<mut u8>, string_length: u64, is_linux: u6
 
 ## Emit a standalone x64 executable for Linux ELF64 or Windows PE32+ without invoking a linker.
 pub fn main() -> u64:
-    match linux.alloc(ARENA_SIZE):
-        ok(hm):
-            memory := linux.bytes(hm)
-            match_length := copy_argument(memory, 1, MODE_OFFSET, 32)
-            mut rc: u64 := 1
-            if match_length > 0 and eq_text(memory, MODE_OFFSET, match_length, "compile") == 1:
-                text_length := copy_argument(memory, 2, MODE_OFFSET, 32)
-                ilen := copy_argument(memory, 3, INPUT_PATH_OFFSET, 1800)
-                olen := copy_argument(memory, 4, PATH_OFFSET, 2000)
-                if text_length == 0 or ilen == 0 or olen == 0:
-                    rc = 1
-                else:
-                    mut is_linux: u64 := 2
-                    if eq_text(memory, MODE_OFFSET, text_length, "linux-x64") == 1:
-                        is_linux = 1
-                    if eq_text(memory, MODE_OFFSET, text_length, "windows-x64") == 1:
-                        is_linux = 0
-                    if is_linux == 2:
-                        rc = 6
-                    else:
-                        string_length := read_source_file(memory, ilen)
-                        if string_length > SOURCE_CAPACITY:
-                            rc = 3
-                        else:
-                            size := compile_source_to_bin(memory, string_length, is_linux)
-                            if size < 100:
-                                rc = size
-                            else:
-                                rc = write_out_file(memory, olen, size)
+    store := gpmdi.open_store(ARENA_SIZE)
+    if store == 0:
+        return 88
+    region := gpmdi.acquire_region(store, ARENA_SIZE, 8)
+    if region == 0:
+        gpmdi.close_store(store)
+        return 88
+    handle := gpmdi.borrow_region(store, region)
+    if handle == 0:
+        gpmdi.release_region(store, region)
+        gpmdi.close_store(store)
+        return 88
+    memory := gpmdi.bytes(handle)
+    match_length := copy_argument(memory, 1, MODE_OFFSET, 32)
+    mut rc: u64 := 1
+    if match_length > 0 and eq_text(memory, MODE_OFFSET, match_length, "compile") == 1:
+        text_length := copy_argument(memory, 2, MODE_OFFSET, 32)
+        ilen := copy_argument(memory, 3, INPUT_PATH_OFFSET, 1800)
+        olen := copy_argument(memory, 4, PATH_OFFSET, 2000)
+        if text_length == 0 or ilen == 0 or olen == 0:
+            rc = 1
+        else:
+            mut is_linux: u64 := 2
+            if eq_text(memory, MODE_OFFSET, text_length, "linux-x64") == 1:
+                is_linux = 1
+            if eq_text(memory, MODE_OFFSET, text_length, "windows-x64") == 1:
+                is_linux = 0
+            if is_linux == 2:
+                rc = 6
             else:
-                path_length := copy_argument(memory, 2, PATH_OFFSET, 2000)
-                clen := copy_argument(memory, 3, CODE_OFFSET, 16)
-                if match_length == 0 or path_length == 0 or clen == 0:
-                    rc = 1
+                string_length := read_source_file(memory, ilen)
+                if string_length > SOURCE_CAPACITY:
+                    rc = 3
                 else:
-                    code := parse_u64_dec(memory, CODE_OFFSET, clen)
-                    if code > 255:
-                        rc = 5
+                    size := compile_source_to_bin(memory, string_length, is_linux)
+                    if size < 100:
+                        rc = size
                     else:
-                        mut sz2: u64 := 0
-                        if eq_text(memory, MODE_OFFSET, match_length, "linux-x64") == 1:
-                            sz2 = emit_elf64_x64_expression(memory, 0, code, 0)
-                        else:
-                            if eq_text(memory, MODE_OFFSET, match_length, "windows-x64") == 1:
-                                sz2 = emit_pe32plus_x64_expression(memory, 0, code, 0)
-                            else:
-                                rc = 6
-                        if sz2 > 0:
-                            rc = write_out_file(memory, path_length, sz2)
-            match linux.free(hm):
-                ok(z):
-                    return rc
-                err(e):
-                    return rc
-        err(e):
-            return 88
-    return 1
+                        rc = write_out_file(memory, olen, size)
+    else:
+        path_length := copy_argument(memory, 2, PATH_OFFSET, 2000)
+        clen := copy_argument(memory, 3, CODE_OFFSET, 16)
+        if match_length == 0 or path_length == 0 or clen == 0:
+            rc = 1
+        else:
+            code := parse_u64_dec(memory, CODE_OFFSET, clen)
+            if code > 255:
+                rc = 5
+            else:
+                mut sz2: u64 := 0
+                if eq_text(memory, MODE_OFFSET, match_length, "linux-x64") == 1:
+                    sz2 = emit_elf64_x64_expression(memory, 0, code, 0)
+                else:
+                    if eq_text(memory, MODE_OFFSET, match_length, "windows-x64") == 1:
+                        sz2 = emit_pe32plus_x64_expression(memory, 0, code, 0)
+                    else:
+                        rc = 6
+                if sz2 > 0:
+                    rc = write_out_file(memory, path_length, sz2)
+    gpmdi.release_region(store, region)
+    gpmdi.close_store(store)
+    return rc
