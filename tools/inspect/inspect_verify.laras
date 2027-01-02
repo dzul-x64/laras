@@ -1,0 +1,115 @@
+#! Verify T09: IR unit validation, codec round-trip, rejection of truncated/corrupt/version-mismatch artifacts,
+#! and honest view labeling (exact vs synthetic vs unavailable on build_id mismatch).
+use:
+    alloc.list
+    ir_unit
+    source_loc
+    main
+
+pub fn main() -> u64:
+    mut passed: u64 := 0
+
+    # Build a small valid IR unit
+    mut exp_in: List<u64> := [100]
+    mut imp_in: List<u64> := [200]
+    mut ops_in: List<u64> := [1, 2]
+    mut dsts_in: List<u64> := [0, 1]
+    mut a1s_in: List<u64> := [42, 0]
+    mut a2s_in: List<u64> := [0, 0]
+    mut tys_in: List<u64> := [1, 1]
+    mut encoded: List<u64> := []
+    enc_rc := ir_unit.encode_unit(1, 555, exp_in, imp_in, ops_in, dsts_in, a1s_in, a2s_in, tys_in, encoded)
+
+    # 1. Codec round-trip preserves meaningful fields
+    mut exp_o: List<u64> := []
+    mut imp_o: List<u64> := []
+    mut ops_o: List<u64> := []
+    mut dsts_o: List<u64> := []
+    mut a1s_o: List<u64> := []
+    mut a2s_o: List<u64> := []
+    mut tys_o: List<u64> := []
+    dec_rc := main.inspect_unit(encoded, 1, 555, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o)
+    if enc_rc == 0 and dec_rc == main.INSPECT_OK and ops_o.len() == 2 and a1s_o.get(0).or(0) == 42 and exp_o.get(0).or(0) == 100:
+        passed = passed + 1
+
+    # 2. Truncated input rejected (INSPECT_TRUNCATED = 1)
+    mut tiny: List<u64> := [1, 2, 3]
+    if main.inspect_unit(tiny, 1, 555, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o) == main.INSPECT_TRUNCATED:
+        passed = passed + 1
+    tiny.free()
+
+    # 3. Wrong version rejected (INSPECT_BAD_VERSION = 3)
+    mut bad_ver: List<u64> := []
+    mut k := 0
+    while k < encoded.len():
+        bad_ver.add(encoded.get(k).or(0))
+        k = k + 1
+    bad_ver.set(8, 99)
+    if main.inspect_unit(bad_ver, 1, 555, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o) == main.INSPECT_BAD_VERSION:
+        passed = passed + 1
+    bad_ver.free()
+
+    # 4. Corrupt payload checksum rejected (INSPECT_BAD_CHECKSUM = 8)
+    mut bad_chk: List<u64> := []
+    k = 0
+    while k < encoded.len():
+        bad_chk.add(encoded.get(k).or(0))
+        k = k + 1
+    last := bad_chk.len() - 1
+    bad_chk.set(last, bad_chk.get(last).or(0) ^ 1)
+    if main.inspect_unit(bad_chk, 1, 555, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o) == main.INSPECT_BAD_CHECKSUM:
+        passed = passed + 1
+    bad_chk.free()
+
+    # 5. Wrong target_id rejected (INSPECT_BAD_TARGET = 4) and wrong ABI rejected (INSPECT_BAD_ABI = 5)
+    if main.inspect_unit(encoded, 2, 555, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o) == main.INSPECT_BAD_TARGET:
+        passed = passed + 1
+    if main.inspect_unit(encoded, 1, 999, exp_o, imp_o, ops_o, dsts_o, a1s_o, a2s_o, tys_o) == main.INSPECT_BAD_ABI:
+        passed = passed + 1
+
+    # 6. Honest view classification via T05 map (exact, synthetic, unavailable on build_id mismatch)
+    mut fn_ids: List<u64> := []
+    mut start_pcs: List<u64> := []
+    mut end_pcs: List<u64> := []
+    mut byte_starts: List<u64> := []
+    mut byte_ends: List<u64> := []
+    mut line_nums: List<u64> := []
+    mut statuses: List<u64> := []
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 1, 4096, 4128, 0, 20, 10, source_loc.loc_exact())
+    source_loc.add_entry(fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, 2, 4128, 4160, 0, 0, 0, source_loc.loc_synthetic())
+    if main.classify_pc_view(555, 555, 4100, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses) == main.VIEW_EXACT_SOURCE:
+        passed = passed + 1
+    if main.classify_pc_view(555, 555, 4140, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses) == main.VIEW_SYNTHETIC:
+        passed = passed + 1
+    if main.classify_pc_view(555, 777, 4100, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses) == main.VIEW_UNAVAILABLE:
+        passed = passed + 1
+
+    statuses.free()
+    line_nums.free()
+    byte_ends.free()
+    byte_starts.free()
+    end_pcs.free()
+    start_pcs.free()
+    fn_ids.free()
+    tys_o.free()
+    a2s_o.free()
+    a1s_o.free()
+    dsts_o.free()
+    ops_o.free()
+    imp_o.free()
+    exp_o.free()
+    encoded.free()
+    tys_in.free()
+    a2s_in.free()
+    a1s_in.free()
+    dsts_in.free()
+    ops_in.free()
+    imp_in.free()
+    exp_in.free()
+
+    if passed == 9:
+        println("INSPECT_VERIFY: PASS (9/9)")
+        return 0
+    print("INSPECT_VERIFY: FAIL passed=")
+    println(passed)
+    return 1

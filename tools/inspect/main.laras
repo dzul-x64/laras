@@ -1,0 +1,46 @@
+#! T09 — Read-only IR unit inspector & honest pseudo-Laras label classifier (A15, A16).
+#! Never executes the inspected artifact. Validates header/version/target/ABI/length/checksum via `ir_unit.decode_unit`
+#! before exposing any instructions, and separates exact source mapping from synthetic/eliminated/unavailable sections.
+use:
+    alloc.list
+    ir_unit
+    source_loc
+
+pub const INSPECT_OK: u64 = 0
+pub const INSPECT_TRUNCATED: u64 = 1
+pub const INSPECT_BAD_MAGIC: u64 = 2
+pub const INSPECT_BAD_VERSION: u64 = 3
+pub const INSPECT_BAD_TARGET: u64 = 4
+pub const INSPECT_BAD_ABI: u64 = 5
+pub const INSPECT_BAD_COUNTS: u64 = 6
+pub const INSPECT_BAD_LENGTH: u64 = 7
+pub const INSPECT_BAD_CHECKSUM: u64 = 8
+
+pub const VIEW_EXACT_SOURCE: u64 = 1
+pub const VIEW_INLINE: u64 = 2
+pub const VIEW_SYNTHETIC: u64 = 3
+pub const VIEW_ELIMINATED: u64 = 4
+pub const VIEW_UNAVAILABLE: u64 = 5
+
+## Safely validate and decode a `.laras-ir` artifact without executing it.
+pub fn inspect_unit(raw: List<u64>, expected_target: u64, expected_abi: u64, mut exports: List<u64>, mut imports: List<u64>, mut ops: List<u64>, mut dsts: List<u64>, mut a1s: List<u64>, mut a2s: List<u64>, mut tys: List<u64>) -> u64:
+    return ir_unit.decode_unit(raw, expected_target, expected_abi, exports, imports, ops, dsts, a1s, a2s, tys)
+
+## Classify whether an inspected PC has verified original source, inline origin, synthetic label,
+## eliminated metadata, or unavailable/mismatched `build_id` mapping.
+pub fn classify_pc_view(map_build_id: u64, unit_build_id: u64, pc: u64, fn_ids: List<u64>, start_pcs: List<u64>, end_pcs: List<u64>, byte_starts: List<u64>, byte_ends: List<u64>, line_nums: List<u64>, statuses: List<u64>) -> u64:
+    mut resolved: List<u64> := []
+    rc := source_loc.lookup_pc(map_build_id, unit_build_id, pc, fn_ids, start_pcs, end_pcs, byte_starts, byte_ends, line_nums, statuses, resolved)
+    mut view_kind: u64 := VIEW_UNAVAILABLE
+    if rc == 1 and resolved.len() >= 5:
+        st := resolved.get(4).or(5)
+        if st == source_loc.loc_exact():
+            view_kind = VIEW_EXACT_SOURCE
+        elif st == source_loc.loc_inline():
+            view_kind = VIEW_INLINE
+        elif st == source_loc.loc_synthetic():
+            view_kind = VIEW_SYNTHETIC
+        elif st == source_loc.loc_eliminated():
+            view_kind = VIEW_ELIMINATED
+    resolved.free()
+    return view_kind
