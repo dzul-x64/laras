@@ -99,6 +99,14 @@ optimization level diverges from the O0 output.
 ```sh
 ./runner --bench
 ./runner --bench compiler/laras_native/enum_aggregate_verify.laras
+./runner --bench compiler/laras_native/sccp_mem_verify.laras
+./runner --bench compiler/laras_native/sroa_multi_verify.laras
+./runner --bench compiler/laras_native/sroa_safety_verify.laras
+./runner --bench compiler/laras_native/simd_matrix_verify.laras
+./runner --bench compiler/laras_native/pgo_hot_sites_verify.laras
+./runner --bench compiler/laras_native/pgo_overflow_sites_verify.laras
+./runner --bench compiler/laras_native/lto_verify.laras
+./runner --bench compiler/laras_native/incremental_key_verify.laras
 ./runner --bench tools/harness/benchmark_workload.laras tuned
 ./runner --bench tools/harness/benchmark_workload.laras --compare ./previous
 ```
@@ -113,8 +121,9 @@ directory. Its scratch arena allows images up to 394368 bytes.
 | Domain | Measurement |
 | --- | --- |
 | Compilation | Source graph read through packed image, including timed passes |
-| Optimization | TAC transform time and instruction counts before and after |
-| Runtime | Median, lower and upper quartiles including process launch and capture |
+| Optimization | TAC transform time and instruction counts (`tac_in`, `tac_out`, `tac_saved`) |
+| Frame | `FRAME O3` static stack pressure (`fns`, `max_frame_bytes`, `vreg_slots`, `stack_ops`) from verified TAC via `native_image.frame_metrics` |
+| Runtime | `min_ns`, median, lower and upper quartiles (`q1_ns`, `q3_ns`) and `p95_ns` including process launch and capture |
 | Memory | Logical output TAC payload, five 64-bit words per instruction, excluding capacity and allocator overhead. Linux x64 also reports peak child RSS in KiB and total minor faults over seven runs |
 | Verification | Separate structural TAC check before machine emission |
 | Artifact | Packed executable bytes before publication |
